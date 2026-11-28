@@ -346,16 +346,16 @@ unsafe fn open_main_pass(r: &mut state.Renderer, filtered: bool) -> BeginResult 
     BeginResult { ok: true, error: "" }
 }
 
-unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16],
-    sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> DrawResult {
+unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawResult {
     if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "sky requires an open scene") }
     slot := r.current
-    // Push constants: inv_view_proj(64) + sun(16) + zenith(16) + horizon(16).
+    // Push constants: inv_view_proj(64) + sun(16) + zenith(16) + horizon(16),
+    // the last three the frame's (set_sky).
     mut push: [f32; 28] = [0.0; 28]
     for i in 0..16 { push[i] = inv_view_proj[i] }
-    for i in 0..4 { push[16 + i] = sun[i] }
-    for i in 0..4 { push[20 + i] = zenith[i] }
-    for i in 0..4 { push[24 + i] = horizon[i] }
+    for i in 0..4 { push[16 + i] = r.sky.sun[i] }
+    for i in 0..4 { push[20 + i] = r.sky.zenith[i] }
+    for i in 0..4 { push[24 + i] = r.sky.horizon[i] }
     r.api.CmdBindPipeline(r.commands[slot], 0, r.skyPipeline)
     r.api.CmdPushConstants(r.commands[slot], r.skyPipelineLayout, enums.shader_stage(.VertexFragment), 0, 112, addr(&push[0]))
     r.api.CmdDraw(r.commands[slot], 3, 1, 0, 0)
@@ -363,7 +363,7 @@ unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16],
 }
 
 unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16],
-    base_color: &[f32; 4], params: &[f32; 4], camera: &gfx.MeshView, sky: &gfx.Sky, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, blended: bool) -> DrawResult {
+    base_color: &[f32; 4], params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, blended: bool) -> DrawResult {
     if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "mesh requires an open scene") }
     if vertices.len % gfx.VERTEX_FLOATS != 0 { return draw_error(r.frameIndex, "vertices must be [x,y,z,nx,ny,nz,u,v]") }
     for i in 0..vertices.len {
@@ -380,7 +380,7 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], m
     r.vertexCursor = offset + bytes
     slot := r.current
     // The draw's own values, laid out by state.MESH_FLOATS. The sun and
-    // the sky are the frame's, in set 0's uniform (shadow.set_light).
+    // the sky are the frame's, in set 0's uniform (state.set_sky).
     mut push: [f32; state.MESH_FLOATS] = [0.0; state.MESH_FLOATS]
     for i in 0..16 { push[i] = mvp[i] }
     for i in 0..16 { push[16 + i] = model[i] }
@@ -408,10 +408,6 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], m
     if material_set == ptr(0) { return draw_error(r.frameIndex, "the frame's material descriptor sets are used up") }
     r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
     r.api.CmdBindVertexBuffers(r.commands[slot], 0, 1, addr(&r.vertex.handle), addr(&offset))
-    // The frame's values once per draw until the contract has a per-pass
-    // hook (next-steps §7): the same 144 bytes the shadow pass wrote when
-    // it ran, now on every frame.
-    _ := shadow.set_light(&r, sky)
     r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, state.MESH_PUSH_BYTES, addr(&push[0]))
     r.api.CmdDraw(r.commands[slot], u32(vertices.len / gfx.VERTEX_FLOATS), 1, 0, 0)
     DrawResult { ok: true, error: "", frames: r.frameIndex }
@@ -595,12 +591,21 @@ impl gfx.Device for Window {
         }
     }
 
-    // The sun's shadow map, in its own render pass, before begin_pass.
-    fn shadow_begin(&mut self, sky: &gfx.Sky) -> Result<(), string> {
+    // The frame's light, once per frame: every pass below reads it.
+    fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> {
         unsafe {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
-            if !shadow.begin(ref_at(address), sky) {
+            return state.set_sky(ref_at(address), sky)
+        }
+    }
+
+    // The sun's shadow map, in its own render pass, before begin_pass.
+    fn shadow_begin(&mut self) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            if !shadow.begin(ref_at(address)) {
                 return .Err("shadow pass could not start")
             }
             .Ok
@@ -634,20 +639,20 @@ impl gfx.Device for Window {
         }
     }
 
-    fn sky(&mut self, inv_view_projection: &[f32; 16], sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> Result<(), string> {
+    fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string> {
         unsafe {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
-            return drawn(sky_pass(ref_at(address), &inv_view_projection, &sun, &zenith, &horizon))
+            return drawn(sky_pass(ref_at(address), &inv_view_projection))
         }
     }
 
     fn mesh(&mut self, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
-        params: &[f32; 4], camera: &gfx.MeshView, sky: &gfx.Sky, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
+        params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
         unsafe {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
-            return drawn(mesh_pass(ref_at(address), &vertices, &mvp, &model, &base_color, &params, camera, sky, textures, emissive, occlusion, normal_scale, surface == gfx.Surface.Blended))
+            return drawn(mesh_pass(ref_at(address), &vertices, &mvp, &model, &base_color, &params, camera, textures, emissive, occlusion, normal_scale, surface == gfx.Surface.Blended))
         }
     }
 

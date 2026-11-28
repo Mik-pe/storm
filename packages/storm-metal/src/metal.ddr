@@ -100,11 +100,11 @@ pub struct Renderer {
     bound_cull: i32,
     bound_winding_set: bool,
     bound_depth: ptr,
-    scene_globals_bound: bool,
-    last_light: [f32; 36],
+    // The frame's light (set_sky, once per frame), uploaded to the mesh
+    // shaders when the scene pass opens — one upload per pass, not per draw.
+    sky: gfx.Sky,
     bound_mat_tex: [ptr; 5],
     bound_mat_samp: [ptr; 5],
-    light_vp: [f32; 16], // the sun's view-projection, the shadow pass's push block
     // The drawable's size in pixels.
     width: u64,
     height: u64,
@@ -151,9 +151,8 @@ unsafe fn empty() -> Renderer {
         submitted: [ptr(0); IN_FLIGHT], frame_slot: 0, encoder: ptr(0),
         pass: .None,
         bound_pipeline: ptr(0), bound_cull: -1, bound_winding_set: false, bound_depth: ptr(0),
-        scene_globals_bound: false, last_light: [0.0; 36],
+        sky: gfx.no_sky(),
         bound_mat_tex: [ptr(0); 5], bound_mat_samp: [ptr(0); 5],
-        light_vp: [0.0; 16],
         width: 0, height: 0, vertex_cursor: 0, frames: 0, capturing: 0, trace: 0,
         captured: .None,
     }
@@ -303,7 +302,6 @@ unsafe fn reset_pass_state(r: &mut Renderer) {
     r.bound_cull = -1
     r.bound_winding_set = false
     r.bound_depth = ptr(0)
-    r.scene_globals_bound = false
     for i in 0..5 {
         r.bound_mat_tex[i] = ptr(0)
         r.bound_mat_samp[i] = ptr(0)
@@ -429,11 +427,10 @@ unsafe fn append_vertices(r: &mut Renderer, vertices: &[]f32) -> bool {
     true
 }
 
-unsafe fn record_shadow(r: &mut Renderer, sky: &gfx.Sky) -> Result<(), string> {
+unsafe fn record_shadow(r: &mut Renderer) -> Result<(), string> {
     descriptor := pass.descriptor(&r.objc, ptr(0), 0, 0, r.shadow_map, true, clear())
     open_pass(&mut r, descriptor, SHADOW_SIZE, SHADOW_SIZE, r.depth_write, .Shadow)?
     use_pipeline(&mut r, r.shadow_pipeline.state, r.shadow_pipeline.cull, r.depth_write)
-    r.light_vp = sky.light_vp.clone()
     if r.trace != 0 { trace(r, "shadow pass") }
     .Ok
 }
@@ -442,7 +439,7 @@ unsafe fn record_shadow_mesh(r: &mut Renderer, vertices: &[]f32, model: &[f32; 1
     if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
     if !append_vertices(&mut r, &vertices) { return .Err(NOT_A_MESH) }
     mut push: [f32; SHADOW_FLOATS] = [0.0; SHADOW_FLOATS]
-    for i in 0..16 { push[i] = r.light_vp[i] }
+    for i in 0..16 { push[i] = r.sky.light_vp[i] }
     for i in 0..16 { push[16 + i] = model[i] }
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push[0]), u64(SHADOW_FLOATS * 4), 1)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
@@ -467,12 +464,19 @@ unsafe fn color_pass(r: &mut Renderer, target: ptr, which: Pass) -> Result<(), s
 unsafe fn record_scene(r: &mut Renderer, filtered: bool) -> Result<(), string> {
     if r.command_buffer == ptr(0) { return .Err("a pass began outside a frame") }
     if r.pass != .None { return .Err("a pass is already open") }
-    if !filtered { return color_pass(&mut r, r.target, .Main) }
-    if r.scene_color == ptr(0) {
-        r.scene_color = device.texture(&r.objc, r.device, .Type2D, .BGRA8Unorm,
-            r.width, r.height, 1, .RenderTargetAndShaderRead, .Private)?
+    if !filtered {
+        color_pass(&mut r, r.target, .Main)?
+    } else {
+        if r.scene_color == ptr(0) {
+            r.scene_color = device.texture(&r.objc, r.device, .Type2D, .BGRA8Unorm,
+                r.width, r.height, 1, .RenderTargetAndShaderRead, .Private)?
+        }
+        color_pass(&mut r, r.scene_color, .FilteredScene)?
     }
-    color_pass(&mut r, r.scene_color, .FilteredScene)
+    // The frame's light and the environment, once per pass: every mesh draw
+    // of the pass reads them, none carries them.
+    bind_scene_light_and_env(&mut r)
+    .Ok
 }
 
 unsafe fn require_main(r: &Renderer) -> Result<(), string> {
@@ -500,14 +504,14 @@ unsafe fn use_pipeline(r: &mut Renderer, state: ptr, cull: enums.CullMode, depth
     }
 }
 
-unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16], sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> Result<(), string> {
+unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16]) -> Result<(), string> {
     require_main(&r)?
     use_pipeline(&mut r, r.sky_pipeline.state, r.sky_pipeline.cull, r.depth_off)
     mut push: [f32; SKY_FLOATS] = [0.0; SKY_FLOATS]
     for i in 0..16 { push[i] = inv_view_projection[i] }
-    for i in 0..4 { push[16 + i] = sun[i] }
-    for i in 0..4 { push[20 + i] = zenith[i] }
-    for i in 0..4 { push[24 + i] = horizon[i] }
+    for i in 0..4 { push[16 + i] = r.sky.sun[i] }
+    for i in 0..4 { push[20 + i] = r.sky.zenith[i] }
+    for i in 0..4 { push[24 + i] = r.sky.horizon[i] }
     // Both stages read the one block.
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push[0]), u64(SKY_FLOATS * 4), 0)
     pass.fragment_bytes(&r.objc, r.encoder, addr(&push[0]), u64(SKY_FLOATS * 4), 0)
@@ -515,7 +519,11 @@ unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16], sun: &[f
     .Ok
 }
 
-unsafe fn bind_scene_light_and_env(r: &mut Renderer, sky: &gfx.Sky) {
+// The frame's light into fragment buffer 2 and the environment into the
+// texture slots, called once as the scene pass opens (`record_scene`): the
+// pass's encoder is new, so nothing it holds needs comparing against.
+unsafe fn bind_scene_light_and_env(r: &mut Renderer) {
+    sky := &r.sky
     mut light: [f32; LIGHT_FLOATS] = [0.0; LIGHT_FLOATS]
     for i in 0..16 { light[i] = sky.light_vp[i] }
     for i in 0..4 { light[16 + i] = sky.light_dir_c[i] }
@@ -524,26 +532,13 @@ unsafe fn bind_scene_light_and_env(r: &mut Renderer, sky: &gfx.Sky) {
     light[27] = sky.diffuse_fill
     for i in 0..4 { light[28 + i] = sky.zenith[i] }
     for i in 0..4 { light[32 + i] = sky.horizon[i] }
-
-    mut upload_light := !r.scene_globals_bound
-    if !upload_light {
-        for i in 0..LIGHT_FLOATS {
-            if light[i] != r.last_light[i] { upload_light = true; break }
-        }
-    }
-    if upload_light {
-        pass.fragment_bytes(&r.objc, r.encoder, addr(&light[0]), u64(LIGHT_FLOATS * 4), 2)
-        for i in 0..LIGHT_FLOATS { r.last_light[i] = light[i] }
-    }
-    if !r.scene_globals_bound {
-        pass.fragment_texture(&r.objc, r.encoder, r.shadow_map, 0)
-        pass.fragment_texture(&r.objc, r.encoder, r.environment.cube, 1)
-        pass.fragment_texture(&r.objc, r.encoder, r.environment.irradiance, 2)
-        pass.fragment_texture(&r.objc, r.encoder, r.environment.brdf, 3)
-        pass.fragment_sampler(&r.objc, r.encoder, r.shadow_sampler, 0)
-        pass.fragment_sampler(&r.objc, r.encoder, r.environment.sampler, 1)
-        r.scene_globals_bound = true
-    }
+    pass.fragment_bytes(&r.objc, r.encoder, addr(&light[0]), u64(LIGHT_FLOATS * 4), 2)
+    pass.fragment_texture(&r.objc, r.encoder, r.shadow_map, 0)
+    pass.fragment_texture(&r.objc, r.encoder, r.environment.cube, 1)
+    pass.fragment_texture(&r.objc, r.encoder, r.environment.irradiance, 2)
+    pass.fragment_texture(&r.objc, r.encoder, r.environment.brdf, 3)
+    pass.fragment_sampler(&r.objc, r.encoder, r.shadow_sampler, 0)
+    pass.fragment_sampler(&r.objc, r.encoder, r.environment.sampler, 1)
 }
 
 unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
@@ -572,7 +567,7 @@ unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
 }
 
 unsafe fn record_mesh(r: &mut Renderer, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
-    params: &[f32; 4], camera: &gfx.MeshView, sky: &gfx.Sky, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, blended: bool) -> Result<(), string> {
+    params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, blended: bool) -> Result<(), string> {
     require_main(&r)?
     if blended {
         use_pipeline(&mut r, r.glass_pipeline.state, r.glass_pipeline.cull, r.depth_test)
@@ -599,7 +594,6 @@ unsafe fn record_mesh(r: &mut Renderer, vertices: &[]f32, mvp: &[f32; 16], model
     push[55] = camera.radius
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push[0]), u64(MESH_FLOATS * 4), 1)
     pass.fragment_bytes(&r.objc, r.encoder, addr(&push[0]), u64(MESH_FLOATS * 4), 1)
-    bind_scene_light_and_env(&mut r, sky)
     bind_material_textures(&mut r, textures)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
     .Ok
@@ -802,8 +796,15 @@ impl gfx.Device for Renderer {
         }
     }
 
-    fn shadow_begin(&mut self, sky: &gfx.Sky) -> Result<(), string> {
-        unsafe { record_shadow(&mut self, sky) }
+    // The frame's light, kept until the passes open; nothing is uploaded here,
+    // for a Metal encoder is open only inside a pass.
+    fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> {
+        self.sky = sky.clone()
+        .Ok
+    }
+
+    fn shadow_begin(&mut self) -> Result<(), string> {
+        unsafe { record_shadow(&mut self) }
     }
 
     fn shadow_mesh(&mut self, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
@@ -819,13 +820,13 @@ impl gfx.Device for Renderer {
         unsafe { record_scene(&mut self, filtered) }
     }
 
-    fn sky(&mut self, inv_view_projection: &[f32; 16], sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> Result<(), string> {
-        unsafe { record_sky(&mut self, &inv_view_projection, &sun, &zenith, &horizon) }
+    fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string> {
+        unsafe { record_sky(&mut self, &inv_view_projection) }
     }
 
     fn mesh(&mut self, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
-        params: &[f32; 4], camera: &gfx.MeshView, sky: &gfx.Sky, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
-        unsafe { record_mesh(&mut self, &vertices, &mvp, &model, &base_color, &params, camera, sky, textures, emissive, occlusion, normal_scale, surface == gfx.Surface.Blended) }
+        params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
+        unsafe { record_mesh(&mut self, &vertices, &mvp, &model, &base_color, &params, camera, textures, emissive, occlusion, normal_scale, surface == gfx.Surface.Blended) }
     }
 
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
