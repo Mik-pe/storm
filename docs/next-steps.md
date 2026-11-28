@@ -18,8 +18,8 @@ väg för båda källorna (bevis i avsnitt 3e). **3d, steg 1 är landat (2026-11
 **storm-vk är landat (2026-11-25, design.md steg 1):** registret är ett eget
 paket, `packages/storm-vk`, och `tools/vk.ddr` skriver dess tre filer helt
 ur `vk.xml` — `api.ddr` (82 prototyper + `load()`; `vkResetDescriptorPool`
-kom med 3d steg 1, för set-pooler som frigörs per frame), `layout.ddr` (71
-`@c_layout`-poster med en `impl X { pub unsafe fn new() -> X }`-fabrik per post
+kom med 3d steg 1, för set-pooler som frigörs per frame), `layout.ddr` (81
+`@c_layout`-poster — 77 registriposter och de fyra par-posterna — med en `impl X { pub unsafe fn new() -> X }`-fabrik per post
 som nollställer och skriver `sType`; de fyra par-posterna `Dependencies`,
 `Attachments`, `References`, `ShaderStages` kommer från verktygets `PAIRS`-tabell)
 och `enums.ddr` (36 enums, urvalet som data i verktyget, talen ur registret).
@@ -30,7 +30,7 @@ Ingen fil har en markör och ingen importerar `gfx` eller `core`;
 `dunder run` flaggan själv (`unknown option: --check`). Storms val ovanpå
 registret — vertexformaterna, `Blend` och `apply_*`, `DisplayEncoding`/
 `FrameViewport`, `binding_word`/`stages_word`, `is_success`/`is_out_of_date`,
-vilka display-format capture läser — bor i `storm-vulkan/records.ddr` (225
+vilka display-format capture läser — bor i `storm-vulkan/records.ddr` (242
 rader, handskrivna). Registrets tester (Khronos-tabellerna, C-ABI-storlekar,
 paren, `load()` mot riktiga libvulkan) följde med till `storm-vk/tests`.
 Kvar i storm-vk var `state.ddr`:s `MemoryProperties` (läst ur ett rått
@@ -66,7 +66,7 @@ författad Studio-scen och ångra redigeringskommandon återstår.
 
 ## Byggtid på Mikparchy
 
-Senaste mätning: **9 648 och 9 633 ms** på `8cc9859` (två `tools/build-time.ddr` + en `dunder build --timings`, 2026-11-27), Dunder **0.13.1**, Mikparchy: `compiler=` 8 482 / 8 459 ms, `module_load_lex_resolve` 902 / 893 ms, **1 608 funktioner och 355 061 MIR-operationer**. Budgeten är 20 s. Trädet är detsamma som mätte 18,4–19,8 s under 0.12.0 (512 017 operationer, fynd 98): kompilatorn halverade tiden och tog bort 157 000 operationer — inget i Storm ändrades för det. **Alla siffror nedanför i det här avsnittet och i "Kvar i 3c" (18 557 → 18 776 ms, 94 % av budgeten) är 0.12.0-mätningar**: de är jämförbara med varandra, inte med ett 0.13.1-bygge, och det som är sant av dem är fortfarande det *relativa* (PNG kostade 1 100 ms och JPEG 220 ms när de nådde `main`; under 0.13.1 mätte fynd 98 PNG till 42 ms och JPEG till 27). En ny mätning skriver alltid kompilatorversionen vid talet.
+Senaste mätning: **8 980 ms** på `a6e6954` (`tools/build-time.ddr`, 2026-11-29), Dunder **0.13.1**, Mikparchy: `compiler=` 7 888 ms, `module_load_lex_resolve` 811 ms, **1 710 funktioner**. Föregående mätning, **9 648 och 9 633 ms** på `8cc9859` (två `tools/build-time.ddr` + en `dunder build --timings`, 2026-11-27): `compiler=` 8 482 / 8 459 ms, `module_load_lex_resolve` 902 / 893 ms, **1 608 funktioner och 355 061 MIR-operationer** — de 102 funktionerna till är kvaternioner, `Spin` och MikkTSpace. Budgeten är 20 s. Trädet är detsamma som mätte 18,4–19,8 s under 0.12.0 (512 017 operationer, fynd 98): kompilatorn halverade tiden och tog bort 157 000 operationer — inget i Storm ändrades för det. **Alla siffror nedanför i det här avsnittet och i "Kvar i 3c" (18 557 → 18 776 ms, 94 % av budgeten) är 0.12.0-mätningar**: de är jämförbara med varandra, inte med ett 0.13.1-bygge, och det som är sant av dem är fortfarande det *relativa* (PNG kostade 1 100 ms och JPEG 220 ms när de nådde `main`; under 0.13.1 mätte fynd 98 PNG till 42 ms och JPEG till 27). En ny mätning skriver alltid kompilatorversionen vid talet.
 
 Historik under 0.12.0 (för jämförelse med äldre commits, inte med dagens träd): **18 509 och 18 513 ms** på `460c428`, **18 540 ms** på `6a4e683`, 18 385/18 395 ms på `e264590`, 18 200/18 244 ms på `9f879c9`, 16 249 ms med `depth.Depth`, 16 197–16 523 ms på `1a7f0e2`.
 
