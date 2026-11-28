@@ -41,10 +41,21 @@
 // asked is not a measurement: seventeen package suites all print
 // `checked tests/suite.ddr`, and a gate that resolves ~/.dunder/bin/dunder
 // through PATH owes the reader the version it got.
+//
+// A warning fails the root. `dunder check` exits 0 with a warning printed, so
+// "a warning is an error here" (AGENTS.md) was a rule the reader of a green
+// line had to apply by eye — and a private test helper nobody called sat
+// through four commits under `check --unused-functions`, which nothing ran.
+// So every root is checked with `--unused-functions`, the compiler's stderr is
+// read (W1003 goes to stderr; `checked` to stdout), and a line holding
+// `warning[` is a failed root. Both streams are printed first, so the compiler
+// explains and the gate only counts.
 capability filesystem, process, stdio
 
 import std.array as array
+import std.bytes as bytes
 import std.fs as fs
+import std.io as io
 import std.process as process
 import std.text as text
 import sys
@@ -86,20 +97,48 @@ fn compiler_version(compiler: &str) -> string {
     text.trim(line)
 }
 
-// `dunder check <args>` run from `dir`, its diagnostics inherited by this
-// terminal (the gate only counts, the compiler explains), as the compiler's
-// exit code: 127 when no compiler would start. "check" is this function's
-// one command, so it is written here and the callers pass only the target.
-fn check_code(move args: []string, dir: string) -> i32 {
+// What one `dunder check` said: its exit code and how many warning lines it
+// printed. 127 is a compiler that did not start.
+struct Checked { code: i32, warnings: i32 }
+
+// `dunder check <args> --unused-functions` run from `dir`, its two streams
+// printed whole to this terminal (the gate only counts, the compiler
+// explains), as the code and the number of warning lines. Warnings are counted
+// on stderr, where the compiler writes them (`checked …` goes to stdout;
+// measured: `check --unused-functions 2>/dev/null | grep -c warning` is 0).
+// Both pipes are read to their end before the wait, so a long diagnostic can
+// never block the compiler on a full pipe.
+fn check_root(move args: []string, dir: string) -> Checked {
     mut cmd := process.Command::new(installed_compiler(), ["check"])
     cmd.add_args(move args)
     cmd.set_cwd(dir.clone())
-    cmd.inherit_stdio()
     mut child := match cmd.spawn() {
         .Ok(ch) => ch,
-        .Err(_) => return 127,
+        .Err(_) => return Checked { code: 127, warnings: 0 },
     }
-    child.wait(0).code
+    mut out: []u8 = []
+    mut err: []u8 = []
+    mut stdout := match child.take_stdout() {
+        .Ok(s) => s,
+        .Err(_) => return Checked { code: 127, warnings: 0 },
+    }
+    mut stderr := match child.take_stderr() {
+        .Ok(s) => s,
+        .Err(_) => return Checked { code: 127, warnings: 0 },
+    }
+    _ := io.read_to_end(&mut stdout, &mut out)
+    _ := io.read_to_end(&mut stderr, &mut err)
+    code := child.wait(0).code
+    text_out := bytes.decode(&out).unwrap_or_default()
+    text_err := bytes.decode(&err).unwrap_or_default()
+    if text_out.len > 0 { print(text_out) }
+    if text_err.len > 0 { _ := sys.eprint(text_err) }
+    mut warnings: i32 = 0
+    mut cursor := text.lines(text_err.as_str())
+    while cursor.advance() {
+        if text.contains(cursor.current().clone(), "warning[") { warnings += 1 }
+    }
+    Checked { code: code, warnings: warnings }
 }
 
 // The .ddr files directly under `dir` — bare names, not paths — or .Err when
@@ -267,32 +306,44 @@ fn main() -> i32 {
     for root in &list {
         // A program is checked by its path from here; a suite by --tests run
         // from its own directory, where the manifest names the test_root.
-        mut args: []string = ["--tests"]
-        if root.dir == "" { args = [root.path.clone()] }
+        // --unused-functions on every root: a private function nobody calls is
+        // a W1003 the compiler only reports when asked.
+        mut args: []string = ["--tests", "--unused-functions"]
+        if root.dir == "" { args = [root.path.clone(), "--unused-functions".clone()] }
         // The root's own name goes before the compiler's line, on stderr, so
         // the two read as a pair and the compiler's word stays on stdout.
         _ := sys.eprint("storm: " + label(root))
+        // Every reason this root fell, said on its own line above the verdict;
+        // the root is named once at the end whatever it accumulated.
+        mut reasons: []string = []
         // A suite's modules must all be registered before its tests are worth
         // running; a program has no suite, and the check is skipped.
         if root.dir != "" {
             match unregistered(root.dir.clone()) {
                 .Ok(missing) => {
                     for line in &missing { _ := sys.eprint("storm: " + line) }
-                    if missing.len > 0 { failed.push(label(root)) }
+                    if missing.len > 0 { reasons.push("a test module is not registered") }
                 },
                 .Err(why) => { _ := sys.eprint("storm: could not read a suite: " + why); return 2 },
             }
         }
-        code := check_code(move args, root.dir.clone())
-        if code == 127 {
+        checked := check_root(move args, root.dir.clone())
+        if checked.code == 127 {
             _ := sys.eprint("storm: dunder check could not start for " + label(root))
             return 2
         }
-        if code != 0 { failed.push(label(root)) }
+        // A warning is a failure here, named as itself: the compiler's lines
+        // above say which function; this line says the root did not pass.
+        if checked.warnings > 0 {
+            _ := sys.eprint("storm: " + label(root) + " has " + checked.warnings.str() + " warning(s); a warning is an error here (AGENTS.md)")
+            reasons.push(checked.warnings.str() + " warning(s)")
+        }
+        if checked.code != 0 { reasons.push("errors") }
+        if reasons.len > 0 { failed.push(label(root) + ": " + array.join(&reasons, ", ")) }
     }
     elapsed := sys.now_ms() - started
 
-    for name in &failed { _ := sys.eprint("storm: " + name + " does not check") }
+    for name in &failed { _ := sys.eprint("storm: " + name + " — does not check") }
     verdict := if failed.len == 0 { "ok" } else { "FAILED" }
     print("storm: check " + list.len.str() + " roots, " + failed.len.str() + " failed, " +
         elapsed.str() + " ms, " + verdict + ", " + version)
