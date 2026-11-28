@@ -139,8 +139,16 @@
   med sex moduler) — en regel att komma ihåg. Grinden härleder redan varje
   svit ur trädet, så den äger regeln en gång: varje `.ddr` bredvid en
   `suite.ddr` med `@test` ska vara en importrad där, annars utgång 1 med
-  filnamnet (bevisat i sju fall i en full trädkopia). De tre kopiorna är
-  borta. 26 rötter, 29 s. Renderarens exektor
+  filnamnet (bevisat i sju fall i en full trädkopia). Sedan samma dag
+  äger den också **varningarna**: `dunder check` avslutas med 0 fast den
+  skrivit en varning, och `--unused-functions` är opt-in, så en privat
+  funktion utan anropare (`storm-ui/tests/layout.ddr`:`near`) låg grönt i
+  8 committer (dogfood 120). Varje rot kontrolleras med
+  `--unused-functions`, kompilatorns båda strömmar läses och skrivs hela
+  ut, och en `warning[`-rad fallerar roten likaväl som ett fel — roten
+  namnges en gång med sina orsaker (bevisat i fyra fall i en full
+  trädkopia). De tre kopiorna är
+  borta. 29 rötter (8 program + 21 sviter), 40 s. Renderarens exektor
   (`render.frame.gather`, `vertex_bytes`, `load_model`) är testbar utan
   fönster: vad ett pass får, när mesh-kopian tas (bara när geometrin
   revideras — och aldrig från en främmande värld med samma revisionsnummer)
