@@ -85,12 +85,15 @@
   extensionskonstant registret numrerar utan att `ImageLayout` har den som
   variant. Sex captures (spel, studio, Fox, utan efterbehandling, utan
   skuggor, `--texture` genom blit-kedjan) AE = 0, räknade per pixel.
-- `state.ddr` `Renderer`: **66 fält** (121 före Renderer-uppdelningen; 72
-  efter steg 3; 65 innan ramens ljus blev en post, mätt 2026-11-28 med
-  samma räknare som här: rader med `:` i strukturen; 66 sedan `sky: Sky`
-  kom). Åtta poster ligger hos sin ägare (`depth.Depth`, `ui.Atlas`,
-  `ibl.Environment`, `shadow.Shadow`, `texture.Material`, `post.Stage`,
-  `headless.Capture`, `Sky`); de övriga ligger platt i fyra sorter (§3b),
+- `state.ddr` `Renderer`: **62 fält** (121 före Renderer-uppdelningen; 72
+  efter steg 3; mätt 2026-11-28 med två räknare, rader med `:` i strukturen
+  minus kommentarer och `namn:` i radens start — båda 62; sedan dess har
+  `93baa0a` tagit `meshSetLayouts` och `f6c663a` bytt `last_light`-formen
+  mot `sky: Sky`). Åtta Storm-poster ligger hos sin ägare (`depth.Depth`,
+  `ui.Atlas`, `ibl.Environment`, `shadow.Shadow`, `texture.Material`,
+  `post.Stage`, `headless.Capture`, `Sky`) och sex poster är registrets
+  (`api`, `properties`, `memoryProperties`, `window`, `presentation`,
+  `pendingPass`); de övriga 48 ligger platt i fyra sorter (§3b),
   de flesta frame-state och swapchain-handtag. Varje modul tar `&mut Renderer`. Ägarskapet är redan
   modulvis (varje modul har sin `create`/`destroy`) — §3b.
 - **Setup-fel är ett returvärde, inte ett fält.** Varje setup-funktion
@@ -159,9 +162,11 @@
   färgkorrigering besvaras med den enda `play`-anropet ramen ska göra
   (`tests/transport.ddr`).
 - **Byggtid på Mikparchy (AGENTS.md:s budget 20 s):** `tools/build-time.ddr`
-  mätte **9 648 och 9 633 ms** på `8cc9859`, Dunder **0.13.1** (installerad
-  2026-11-26 19:13; `compiler=` 8 482–8 459 ms, `module_load_lex_resolve`
-  902–893 ms, **1 608 funktioner, 355 061 MIR-operationer**). Samma träd
+  mätte **8 980 ms** på `a6e6954`, Dunder **0.13.1** (`compiler=` 7 888 ms,
+  `module_load_lex_resolve` 811 ms, **1 710 funktioner**); samma träd på
+  `8cc9859` (2026-11-27) mätte 9 648 och 9 633 ms med 1 608 funktioner och
+  355 061 MIR-operationer — de 102 funktionerna till är kvaternioner, `Spin`
+  och MikkTSpace, som nått `main` sedan dess. Samma träd
   under 0.12.0 var 18,4–19,8 s med 512 017 operationer (fynd 98): kompilatorn
   halverade byggtiden, och med den försvann 157 000 operationer — det är
   kompilatorns mått, inte Storms kod som ändrades. Historiken under 0.12.0
@@ -183,14 +188,14 @@ val står i storm-vulkan `records.ddr` (242): vertexformaten, `Blend` och
 `DisplayEncoding`/`FrameViewport`, descriptor-orden och vad ett
 swapchain-tal betyder Storm.
 
-Lagren i storm-vulkan (4 700 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-28:
+Lagren i storm-vulkan (4 733 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-28 med `wc -l` per fil:
 
 | Lager | Moduler | Rader |
 |---|---|---|
 | FFI-bindings | `sdl.ddr` (Storms enda handskrivna FFI; Vulkan ligger i `storm-vk`), `surface.ddr` (en yta från en värd, §2.2) | 293 |
 | Storms värden ovanpå registret | `records.ddr` | 242 |
-| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 228 |
-| Orkestrering | `vulkan.ddr`, `state.ddr` | 937 |
+| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 209 |
+| Orkestrering | `vulkan.ddr`, `state.ddr` | 989 |
 
 `ui.ddr` och `post.ddr` räknades förut som "app-nära kod". De är inte det:
 var och en skapar Vulkan-resurser (`VkImage`, `VkPipeline`,
@@ -400,13 +405,14 @@ Två gränser till har samma regel, om än inte enums:
   `Result<Window, string>` med *var* det föll i texten), men två inre
   former: Metal:s `prepare` är `Result<(), string>` med `?` (tjugo steg på
   lika många rader), Vulkan:s `initialize` är `SetupStep` — `step =
-  x.setup(&mut r)` plus `if step != .Ready { return step }`, **17 gånger i
-  tre filer** (`vulkan.ddr` 9, `device.ddr` 5, `pipeline.ddr` 3), för `?`
+  x.setup(&mut r)` plus `if step != .Ready { return step }`, **19 gånger i
+  tre filer** (`vulkan.ddr` 11, `device.ddr` 5, `pipeline.ddr` 3; mätt
+  2026-11-28 — var 17 innan RHI-delningen och capture-steget), för `?`
   kräver `Result` (fynd 105). Det lockande är att ge Vulkan `Result` för
   `?`:s skull. Det vore att välja språkets form framför problemets:
   `SetupStep` bär två saker en sträng inte gör — *var* det föll, som en
   enum med en exhaustiv `name()` (E3006 när ett steg läggs till utan namn;
-  17 namn pinnade i `setup_steps`), och `r.lastResult`, VkResult-koden,
+  18 namn, ett per variant, pinnade i `setup_steps`), och `r.lastResult`, VkResult-koden,
   som `describe` skriver bredvid namnet. Vad som är kvar av punkten är
   inte en omskrivning av Vulkan utan en språklig sak: `?` på en enum vars
   ena variant betyder "ingenting föll" (fynd 105). Tills dess är de två
@@ -575,16 +581,20 @@ moduler:
 | post | 12 | `post.ddr` | `sceneFramebuffer` (vulkan ×1), `scenePass`/`compositePass` (pipeline, device, vulkan) | `post.Stage` (96 byte) — **gjord**; de tre namnen stannar |
 | capture | 5 | `headless.ddr` | `captureFramebuffer` (vulkan ×2) | `headless.Capture` (56 byte) — **gjord**; `captureFramebuffer` stannar |
 
-`Renderer` har **61 fält** efter de sex flyttarna och RHI-delningen (121
-före; 60 efter flyttarna, `presentation` kom med `09f37a2`): sju poster
-(`material`, `depth`, `atlas`, `environment`, `shadow`, `post`, `capture`)
-och 54 platta. Sedan dess har fält tillkommit; nuvarande tal står i §1
-(66, med `sky: Sky`). De 54 är fyra sorter, mätta 2026-11-26 med samma skript som
+`Renderer` har **62 fält** (mätt 2026-11-28; 61 efter de sex flyttarna och
+RHI-delningen, 121 före): åtta Storm-poster (`material`, `depth`, `atlas`,
+`environment`, `shadow`, `post`, `capture`, `sky`) och sex registriposter
+(`api`, `properties`, `memoryProperties`, `window`, `presentation`,
+`pendingPass`), 48 platta. De var 54 när de mättes 2026-11-26 (`presentation`
+och `pendingPass` var platta då, `meshSetLayouts` fanns); de är fyra sorter,
+omräknade 2026-11-28 mot fältlistan — 22 + 10 + 6 + 10, inget namn i två med samma skript som
 tabellen (`r.<namn>` per modul utanför `state.ddr`); 25 + 10 + 6 + 12,
 plus `presentation`, som är kärnans (ytan, `surface.ddr` läser den):
 
-- **26 kärna** (`api` … `renderPass` och `presentation`: instans, yta, enhet, kö, pooler,
-  synkronisering, swapchain och dess bilder): läses av tio moduler —
+- **22 kärna** (`loader` … `renderPass`: instans, yta, enhet, kö, pooler,
+  synkronisering, swapchain och dess bilder; `api`, `properties`,
+  `memoryProperties` och `presentation` är registriposter och räknas inte
+  här): läses av tio moduler —
   `device` (23 av namnen), `vulkan` (15), `post` (7), `headless` (6), `ui`
   (6), `pipeline` (5), `texture` (4), `ibl` (3), `shadow` (3), `depth` (1).
 - **10 pipeline-handtag** (`pipelineLayout`, `pipeline`, `skyPipeline`,
@@ -604,13 +614,15 @@ plus `presentation`, som är kärnans (ytan, `surface.ddr` läser den):
 - **6 gränsnamn** som klusterflyttarna medvetet lämnade: `sceneFramebuffer`,
   `scenePass`, `compositePass` (post), `captureFramebuffer` (capture),
   `shadowSet`, `shadowSetLayout` (shadow).
-- **12 orchesteringens egna**: `window`, `vertex` och
-  frame-state (`current` räknas till kärnan; `frameIndex`, `imageIndex`,
+- **10 orchestringens egna**: `vertex` och
+  frame-state (`current` räknas till kärnan, `window` och `pendingPass` är
+  poster; `frameIndex`, `imageIndex`,
   `pass`, `pendingPass`, `pendingClear`, `lastResult`, `captureOn`,
   `resizePending`, `trace`, `vertexCursor` hör hit). Nästan alla läses bara
-  av `vulkan.ddr`; undantagen är `vertex` (device, shadow; `vulkan.ddr` läser
-  dess kapacitet, laddar upp och binder den), `window` (device; `vulkan.ddr` pollar
-  och stänger den) och `pendingPass` (post). `meshSetLayouts` var det trettonde:
+  av `vulkan.ddr`; undantaget är `vertex` (device, shadow; `vulkan.ddr` läser
+  dess kapacitet, laddar upp och binder den); `window` (device pollar och
+  stänger den) och `pendingPass` (post) läses genom sina poster. `meshSetLayouts`
+  var det elfte:
   skriven och läst på två rader i `pipeline.setup`, aldrig mer — en temporär som
   bodde på `Renderer` för att `addr(&…)` ville ha en lagrad plats. Sedan
   2026-11-28 en lokal som `push_range` bredvid.
