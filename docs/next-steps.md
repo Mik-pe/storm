@@ -572,18 +572,22 @@ filens egna tangenter.
    himmel för varje draw, skickade i per-draw-minne. Det var grunden
    som inte bar, och inte ett block som var "fullt". Sedan `5361964`:
    `LIGHT_BYTES` 80 → 144 (`light_vp`, `light_dir_c`, `sun`, `sun_color`
-   med fill, `zenith`, `horizon`), skrivet av `shadow.set_light(sky)`
-   från mesh-passet — det enda stället som har himlen varje frame, för
-   skuggpasset är valfritt (den första capturen utan skuggor var en
-   himmelslös scen: `set_light` i `shadow.begin` skrevs aldrig). Push är
+   med fill, `zenith`, `horizon`), skrivet av `state.set_sky` — kontraktets
+   per-frame-hook, en gång per frame sedan 2026-11-28 (§7). Före hooken
+   skrevs den av `shadow.set_light(sky)` från mesh-passet, det enda stället
+   som hade himlen varje frame (skuggpasset är valfritt: den första capturen
+   utan skuggor var en himmelslös scen). Push är
    **224 byte**: mvp 0–63, model
    64–127, base_color 128–143, params 144–159, camera_pos 160–175,
    emissive_factor 176–191, occlusion 192–207 och motivets siktlinje 208–223 — **32 byte
    luft** under enhetens 256 (fynd 25; 16 under det beprövade 240). Kvar där som tekniskt är per-pass men utan
    hook: kamerans läge och skuggflaggan (`params.w`); de stannar tills
-   kontraktet får en per-frame-hook (§7). `set_light` är nu per draw
-   (en 144-byte-kopia, samma pris som när värdena låg i push) och blir
-   per frame med hooken. `aoStrength` är i pushen sedan steg 3
+   hooken bär dem med (§7, nästa steg där). LJUSET ÄR PER FRAME SEDAN
+   2026-11-28: `set_sky(&Sky)` en gång efter `start_frame → Ready`, skriver
+   `r.sky` (en `@c_layout`-post i uniformens egen layout, 36 floats) och
+   uniformen i en kopia; skuggpasset och himelpasset läser `r.sky` (de
+   binder inte set 0), mesh-passet läser uniformen. `shadow_begin`, `sky`
+   och `mesh` bär inte längre honom. `aoStrength` är i pushen sedan steg 3
    (`occlusion.x`; 1.0 i alla elva filer), `normalScale` ryms i `occlusion.y`
    när en fil ber om det; en per-yta-
    uniform (§7) är fortfarande rätt form när de blir fler.
@@ -1011,9 +1015,21 @@ Push constants räcker för en sol. Nästa steg är en uniform buffer per frame
 
 **Påbörjad (2026-11-26, 3d beslut 3):** solen, himlen och fyllnadsljuset
 bor sedan `5361964` i set 0:s `Light`-uniform (144 byte) i stället för
-push-constants; den skrivs ur mesh-passet per draw (`shadow.set_light`)
-eftersom kontraktet inte har någon per-frame-hook att skriva den ur.
-Nästa: hooken (en gång per frame), kamerapositionen dit, sedan arrayen.
+push-constants. **Hooken är landad (2026-11-28):** `gfx.Device::set_sky(&Sky)`
+  med default `.Ok(())`, anropas en gång per frame av `draw_view` efter
+`start_frame → Ready` och före det första passet (aldrig på en `.Skipped`
+ram — `an_unavailable_target_skips_the_frame_before_any_pass` mäter att
+inget pass och ingen himmel når en backend vars target saknas). Vulkan
+skriver `r.sky` + uniformen i en 144-byte-kopia (`state.set_sky`); Metal
+sparar `gfx.Sky` i `Renderer.sky` och laddar upp den när scenpasset öppnas
+(`record_scene`), en gång per pass i stället för en 36-floats-jämförelse
+per draw (`last_light` och `scene_globals_bound` är borta; 48 → 46 fält).
+Tre signaturer slanknar: `shadow_begin()`, `sky(&ivp)`, `mesh(…)` utan
+`&Sky`. Bevis: fyra captures (spel, studio, Fox, `--eye 7 3 6`) byte-identiska
+mot en worktree-byggnation av `f706dbe`; rot 59, render 21, vulkan 30 tester
+gröna; `size_of(Renderer)` 5 736 → 5 880 (+144, pinnad). Nästa:
+kamerapositionen och skuggflaggan (`params.w`) in i hooken/`r.sky` ur
+mesh-pushen, sedan ljusarrayen.
 
 ## 8. Input
 

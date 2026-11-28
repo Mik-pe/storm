@@ -40,7 +40,19 @@
   som bitar i en `u32`, `Mouse` med `scroll`, `Sky`, `Surface`, `Texture`, `Sampler`,
   `Vertex` och `PostProcess`. `Device` beskriver pass, ritning, texturer
   och bildläsning. `FrameSource` beskriver tid och indata. Anrop som kan misslyckas
-  returnerar `Result`. Geometrihjälparna äger vertexformatet — meshens
+  returnerar `Result`. **Ramens ljus är en hook, inte ett argument:** `set_sky(&Sky)`
+  efter `start_frame → Ready`, en gång per ram, före det första passet; `shadow_begin`,
+  `sky` och `mesh` tar varken sol, himmelsfärger eller skuggmatris. Före hooken
+  (2026-11-28) levererades samma `Sky` på tre ställen med tre signaturer —
+  `shadow_begin(&Sky)`, `sky(&ivp, &sun, &zenith, &horizon)`, `mesh(…, &Sky, …)` —
+  och varje backend höll sitt eget "har jag bundit det här reda": Metal en
+  `last_light: [f32; 36]` + `scene_globals_bound` (en 36-floats-jämförelse per
+  draw), Vulkan en 144-byte-push per draw. Kontraktet lovade att himlen är
+  "samma värde varje pass skickar till `sky()`", men ingenting höll det. Nu är
+  det sant av konstruktion: backends sparar (`r.sky`, en `@c_layout`-post på
+  Vulkan som är uniformens egen layout, 36 floats; `gfx.Sky` direkt på Metal),
+  och varje pass läser där. En hook utan effekt är `.Ok(())` som default, så
+  en test-backend utan ljus behöver inte skriva den. Geometrihjälparna äger vertexformatet — meshens
   (`Vertex`, `VERTEX_FLOATS`/`VERTEX_BYTES` och offsets, `vertex_at`/
   `put_vertex`) och UI-strömmens (`UiVertex`, `UI_FLOATS`/`UI_BYTES`/
   `UI_COLOR_OFFSET`/`UI_PUSH_BYTES`, `push_ui_vertex`): `storm-ui`:s canvas
@@ -73,13 +85,13 @@
   extensionskonstant registret numrerar utan att `ImageLayout` har den som
   variant. Sex captures (spel, studio, Fox, utan efterbehandling, utan
   skuggor, `--texture` genom blit-kedjan) AE = 0, räknade per pixel.
-- `state.ddr` `Renderer`: **61 fält** (121 före Renderer-uppdelningen; 72
-  efter steg 3; 60 efter de sex klusterflyttarna, 61 sedan RHI-delningen
-  lade `presentation: surface.Native`). Sju kluster ligger i en post hos sin ägare
-  (`depth.Depth`, `ui.Atlas`, `ibl.Environment`, `shadow.Shadow`,
-  `texture.Material`, `post.Stage`, `headless.Capture`); 54 fält ligger platt
-  i fyra sorter (§3b), de flesta frame-state och
-  swapchain-handtag. Varje modul tar `&mut Renderer`. Ägarskapet är redan
+- `state.ddr` `Renderer`: **66 fält** (121 före Renderer-uppdelningen; 72
+  efter steg 3; 65 innan ramens ljus blev en post, mätt 2026-11-28 med
+  samma räknare som här: rader med `:` i strukturen; 66 sedan `sky: Sky`
+  kom). Åtta poster ligger hos sin ägare (`depth.Depth`, `ui.Atlas`,
+  `ibl.Environment`, `shadow.Shadow`, `texture.Material`, `post.Stage`,
+  `headless.Capture`, `Sky`); de övriga ligger platt i fyra sorter (§3b),
+  de flesta frame-state och swapchain-handtag. Varje modul tar `&mut Renderer`. Ägarskapet är redan
   modulvis (varje modul har sin `create`/`destroy`) — §3b.
 - **Setup-fel är ett returvärde, inte ett fält.** Varje setup-funktion
   returnerar `state.SetupStep` (`Ready` eller steget som föll); `device.fail(&mut r, code, step)`
@@ -370,8 +382,9 @@ Två gränser till har samma regel, om än inte enums:
 - `device.ddr`, `pipeline.ddr` → `Result` och ägda strukturer (ägda
   strukturer: **genomfört i båda backends** — `storm-metal` byggdes så från
   början med en skapare och en förstörare per ägd resurs, och Vulkan-sidans
-  sju kluster står i §3b; `Renderer` har **48 fält på Metal** (49 rader med
-  `:` varav en är en kommentar), räknade 2026-11-28, och 61 på Vulkan).
+  sju kluster står i §3b; `Renderer` har **46 fält på Metal** (48 rader med `:` varav två är
+  kommentarer, mätt 2026-11-28 efter att `last_light` + `scene_globals_bound`
+  byttes mot `sky: gfx.Sky`), och 66 på Vulkan).
 - **`SetupStep` stannar — "`Result` för setup-kedjan" är avskrivet som
   mål (2026-11-27).** Punkten sa först "vulkan.ddr:s 17 setup-steg → en
   `Setup`-kedja med `Result` (kvar)". Mätt mot koden är det målet fel
@@ -557,7 +570,8 @@ moduler:
 `Renderer` har **61 fält** efter de sex flyttarna och RHI-delningen (121
 före; 60 efter flyttarna, `presentation` kom med `09f37a2`): sju poster
 (`material`, `depth`, `atlas`, `environment`, `shadow`, `post`, `capture`)
-och 54 platta. De 54 är fyra sorter, mätta 2026-11-26 med samma skript som
+och 54 platta. Sedan dess har fält tillkommit; nuvarande tal står i §1
+(66, med `sky: Sky`). De 54 är fyra sorter, mätta 2026-11-26 med samma skript som
 tabellen (`r.<namn>` per modul utanför `state.ddr`); 25 + 10 + 6 + 12,
 plus `presentation`, som är kärnans (ytan, `surface.ddr` läser den):
 

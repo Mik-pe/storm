@@ -1236,3 +1236,19 @@ match f() { .Ok(v) => sys.eprint("ok"), .Err(e) => sys.eprint(e) }
 ```
 
 A och B visar vad som händer: en arm parses som ett *uttryck*, så `x := e` läses som uttrycket `x` följt av `:= e`, och `x` slås upp som en lokal — därför "unknown local 'x'" för varje namn, inte bara `_`. D är släkt med fynd 110:s "caret på nästa arm": värdet som klagas på är den sista armens, inte den första som bar ett värde. Workaround här: en arm som ska binda eller skriva skrivs som ett block (`{ _ := … }`), eller hoistas till en lokal före matchen (`steps := match r { … }; _ := sys.eprint(steps.str())`) — den andra formen är den som fick proben att köra. Rekommendation: när en arm börjar med en bindning (`ident :=` eller `_ :=`) ska diagnostiken vara E1002/E3006-formen "a match arm is an expression; wrap statements in a block", med caret på `:=` — inte E2002 på namnet; E2002 ska betyda "namnet är inte deklarerat", och här är namnet precis det som håller på att deklareras. Mätt: 0.13.1, `~/tmp-emis/swallow/{a,b,c,d}.ddr`, alla fyra med `dunder check` i samma katalog.
+
+**118. `assert(a && b)` faller utan `left`/`right` — en kedjad assertion skriver villkoret som text men inte vilket led som föll eller med vilka värden (Dunder 0.13.1, Storm 2026-11-28).** Symptom: en assertion `assert(n.len == 6 && n[5] == "post" && window.posts == 1)` föll med `tests/executor.ddr:321: assertion failed: n.len == 6 && n[5] == "post" && window.posts == 1` och *inga* `left`/`right`-rader; samma test med `assert(n.len == 0)` skrev `left = 7` och `right = 0`. Kedjan är den form en passordningstest naturligt tar (längd, sista element, räknare i ett påstående om en ram), och när den faller är det enda som står vilken rad — inte vilket av tre led, och inte det mätta talet. Tre körningar till gick åt till att dela upp den i enbart `n.len == 0` för att läsa `7` (ett test i paketet `storm-render`, 20 s per körning med `--timeout-ms 120000`). Minimal repro, två tester i samma fil (`root` och `test_root` = filen):
+
+```dunder
+@test fn chain_falls() {
+    xs := [1, 2, 3]
+    assert(xs.len == 0 && xs[0] == 9)      // assertion failed: xs.len == 0 && xs[0] == 9   — inga värden
+}
+
+@test fn bare_falls() {
+    xs := [1, 2, 3]
+    assert(xs.len == 0)                   // left = 3, right = 0
+}
+```
+
+Det som är rätt och ska behållas: kortslutningen. `xs[0]` i den första aldrig utvärderas (ett_index utanför_ hade dött med 103 enligt fynd 101, och gör det inte), så en kedjad assertion är säker att skriva. Det som saknas är bara det som skrivs när den faller. Workaround här: dela kedjan i en assertion per led när ett test faller och talet behövs (`assert(n.len == 0)` → läs `left` → skriv talet → behåll kedjan), eller skriva talet i texten (`"four frames: " + n.len.str()` i assert-meddelandet) när det finns. Rekommendation: när en fallen assertion innehåller `&&` ska runtime skriva vilket led som var falskt och dess båda sidors värden (`n.len == 6  left = 7, right = 6`) — kompilatorn har uttrycket vid assert-bygget, och en `&&`-kedja är ett Träd av binära uttryck den redan går igenom för att skriva villkoren. En assertion som döljer vilka värden den dog av är samma form som fynd 108:s `unwrap()` utan nyttolast. Mätt: 0.13.1, `~/tmp-emis/skyhook/probe/a.ddr`, `dunder test`: `chain_falls` (exit 104, text utan värden) och `bare_falls` (exit 104, `left = 3`, `right = 0`) i samma körning.
