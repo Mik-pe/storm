@@ -1252,3 +1252,23 @@ A och B visar vad som händer: en arm parses som ett *uttryck*, så `x := e` lä
 ```
 
 Det som är rätt och ska behållas: kortslutningen. `xs[0]` i den första aldrig utvärderas (ett_index utanför_ hade dött med 103 enligt fynd 101, och gör det inte), så en kedjad assertion är säker att skriva. Det som saknas är bara det som skrivs när den faller. Workaround här: dela kedjan i en assertion per led när ett test faller och talet behövs (`assert(n.len == 0)` → läs `left` → skriv talet → behåll kedjan), eller skriva talet i texten (`"four frames: " + n.len.str()` i assert-meddelandet) när det finns. Rekommendation: när en fallen assertion innehåller `&&` ska runtime skriva vilket led som var falskt och dess båda sidors värden (`n.len == 6  left = 7, right = 6`) — kompilatorn har uttrycket vid assert-bygget, och en `&&`-kedja är ett Träd av binära uttryck den redan går igenom för att skriva villkoren. En assertion som döljer vilka värden den dog av är samma form som fynd 108:s `unwrap()` utan nyttolast. Mätt: 0.13.1, `~/tmp-emis/skyhook/probe/a.ddr`, `dunder test`: `chain_falls` (exit 104, text utan värden) och `bare_falls` (exit 104, `left = 3`, `right = 0`) i samma körning.
+
+**119. Ett index som kompilatorn känner till — en literal eller en `const` — på en fast array kontrolleras inte mot längden vid kompilering; det är samma tysta död 103 som ett index ur data (Dunder 0.13.1, Storm 2026-11-28).** Symptom: `the_frame_count_is_spelled_by_its_constant` avslutades med `assert(usize(state.FRAME_COUNT * 8 * 3) <= size_of(state.Renderer))` under kommentaren *"the three arrays are as long as the constant says, measured, not counted"* — ett påstående om tre `[ptr; FRAME_COUNT]`-arrayer som är `48 <= 5880` och inte kan falla så länge renderaren är större än tre pekare. Varför stod det där? Därför att det som *skulle* mäta längden — att indexera `r.commands[FRAME_COUNT - 1]` och låta `r.commands[FRAME_COUNT]` vägras — inte går: båda kompilerar grönt. Minimal repro:
+
+```dunder
+capability stdio, unsafe
+import sys
+
+pub const FRAME_COUNT: i32 = 2
+
+@c_layout
+pub struct Renderer { commands: [ptr; FRAME_COUNT] }
+
+unsafe fn main() {
+    mut r: Renderer = zeroed()
+    r.commands[FRAME_COUNT] = ptr(9)
+    _ := sys.eprint("wrote past the array")
+}
+```
+
+`dunder check` → `checked min.ddr (9 modules)`, utgång 0. `dunder run` → **utgång 103, ingenting skrivet** — `eprint`-raden efter skrivningen kommer inte ut. Kontroll med literalen `r.commands[2]`: också `checked`, utgång 0. Så fynd 101:s text ("E3007 kontrollerar literals, inte värden") gäller inte fast array-index: här kontrolleras varken literal eller `const`, trots att kompilatorn har båda talen i handen när den känner till typen — `[ptr; 2]` med index `2` är ett fel den kan se utan att köra något. Skillen säger att ett index "past a short array" accepteras i tysthet (hänvisning till 101); det som är nytt här är att det gäller även när indexet är en namngiven konstant med känd längd på typen — den form en ring-buffer med `[ptr; FRAME_COUNT]` och `r.current % FRAME_COUNT` skriver varje frame, och den form en array-pin naturligt tar. Workaround här: assertionen raderades (`f4a1ec1`), och vakten är källgransen i samma test — ingen literal `[ptr; N]`, `..N`, `% N` eller allokeringsantal `N` bredvid ett ringnamn, med `FRAME_COUNT` som den enda stavningen — som *är* testad röd. En längd som skall hålla mäts med `size_of` på posten (`owned_records_keep_their_size`), aldrig genom att indexera. Rekommendation: E3007 skall kontrollera ett array-index mot längden när båda är kända vid typning — literal, `const` eller `const`-uttryck mot `[T; N]` med `N` känd — med diagnostikens form `index 2 is past [ptr; 2]` och caret på indexet. Det är samma kontroll som redan vägrar `i32(1).shl(32)` (E3007), och den tar bort en hel klass av tysta döder i ring-buffertar och tabeller. Mätt: 0.13.1, `~/tmp-emis/framesize/{min,lit}.ddr`, `check` och `run` för varje.

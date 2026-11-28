@@ -615,14 +615,15 @@ Regler som gör att flytten inte blir något att "komma ihåg":
   `state ↔ texture`) kompilerar (0.12.0, 105 moduler grönt) — ägaren
   behöver `state.Renderer` för `create(&mut r)`, och `state` behöver posten.
 - **Storleken pinnas där den står en gång:** `owned_records_keep_their_size`
-  i `tests/suite.ddr` (`Depth` 24, `Atlas` 128, `Shadow` 120, `Environment`
-  960, `Material` 152, `Stage` 96, `Capture` 56, `Renderer` 5 736 byte — alla
+  i `tests/suite.ddr` (`Depth` 24, `Atlas` 136, `Shadow` 120, `Environment`
+  960, `Material` 152, `Stage` 96, `Capture` 56, `Renderer` 5 880 byte — alla
   mätta, ingen räknad: en storlek gissad i huvudet var fel två gånger av tre,
   och testet var rött tills den var mätt; `Renderer` var 6 240 på `e264590`
   och 5 984 omedelbart före `66d248d`, som bytte den gissade `rest: [u64; 128]`
-  i `Properties` mot registrets 824 byte). Registret allokerar `size_of(state.Renderer) + 8192`,
-  så nästa kluster som flyttar ändrar det talet — medvetet, i testet, inte
-  genom att någon glömmer.
+  i `Properties` mot registrets 824 byte). Registret allokerar `size_of(state.Renderer)`
+  exakt — posten nås bara som `&mut Renderer` genom `ref_at`, så typen håller
+  varje skrivning inom den och ingen marginal behövs — så nästa kluster som
+  flyttar ändrar det talet i testet: medvetet, inte genom att någon glömmer.
 - **Läsningarna utanför är gränsen, inte skälet.** Ett kluster med noll
   namn utanför (ui, ibl) flyttas rakt av med en sök-och-ersätt i en fil; ett
   vars handtag binds av andra moduler (shadow: `shadowSet`,
