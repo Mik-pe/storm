@@ -124,7 +124,8 @@ kontroller. Scenträdet bygger bara rader som skär listans synliga yta.
 
 ## Fönstret
 
-En bildruta spelas in med kontraktets anrop, som är samma på båda backends:
+En bildruta spelas in med kontraktets anrop, som är samma på båda backends.
+Ramens ljus är en **hook**: `set_sky(&Sky)` en gång per ram efter `start_frame → Ready` och före det första passet, och `sky`/`mesh`/`shadow_begin` bär ingen himmel — varje pass läser det som hooken skrev.
 
 ```dunder
 mut window := match metal.open("Storm", 1280, 800) {   // eller vulkan.open
@@ -133,19 +134,22 @@ mut window := match metal.open("Storm", 1280, 800) {   // eller vulkan.open
 }
 match window.begin() {
     .Ok => {},
-    .Err(message) => { _ := sys.eprint("storm: " + message) },
+    .Err(message) => { _ := sys.eprint("storm: " + message); return 1 },
+}
+match window.set_sky(&sky) {
+    .Ok => {},
+    .Err(message) => { _ := sys.eprint("storm: " + message); return 1 },
 }
 _ := window.begin_pass()
-_ := window.sky(&inv_view_projection.m, &sun, &zenith, &horizon)
-_ := window.mesh(&vertices, &mvp.m, &model.m, &base_color, &params, &camera, &sky, &textures, &emissive_factor, 1.0, 1.0, .Opaque)
+_ := window.sky(&inv_view_projection.m)
+_ := window.mesh(&vertices, &mvp.m, &model.m, &base_color, &params, &camera, &textures, &emissive_factor, 1.0, 1.0, .Opaque)
 _ := window.end()
 ```
 
 Varje anrop som kan misslyckas säger varför i sitt `Result`. `mesh` tar tolv
 `f32` per vertex för position, normal, UV och tangentramen (`gfx.VERTEX_FLOATS`),
-en `Sky` (solen, himlen och ljusmatrisen, samlade i `gfx.sky_params`), kamerans
-position och eventuell siktlinje till motivet i `gfx.MeshView`,
-materialets fem texturer som **ett** värde `gfx.Textures` (`base`,
+kamerans läge och eventuell siktlinje till motivet i `gfx.MeshView`
+(`gfx.mesh_view(eye)`), materialets fem texturer som **ett** värde `gfx.Textures` (`base`,
 `metallic_roughness`, `normal`, `occlusion`, `emissive`; `gfx.no_textures()`
 är fem gånger `no_texture()` och låter faktorerna stå), glTF:s
 `emissive_factor` (`[f32; 4]`: rgb skalar emissivkartans texel, w är dess
