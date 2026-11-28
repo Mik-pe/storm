@@ -85,7 +85,7 @@ Storms egna paket följer med i samma Git-klon och kan byggas och testas var fö
 
 | Paket | Ansvar | Beroenden |
 | --- | --- | --- |
-| [`packages/storm-core`](packages/storm-core) | `Vec2`/`Vec3`/`Vec4`, `Mat4` (kolumnmajor), `Color`, projektion, multiplikation, kubytbaser och BRDF-LUT för IBL. Ren Dunder utan OS-åtkomst. | — |
+| [`packages/storm-core`](packages/storm-core) | `Vec2`/`Vec3`/`Vec4`, `Mat4` (kolumnmajor), `Color`, projektion, multiplikation, kubytbaser och BRDF-LUT för IBL; `quat.ddr`: kvaternioner med `from_euler`/`to_euler` i grafens `Ry·Rx·Rz`-ordning och `slerp` för interpolerade rotationspår. Ren Dunder utan OS-åtkomst. | — |
 | [`packages/storm-ecs`](packages/storm-ecs) | Sparse-set ECS: `Pool<T>` med dense lagring, generationshandtag i `EntityAllocator`, swap-remove, och frågor (`join2`/`join3` med dense-index). | — |
 | [`packages/storm-gfx`](packages/storm-gfx) | RHI med `Device`, `FrameSource`, bildrutans startresultat, funktioner, texturer och pixlar. Äger formatet för mesh- och UI-vertexar. Ren Dunder. | — |
 | [`packages/storm-vk`](packages/storm-vk) | Vulkan-registret som Dunder: `api.ddr` (82 prototyper + `load()`), `layout.ddr` (77 C-poster ur registret + fyra par-poster) och `enums.ddr` (36 enums) — allt genererat ur Khronos `vk.xml` av `tools/vk.ddr`, inget Storm i sig. | — |
