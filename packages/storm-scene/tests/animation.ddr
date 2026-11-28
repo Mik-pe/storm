@@ -24,7 +24,7 @@ fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
         anim.key(3.0, 4.0, 0.0, 0.0, .EaseIn),
         anim.key(4.0, 5.0, 0.0, 0.0, .EaseOut),
         anim.key(5.0, 6.0, 0.0, 0.0, .Linear),
-    ], [], []).unwrap()
+        ], [], []).unwrap()
     rest := anim.identity()
     assert(anim.sample(&c, -3.0, .Clamp, rest).position.x == 1.0)
     assert(anim.sample(&c, 0.999, .Clamp, rest).position.x == 1.0)
@@ -117,4 +117,58 @@ fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
     assert((left - 0.998).abs() < 0.00002 && (right - 1.002).abs() < 0.00002)
     assert(near(anim.sample(&c, 0.001, .Clamp, base).rotation.x, 1.0))
     assert(near(anim.sample(&c, 2.999, .Clamp, base).rotation.x, 1.0))
+}
+
+// An imported rotation track: unit quaternion keys, slerped between, posed
+// through (pitch, yaw, roll). The yaw sweep 0° → 90° → 60° is its own
+// reference: slerp on a single axis is the angle itself, so every sample is
+// a degree value and not a number the test was fitted to.
+fn spin_keys() -> [][f32; 4] {
+    [[0.0, 0.0, 0.0, 1.0], [0.0, 0.707106781, 0.0, 0.707106781], [0.0, 0.5, 0.0, 0.866025404]]
+}
+
+fn refused(r: &Result<anim.Spin, string>) -> string {
+    match r { .Ok(_) => "accepted", .Err(s) => s.clone() }
+}
+
+@test fn spin_refuses_keys_euler_cannot_carry_and_segments_that_slerp_into_gimbal_lock() {
+    // Fox.glb's b_Root_00 rests at pitch −90° (its node rotation, read from
+    // the file): a key there is in gimbal lock. (x is the pitch component:
+    // the first draft of this test wrote y and the key was accepted — as a
+    // −90° yaw, which Euler carries.)
+    root := anim.spin("b_Root_00".clone(), [0.0], [[-0.707108, 0.0, 0.0, 0.707105]]).clone()
+    assert(refused(&root) == "b_Root_00: rotation key 0 is -90° in pitch, which (pitch, yaw, roll) cannot carry")
+    // Both keys representable (pitch 20.5° and 9.2°), the arc between them reaches
+    // exactly 90.0°: the refusal is per segment, in closed form, and names the
+    // segment and the angle. (A pair 0.06° from the margin is accepted by design.)
+    leak := anim.spin("leak".clone(), [0.0, 1.0], [[-0.386272609, 0.902650177, -0.189498603, -0.010318035], [0.159696817, 0.017885262, 0.793424964, 0.587072313]]).clone()
+    assert(refused(&leak) == "leak: rotation segment 0 passes 90° in pitch, which (pitch, yaw, roll) cannot carry")
+    // The file's own shape: a unit key, times increasing, at least one key.
+    assert(refused(&anim.spin("a".clone(), [], []).clone()) == "a: rotation track needs as many times as keys, and at least one")
+    assert(refused(&anim.spin("a".clone(), [0.0, 0.0], [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]).clone()) == "a: rotation key times must increase")
+    assert(refused(&anim.spin("a".clone(), [f32.from_bits(0x7fc00000)], [[0.0, 0.0, 0.0, 1.0]]).clone()) == "a: rotation key 0 time is not finite and non-negative")
+    assert(refused(&anim.spin("a".clone(), [0.0, 1.0], [[0.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.0, 0.0]]).clone()) == "a: rotation key 1 is not a unit quaternion")
+    assert(anim.spin("ok".clone(), [0.0], [[0.0, 0.0, 0.0, 1.0]]).is_ok())
+}
+
+@test fn spin_samples_slerp_as_euler_and_loops_over_the_clips_duration() {
+    s := anim.spin("turn".clone(), [0.0, 1.0, 2.0], spin_keys()).unwrap()
+    assert(near(anim.sample_spin(&s, 0.25, .Clamp, 3.0).y, 0.3926991))
+    assert(near(anim.sample_spin(&s, 0.5, .Clamp, 3.0).y, 0.7853982))
+    assert(near(anim.sample_spin(&s, 0.75, .Clamp, 3.0).y, 1.1780972))
+    assert(near(anim.sample_spin(&s, 1.0, .Clamp, 3.0).y, 1.5707963))
+    assert(near(anim.sample_spin(&s, 1.5, .Clamp, 3.0).y, 1.3089969))
+    assert(near(anim.sample_spin(&s, 2.0, .Clamp, 3.0).y, 1.0471976))
+    assert(anim.sample_spin(&s, 2.0, .Clamp, 3.0).x == 0.0 && anim.sample_spin(&s, 0.5, .Clamp, 3.0).z == 0.0)
+    assert(near(anim.sample_spin(&s, -1.0, .Clamp, 3.0).y, 0.0))
+    assert(near(anim.sample_spin(&s, 9.0, .Clamp, 3.0).y, 1.0471976))
+    // The seam is duration − last + first = 1 s, from the last key back to the first.
+    assert(near(anim.sample_spin(&s, 2.25, .Loop, 3.0).y, 0.7853982))
+    assert(near(anim.sample_spin(&s, 2.5, .Loop, 3.0).y, 0.5235988))
+    assert(near(anim.sample_spin(&s, -0.5, .Loop, 3.0).y, 0.5235988))
+    assert(near(anim.sample_spin(&s, -0.75, .Loop, 3.0).y, 0.7853982))
+    // A non-finite playhead samples time zero; one key poses that key.
+    assert(near(anim.sample_spin(&s, f64(f32.from_bits(0x7fc00000)), .Loop, 3.0).y, 0.0))
+    one := anim.spin("one".clone(), [0.0], [[0.0, 0.707106781, 0.0, 0.707106781]]).unwrap()
+    assert(near(anim.sample_spin(&one, 9.0, .Loop, 1.0).y, 1.5707963))
 }

@@ -2,6 +2,7 @@
 // graph's pitch, yaw and roll in radians and can author explicit full turns.
 import .scene
 import core
+import core.quat as quat
 import ecs
 import std.math as math
 
@@ -204,6 +205,86 @@ pub fn apply(g: &mut scene.Graph, node: ecs.Entity, p: &Pose) {
     g.set_scale(node, p.scale)
 }
 
+// One node's rotation as an imported file wrote it: unit quaternion keys,
+// slerped between, posed through the graph's Euler angles. The track is
+// addressed by the node's name (the graph finds it), like a skin binding.
+// Keys are absolute local rotations (glTF §3.7.3: a channel replaces the
+// property), so a track with no key at a time poses the node's rest value
+// only if the caller leaves it alone — sample_spin returns what the track
+// says, nothing else.
+pub struct Spin { target: string, times: []f32, keys: [][f32; 4] }
+
+// Every key must be a unit quaternion the graph can carry, and every segment
+// must stay away from gimbal lock along its whole arc — a pair of
+// representable keys can still slerp through 90° (quat.arc_pitch_extreme).
+// A refusal names the node, the key or segment, and the angle.
+pub fn spin(move target: string, move times: []f32, move keys: [][f32; 4]) -> Result<Spin, string> {
+    if times.len == 0 || times.len != keys.len { return .Err(target + ": rotation track needs as many times as keys, and at least one") }
+    mut previous: f32 = -1.0
+    for k in 0..times.len {
+        t := times[k]
+        if !t.is_finite() || t < 0.0 { return .Err(target + ": rotation key " + k.str() + " time is not finite and non-negative") }
+        if k > 0 && t <= previous { return .Err(target + ": rotation key times must increase") }
+        previous = t
+        q := keys[k]
+        norm := q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if !(norm > 0.5 && norm < 1.5) { return .Err(target + ": rotation key " + k.str() + " is not a unit quaternion") }
+        e := quat.to_euler(quat.make(q[0], q[1], q[2], q[3]))
+        if !quat.pitch_is_representable(e.x) {
+            return .Err(target + ": rotation key " + k.str() + " is " + deg(f64(e.x)) + "° in pitch, which (pitch, yaw, roll) cannot carry")
+        }
+    }
+    for k in 0..times.len - 1 {
+        a := keys[k]
+        b := keys[k + 1]
+        extreme := quat.arc_pitch_extreme(quat.make(a[0], a[1], a[2], a[3]), quat.make(b[0], b[1], b[2], b[3]))
+        if extreme >= quat.PITCH_SIN_LIMIT {
+            return .Err(target + ": rotation segment " + k.str() + " passes " + deg(math.atan2(f64(extreme), (1.0 - f64(extreme) * f64(extreme)).sqrt())) + "° in pitch, which (pitch, yaw, roll) cannot carry")
+        }
+    }
+    .Ok(Spin { target: move target, times: move times, keys: move keys })
+}
+
+fn deg(radians: f64) -> string { i32((radians * 180.0 / math.PI).round()).str() }
+
+// The track's local rotation at `time` in the graph's (pitch, yaw, roll),
+// with the clip's `duration` for the seam: a looping track interpolates from
+// its last key to its first across duration − last + first, exactly as a
+// Clip's own tracks do, so an imported track and an authored one loop in step.
+// One binary search, one slerp, one decomposition per frame; the refusal ran
+// once at load, so nothing here can fail.
+pub fn sample_spin(s: &Spin, time: f64, playback: Playback, duration: f64) -> core.Vec3 {
+    n := s.times.len
+    if n == 1 { return quat.to_euler(quat_key(s, 0)) }
+    first := f64(s.times[0])
+    last := f64(s.times[n - 1])
+    mut t := if time.is_finite() { time } else { 0.0 }
+    seam := duration - last + first
+    if t < first {
+        if playback == .Clamp { return quat.to_euler(quat_key(s, 0)) }
+        return quat.to_euler(quat.slerp(quat_key(s, n - 1), quat_key(s, 0), f32((t + seam - first) / seam)))
+    }
+    if t >= last {
+        if playback == .Clamp || t == last { return quat.to_euler(quat_key(s, n - 1)) }
+        return quat.to_euler(quat.slerp(quat_key(s, n - 1), quat_key(s, 0), f32((t - last) / seam)))
+    }
+    mut left := 0
+    mut right := n - 1
+    while right - left > 1 {
+        mid := left + (right - left) / 2
+        if t < f64(s.times[mid]) { right = mid } else { left = mid }
+    }
+    a := f64(s.times[left])
+    b := f64(s.times[right])
+    u := if b > a { (t - a) / (b - a) } else { 0.0 }
+    quat.to_euler(quat.slerp(quat_key(s, left), quat_key(s, right), f32(u)))
+}
+
+fn quat_key(s: &Spin, k: i32) -> quat.Quat {
+    q := s.keys[k]
+    quat.make(q[0], q[1], q[2], q[3])
+}
+
 pub enum Bend { Positive, Negative }
 pub struct TwoBone { upper_pitch: f32, lower_pitch: f32, reach: f32 }
 
@@ -211,7 +292,7 @@ pub struct TwoBone { upper_pitch: f32, lower_pitch: f32, reach: f32 }
 // (-Y) about +X. Positive bend makes lower_pitch greater than upper_pitch.
 pub fn solve_two_bone(upper_length: f32, lower_length: f32, dy: f32, dz: f32, bend: Bend) -> TwoBone {
     if !upper_length.is_finite() || !lower_length.is_finite() || upper_length < 0.0 || lower_length < 0.0 ||
-        !dy.is_finite() || !dz.is_finite() || (upper_length == 0.0 && lower_length == 0.0) {
+    !dy.is_finite() || !dz.is_finite() || (upper_length == 0.0 && lower_length == 0.0) {
         return TwoBone { upper_pitch: 0.0, lower_pitch: 0.0, reach: 0.0 }
     }
     upper := f64(upper_length)
