@@ -1,6 +1,6 @@
 // Immediate-mode UI geometry for Storm.
 //
-// The canvas emits vertices in screen pixels: position, atlas uv and colour.
+// The canvas emits vertices in logical points: position, texture UV and display colour.
 // Solid rectangles mark themselves with uv.x = -1 so the fragment shader can
 // skip the texture lookup.
 
@@ -59,28 +59,85 @@ fn vertex(x: f32, y: f32, u: f32, v: f32, color: &Color) -> gfx.UiVertex {
     gfx.UiVertex { x: x, y: y, u: u, v: v, r: color.r, g: color.g, b: color.b, a: color.a }
 }
 
+// A sampled color image. UV bounds use normalized texture coordinates and
+// may be reversed or extend beyond an edge according to the texture sampler.
+pub struct Image { texture: gfx.Texture, uv: layout.Rect, tint: Color }
+
+impl Image {
+    pub fn new(texture: gfx.Texture) -> Self {
+        Self { texture: texture, uv: layout.rect(0.0, 0.0, 1.0, 1.0), tint: white(1.0) }
+    }
+}
+
 pub struct Canvas {
     vertices: []f32,
+    batches: []gfx.UiBatch,
     clip: Option<layout.Rect>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
-        Self { vertices: [], clip: .None }
+        Self { vertices: [], batches: [], clip: .None }
     }
 
     pub fn clear(&mut self) {
         self.vertices.clear()
+        self.batches.clear()
     }
 
     pub fn vertices(&self) -> &[]f32 { &self.vertices }
 
-    // Move the geometry out so it can cross the module boundary as a value.
-    pub fn take(&mut self) -> []f32 {
-        replace(&mut self.vertices, [])
+    pub fn take(&mut self) -> gfx.UiStream {
+        if self.batches.len > 0 { self.finish_atlas(self.vertex_count()) }
+        gfx.UiStream { vertices: replace(&mut self.vertices, []), batches: replace(&mut self.batches, []) }
     }
     pub fn vertex_count(&self) -> i32 { self.vertices.len / gfx.UI_FLOATS }
     pub fn is_empty(&self) -> bool { self.vertices.len == 0 }
+
+    // Untextured UI keeps its single implicit atlas batch. Once an image is
+    // drawn, record only changes of source and keep the original paint order.
+    fn finish_atlas(&mut self, end: i32) {
+        mut first := 0
+        if self.batches.len > 0 {
+            last := &mut self.batches[self.batches.len - 1]
+            first = last.first + last.count
+            if first == end { return }
+            match last.source {
+                .Atlas => { last.count += end - first; return },
+                .Image(_) => {},
+            }
+        }
+        if end > first { self.batches.push(gfx.UiBatch { source: .Atlas, first: first, count: end - first }) }
+    }
+
+    pub fn batches(&mut self) -> &[]gfx.UiBatch {
+        if self.batches.len > 0 { self.finish_atlas(self.vertex_count()) }
+        &self.batches
+    }
+
+    pub fn draw<B: gfx.Device>(&mut self, device: &mut B, screen: [f32; 2]) -> Result<(), string> {
+        if self.batches.len > 0 { self.finish_atlas(self.vertex_count()) }
+        device.draw_ui(&self.vertices, &self.batches, screen)
+    }
+
+    pub fn draw_image(&mut self, image: &Image, destination: layout.Rect) {
+        if destination.empty() { return }
+        first := self.vertex_count()
+        uv := image.uv
+        self.quad(destination.x, destination.y, destination.w, destination.h,
+            uv.x, uv.y, uv.x + uv.w, uv.y + uv.h, &image.tint)
+        count := self.vertex_count() - first
+        if count == 0 { return }
+        self.finish_atlas(first)
+        if self.batches.len > 0 {
+            last := &mut self.batches[self.batches.len - 1]
+            match last.source {
+                .Image(previous) => { if previous.id == image.texture.id { last.count += count; return } },
+                .Atlas => {},
+            }
+        }
+        self.batches.push(gfx.UiBatch { source: .Image(image.texture), first: first, count: count })
+    }
 
     pub fn set_clip(&mut self, clip: Option<layout.Rect>) -> Option<layout.Rect> { replace(&mut self.clip, clip) }
 
