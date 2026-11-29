@@ -1,7 +1,6 @@
-capability unsafe, stdio
+capability unsafe
 
 import core
-import std.sys as sys
 import .device as device
 import vk.enums as enums
 import vk.layout as vk
@@ -45,6 +44,22 @@ pub struct Environment {
     irradiancePipeline: ptr,
 }
 
+// The cluster owning nothing: every handle null. destroy() writes this back,
+// so `iblPass != ptr(0)` says "built" exactly while live handles sit in the
+// record — a destroy that left dead handles behind made that question lie,
+// and a teardown after a failed rebuild would have freed them twice.
+unsafe fn nothing() -> Environment {
+    Environment {
+        envImage: ptr(0), envMemory: ptr(0), envView: ptr(0), envSampler: ptr(0),
+        envMipViews: [ptr(0); 6], envFaceViews: [ptr(0); 36], envFramebuffers: [ptr(0); 36],
+        irradianceImage: ptr(0), irradianceMemory: ptr(0), irradianceView: ptr(0), irradianceSampler: ptr(0),
+        irradianceFaceViews: [ptr(0); 6], irradianceFramebuffers: [ptr(0); 6],
+        brdfImage: ptr(0), brdfMemory: ptr(0), brdfView: ptr(0), brdfSampler: ptr(0),
+        iblPass: ptr(0), iblPipelineLayout: ptr(0), iblSetLayout: ptr(0), iblPool: ptr(0), iblSets: [ptr(0); 6],
+        envPipeline: ptr(0), prefilterPipelines: [ptr(0); 6], irradiancePipeline: ptr(0),
+    }
+}
+
 // Image-based lighting, built once at startup and never touched again:
 //
 //   * a prefiltered specular cubemap, 64x64 faces, 6 mip levels: mip 0 is the
@@ -78,10 +93,9 @@ const LUT_SAMPLES: i32 = 512
 const PUSH_BYTES: u32 = 96
 
 // An image plus its device memory, returned by the image helpers.
-struct ImageMemory { image: ptr, memory: ptr }
-
-// A host-visible staging buffer plus its memory, alive until the copy lands.
-struct Staging { buffer: ptr, memory: ptr }
+// A cube's two handles, as a local in setup only: create_cube writes them
+// through out-parameters, never by returning the record (dogfood 76).
+struct Cube { image: ptr, memory: ptr }
 
 // A fullscreen-triangle pipeline for one face size. Viewport and scissor are
 // baked in (one pipeline per size) rather than dynamic: pViewports must be
@@ -114,10 +128,12 @@ unsafe fn fullscreen_pipeline(r: &state.Renderer, vertex_words: ptr, vertex_coun
     code
 }
 
-// A 6-layer, cube-compatible OPTIMAL image with the given mip count. The
-// image and memory handles come back in outputs[0] and outputs[1] so the
-// same helper can build both cubes.
-unsafe fn create_cube(r: &mut state.Renderer, size: u32, mips: u32) -> ImageMemory {
+// A 6-layer, cube-compatible OPTIMAL image with the given mip count, the
+// same helper for both cubes. The driver's code is the return value and the
+// handles are written last, through out-parameters: a struct returned by
+// value once handed back stale handles (dogfood 76), and a helper that
+// returned a null image swallowed the code that explained it (dogfood 128).
+unsafe fn create_cube(r: &mut state.Renderer, size: u32, mips: u32, image_out: ptr, memory_out: ptr) -> i32 {
     mut info: vk.ImageCreateInfo = vk.ImageCreateInfo::new()
     info.flags = enums.image_create(.CubeCompatible)
     info.imageType = enums.image_type(.Type2D)
@@ -130,27 +146,30 @@ unsafe fn create_cube(r: &mut state.Renderer, size: u32, mips: u32) -> ImageMemo
     info.usage = enums.image_usage(.ColorAttachmentSampled)
     info.sharingMode = enums.sharing_mode(.Exclusive)
     info.initialLayout = enums.image_layout(.Undefined)
-    mut result := ImageMemory { image: ptr(0), memory: ptr(0) }
-    if r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut result.image)) != 0 { return result }
+    mut image := ptr(0)
+    mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut image))
+    if code != 0 { return code }
     mut req: [u64; 3] = [0; 3]
-    r.api.GetImageMemoryRequirements(r.device, result.image, addr(&mut req[0]))
+    r.api.GetImageMemoryRequirements(r.device, image, addr(&mut req[0]))
     mut requirements: vk.MemoryRequirements = zeroed()
     requirements.size = req[0]
     requirements.alignment = req[1]
     requirements.memoryTypeBits = u32(req[2])
-    if device.allocate(&r, &requirements, .Some(enums.Memory.DeviceLocal), addr(&mut result.memory)) != 0 {
-        r.api.DestroyImage(r.device, result.image, ptr(0))
-        result.image = ptr(0)
-        return result
-    }
-    mut code := r.api.BindImageMemory(r.device, result.image, result.memory, 0)
+    mut memory := ptr(0)
+    code = device.allocate(&r, &requirements, .Some(enums.Memory.DeviceLocal), addr(&mut memory))
     if code != 0 {
-        r.api.FreeMemory(r.device, result.memory, ptr(0))
-        r.api.DestroyImage(r.device, result.image, ptr(0))
-        result.image = ptr(0)
-        result.memory = ptr(0)
+        r.api.DestroyImage(r.device, image, ptr(0))
+        return code
     }
-    result
+    code = r.api.BindImageMemory(r.device, image, memory, 0)
+    if code != 0 {
+        r.api.FreeMemory(r.device, memory, ptr(0))
+        r.api.DestroyImage(r.device, image, ptr(0))
+        return code
+    }
+    store_ptr(image_out, image)
+    store_ptr(memory_out, memory)
+    0
 }
 
 unsafe fn make_view(r: &state.Renderer, image: ptr, view_type: u32, format: u32,
@@ -232,43 +251,18 @@ unsafe fn draw_face(r: &state.Renderer, cmd: ptr, pipeline: ptr, layout: ptr, pa
 }
 
 // Stage the BRDF LUT words into a host-visible buffer and record the copy
-// into the LUT image on cmd. The buffer stays alive until release_staging()
-// runs after the queue has finished.
-unsafe fn stage_lut(r: &mut state.Renderer, cmd: ptr, words: &[]u32) -> Staging {
-    bytes := usize(words.len * 4)
-    mut stage_info: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
-    stage_info.size = u64(bytes)
-    stage_info.usage = enums.buffer_usage(.TransferSrc)
-    stage_info.sharingMode = enums.sharing_mode(.Exclusive)
-    mut staging := Staging { buffer: ptr(0), memory: ptr(0) }
-    if r.api.CreateBuffer(r.device, addr(&stage_info), ptr(0), addr(&mut staging.buffer)) != 0 { return staging }
-    mut requirements: vk.MemoryRequirements = zeroed()
-    r.api.GetBufferMemoryRequirements(r.device, staging.buffer, addr(&requirements))
-    if device.allocate(&r, &requirements, .Some(enums.Memory.HostVisibleCoherent), addr(&mut staging.memory)) != 0 {
-        r.api.DestroyBuffer(r.device, staging.buffer, ptr(0))
-        staging.buffer = ptr(0)
-        return staging
-    }
-    mut code := r.api.BindBufferMemory(r.device, staging.buffer, staging.memory, 0)
-    if code != 0 {
-        r.api.FreeMemory(r.device, staging.memory, ptr(0))
-        r.api.DestroyBuffer(r.device, staging.buffer, ptr(0))
-        staging.buffer = ptr(0)
-        staging.memory = ptr(0)
-        return staging
-    }
+// into the LUT image on cmd. The buffer stays alive until device.release_staging
+// runs after the queue has finished; the driver's code is the return value.
+unsafe fn stage_lut(r: &mut state.Renderer, cmd: ptr, words: &[]u32, buffer_out: ptr, memory_out: ptr) -> i32 {
+    bytes := u64(words.len * 4)
+    mut buffer := ptr(0)
+    mut memory := ptr(0)
     mut mapped := ptr(0)
-    code = r.api.MapMemory(r.device, staging.memory, 0, u64(bytes), 0, addr(&mut mapped))
-    if code != 0 {
-        r.api.FreeMemory(r.device, staging.memory, ptr(0))
-        r.api.DestroyBuffer(r.device, staging.buffer, ptr(0))
-        staging.buffer = ptr(0)
-        staging.memory = ptr(0)
-        return staging
-    }
+    code := device.staging_buffer(&r, bytes, addr(&mut buffer), addr(&mut memory), addr(&mut mapped))
+    if code != 0 { return code }
     // The words are already a local array; memcpy it in (store_* on a computed
     // pointer into mapped memory does not reach the GPU here).
-    _ := copy_bytes(mapped, addr(&words[0]), bytes)
+    _ := copy_bytes(mapped, addr(&words[0]), usize(bytes))
 
     records.transition_image(&r, cmd, r.environment.brdfImage, 0, 1, 1, records.transition(.Undefined, .TransferDstOptimal, .None, .TransferWrite, .TopOfPipe, .Transfer))
     mut copy: vk.BufferImageCopy = zeroed()
@@ -279,24 +273,19 @@ unsafe fn stage_lut(r: &mut state.Renderer, cmd: ptr, words: &[]u32) -> Staging 
     copy.imageExtent.width = LUT_SIZE
     copy.imageExtent.height = LUT_SIZE
     copy.imageExtent.depth = 1
-    r.api.CmdCopyBufferToImage(cmd, staging.buffer, r.environment.brdfImage, enums.image_layout(.TransferDstOptimal), 1, addr(&copy))
+    r.api.CmdCopyBufferToImage(cmd, buffer, r.environment.brdfImage, enums.image_layout(.TransferDstOptimal), 1, addr(&copy))
     records.transition_image(&r, cmd, r.environment.brdfImage, 0, 1, 1, records.transition(.TransferDstOptimal, .ShaderReadOnlyOptimal, .TransferWrite, .ShaderRead, .Transfer, .FragmentShader))
-    staging
+    store_ptr(buffer_out, buffer)
+    store_ptr(memory_out, memory)
+    0
 }
 
-unsafe fn release_staging(r: &mut state.Renderer, staging: Staging) {
-    if staging.memory != ptr(0) {
-        r.api.UnmapMemory(r.device, staging.memory)
-        r.api.FreeMemory(r.device, staging.memory, ptr(0))
-    }
-    if staging.buffer != ptr(0) { r.api.DestroyBuffer(r.device, staging.buffer, ptr(0)) }
-}
-
+// Built again means built anew: the previous maps go first, as on Metal. The
+// contract says "call once"; what a second call does was unstated, and
+// reporting an existing build as a failed one made a caller that rebuilds
+// after a resize read "could not build the environment maps".
 pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> state.SetupStep {
-    if r.environment.iblPass != ptr(0) {
-        _ := sys.eprint("ibl: the environment maps are already built\n")
-        return .Environment
-    }
+    if r.device != ptr(0) && r.environment.iblPass != ptr(0) { destroy(&mut r) }
     // Every handle is created into a local and copied into the renderer at
     // the end: a call that takes &r cannot also borrow one of its fields.
     mut env_view := ptr(0)
@@ -320,19 +309,15 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     mut irradiance_pipeline := ptr(0)
 
     // --- images ---
-    env := create_cube(&mut r, ENV_SIZE, ENV_MIPS)
-    if env.image == ptr(0) {
-        _ := sys.eprint("ibl: could not create the environment cubemap\n")
-        return .Environment
-    }
-    irradiance := create_cube(&mut r, IRRADIANCE_SIZE, 1)
-    if irradiance.image == ptr(0) {
-        _ := sys.eprint("ibl: could not create the irradiance cubemap\n")
-        return .Environment
-    }
+    mut env := Cube { image: ptr(0), memory: ptr(0) }
+    mut code := create_cube(&mut r, ENV_SIZE, ENV_MIPS, addr(&mut env.image), addr(&mut env.memory))
+    if code != 0 { return device.fail(&mut r, code, .Environment) }
+    mut irradiance := Cube { image: ptr(0), memory: ptr(0) }
+    code = create_cube(&mut r, IRRADIANCE_SIZE, 1, addr(&mut irradiance.image), addr(&mut irradiance.memory))
+    if code != 0 { return device.fail(&mut r, code, .Environment) }
     mut lut_info := device.image_2d_info(enums.format(.R32G32_SFLOAT), LUT_SIZE, LUT_SIZE, enums.ImageTiling.Optimal, enums.ImageUsage.TransferDstSampled)
     mut lut_image := ptr(0)
-    mut code := r.api.CreateImage(r.device, addr(&lut_info), ptr(0), addr(&mut lut_image))
+    code = r.api.CreateImage(r.device, addr(&lut_info), ptr(0), addr(&mut lut_image))
     if code != 0 { return device.fail(&mut r, code, .Environment) }
     mut lut_req: vk.MemoryRequirements = zeroed()
     r.api.GetImageMemoryRequirements(r.device, lut_image, addr(&mut lut_req))
@@ -522,8 +507,10 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
     code = r.api.BeginCommandBuffer(cmd, addr(&begin))
     if code != 0 { return device.fail(&mut r, code, .Environment) }
-    staging := stage_lut(&mut r, cmd, lut_words)
-    if staging.buffer == ptr(0) { return .Environment }
+    mut staging_buffer := ptr(0)
+    mut staging_memory := ptr(0)
+    code = stage_lut(&mut r, cmd, lut_words, addr(&mut staging_buffer), addr(&mut staging_memory))
+    if code != 0 { return device.fail(&mut r, code, .Environment) }
 
     // Mip 0 of every face: the sky, from the face's own basis.
     mut push: [f32; 24] = [0.0; 24]
@@ -561,7 +548,7 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     code = r.api.QueueSubmit(r.queue, 1, addr(&submit), ptr(0))
     if code != 0 { return device.fail(&mut r, code, .Environment) }
     _ := r.api.QueueWaitIdle(r.queue)
-    release_staging(&mut r, staging)
+    device.release_staging(&r, staging_buffer, staging_memory)
     _ := r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&mut cmd))
 
     // --- the mesh pipeline's set 0: bindings 2, 3, 4 ---
@@ -632,4 +619,5 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
     r.api.FreeMemory(r.device, r.environment.envMemory, ptr(0))
     r.api.FreeMemory(r.device, r.environment.irradianceMemory, ptr(0))
     r.api.FreeMemory(r.device, r.environment.brdfMemory, ptr(0))
+    r.environment = nothing()
 }
