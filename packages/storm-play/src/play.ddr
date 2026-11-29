@@ -24,10 +24,15 @@ pub struct Entity {
 
 pub struct Scene { name: string, gravity: core.Vec3, bounds: Option<Bounds>, entities: []Entity }
 pub struct Input { x: f32, z: f32, jump: bool }
+// A player this far below the lowest static surface has left the world.
+pub const FALL_MARGIN: f32 = 3.0
+
 pub struct Session {
     scene: Scene, tick: i64, won: bool, contacts: i32, player: i32,
     bodies: []physics.Body, body_indices: []i32, sensors: []physics.Body,
     previous: []core.Vec3, accumulator: f64, jump_pending: bool,
+    // How many times a fall restarted this session; `state_json` carries it.
+    restarts: i64,
 }
 
 pub fn validate_name(name: string) -> Result<(), string> { codec.validate_name(name) }
@@ -235,7 +240,7 @@ fn make_body(e: &Entity) -> physics.Body {
 pub fn start(scene: &Scene) -> Session {
     mut session := Session {
         scene: scene.clone(), tick: 0, won: false, contacts: 0, player: -1, previous: [],
-        bodies: [], body_indices: [], sensors: [], accumulator: 0.0, jump_pending: false,
+        bodies: [], body_indices: [], sensors: [], accumulator: 0.0, jump_pending: false, restarts: 0,
     }
     for item in scene.entities {
         body := make_body(&item)
@@ -266,6 +271,8 @@ pub fn position(s: &Session, index: i32) -> core.Vec3 {
     s.bodies[body].position
 }
 
+pub fn restarts(s: &Session) -> i64 { s.restarts }
+
 pub fn render_position(s: &Session, index: i32) -> core.Vec3 {
     before := s.previous[index]
     core.add(before, core.scale(core.sub(position(s, index), before), f32(s.accumulator)))
@@ -283,6 +290,22 @@ fn stay_in_bounds(body: &mut physics.Body, bounds: &Bounds) {
     if body.position.x > bounds.max_x { body.position.x = bounds.max_x; body.velocity.x = 0.0 }
     if body.position.z < bounds.min_z { body.position.z = bounds.min_z; body.velocity.z = 0.0 }
     if body.position.z > bounds.max_z { body.position.z = bounds.max_z; body.velocity.z = 0.0 }
+}
+
+// The world's floor is the lowest underside of its static bodies, read from the
+// scene itself so no author has to declare it. Nothing static, or no downward
+// pull, means there is no edge to fall over.
+pub fn floor(scene: &Scene) -> Option<f32> {
+    if scene.gravity.y >= 0.0 { return .None }
+    mut lowest: f32 = 0.0
+    mut found := false
+    for item in scene.entities {
+        if item.mass > 0.0 { continue }
+        bottom := item.position.y - item.size.y * 0.5
+        if !found || bottom < lowest { lowest = bottom; found = true }
+    }
+    if !found { return .None }
+    .Some(lowest - FALL_MARGIN)
 }
 
 pub fn step(s: &mut Session, input: Input) {
@@ -309,6 +332,21 @@ pub fn step(s: &mut Session, input: Input) {
         }
     }
     s.tick += 1
+    // A player below the world has no way back: the playtest starts over, as
+    // the restart control does, and `restarts` says that it happened. A won
+    // game is over, not lost: nothing after the goal is a fall.
+    if s.player >= 0 && !s.won {
+        match floor(&s.scene) {
+            .Some(floor_y) => {
+                if s.bodies[s.player].position.y - s.bodies[s.player].half_extents.y < floor_y {
+                    mut fresh := start(&s.scene)
+                    fresh.restarts = s.restarts + 1
+                    s = fresh
+                }
+            },
+            .None => {},
+        }
+    }
 }
 
 // The accumulator is in ticks. Preserve sub-tick time and a jump edge until a tick consumes it.
@@ -331,6 +369,7 @@ pub fn state_json(s: &Session) -> string {
     w.object()
     w.key("tick"); w.integer(s.tick)
     w.key("won"); w.boolean(s.won)
+    w.key("restarts"); w.integer(s.restarts)
     w.key("contacts"); w.integer(i64(s.contacts))
     w.key("entities"); w.array()
     for i in 0..s.body_indices.len {
