@@ -40,13 +40,11 @@ musinteraktion och synliga fönster behövs en olåst session.
 
 ## 3. Texturer
 
-1. Bygg mipkedjan i Metals texturuppladdning och verifiera en förminskad
-   modell med bildprov. Vulkan genererar redan mipnivåer vid uppladdning.
-2. Utöka `gfx.Sampler` med självständig T-omslutning när en tillgång
+1. Utöka `gfx.Sampler` med självständig T-omslutning när en tillgång
    behöver den. Lägg till anisotropi när ett bildprov visar behovet
    och låt enheten avgöra tillgänglig filtrering. Stöd fler UV-uppsättningar
    först med en fil som använder dem.
-3. Profilera JPEG-avkodning på en stor verklig bild. En historisk mätning
+2. Profilera JPEG-avkodning på en stor verklig bild. En historisk mätning
    av 2048 × 2048 tog 5,9 s. Huffmanbitläsning och IDCT är mätpunkterna
    för en jämförelse med samma fixtur och referenspixlar.
    [Uppmätt avkodning och testfixturer](https://github.com/Mik-pe/storm/blob/7ec5729e2acbc3a68524b3544fe43d28f6293fea/docs/next-steps.md#3c-klart-gltf-bilder-och-material-landat-2026-11-25)
