@@ -1395,3 +1395,189 @@ pub fn main() -> i32 {
 `dunder run` → `e9001.ddr:8:14: error[E9001]: mir_verify(main): Aggregate field 1 type mismatch`, utgång 1. Med `value: i64(i)` grönt (`B0`, `B1`). Workaround: en explicit konvertering (`i64(i)`) — som här, i `tools/vk.ddr`-prober. Rekommendation: typkontrollen ska ge E3001 (`expected i64, got i32`) på fältet, och E9001 ska aldrig nå en användare — en verifierare som faller är ett kompilatorfel med en ticket, inte en diagnostic.
 
 **132. En genererad fil som committats formaterad kan aldrig återges av sin generator — och `--check` som jämför oformaterad utdata mot den är röd för alltid, utan att säga varför (Storm 2026-11-29, verktyg `tools/vk.ddr`).** Symptom: med fynd 130 botat gick `--check api` grönt, men `layout` och `enums` rapporterade `differs from what the registry generates` — och diffen var **en tom rad på slutet** av varje fil, ingenting annat (`git diff | grep '^[-+]' | grep -v '^[-+][-+]' | grep -v '^[-+]$'` → 0 rader). Mätt: generatorn avslutar varje post med `\n\n` (även den sista), `dunder fmt` tar bort den sista tomma raden (en femradig prob bekräftar: `}\n\n` → `}\n`), och HEAD:s `layout.ddr`/`enums.ddr` är `fmt --check`-rena medan `api.ddr` — den enda av de tre som *matchade* — inte är det (`internal formatter verification failed`). Så två av tre genererade filer committades fmtade (1.0-flytten `76ee3a2` rörde dem), och sedan dess har `--check` inte kunnat bli grönt mot trädet: det sågs inte, för api-kraschen (fynd 130) kom först i varje körning. Minimal repro: skriv `layout.ddr` med generatorn, kör `dunder fmt` på den, kör `--check` → `differs`, fast innehållet är detsamma. Workaround här: de två filerna omskrivna från generatorn (diff mot HEAD: två tomma rader), och regeln i `AGENTS.md` — `dunder fmt` bara på filer du rört — gäller *inte* genererade filer: de rörs av generatorn, och generatorns utdata är det som commit:as. Rekommendation: `--check` ska säga *vad* som skiljer (första avvikande raden, som `diff` gör) i stället för bara "differs", så en tom rad på slutet inte ser ut som ett registerfel; och `tools/check.ddr` ska köra `vk.ddr --check` för alla tre delar i porten, så ett rött `--check` inte kan stå en hel kompilatorversion.
+
+**133. Ordningsföljden i `[dependencies]` kan avgöra om en uttryckligen beviljad capability fungerar (Dunder 1.0.0, macOS arm64).** Under paketsammanslagningen föll `dunder check` med `error[E5002]: dependency 'skrift' requests capability 'filesystem', which is not granted in dunder.toml` trots uttryckliga filsystemsgrants längs den direkta vägen till Skrift.
+
+Minimal repro med fyra paket och lokala sökvägar. Varje manifest har ett vanligt `name`, `version` och `root`. Rotkällan för `narrow` kan vara tom.
+
+```toml
+# app/dunder.toml
+[dependencies]
+narrow = { path = "narrow" }
+engine = { path = "engine", capabilities = ["filesystem"] }
+
+# app/narrow/dunder.toml
+[dependencies]
+engine = { path = "../engine" }
+
+# app/engine/dunder.toml
+[dependencies]
+leaf = { path = "../leaf", capabilities = ["filesystem"] }
+```
+
+```dunder
+// app/src/main.ddr
+import engine
+fn main() -> i32 { engine.value() }
+
+// app/engine/src/engine.ddr
+import leaf
+pub fn value() -> i32 { leaf.value() }
+
+// app/leaf/src/leaf.ddr
+capability filesystem
+pub fn value() -> i32 { 0 }
+```
+
+`dunder check` ger `leaf/src/leaf.ddr:1:12: error[E5002]: dependency 'leaf' requests capability 'filesystem', which is not granted in dunder.toml` och utgång 1. Byt plats på de två beroenderaderna i appens manifest. Då går både `dunder check` och `dunder run` grönt med samma grants och källfiler. Den tillfälliga lösningen var att deklarera den direkt beviljade vägen före den indirekta. Dunder bör lösa effektiva grants för hela beroendegrafen före modulvalidering. Ett direkt grant som ersätter ett tidigare indirekt grant måste slå igenom även hos transitiva beroenden, oberoende av manifestets radordning.
+
+**134. Ett `for` med tuppelmönster över `json.Doc.members(node)` kan hoppa över alla objektfält eller ge SIGSEGV (Dunder 1.0.0, arm64-macOS).** Symptom: MCP accepterade ett argumentvärde under schemats miniminivå när objektets fält validerades med `for (key, value) in doc.members(node)`. Objektets `count` var korrekt, men ingen iteration kördes. Den här mindre proben skriver `1` och avslutar testet med `exit 139` tre gånger av tre:
+
+```dunder
+capability stdio
+import std.json as json
+
+fn inspect(doc: &json.Doc, node: i32) {
+    print(doc.count(node))
+    for (key, value) in doc.members(node) {
+        print(key + "=" + value.str())
+    }
+}
+
+@test fn object_members() {
+    doc := json.Doc::parse_text("{\"a\":1}")
+    inspect(&doc, doc.root)
+}
+```
+
+Workaround: spara `doc.members(node)` i en mutabel lokal och använd `while` med `match members.next()` för att hämta nästa par. Samma prob skriver då `1` och `a=1`; MCP-sviten verifierar att ogiltiga indata avvisas innan verktyget körs. Rekommendation: jämför kompileringen av `for` över den lånade iteratorn med det explicita `next()`-anropet och lås båda formerna med ett exekveringstest som kontrollerar nyckel och nodindex.
+
+**135. `dunder test` hoppar över alla barn i `for child in doc.children(array)` (Dunder 1.0.0, arm64 macOS).** Symptom i scenens rundresetest var `camera refers to an invalid index`. `doc.count(nodes)` gav 6, men loopen lade inte till någon nod. Samma sak går att reproducera utan Storm.
+
+```dunder
+import std.json as json
+
+@test fn children_should_visit_both() {
+    doc := json.Doc::parse_text("[1,2]")
+    assert(doc.count(doc.root) == 2)
+    mut count := 0
+    for child in doc.children(doc.root) {
+        count += i32(doc.as_i64(child).unwrap())
+    }
+    assert(count == 3)
+}
+```
+
+`dunder check --tests` godkänner filen och `dunder test` ger `FAIL …::children_should_visit_both (exit 104)` tre av tre gånger. Om funktionen körs som `main` och returnerar summan ger `dunder run` utgång 3. Ett explicit `next()`-anrop på en separat iterator före testets loop gör även den ursprungliga `for`-loopen grön. Storm går över samma barn med en muterbar iterator och `next()` direkt. Lägg reprotestet i Dunders testkörning och kontrollera att den implicita `Iterator::next` följer med vid kodgenerering även när modulen saknar explicita anrop. Se även fynd 134 om `Doc.members`.
+
+**136. `print` accepterar `f32` och `f64` utan att skriva dem (Dunder 1.0.0, macOS arm64).** Storms README-exempel anropade `print` med resultatet av skalärprodukten. Typkontrollen gav utgång 0 utan varningar. Programmet gav utgång 0 med tom stdout mellan två markörrader. Samma beteende är reproducerat för `f64`.
+
+```dunder
+capability stdio
+
+fn main() -> i32 {
+    single: f32 = 5.0
+    double: f64 = 6.0
+    print("before")
+    print(single)
+    print(double)
+    print("after")
+    print(single.str())
+    print(double.str())
+    0
+}
+```
+
+`dunder check --unused-functions` passerar och `dunder run` skriver `before`, `after`, `5.0` och `6.0`. **Workaround.** Anropa `.str()` på flyttalet före `print`. **Rekommendation.** Låt `print` skriva flyttal med samma representation som `.str()`, eller rapportera ett typfel för ett argument som utskriften saknar stöd för.
+
+**137. Typinferensen för `if` med `.None` och `.Some(f()?)` når MIR med fel nyttolast (Dunder 1.0.0, arm64 macOS).** Scenläsarens valfria ljusdata gav `error[E9001]: mir_verify(decode): Enum Aggregate payload type mismatch` på `.Some` och `Aggregate field 0 type mismatch` på dokumentets konstruktor i denna minimering.
+
+```dunder
+struct Lighting { fill: f32 }
+struct Document { sky: Option<Lighting> }
+
+fn reader() -> Result<Lighting, string> { .Ok(Lighting { fill: 0.25 }) }
+
+fn decode(flag: bool) -> Result<Document, string> {
+    sky := if flag { .None } else { .Some(reader()?) }
+    .Ok(Document { sky: sky })
+}
+
+fn main() -> i32 {
+    if decode(false).unwrap().sky.unwrap().fill == 0.25 { 0 } else { 1 }
+}
+```
+
+Storm anger `sky: Option<Lighting>` och binder `value := reader()?` före `.Some(value)`. Inferensen bör förena grenarnas typer innan konstruktorernas nyttolaster sänks till MIR och ge en typdiagnos om nyttolastens typ inte kan bestämmas.
+
+**138. En generisk traitmetod försvinner i releasebygget.** Dunder 1.0.0 för arm64-macOS typkontrollerar provet nedan. `dunder run repro.ddr` skriver 0 och avslutas med status 1. `dunder run -g repro.ddr` skriver 2 och avslutas med status 0. En metod utan eget typparameter skriver 2 även i release. I Storm gjorde felet att initiering och frigöring av enhetens resurser uteblev. En generisk retur av `Result<(), string>` gav dessutom bland annat `called Result::unwrap_err() on Ok` och utgång 105 i provbyggen. Att skriva resultatet genom en utparameter återställde inte anropet.
+
+```dunder
+capability stdio
+
+trait Device {}
+struct FakeDevice {}
+impl Device for FakeDevice {}
+
+trait Project {
+    fn setup<B: Device>(&mut self, device: &mut B) -> i32 { 1 }
+}
+
+struct Game {}
+impl Project for Game {
+    fn setup<B: Device>(&mut self, device: &mut B) -> i32 { 2 }
+}
+
+fn initialize<P: Project, B: Device>(project: &mut P, device: &mut B) -> i32 {
+    project.setup(&mut device)
+}
+
+fn main() -> i32 {
+    mut game := Game {}
+    mut device := FakeDevice {}
+    observed := initialize(&mut game, &mut device)
+    print(observed.str())
+    if observed == 2 { 0 } else { 1 }
+}
+```
+
+Storm skickar vanliga typade funktionspekare för initiering, scenbyten och frigöring. Rekommendation för Dunder är att specialisera anropet mot den konkreta implementationen och testa returvärde och sidoeffekter i både release och debug.
+
+**139. Upprepad literallista som argument till en slice blir nollfylld.**
+
+**Symptom.** Dunder 1.0.0 på arm64-macOS bygger och kör utan diagnostik (exit 0), men skriver `3.0`, `0.0`, `1.0` för programmet nedan. Det andra talet ska vara `1.0`.
+
+```dunder
+capability stdio
+
+fn first(a: []f32) -> f32 { a[0] }
+
+fn main() -> i32 {
+    direct: [f32; 2] = [3.0; 2]
+    print(direct[0].str())
+    print(first([1.0; 2]).str())
+    print(first([1.0, 1.0]).str())
+    0
+}
+```
+
+**Workaround.** Skriv elementen som en explicit slice-literal när funktionsparametern är `[]f32`.
+
+**Rekommendation.** Bevara upprepningsvärdet vid sänkningen med förväntad slice-typ, eller ge en diagnostik om formen inte stöds. Testa körning med ett värde skilt från noll.
+
+**140. En `for`-loop över ett anrop som returnerar en lånad array kan skada arrayen (Dunder 1.0.0, macOS arm64).** I testet för First Lights 128 sfärer räknade `for mesh in world.graph.static_meshes()` upp exakt en lagrad geometri. Nästa läsning av geometrin dödade testprocessen med utgång 139. Ändringen till indexerad läsning gav grönt.
+
+```dunder
+struct Mesh { vertices: []f32 }
+
+fn rows(meshes: &[]Mesh) -> &[]Mesh from meshes { meshes }
+
+fn main() -> i32 {
+    meshes := [Mesh { vertices: [1.0] }]
+    for mesh in rows(&meshes) { assert(mesh.vertices.len == 1) }
+    assert(meshes[0].vertices[0] == 1.0)
+    0
+}
+```
+
+`dunder check minimal.ddr` går grönt. `dunder run minimal.ddr` avslutas med 139. `for mesh in &rows(&meshes)` kraschar också. `borrowed := rows(&meshes)` före `for mesh in borrowed` går grönt, liksom indexerad läsning från det namngivna lånet. Dunder bör bevara det returnerade lånets livstid och undvika att flytta eller frigöra element som ägs av den lånade arrayen när källan till loopen är ett anrop.
