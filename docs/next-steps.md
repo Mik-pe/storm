@@ -89,18 +89,41 @@ barnen". De sju editor-verktygen är i övrigt QA:ade mot den levande
 sessionen (`tools/list`, inspect, search, select, edit med namn, position
 och material, create, delete, screenshot): alla gröna, valideringen vägrar
 med namn (`arguments.shape must be one of […]`, `Object no longer exists`).
-**Nästa steg, avgränsat:** `core.decompose(&Mat4) -> Trs` (position ur
-kolumn 3, skala ur de tre kolumnernas längder, rotation renormaliserad →
-Shepperd → `quat.to_euler`, redan bevisad mot filens 2 520 nycklar med
-2,98·10⁻⁷) och `destroy` skriver `P·L` dekomponerat i varje lossat barns
-lokala transform innan föräldern faller. En förälder med uniform skala ×
-ett TRS-barn ger exakt TRS; en förälder med icke-uniform skala under
-rotation ger skew, som `(pitch, yaw, roll, scale)` inte kan bära — där
-skrivs den renormaliserade rotationen och kolumnlängderna, med det mätta
-felet i testet. Testet är dagens `destroying_a_parent_detaches_children`
-med en *flyttad och skalad* root (5,0 × 2,0) och barnet på (1, 1, 0):
-efter `destroy` står barnets värld fortfarande på (7, 2, 0) och skalan
-är 2,0 — rött idag (`m[12]` = 1,0), grönt efter.
+**Landat 2026-11-29 (uppgift 3): `core.decompose(&Mat4) -> Trs` och `destroy` bakar barnens värld.**
+`Trs { position, rotation: Vec3 (pitch, yaw, roll), scale }`: position ur
+kolonn 3, skala ur de tre kolonnernas längder, rotationen ur den
+renormaliserade matrisen genom `quat.from_matrix` (Shepperd, fyra grenar —
+den största komponenten ur spåret eller en diagonal, aldrig ur en skillnad
+av stora termer) och `quat.to_euler`. En nollmatris har ingen ram att
+renormalisera (Shepperd läser nollorna som 180° roll) och ger identitetsrotation.
+`destroy` räknar förälderns värld ur *locals*-kedjan (`chain_matrix`, samma
+produkt som `propagate` cachar) — inte ur `worlds`, som kan vara äldre än
+senaste `set_*` eller aldrig beräknats — och skriver `P·L` dekomponerat i
+varje lossat barn innan föräldern faller; `visible` och `sightline_occluder`
+följer med. Bevis: `destroying_a_parent_keeps_its_children_where_they_stood`
+(flyttad ×2-skalad root, barn på (1, 1, 0) → (7, 2, 0), skala 2, *före* varje
+`propagate`), `detaching_from_a_rotated_grandparent_bakes_the_whole_chain`
+(90° yaw på toppen, tre nivåer: lövets 16 element oförändrade efter
+`destroy`, en utomstående orörd, den bakade lokalen bär toppens yaw) och i
+`storm-core` `decompose_reads_back_translation_rotation_and_scale` (T·R·S
+med tre olika skalor, ombyggt element för element; identitet; nollmatris)
+samt `matrix_round_trips_through_quaternion_on_every_shepperd_branch`
+(180° pitch/yaw/roll når x-, y- och z-grenen, små vinklar spåret; mot
+`matrix_for`:s egen matrislayout, `|dot| = 1` och samma Euler). Alla fyra
+röda bevisade: utan bakningen (7,0) ≠ (1,0) och lövet flyttat; Shepperd med
+tecknen omvända (min första avskrift från minnet) faller på båda core-testerna.
+Captures (spel, `--studio`, Fox) 0 pixlar mot en worktree av `3cca16c` —
+`destroy` nås inte av en capture. Bygge 8 983 → 9 053 ms (+8 funktioner, 1 718).
+Gränsen är mätt och pinnad (`detaching_under_non_uniform_scale_is_exact_on_the_axes_and_best_trs_between`):
+axelaligned rotation under icke-uniform förälderskala (0°, 90°) är exakt;
+mellan axlarna (45° roll under skala (2, 1, 1)) är `S·R` en skevhet som ingen
+TRS bär — bakningen är närmaste TRS (roll 43,7°, skala 1,581 = RMS av 1 och 2),
+positionen exakt, kolonnerna fel med 0,272/0,386/0,321/0,435 per element.
+Det är en strukturell gräns i `LocalTransform` (Euler + skala, ingen skevhet),
+inte i `decompose`; en motor som vill bära den behöver ett shear-led i den
+lokala transformen (`local.shear: Vec3` eller en 3×3-matris per nod) — ett
+designval, inte en fix. Kvar: editorns `editor_delete` på en grupp ska QA:s i
+den levande sessionen med en capture efteråt.
 
 **Design mot kod 2026-11-29 (uppgift 7, andra passet): HUD-adaptern togs bort.** Mätt mot `docs/design.md` §2.1 ("Det tidigare `Project.hud` går genom en kompatibilitetsadapter"): fyra `Project`-implementationer i trädet, noll skrev `hud()`; `controls.draw` (13 argument) hade en anropare — sitt eget test — och byggde en ny `view.State` per anrop, så designens "adaptern delar pekarfångst" inte var sant. Borta: traitens `hud`-default, `controls.draw`, `Hud.legacy` och testet av adaptern (ersatt av ett test av `draw_view` som bevisar samma tre saker: action en gång, fångst på press, släpp på release — fyra grenar röda bevisade). `draw_hud` är obligatorisk i traiten. 1 710 → 1 708 funktioner, tre captures AE = 0. Övriga mätta tal i design §1/§3b/§4 rättade (storm-vulkan 4 743, storm-metal 3 183, `metal.ddr` 881, "66 på Vulkan" → 62 som §1 redan sade, `window` pollas av `vulkan.ddr` inte `device`). **Kvar att mäta mot designen, i ordning:** (a) §2.1 `storm-render`/`render.frame` mot "renderaren översätter den färdiga scenen till bildpass" — vad `Renderer` i `render.frame` äger och om `gather`/`vertex_bytes` fortfarande är den enda vägen; (b) §5b "Reglagen och panelerna" mot `storm-ui/widgets.ddr` + `view.ddr`: den omedelbara widget-formen (`widgets.State::button`/`slider`/`row`) har **0 produktionsanropare** (mätt 2026-11-29: `grep` efter `\.button(canvas`/`\.slider(canvas`/`\.row(canvas` i `src/` och `packages/*/src/` utom modulen själv → inga träffar; `widgets.Pointer` används av studio ×1 och editor ×3 och är kontraktets pekare) — nästa pass mäter vad `widgets.ddr` gör som `view.ddr` inte, innan något av det raderas; (c) `Renderer` på Vulkan är mätt (62 = 22 + 10 + 6 + 10 + 6 + 8, §3b) och ska inte mätas igen förrän ett kluster flyttar.
 
