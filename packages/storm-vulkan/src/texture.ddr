@@ -309,10 +309,13 @@ unsafe fn record_upload(r: &state.Renderer, cmd: ptr, staging: ptr, image: ptr, 
     _ := r.api.EndCommandBuffer(cmd)
 }
 
-// The Vulkan sampler for a gfx.Sampler: the one place that knows the three
-// Vk enums behind it. No mip chain (`mips` None) means one level and a
-// maxLod of 0, so the sampler never leaves level 0 whatever the image holds.
-unsafe fn make_sampler(r: &state.Renderer, spec: &gfx.Sampler) -> Result<ptr, string> {
+// Build the sampler of one texture from its spec: the one place that knows
+// the three Vk enums behind it. No mip chain (`mips` None) means one level
+// and a maxLod of 0, so the sampler never leaves level 0 whatever the image
+// holds. Like every other helper here, the return is the VkResult of the
+// call and the handle is written through the out-parameter, so a caller's
+// `result_name(code)` is what the driver said — never a sentinel for it.
+unsafe fn make_sampler(r: &state.Renderer, spec: &gfx.Sampler, made_out: ptr) -> i32 {
     mut info: vkl.SamplerCreateInfo = vkl.SamplerCreateInfo::new()
     info.magFilter = enums.filter(if spec.mag == .Nearest { .Nearest } else { .Linear })
     info.minFilter = enums.filter(if spec.min == .Nearest { .Nearest } else { .Linear })
@@ -323,8 +326,9 @@ unsafe fn make_sampler(r: &state.Renderer, spec: &gfx.Sampler) -> Result<ptr, st
     info.maxLod = if spec.mips == .None { 0.0 } else { 16.0 }
     mut made := ptr(0)
     code := r.api.CreateSampler(r.device, addr(&info), ptr(0), addr(&mut made))
-    if code != 0 { return .Err(enums.result_name(code)) }
-    .Ok(made)
+    if code != 0 { return code }
+    store_ptr(made_out, made)
+    0
 }
 
 fn wrap(mode: gfx.Wrap) -> enums.SamplerAddressMode {
@@ -353,10 +357,9 @@ unsafe fn upload_slot(r: &state.Renderer, table: &mut Table, slot: i32, pixels: 
     record_upload(r, cmd, staging, place.image, width, height, levels, r.material.blit == 1)
     code = finish(r, cmd)
     release_staging(r, staging, staging_memory)
-    made := make_sampler(&r, spec)
-    if made.is_err() { return -1 }
-    place.sampler = made.unwrap()
-    0
+    if code != 0 { return code }
+    code = make_sampler(&r, spec, addr(&mut place.sampler))
+    code
 }
 
 // Free the Vulkan objects of table slot `slot`. A freed slot keeps its
@@ -415,7 +418,7 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     if code != 0 { return device.fail(&mut r, code, .Texture) }
 
     r.material.table = allocate(1, size_of(Table))
-    if r.material.table == ptr(0) { return device.fail(&mut r, -1, .Texture) }
+    if r.material.table == ptr(0) { return device.fail(&mut r, 0, .Texture) }
     default := gfx.sampler()
     code = upload_slot(&r, ref_at(r.material.table), 0, [255, 255, 255, 255], 1, 1, .Srgb, &default)
     if code != 0 { return device.fail(&mut r, code, .Texture) }
@@ -448,17 +451,18 @@ unsafe fn upload_flat(r: &state.Renderer, place: &mut Slot) -> i32 {
     record_upload(r, cmd, staging, place.image, 1, 1, 1, false)
     code = finish(r, cmd)
     release_staging(r, staging, staging_memory)
-    made := make_sampler(&r, &gfx.sampler())
-    if made.is_err() { return -1 }
-    place.sampler = made.unwrap()
-    0
+    if code != 0 { return code }
+    code = make_sampler(&r, &gfx.sampler(), addr(&mut place.sampler))
+    code
 }
 
 // Create a pool holding `sets` draws and make it the one `bind` takes from.
 // The pools of the frame are kept (up to POOLS) so begin can free them once
-// the frame is done; one that ran out is not reused.
+// the frame is done; one that ran out is not reused. The return is the
+// driver's VkResult and nothing else: the pool limit is the caller's to
+// check, for only `bind` can reach it, and a sentinel here would be read
+// as a VkResult by every `result_name` on the way up.
 unsafe fn make_pool(r: &mut state.Renderer, sets: u32) -> i32 {
-    if r.material.poolCount >= POOLS { return -1 }
     size := vkl.DescriptorPoolSize { type: enums.descriptor_type(.CombinedImageSampler), descriptorCount: sets * u32(BINDINGS) }
     mut pool: vkl.DescriptorPoolCreateInfo = vkl.DescriptorPoolCreateInfo::new()
     pool.maxSets = sets
@@ -476,13 +480,17 @@ unsafe fn make_pool(r: &mut state.Renderer, sets: u32) -> i32 {
 
 // Free every pool of the last frame and start this one with a first pool as
 // large as the largest the last frame needed. Called after the frame's fence
-// has been waited for, so no set is in use.
-pub unsafe fn begin_frame(r: &mut state.Renderer) -> i32 {
-    if r.material.table == ptr(0) { return 0 }
+// has been waited for, so no set is in use. The refusal names what the
+// driver said; the frame's first pool is never refused by the pool limit,
+// for begin has just emptied it.
+pub unsafe fn begin_frame(r: &mut state.Renderer) -> Result<(), string> {
+    if r.material.table == ptr(0) { return .Ok }
     largest := r.material.sets
     for p in 0..i32(r.material.poolCount) { r.api.DestroyDescriptorPool(r.device, r.material.pools[p], ptr(0)) }
     r.material.poolCount = 0
-    make_pool(&mut r, largest)
+    code := make_pool(&mut r, largest)
+    if code != 0 { return .Err("the material descriptor pool could not be made (" + enums.result_name(code) + ")") }
+    .Ok
 }
 
 // Allocate the next set of the frame and write the five maps into it. The
@@ -495,6 +503,9 @@ pub unsafe fn begin_frame(r: &mut state.Renderer) -> i32 {
 pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
     if r.material.table == ptr(0) { return ptr(0) }
     if r.material.taken >= r.material.sets {
+        // The limit is checked here, where it can be reached, so make_pool's
+        // return stays a VkResult all the way up.
+        if r.material.poolCount >= POOLS { return ptr(0) }
         if make_pool(&mut r, r.material.sets * 2) != 0 { return ptr(0) }
     }
     mut set := ptr(0)
