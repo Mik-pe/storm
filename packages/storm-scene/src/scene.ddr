@@ -37,6 +37,36 @@ pub struct WorldTransform { matrix: core.Mat4, visible: bool, sightline_occluder
 
 pub struct Name { value: string }
 
+pub struct Camera { fov: f32, near_clip: f32, far_clip: f32 }
+
+pub struct Lighting {
+    sun: [f32; 4],
+    sun_color: [f32; 4],
+    diffuse_fill: f32,
+    zenith: [f32; 4],
+    horizon: [f32; 4],
+}
+
+pub struct TextureRef { path: string, image: Option<i32>, sampler: gfx.Sampler }
+
+pub struct TextureRefs {
+    base: Option<TextureRef>,
+    metallic_roughness: Option<TextureRef>,
+    normal: Option<TextureRef>,
+    occlusion: Option<TextureRef>,
+    emissive: Option<TextureRef>,
+}
+
+impl TextureRefs {
+    pub fn empty() -> Self {
+        Self { base: .None, metallic_roughness: .None, normal: .None, occlusion: .None, emissive: .None }
+    }
+    pub fn present(&self) -> bool {
+        self.base.is_some() || self.metallic_roughness.is_some() || self.normal.is_some() ||
+            self.occlusion.is_some() || self.emissive.is_some()
+    }
+}
+
 pub enum Shape { Cube = 0, Plane = 1, Mesh = 2, Sphere = 3 }
 
 // A geometry owner stores interleaved position, normal and UV data. Instances
@@ -157,6 +187,8 @@ pub struct Graph {
     world_order_revision: i64,
     world_order: []TreeRow,
     materials: ecs.Pool<Material>,
+    cameras: ecs.Pool<Camera>,
+    texture_refs: ecs.Pool<TextureRefs>,
 }
 
 pub fn matrix_for(local: &LocalTransform) -> core.Mat4 {
@@ -197,6 +229,8 @@ impl Graph {
             tree_revision: 0,
             world_order_revision: -1, world_order: [],
             materials: ecs.Pool<Material>::new(),
+            cameras: ecs.Pool<Camera>::new(),
+            texture_refs: ecs.Pool<TextureRefs>::new(),
         }
     }
 
@@ -263,7 +297,7 @@ impl Graph {
     }
 
     // Instances point straight to the owner, even when copied from another instance.
-    fn mesh_owner(&self, entity: ecs.Entity) -> ecs.Entity {
+    pub fn mesh_owner(&self, entity: ecs.Entity) -> ecs.Entity {
         if self.instances.contains(entity) { return self.instances.get(entity).clone() }
         entity
     }
@@ -372,8 +406,15 @@ impl Graph {
 
     pub fn vertices(&self, entity: ecs.Entity) -> []f32 {
         if !self.meshes.contains(entity) { return [] }
-        self.meshes.get(self.mesh_owner(entity)).vertices.clone()
+        self.mesh_vertices(entity).clone()
     }
+
+    pub fn mesh_vertices(&self, entity: ecs.Entity) -> &[]f32 from self {
+        &self.meshes.get(self.mesh_owner(entity)).vertices
+    }
+
+    pub fn has_skin(&self, entity: ecs.Entity) -> bool { self.skins.contains(entity) }
+    pub fn skin(&self, entity: ecs.Entity) -> &skinning.Skin from self { self.skins.get(entity) }
 
     pub fn shape(&self, entity: ecs.Entity) -> Option<Shape> {
         if !self.meshes.contains(entity) { return .None }
@@ -394,11 +435,40 @@ impl Graph {
         if !self.allocator.is_alive(entity) { return false }
         // Pool.insert replaces an existing row whole, so every field of the
         // material arrives; a per-field copy here once left a new one behind.
+        _ := self.texture_refs.remove(entity)
         self.materials.insert(entity, move value) >= 0
     }
 
     pub fn material_at(&self, entity: ecs.Entity) -> &Material from self { self.materials.get(entity) }
     pub fn has_material(&self, entity: ecs.Entity) -> bool { self.materials.contains(entity) }
+
+    pub fn set_texture_refs(&mut self, entity: ecs.Entity, move refs: TextureRefs) -> bool {
+        if !self.materials.contains(entity) { return false }
+        if refs.present() { _ := self.texture_refs.insert(entity, move refs) }
+        else { _ := self.texture_refs.remove(entity) }
+        true
+    }
+
+    pub fn texture_sources(&self) -> &ecs.Pool<TextureRefs> from self { &self.texture_refs }
+
+    pub fn set_textures(&mut self, entity: ecs.Entity, move textures: gfx.Textures) -> bool {
+        if !self.materials.contains(entity) { return false }
+        self.materials.get_mut(entity).textures = move textures
+        true
+    }
+
+    pub fn set_camera(&mut self, entity: ecs.Entity, move camera: Camera) -> bool {
+        if !self.is_alive(entity) || !(camera.fov > 0.0 && camera.fov < 3.14159265 &&
+            camera.near_clip > 0.0 && camera.far_clip.is_finite() && camera.far_clip > camera.near_clip) {
+            return false
+        }
+        self.cameras.insert(entity, move camera) >= 0
+    }
+
+    pub fn camera(&self, entity: ecs.Entity) -> Option<Camera> {
+        if !self.cameras.contains(entity) { return .None }
+        .Some(self.cameras.get(entity).clone())
+    }
 
     // The editor edits one number at a time through these: an Option cannot
     // carry a &mut in Dunder (E3099), and a field id is what a slider has anyway.
@@ -554,6 +624,8 @@ impl Graph {
         _ := self.names.remove(entity)
         _ := self.remove_shape(entity)
         _ := self.materials.remove(entity)
+        _ := self.cameras.remove(entity)
+        _ := self.texture_refs.remove(entity)
         _ := self.worlds.remove(entity)
         _ := self.locals.remove(entity)
         self.allocator.destroy(entity)
