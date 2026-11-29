@@ -2,59 +2,135 @@ import std.json as json
 
 pub fn schema(catalog: &json.Doc, name: string) -> i32 {
     tools := catalog.field(catalog.root, "tools")
-    for i in 0..catalog.count(tools) {
-        entry := catalog.at(tools, i)
+    for entry in catalog.children(tools) {
         if catalog.get_str(entry, "name").unwrap_or_default() == name { return catalog.field(entry, "inputSchema") }
     }
     -1
 }
 
-// Validate the vocabulary used by the catalog. Path-specific errors give an
-// agent enough information to correct a call without changing the session.
+fn equal(a: &json.Doc, x: i32, b: &json.Doc, y: i32) -> bool {
+    kind := a.kind(x)
+    if kind != b.kind(y) { return false }
+    match kind {
+        .Null => true,
+        .Bool => a.as_bool(x) == b.as_bool(y),
+        .Number => {
+            if a.as_i64(x).is_some() && b.as_i64(y).is_some() { return a.as_i64(x) == b.as_i64(y) }
+            if a.as_u64(x).is_some() && b.as_u64(y).is_some() { return a.as_u64(x) == b.as_u64(y) }
+            a.as_f64(x).is_some() && a.as_f64(x) == b.as_f64(y)
+        },
+        .String => a.as_str(x) == b.as_str(y),
+        .Array => {
+            if a.count(x) != b.count(y) { return false }
+            mut other := b.children(y)
+            for node in a.children(x) {
+                if !equal(a, node, b, other.next().unwrap_or(-1)) { return false }
+            }
+            true
+        },
+        .Object => {
+            if a.count(x) != b.count(y) { return false }
+            mut members := a.members(x)
+            while true {
+                (key, node) := match members.next() { .Some(member) => member, .None => { break } }
+                if !equal(a, node, b, b.field(y, key)) { return false }
+            }
+            true
+        },
+        .Invalid => false,
+    }
+}
+
+fn string_length(value: string) -> i64 {
+    mut count: i64 = 0
+    for i in 0..value.len {
+        byte := value[i]
+        if byte < 0x80 || byte >= 0xc0 { count += 1 }
+    }
+    count
+}
+
+// Validate the JSON Schema vocabulary used by tool catalogs.
 pub fn validate(c: &json.Doc, s: i32, d: &json.Doc, n: i32, path: string) -> string {
-    ty := c.get_str(s, "type").unwrap_or_default()
+    if n < 0 {
+        empty := json.Doc::parse_text("{}")
+        return validate(c, s, &empty, empty.root, path)
+    }
+    if c.kind(s) == .Bool {
+        return if c.as_bool(s).unwrap_or(false) { "" } else { path + " is not permitted" }
+    }
+    if c.kind(s) != .Object { return path + " has no valid schema" }
+    type_node := c.field(s, "type")
+    if type_node >= 0 && c.kind(type_node) != .String { return path + " has an unsupported schema type" }
+    ty := c.as_str(type_node).unwrap_or_default()
     kind := d.kind(n)
-    if ty == "object" {
-        if n >= 0 && kind != .Object { return path + " must be an object" }
+    valid_type := match ty {
+        "" => true,
+        "object" => kind == .Object,
+        "array" => kind == .Array,
+        "string" => kind == .String,
+        "boolean" => kind == .Bool,
+        "null" => kind == .Null,
+        "integer" => d.as_i64(n).is_some() || d.as_u64(n).is_some(),
+        "number" => kind == .Number,
+        _ => { return path + " has an unsupported schema type " + ty },
+    }
+    if !valid_type { return path + " must have type " + ty }
+
+    options := c.field(s, "enum")
+    if options >= 0 {
+        mut found := false
+        for option in c.children(options) {
+            if equal(c, option, d, n) { found = true; break }
+        }
+        if !found { return path + " must be one of " + c.raw_json(options) }
+    }
+    forbidden := c.field(s, "not")
+    if forbidden >= 0 && validate(c, forbidden, d, n, path).len == 0 { return path + " matches an excluded value" }
+
+    if kind == .Object {
         properties := c.field(s, "properties")
         required := c.field(s, "required")
-        for i in 0..c.count(required) {
-            key := c.as_str(c.at(required, i)).unwrap_or_default()
+        for field in c.children(required) {
+            key := c.as_str(field).unwrap_or_default()
             if d.field(n, key) < 0 { return path + "." + key + " is required" }
         }
-        if kind != .Object { return "" }
-        for i in 0..d.count(n) {
-            key := d.key_at(n, i).unwrap_or_default()
-            field := c.field(properties, key)
-            if field < 0 { return path + "." + key + " is not recognized" }
-            error := validate(&c, field, &d, d.val_at(n, i), path + "." + key)
+        additional := c.field(s, "additionalProperties")
+        mut members := d.members(n)
+        while true {
+            (key, value) := match members.next() { .Some(member) => member, .None => { break } }
+            property := c.field(properties, key)
+            if property < 0 && c.as_bool(additional) == .Some(false) { return path + "." + key + " is not recognized" }
+            field := if property >= 0 { property } else { additional }
+            if field < 0 { continue }
+            error := validate(c, field, d, value, path + "." + key)
             if error.len > 0 { return error }
         }
-    } else if ty == "array" {
-        if kind != .Array { return path + " must be an array" }
+    } else if kind == .Array {
         length := i64(d.count(n))
         if length < c.get_i64(s, "minItems").unwrap_or(0) || length > c.get_i64(s, "maxItems").unwrap_or(length) {
             return path + " has an invalid length"
         }
-        for i in 0..d.count(n) {
-            error := validate(&c, c.field(s, "items"), &d, d.at(n, i), path + "[" + i.str() + "]")
+        item := c.field(s, "items")
+        if item < 0 { return "" }
+        mut index := 0
+        for value in d.children(n) {
+            error := validate(c, item, d, value, path + "[" + index.str() + "]")
             if error.len > 0 { return error }
+            index += 1
         }
-    } else if ty == "string" {
-        if kind != .String { return path + " must be a string" }
-        value := d.as_str(n).unwrap_or_default()
-        if value.len == 0 && c.field(s, "minLength") >= 0 { return path + " must not be empty" }
-        options := c.field(s, "enum")
-        if options >= 0 {
-            for i in 0..c.count(options) { if c.as_str(c.at(options, i)).unwrap_or_default() == value { return "" } }
-            return path + " must be one of " + c.raw_json(options)
+    } else if kind == .String {
+        length := string_length(d.as_str(n).unwrap_or_default())
+        if length < c.get_i64(s, "minLength").unwrap_or(0) || length > c.get_i64(s, "maxLength").unwrap_or(length) {
+            return path + " has an invalid length"
         }
-    } else if ty == "boolean" {
-        if kind != .Bool { return path + " must be a boolean" }
-    } else {
-        if ty == "integer" && d.as_i64(n).is_none() { return path + " must be an integer" }
-        num := match d.as_f64(n) { .Some(value) => value, .None => { return path + " must be a number" } }
+    } else if kind == .Number {
+        num := match d.as_f64(n) { .Some(value) => value, .None => { return path + " must be a finite number" } }
+        if !num.is_finite() { return path + " must be a finite number" }
         if num < c.get_f64(s, "minimum").unwrap_or(num) || num > c.get_f64(s, "maximum").unwrap_or(num) { return path + " is outside its allowed range" }
+        min := c.get_f64(s, "exclusiveMinimum")
+        max := c.get_f64(s, "exclusiveMaximum")
+        if (min.is_some() && num <= min.unwrap()) || (max.is_some() && num >= max.unwrap()) { return path + " is outside its allowed range" }
     }
     ""
 }

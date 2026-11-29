@@ -1,111 +1,134 @@
-capability filesystem, stdio, unsafe
+capability stdio
 
-import ..src.mcp as mcp
-import play
+import ..src.protocol as protocol
+import ..src.schema
 import std.json as json
+import std.text as text
 
-fn no_window(session: &play.Session, path: string) -> Result<(), string> {
-    .Err("No renderer for tick " + session.tick.str() + " at " + path)
-}
-
-fn request(server: &mut mcp.Server, method: string, params: string) -> json.Doc {
-    text := mcp.handle(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":" + json.quote(method) + ",\"params\":" + params + "}")
-    d := json.Doc::parse_text(text)
-    assert(d.ok)
-    d
-}
-
+const CATALOG: string = r#"""
+{"tools":[
+  {"name":"record","inputSchema":{"type":"object","properties":{"value":{"type":"integer","minimum":1,"maximum":3}},"required":["value"],"additionalProperties":false}},
+  {"name":"read","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"attachment","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"invalid","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"blocked","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
+]}
+"""#
 const INIT: string = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}"
 
-fn ready() -> mcp.Server {
-    mut server := mcp.new(no_window)
-    d := request(&mut server, "initialize", INIT)
-    assert(d.kind(d.field(d.root, "result")) == .Object)
-    assert(mcp.handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == "")
+struct Server { rpc: protocol.Protocol, count: i64 }
+
+fn invoke(count: &mut i64, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
+    match name {
+        "record" => {
+            count += doc.get_i64(args, "value").unwrap()
+            .Ok(.Json("{\r\n\"count\":" + count.str() + "\n}"))
+        },
+        "read" => .Ok(.Text("Count\n" + count.str())),
+        "attachment" => .Ok(.Image(protocol.Image { mime_type: "image/jpeg", data: "AA==" })),
+        "invalid" => .Ok(.Json("[]")),
+        "blocked" => .Err("Tool is unavailable"),
+        _ => .Err("Unexpected tool"),
+    }
+}
+
+fn new() -> Server { Server { rpc: protocol.new("counter", CATALOG, "Record and read a count."), count: 0 } }
+
+fn handle(server: &mut Server, line: string) -> string {
+    protocol.handle(&mut server.rpc, &mut server.count, line, invoke)
+}
+
+fn request(server: &mut Server, method: string, params: string) -> json.Doc {
+    reply := handle(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":" + json.quote(method) + ",\"params\":" + params + "}")
+    assert(text.find(reply, "\n").is_none())
+    assert(text.find(reply, "\r").is_none())
+    result := json.Doc::parse_text(reply)
+    assert(result.ok)
+    result
+}
+
+fn ready() -> Server {
+    mut server := new()
+    _ := request(&mut server, "initialize", INIT)
+    assert(handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == "")
     server
 }
 
-fn call(server: &mut mcp.Server, name: string, args: string) -> json.Doc {
-    request(&mut server, "tools/call", "{\"name\":" + json.quote(name) + ",\"arguments\":" + args + "}")
+fn call(server: &mut Server, name: string, arguments: string) -> json.Doc {
+    request(&mut server, "tools/call", "{\"name\":" + json.quote(name) + ",\"arguments\":" + arguments + "}")
 }
 
-fn failed(d: &json.Doc) -> bool { d.get_bool(d.field(d.root, "result"), "isError").unwrap_or(false) }
-fn data(d: &json.Doc) -> i32 { d.field(d.field(d.root, "result"), "structuredContent") }
+fn error(doc: &json.Doc, code: i64) -> bool {
+    doc.get_i64(doc.field(doc.root, "error"), "code") == .Some(code)
+}
 
-@test fn lifecycle_and_rpc_framing() {
-    mut server := mcp.new(no_window)
-    broken := json.Doc::parse_text(mcp.handle(&mut server, "{"))
-    assert(broken.get_i64(broken.field(broken.root, "error"), "code") == .Some(-32700))
-    unopened := request(&mut server, "tools/list", "{}")
-    assert(unopened.get_i64(unopened.field(unopened.root, "error"), "code") == .Some(-32002))
-    d := request(&mut server, "initialize", INIT)
-    assert(d.get_str(d.field(d.root, "result"), "protocolVersion") == .Some("2025-11-25"))
-    assert(mcp.handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == "")
-    assert(mcp.handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}") == "")
+fn content(doc: &json.Doc) -> i32 {
+    doc.at(doc.field(doc.field(doc.root, "result"), "content"), 0)
+}
+
+fn failed(doc: &json.Doc) -> bool {
+    doc.get_bool(doc.field(doc.root, "result"), "isError").unwrap_or(false)
+}
+
+@test fn lifecycle_and_rpc_replies_are_independent_of_tool_state() {
+    mut server := new()
+    assert(error(&json.Doc::parse_text(handle(&mut server, "{")), -32700))
+    assert(error(&request(&mut server, "tools/list", "{}"), -32002))
+    response := request(&mut server, "initialize", INIT)
+    result := response.field(response.root, "result")
+    assert(response.get_str(result, "protocolVersion") == .Some("2025-11-25"))
+    assert(response.get_str(result, "instructions") == .Some("Record and read a count."))
+    assert(response.get_str(response.field(result, "serverInfo"), "name") == .Some("counter"))
+    assert(error(&request(&mut server, "tools/list", "{}"), -32002))
+    assert(handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == "")
+    assert(handle(&mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}") == "")
     catalog := request(&mut server, "tools/list", "{}")
-    assert(catalog.count(catalog.field(catalog.field(catalog.root, "result"), "tools")) == 10)
-    ping := json.Doc::parse_text(mcp.handle(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"ping\"}"))
+    assert(catalog.count(catalog.field(catalog.field(catalog.root, "result"), "tools")) == 5)
+    ping := json.Doc::parse_text(handle(&mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"ping\"}"))
     assert(ping.get_str(ping.root, "id") == .Some("a\"b"))
-    missing := request(&mut server, "unknown_method", "{}")
-    assert(missing.get_i64(missing.field(missing.root, "error"), "code") == .Some(-32601))
+    assert(error(&request(&mut server, "unknown_method", "{}"), -32601))
+    assert(server.count == 0)
 }
 
-@test fn invalid_edits_and_inputs_leave_the_game_unchanged() {
+@test fn validation_precedes_dispatch_and_replies_support_structured_text_and_images() {
     mut server := ready()
-    created := call(&mut server, "storm_new", "{\"name\":\"Track\",\"template\":\"demo\"}")
-    assert(!failed(&created))
-    bad_step := call(&mut server, "storm_step", "{\"ticks\":-1}")
-    assert(failed(&bad_step))
-    typo := call(&mut server, "storm_step", "{\"tick\":24}")
-    assert(failed(&typo))
-    bad_vector := call(&mut server, "storm_upsert", "{\"entity\":{\"name\":\"ball\",\"shape\":\"sphere\",\"size\":[1,0,1]}}")
-    assert(failed(&bad_vector))
-    bad_name := call(&mut server, "storm_new", "{\"name\":\"   \"}")
-    assert(failed(&bad_name))
-    scene := call(&mut server, "storm_inspect", "{\"view\":\"scene\"}")
-    assert(scene.get_str(data(&scene), "name") == .Some("Track"))
-    stepped := call(&mut server, "storm_step", "{\"ticks\":12,\"x\":1}")
-    assert(stepped.get_i64(data(&stepped), "tick") == .Some(12))
-    reset := call(&mut server, "storm_reset", "{}")
-    assert(reset.get_i64(data(&reset), "tick") == .Some(0))
+    assert(error(&call(&mut server, "missing", "{}"), -32602))
+    assert(failed(&call(&mut server, "record", "{\"value\":0}")))
+    assert(failed(&call(&mut server, "record", "{\"value\":1.5}")))
+    assert(failed(&call(&mut server, "record", "{\"value\":1,\"typo\":true}")))
+    assert(failed(&call(&mut server, "record", "[]")))
+    assert(failed(&request(&mut server, "tools/call", "{\"name\":\"record\"}")))
+    assert(server.count == 0)
+    saved := call(&mut server, "record", "{\"value\":2}")
+    assert(saved.get_i64(saved.field(saved.field(saved.root, "result"), "structuredContent"), "count") == .Some(2))
+    assert(saved.get_str(content(&saved), "type") == .Some("text"))
+    note := request(&mut server, "tools/call", "{\"name\":\"read\"}")
+    assert(note.get_str(content(&note), "text") == .Some("Count\n2"))
+    picture := call(&mut server, "attachment", "{}")
+    assert(picture.get_str(content(&picture), "type") == .Some("image"))
+    assert(picture.get_str(content(&picture), "mimeType") == .Some("image/jpeg"))
+    assert(picture.get_str(content(&picture), "data") == .Some("AA=="))
+    assert(failed(&call(&mut server, "invalid", "{}")))
+    refused := call(&mut server, "blocked", "{}")
+    assert(failed(&refused) && refused.get_str(content(&refused), "text") == .Some("Tool is unavailable"))
 }
 
-@test fn editing_resets_the_runtime_and_preserves_authored_state() {
-    mut server := ready()
-    added := call(&mut server, "storm_upsert", "{\"entity\":{\"name\":\"Orb\",\"shape\":\"sphere\",\"mass\":1,\"position\":[0,4,0]}}")
-    assert(added.get_str(data(&added), "name") == .Some("Orb"))
-    first := call(&mut server, "storm_step", "{\"ticks\":15}")
-    assert(first.get_i64(data(&first), "tick") == .Some(15))
-    authored := call(&mut server, "storm_inspect", "{\"view\":\"scene\"}")
-    body := authored.at(authored.field(data(&authored), "entities"), 0)
-    assert(authored.as_f64(authored.at(authored.field(body, "position"), 1)).unwrap_or_default() == 4.0)
-    removed := call(&mut server, "storm_remove", "{\"name\":\"Orb\"}")
-    assert(!failed(&removed))
-    inspected := call(&mut server, "storm_inspect", "{}")
-    assert(inspected.get_i64(data(&inspected), "tick") == .Some(0))
-    assert(inspected.count(inspected.field(data(&inspected), "entities")) == 0)
-    render_error := call(&mut server, "storm_preview", "{}")
-    assert(failed(&render_error))
+fn validate(spec: string, body: string) -> string {
+    schema_doc := json.Doc::parse_text(spec)
+    assert(schema_doc.ok)
+    args := json.Doc::parse_text(body)
+    assert(args.ok)
+    schema.validate(&schema_doc, schema_doc.root, &args, args.root, "arguments")
 }
 
-@test fn bulk_authoring_is_atomic_and_restores_the_new_gravity_on_reset() {
-    mut server := ready()
-    scene := "{\"scene\":{\"version\":1,\"name\":\"Updraft\",\"gravity\":[0,8,0],\"entities\":[{\"name\":\"Orb\",\"shape\":\"sphere\",\"mass\":1}]}}"
-    created := call(&mut server, "storm_set_scene", scene)
-    assert(created.get_i64(data(&created), "tick") == .Some(0))
-    running := call(&mut server, "storm_step", "{\"ticks\":20}")
-    body := running.at(running.field(data(&running), "entities"), 0)
-    assert(running.as_f64(running.at(running.field(body, "position"), 1)).unwrap_or_default() > 0.0)
-    rejected := call(&mut server, "storm_set_scene", "{\"scene\":{\"version\":1,\"name\":\"Other\",\"entities\":[{\"name\":\"A\",\"shape\":\"box\"},{\"name\":\"A\",\"shape\":\"sphere\"}]}}")
-    assert(failed(&rejected))
-    snapshot := call(&mut server, "storm_inspect", "{}")
-    assert(snapshot.raw_json(data(&snapshot)) == running.raw_json(data(&running)))
-    source := call(&mut server, "storm_inspect", "{\"view\":\"scene\"}")
-    assert(source.get_str(data(&source), "name") == .Some("Updraft"))
-    assert(source.as_f64(source.at(source.field(data(&source), "gravity"), 1)).unwrap_or_default() == 8.0)
-    reset := call(&mut server, "storm_reset", "{}")
-    assert(reset.raw_json(data(&reset)) == created.raw_json(data(&created)))
-    cleared := call(&mut server, "storm_set_scene", "{\"scene\":{\"version\":1,\"name\":\"Empty\",\"entities\":[]}}")
-    assert(!failed(&cleared))
-    assert(cleared.count(cleared.field(data(&cleared), "entities")) == 0)
+@test fn schema_applies_nested_rules_and_respects_open_objects() {
+    spec := r#"""{"type":"object","properties":{"tag":{"type":"string","minLength":2,"maxLength":2},"weights":{"type":"array","minItems":1,"items":{"type":"number","minimum":0,"not":{"exclusiveMinimum":0,"exclusiveMaximum":1}}}},"required":["tag"]}"""#
+    assert(validate(spec, "{\"tag\":\"å🌾\",\"weights\":[0,1],\"extra\":true}") == "")
+    assert(validate(spec, "{\"tag\":\"x\"}") == "arguments.tag has an invalid length")
+    assert(validate(spec, "{\"tag\":\"xyz\"}") == "arguments.tag has an invalid length")
+    assert(validate(spec, "{\"tag\":\"ok\",\"weights\":[0,0.5]}") == "arguments.weights[1] matches an excluded value")
+    assert(validate(spec, "{\"tag\":\"ok\",\"weights\":[]}") == "arguments.weights has an invalid length")
+    assert(validate("{\"additionalProperties\":{\"type\":\"boolean\"}}", "{\"x\":true}") == "")
+    assert(validate("{\"additionalProperties\":{\"type\":\"boolean\"}}", "{\"x\":3}") == "arguments.x must have type boolean")
+    assert(validate("{\"enum\":[{\"x\":[1,true],\"y\":null}]}", "{\"y\":null,\"x\":[1,true]}") == "")
 }

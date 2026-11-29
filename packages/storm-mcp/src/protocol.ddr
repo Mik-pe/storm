@@ -6,15 +6,15 @@ import .schema
 
 const VERSION: string = "2025-11-25"
 enum Phase { New, Negotiated, Ready }
-pub struct Protocol { phase: Phase, catalog: json.Doc, name: string, instructions: string, screenshot: string }
+pub struct Protocol { phase: Phase, catalog: json.Doc, name: string, instructions: string }
 
-pub fn new(name: string, catalog: string) -> Protocol {
-    new_tools(name, catalog, "Create or load a scene, edit bodies, then step and inspect the shared 60 Hz simulation. Launch a saved scene with the --scene option.", "storm_preview")
-}
+pub struct Image { mime_type: string, data: string }
+pub enum Content { Json(string), Text(string), Image(Image) }
 
-pub fn new_tools(name: string, catalog: string, instructions: string, screenshot: string) -> Protocol {
-    Protocol { phase: .New, catalog: json.Doc::parse_text(catalog), name: name.clone(),
-        instructions: instructions.clone(), screenshot: screenshot.clone() }
+pub fn new(name: string, catalog: string, instructions: string) -> Protocol {
+    specs := json.Doc::parse_text(catalog)
+    assert(specs.ok && specs.kind(specs.field(specs.root, "tools")) == .Array)
+    Protocol { phase: .New, catalog: specs, name: name.clone(), instructions: instructions.clone() }
 }
 
 fn result(id: string, value: string) -> string {
@@ -26,15 +26,32 @@ fn rpc_error(id: string, code: i32, message: string) -> string {
 }
 
 fn tool_error(id: string, message: string) -> string {
-    result(id, "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":" + json.quote(message) + "}]}")
+    result(id, "{\"isError\":true,\"content\":[" + text_content(message) + "]}")
 }
 
-fn tool_result(id: string, data: string) -> string {
-    result(id, "{\"structuredContent\":" + data + ",\"content\":[{\"type\":\"text\",\"text\":" + json.quote(data) + "}]}")
+fn text_content(body: string) -> string {
+    "{\"type\":\"text\",\"text\":" + json.quote(body) + "}"
+}
+
+fn single_line(body: string) -> string {
+    text.replace(text.replace(body, "\n", ""), "\r", "")
+}
+
+fn tool_result(id: string, content: Content) -> string {
+    match content {
+        .Json(body) => {
+            doc := json.Doc::parse_text(body)
+            if !doc.ok || doc.kind(doc.root) != .Object { return tool_error(id, "Structured tool content must be a JSON object") }
+            result(id, "{\"structuredContent\":" + single_line(body) + ",\"content\":[" + text_content(body) + "]}")
+        },
+        .Text(body) => result(id, "{\"content\":[" + text_content(body) + "]}"),
+        .Image(image) => result(id, "{\"content\":[{\"type\":\"image\",\"mimeType\":" +
+            json.quote(image.mime_type) + ",\"data\":" + json.quote(image.data) + "}]}"),
+    }
 }
 
 pub fn handle<S>(server: &mut Protocol, state: &mut S, line: string,
-    invoke: fn(&mut S, string, &json.Doc, i32) -> Result<string, string>, preview: fn(&S) -> Result<string, string>) -> string {
+    invoke: fn(&mut S, string, &json.Doc, i32) -> Result<Content, string>) -> string {
     d := json.Doc::parse_text(line)
     if !d.ok { return rpc_error("null", -32700, "Parse error") }
     root := d.root
@@ -62,7 +79,7 @@ pub fn handle<S>(server: &mut Protocol, state: &mut S, line: string,
         requested := d.get_str(params, "protocolVersion").unwrap_or_default()
         info := d.field(params, "clientInfo")
         if requested.len == 0 || d.kind(d.field(params, "capabilities")) != .Object ||
-            d.get_str(info, "name").is_none() || d.get_str(info, "version").is_none() {
+        d.get_str(info, "name").is_none() || d.get_str(info, "version").is_none() {
             return rpc_error(id, -32602, "Expected protocolVersion, clientInfo with name and version, and capabilities")
         }
         version := if requested == "2025-06-18" { requested } else { VERSION }
@@ -74,23 +91,18 @@ pub fn handle<S>(server: &mut Protocol, state: &mut S, line: string,
     if server.phase != .Ready { return rpc_error(id, -32002, "Initialization incomplete") }
     if method == "tools/list" {
         if d.field(params, "cursor") >= 0 { return rpc_error(id, -32602, "Unknown cursor") }
-        return result(id, text.replace(server.catalog.raw_json(server.catalog.root), "\n", ""))
+        return result(id, single_line(server.catalog.raw_json(server.catalog.root)))
     }
     if method != "tools/call" { return rpc_error(id, -32601, "Method not found") }
     name := d.get_str(params, "name").unwrap_or_default()
     spec := schema.schema(&server.catalog, name)
     if spec < 0 { return rpc_error(id, -32602, "Unknown tool: " + name) }
     args := d.field(params, "arguments")
+    if args >= 0 && d.kind(args) != .Object { return tool_error(id, "arguments must be an object") }
     error := schema.validate(&server.catalog, spec, &d, args, "arguments")
     if error.len > 0 { return tool_error(id, error) }
-    if name == server.screenshot {
-        match preview(state) {
-            .Ok(png) => { return result(id, "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":" + json.quote(png) + "}]}") },
-            .Err(message) => { return tool_error(id, message) },
-        }
-    }
     match invoke(&mut state, name, &d, args) {
-        .Ok(data) => tool_result(id, data),
+        .Ok(content) => tool_result(id, content),
         .Err(message) => tool_error(id, message),
     }
 }
