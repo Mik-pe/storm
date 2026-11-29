@@ -57,11 +57,12 @@ struct Recorder {
     scenes: i32,
     filtered: []bool,
     fails: i32,
+    refuse_upload_after: i32,
 }
 
 impl Recorder {
     fn new() -> Self {
-        Self { meshes: [], shadows: [], uploads: [], freed: [], skies: 0, lights: [], posts: 0, began: 0, scenes: 0, filtered: [], fails: 0 }
+        Self { meshes: [], shadows: [], uploads: [], freed: [], skies: 0, lights: [], posts: 0, began: 0, scenes: 0, filtered: [], fails: 0, refuse_upload_after: -1 }
     }
     // Refuse while any refusals remain, so a test can make the nth draw fail
     // and see the executor stop there and hand the reason back.
@@ -76,6 +77,7 @@ impl gfx.Device for Recorder {
     fn device_name(&self) -> string { "recorder" }
     fn build_environment(&mut self, sky: &gfx.Sky) -> Result<(), string> { .Ok }
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        if self.refuse_upload_after == self.uploads.len { return .Err("upload refused") }
         self.uploads.push(Upload { width: width, height: height, bytes: pixels.len, sampler: sampler.clone(), encoding: encoding })
         .Ok(gfx.Texture { id: i64(self.uploads.len) })
     }
@@ -652,4 +654,109 @@ fn reason(r: &Result<assets.ModelTextures, string>) -> string {
     // textured part), nose second (plain colour, no_texture).
     assert(frame.solids()[0].material.textures.base.id == 1)
     assert(frame.solids()[1].material.textures.base.id == 0)
+}
+
+fn texture_source(path: string, image: Option<i32>, sampler: gfx.Sampler) -> Option<scenegraph.TextureRef> {
+    .Some(scenegraph.TextureRef { path: path.clone(), image: image, sampler: sampler })
+}
+
+@test fn hydration_shares_relative_sources_by_image_sampler_and_encoding_across_slots() {
+    mut world := scenegraph.Graph::new()
+    first := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+    second := shape(&mut world, .Cube, core.vec3(1.0, 0.0, 0.0), 1.0)
+    assert(world.set_texture_refs(first, scenegraph.TextureRefs {
+        base: texture_source("mapped_triangle.glb", .Some(0), gfx.sampler()),
+        metallic_roughness: texture_source("mapped_triangle.glb", .Some(0), gfx.sampler()),
+        normal: texture_source("mapped_triangle.glb", .Some(0), gfx.sampler()),
+        occlusion: texture_source("mapped_triangle.glb", .Some(0), gfx.sampler()),
+        emissive: texture_source("./mapped_triangle.glb", .Some(0), gfx.sampler()),
+    }))
+    assert(world.set_texture_refs(second, scenegraph.TextureRefs {
+        base: texture_source("./mapped_triangle.glb", .Some(0), nearest()),
+        metallic_roughness: texture_source("mapped_triangle.glb", .Some(1), gfx.sampler()),
+        normal: .None,
+        occlusion: .None,
+        emissive: texture_source("mapped_triangle.glb", .Some(0), gfx.sampler()),
+    }))
+    mut recorder := Recorder::new()
+    owned := assets.hydrate(&mut recorder, &mut world, "packages/storm-gltf/tests/fixtures").unwrap()
+    assert(owned.len == 4 && recorder.uploads.len == 4 && recorder.freed.len == 0)
+    first_maps := &world.material_at(first).textures
+    second_maps := &world.material_at(second).textures
+    assert(first_maps.base.id == 1 && first_maps.emissive.id == 1 && second_maps.emissive.id == 1)
+    assert(first_maps.metallic_roughness.id == 2 && first_maps.normal.id == 2 && first_maps.occlusion.id == 2)
+    assert(second_maps.base.id == 3 && second_maps.metallic_roughness.id == 4)
+    assert(recorder.uploads[0].encoding == .Srgb && recorder.uploads[1].encoding == .Linear)
+    assert(recorder.uploads[2].sampler.wrap == .ClampToEdge && recorder.uploads[3].encoding == .Linear)
+}
+
+@test fn hydration_rolls_back_without_touching_bound_materials_on_error() {
+    mut world := scenegraph.Graph::new()
+    first := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+    second := shape(&mut world, .Cube, core.vec3(1.0, 0.0, 0.0), 1.0)
+    assert(world.set_textures(first, gfx.Textures { base: gfx.Texture { id: 99 }, metallic_roughness: gfx.no_texture(),
+        normal: gfx.no_texture(), occlusion: gfx.no_texture(), emissive: gfx.no_texture() }))
+    mut first_refs := scenegraph.TextureRefs::empty()
+    first_refs.base = texture_source(PNG, .None, gfx.sampler())
+    assert(world.set_texture_refs(first, move first_refs))
+    mut second_refs := scenegraph.TextureRefs::empty()
+    second_refs.base = texture_source("packages/storm-image/tests/fixtures/absent.png", .None, gfx.sampler())
+    assert(world.set_texture_refs(second, move second_refs))
+
+    mut recorder := Recorder::new()
+    result := assets.hydrate(&mut recorder, &mut world, ".")
+    assert(result.is_err())
+    assert(recorder.uploads.len == 1 && recorder.freed.len == 1 && recorder.freed[0] == 1)
+    assert(world.material_at(first).textures.base.id == 99 && world.material_at(second).textures.base.id == 0)
+
+    mut valid := scenegraph.TextureRefs::empty()
+    valid.base = texture_source(PNG, .None, nearest())
+    assert(world.set_texture_refs(second, move valid))
+    mut failing := Recorder::new()
+    failing.refuse_upload_after = 1
+    refused := assets.hydrate(&mut failing, &mut world, ".")
+    assert(refused.is_err())
+    assert(failing.uploads.len == 1 && failing.freed.len == 1 && failing.freed[0] == 1)
+    assert(world.material_at(first).textures.base.id == 99 && world.material_at(second).textures.base.id == 0)
+}
+
+@test fn hydration_accepts_standalone_ppm_and_jpeg() {
+    capture := "/tmp/storm-hydrate-" + sys.now_ms().str() + ".ppm"
+    ppm: []u8 = [80, 54, 10, 49, 32, 49, 10, 50, 53, 53, 10, 20, 40, 80]
+    assert(sys.write_u8(capture, &ppm).ok)
+    defer { _ := sys.remove_file(capture) }
+    mut world := scenegraph.Graph::new()
+    node := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+    mut refs := scenegraph.TextureRefs::empty()
+    refs.base = texture_source(capture, .None, gfx.sampler())
+    refs.emissive = texture_source("packages/storm-image/tests/fixtures/rgb16x16_444.jpg", .None, gfx.sampler())
+    assert(world.set_texture_refs(node, move refs))
+    mut recorder := Recorder::new()
+    owned := assets.hydrate(&mut recorder, &mut world, ".").unwrap()
+    assert(owned.len == 2)
+    assert(recorder.uploads[0].width == 1 && recorder.uploads[0].height == 1 && recorder.uploads[0].bytes == 4)
+    assert(recorder.uploads[1].width == 16 && recorder.uploads[1].height == 16 && recorder.uploads[1].bytes == 1024)
+}
+
+@test fn studio_model_retains_image_indices_and_samplers_for_hydration() {
+    source := "packages/storm-gltf/tests/fixtures/mapped_triangle.glb"
+    mut world := scenegraph.Graph::new()
+    parent := world.create_root(core.vec3(0.0, 0.0, 0.0))
+    assert(app.load_model(&mut world, source, parent, core.vec3(0.0, 0.0, 0.0), 1.0, &[]).is_ok())
+    assert(world.texture_sources().len() == 1)
+    node := world.texture_sources().entities()[0]
+    refs := world.texture_sources().get(node)
+    assert(refs.base.is_some() && refs.metallic_roughness.is_some())
+    mut from_document := Recorder::new()
+    assert(assets.hydrate(&mut from_document, &mut world, "/tmp").unwrap().len == 2)
+    model := gltf.asset(&gltf.load(source)).unwrap()
+    mut from_asset := Recorder::new()
+    assert(assets.upload_model_textures(&mut from_asset, &model).unwrap().handles.len == 2)
+    for i in 0..2 {
+        assert(from_document.uploads[i].width == from_asset.uploads[i].width)
+        assert(from_document.uploads[i].height == from_asset.uploads[i].height)
+        assert(from_document.uploads[i].sampler.wrap == from_asset.uploads[i].sampler.wrap)
+        assert(from_document.uploads[i].sampler.mag == from_asset.uploads[i].sampler.mag)
+        assert(from_document.uploads[i].encoding == from_asset.uploads[i].encoding)
+    }
 }

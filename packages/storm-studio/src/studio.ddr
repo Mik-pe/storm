@@ -12,6 +12,7 @@ import ecs
 import gfx
 import gltf
 import image
+import std.fs as fs
 // Aliased: `path` is the parameter every loader here takes, and a local or
 // parameter shadows a module alias.
 import std.path as filepath
@@ -114,37 +115,57 @@ pub fn fit_scale(model: &Bounds, at: core.Vec3, vp: &core.Mat4, view: &View, wid
 // `textures[i]` is the uploaded base colour image of part i, or
 // `gfx.no_texture()` for a part that is only a colour.
 pub fn load_model(graph: &mut scenegraph.Graph, path: string, parent: ecs.Entity, at: core.Vec3, scale: f32, textures: &[]gfx.Textures) -> Result<ecs.Entity, string> {
-    doc := gltf.load(path)
+    source := absolute_source(path)?
+    doc := gltf.load(source)
     model := gltf.asset(&doc)?
-    place_model(&mut graph, &model, path, parent, at, scale, textures)
+    .Ok(place_file_model(&mut graph, &model, source, parent, at, scale, textures))
 }
 
-// The model is named after its file (`Fox.glb` -> `Fox`), never after
-// where the file lives: the scene tree shows the name and the search box
-// matches against it, and a path is an address, not a name.
-pub fn place_model(graph: &mut scenegraph.Graph, model: &gltf.Asset, path: string, parent: ecs.Entity, at: core.Vec3, scale: f32, textures: &[]gfx.Textures) -> Result<ecs.Entity, string> {
+fn placement(model: &gltf.Asset, at: core.Vec3, scale: f32) -> core.Vec3 {
     b := bounds(model)
-    origin := core.vec3(at.x - (b.lo.x + b.hi.x) * 0.5 * scale, at.y - b.lo.y * scale, at.z - (b.lo.z + b.hi.z) * 0.5 * scale)
-    .Ok(assets.place_model(&mut graph, model, filepath.stem(path), parent, origin, scale, textures))
+    core.vec3(at.x - (b.lo.x + b.hi.x) * 0.5 * scale, at.y - b.lo.y * scale, at.z - (b.lo.z + b.hi.z) * 0.5 * scale)
 }
 
-// load_model for the running app: reads, decodes, uploads, and places the
-// model as a child of `parent` at the scale `fit_scale` finds for it.
-pub fn load_model_into<B: gfx.Device>(window: &mut B, graph: &mut scenegraph.Graph, path: string, parent: ecs.Entity,
+// The model is named after its file (Fox.glb -> Fox).
+pub fn place_model(graph: &mut scenegraph.Graph, model: &gltf.Asset, path: string, parent: ecs.Entity, at: core.Vec3, scale: f32, textures: &[]gfx.Textures) -> Result<ecs.Entity, string> {
+    .Ok(assets.place_model(&mut graph, model, filepath.stem(path), parent, placement(model, at, scale), scale, textures))
+}
+
+fn place_file_model(graph: &mut scenegraph.Graph, model: &gltf.Asset, path: string, parent: ecs.Entity, at: core.Vec3, scale: f32, textures: &[]gfx.Textures) -> ecs.Entity {
+    assets.place_model_with_source(&mut graph, model, filepath.stem(path), parent, placement(model, at, scale), scale, textures, path)
+}
+
+fn absolute_source(path: string) -> Result<string, string> {
+    if filepath.is_absolute(path) { return .Ok(filepath.normalize(path)) }
+    dir := fs.cwd()
+    if !dir.ok { return .Err("cannot resolve texture source '" + path + "': " + sys.error_message(dir.error)) }
+    .Ok(filepath.normalize(filepath.join(dir.value, path)))
+}
+
+fn load_model_into<B: gfx.Device>(window: &mut B, workspace: &mut Workspace, path: string,
     at: core.Vec3, vp: &core.Mat4, view: &View, width: f32, height: f32) -> Result<ecs.Entity, string> {
-    doc := gltf.load(path)
+    source := absolute_source(path)?
+    doc := gltf.load(source)
     asset := gltf.asset(&doc)?
     textures := assets.upload_model_textures(&mut window, &asset)?
     scale := fit_scale(&bounds(&asset), at, vp, view, width, height)
-    place_model(&mut graph, &asset, path, parent, at, scale, &textures.parts)
+    model := place_file_model(&mut workspace.graph, &asset, source, workspace.study.hub, at, scale, &textures.parts)
+    for handle in textures.handles { workspace.handles.push(handle) }
+    .Ok(model)
 }
 
-// A P6 capture as the ground texture, uploaded once; the backend owns the
-// pixels from here on. A ground is a colour, so it is sRGB.
-fn load_ground<B: gfx.Device>(window: &mut B, path: string) -> Result<gfx.Texture, string> {
-    decoded := image.read_rgba(path)?
+fn load_ground<B: gfx.Device>(window: &mut B, workspace: &mut Workspace, path: string) -> Result<(), string> {
+    source := absolute_source(path)?
+    decoded := image.read_rgba(source)?
     sampler := gfx.sampler()
-    window.upload_texture(decoded.pixels, decoded.width, decoded.height, .Srgb, &sampler)
+    ground := window.upload_texture(decoded.pixels, decoded.width, decoded.height, .Srgb, &sampler)?
+    floor_material := workspace.graph.material_at(workspace.study.floor).clone()
+    _ := workspace.graph.set_material(workspace.study.floor, scenegraph.textured(move floor_material, ground))
+    mut refs := scenegraph.TextureRefs::empty()
+    refs.base = .Some(scenegraph.TextureRef { path: source, image: .None, sampler: sampler })
+    _ := workspace.graph.set_texture_refs(workspace.study.floor, move refs)
+    workspace.handles.push(ground)
+    .Ok
 }
 
 pub fn flags() -> []args.Flag {
@@ -168,7 +189,7 @@ pub fn launch_mode(argv: &[]string, fallback: runtime.Launch) -> runtime.Launch 
 
 struct Workspace {
     graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
-    packed_query: string, headless: bool,
+    packed_query: string, headless: bool, handles: []gfx.Texture,
 }
 
 impl Workspace {
@@ -178,7 +199,7 @@ impl Workspace {
             study: gallery.Study { hub: missing, floor: missing, ring: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
             baseline: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), glass_visible: true, collectibles: missing,
-            agent: agent.session(directory), packed_query: "", headless: headless }
+            agent: agent.session(directory), packed_query: "", headless: headless, handles: [] }
     }
 }
 
@@ -197,16 +218,12 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
     reset_collectibles(&mut workspace)
     workspace.graph.propagate()
     texture_path := args.value(argv, "--texture")
-    if texture_path.len > 0 {
-        ground := load_ground(&mut window, texture_path)?
-        floor_material := workspace.graph.material_at(workspace.study.floor).clone()
-        _ := workspace.graph.set_material(workspace.study.floor, scenegraph.textured(move floor_material, ground))
-    }
+    if texture_path.len > 0 { load_ground(&mut window, &mut workspace, texture_path)? }
     glb := args.value(argv, "--glb")
     mut selected := workspace.study.ring
     if glb.len > 0 {
         vp := init.camera.view_projection(init.width / init.height)
-        selected = load_model_into(&mut window, &mut workspace.graph, glb, workspace.study.hub,
+        selected = load_model_into(&mut window, &mut workspace, glb,
             core.vec3(0.0, gallery.PLINTH_TOP, 0.0), &vp, &view(init.width, init.height), init.width, init.height)?
         gallery.clear_pieces(&mut workspace.graph, &workspace.study)
     }

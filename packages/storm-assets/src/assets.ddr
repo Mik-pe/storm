@@ -1,15 +1,25 @@
+capability filesystem
+
 // Place imported geometry and upload its texture maps through the graphics contract.
 import core
 import ecs
 import gfx
 import gltf
+import gltf.textures as embedded
 import image
 import scene as scenegraph
+import std.json as json
+import std.path as filepath
 
 // The model origin maps directly to origin. Any fitting or pivot adjustment
 // belongs to the caller.
 pub fn place_model(graph: &mut scenegraph.Graph, model: &gltf.Asset, name: string, parent: ecs.Entity,
     origin: core.Vec3, scale: f32, textures: &[]gfx.Textures) -> ecs.Entity {
+    place_model_with_source(&mut graph, model, name, parent, origin, scale, textures, "")
+}
+
+pub fn place_model_with_source(graph: &mut scenegraph.Graph, model: &gltf.Asset, name: string, parent: ecs.Entity,
+    origin: core.Vec3, scale: f32, textures: &[]gfx.Textures, path: string) -> ecs.Entity {
     base := graph.create_child(parent, origin)
     _ := graph.set_name(base, name.clone())
     graph.set_scale(base, core.vec3(scale, scale, scale))
@@ -24,16 +34,30 @@ pub fn place_model(graph: &mut scenegraph.Graph, model: &gltf.Asset, name: strin
         material = scenegraph.normal_scaled(move material, part.normal_scale)
         if i < textures.len { material = scenegraph.mapped(move material, textures[i].clone()) }
         _ := graph.set_material(node, move material)
+        if path.len > 0 {
+            _ := graph.set_texture_refs(node, scenegraph.TextureRefs {
+                base: embedded_ref(path, part.texture, &part.sampler),
+                metallic_roughness: embedded_ref(path, part.metallic_roughness, &part.metallic_roughness_sampler),
+                normal: embedded_ref(path, part.normal, &part.normal_sampler),
+                occlusion: embedded_ref(path, part.occlusion, &part.occlusion_sampler),
+                emissive: embedded_ref(path, part.emissive, &part.emissive_sampler),
+            })
+        }
         _ := graph.set_mesh(node, part.vertices.clone())
     }
     base
+}
+
+fn embedded_ref(path: string, image: i32, sampler: &gfx.Sampler) -> Option<scenegraph.TextureRef> {
+    if image < 0 { return .None }
+    .Some(scenegraph.TextureRef { path: path.clone(), image: .Some(image), sampler: copy_sampler(sampler) })
 }
 
 // One uploaded image of a model: which image it is, the sampler and the
 // encoding it was taken with. A texture is those three, so two parts that
 // use one image as base colour and as metallic-roughness map are two
 // uploads, and two parts that use it the same way share one.
-struct Upload { image: i32, sampler: gfx.Sampler, encoding: gfx.Encoding, texture: gfx.Texture }
+struct Upload { source: i32, image: i32, sampler: gfx.Sampler, encoding: gfx.Encoding, texture: gfx.Texture }
 
 // Part bindings in asset order, and the unique handles that own them.
 pub struct ModelTextures { parts: []gfx.Textures, handles: []gfx.Texture }
@@ -49,12 +73,10 @@ pub fn upload_model_textures<B: gfx.Device>(window: &mut B, asset: &gltf.Asset) 
     mut uploads: []Upload = []
     match upload_parts(&mut window, asset, &mut uploads) {
         .Ok(parts) => {
-            mut handles: []gfx.Texture = []
-            for entry in &uploads { handles.push(entry.texture) }
-            .Ok(ModelTextures { parts: move parts, handles: move handles })
+            .Ok(ModelTextures { parts: move parts, handles: upload_handles(&uploads) })
         },
         .Err(message) => {
-            for entry in &uploads { window.free_texture(entry.texture) }
+            rollback_uploads(&mut window, &uploads)
             .Err(message)
         },
     }
@@ -72,31 +94,11 @@ fn upload_parts<B: gfx.Device>(window: &mut B, asset: &gltf.Asset, uploads: &mut
         // A normal map is data, not a colour: linear too -- an sRGB decode
         // tilts every normal (measured: a flat one to (-0.45, -0.45, 0.78)).
         relief := upload_or_refused(&uploads, asset, part.name, "normal map", part.normal, &part.normal_sampler, .Linear)?
-        mut base_handle := base.handle
-        if base.decoded.pixels.len > 0 {
-            base_handle = window.upload_texture(base.decoded.pixels, base.decoded.width, base.decoded.height, base.encoding, &base.sampler)?
-            remember(&mut uploads, &base, base_handle)
-        }
-        mut rough_handle := rough.handle
-        if rough.decoded.pixels.len > 0 {
-            rough_handle = window.upload_texture(rough.decoded.pixels, rough.decoded.width, rough.decoded.height, rough.encoding, &rough.sampler)?
-            remember(&mut uploads, &rough, rough_handle)
-        }
-        mut glow_handle := glow.handle
-        if glow.decoded.pixels.len > 0 {
-            glow_handle = window.upload_texture(glow.decoded.pixels, glow.decoded.width, glow.decoded.height, glow.encoding, &glow.sampler)?
-            remember(&mut uploads, &glow, glow_handle)
-        }
-        mut sealed_handle := sealed.handle
-        if sealed.decoded.pixels.len > 0 {
-            sealed_handle = window.upload_texture(sealed.decoded.pixels, sealed.decoded.width, sealed.decoded.height, sealed.encoding, &sealed.sampler)?
-            remember(&mut uploads, &sealed, sealed_handle)
-        }
-        mut relief_handle := relief.handle
-        if relief.decoded.pixels.len > 0 {
-            relief_handle = window.upload_texture(relief.decoded.pixels, relief.decoded.width, relief.decoded.height, relief.encoding, &relief.sampler)?
-            remember(&mut uploads, &relief, relief_handle)
-        }
+        base_handle := upload_pending(&mut window, &mut uploads, move base)?
+        rough_handle := upload_pending(&mut window, &mut uploads, move rough)?
+        glow_handle := upload_pending(&mut window, &mut uploads, move glow)?
+        sealed_handle := upload_pending(&mut window, &mut uploads, move sealed)?
+        relief_handle := upload_pending(&mut window, &mut uploads, move relief)?
         textures.push(gfx.Textures { base: base_handle, metallic_roughness: rough_handle, normal: relief_handle,
             occlusion: sealed_handle, emissive: glow_handle })
     }
@@ -112,10 +114,9 @@ fn upload_or_refused(uploads: &[]Upload, asset: &gltf.Asset, part_name: string, 
     sampler: &gfx.Sampler, encoding: gfx.Encoding) -> Result<Pending, string> {
     if image_index < 0 { return .Ok(Pending { image: image_index, sampler: copy_sampler(sampler), encoding: encoding, decoded: image.empty(), handle: gfx.no_texture() }) }
     if image_index >= asset.images.len { return .Err("part " + part_name + ": " + map + " names image " + image_index.str() + " which does not exist") }
-    for u in uploads {
-        if u.image == image_index && u.encoding == encoding && same_sampler(&u.sampler, sampler) {
-            return .Ok(Pending { image: image_index, sampler: copy_sampler(sampler), encoding: encoding, decoded: image.empty(), handle: u.texture })
-        }
+    existing := find_upload(uploads, 0, image_index, sampler, encoding)
+    if existing.id != 0 {
+        return .Ok(Pending { image: image_index, sampler: copy_sampler(sampler), encoding: encoding, decoded: image.empty(), handle: existing })
     }
     part_image := &asset.images[image_index]
     // The bytes say what the image is; a glTF's mime type is only a claim
@@ -127,10 +128,37 @@ fn upload_or_refused(uploads: &[]Upload, asset: &gltf.Asset, part_name: string, 
     }
 }
 
-// After the backend took the pixels: the upload is known by its image,
-// sampler and encoding from now on.
-fn remember(uploads: &mut []Upload, pending: &Pending, handle: gfx.Texture) {
-    uploads.push(Upload { image: pending.image, sampler: copy_sampler(&pending.sampler), encoding: pending.encoding, texture: handle })
+fn upload_pending<B: gfx.Device>(window: &mut B, uploads: &mut []Upload, move pending: Pending) -> Result<gfx.Texture, string> {
+    if pending.decoded.pixels.len == 0 { return .Ok(pending.handle) }
+    upload_decoded(&mut window, &mut uploads, 0, pending.image, &pending.sampler, pending.encoding, move pending.decoded)
+}
+
+fn find_upload(uploads: &[]Upload, source: i32, image: i32, sampler: &gfx.Sampler, encoding: gfx.Encoding) -> gfx.Texture {
+    for entry in uploads {
+        if entry.source == source && entry.image == image && entry.encoding == encoding && same_sampler(&entry.sampler, sampler) {
+            return entry.texture
+        }
+    }
+    gfx.no_texture()
+}
+
+fn upload_decoded<B: gfx.Device>(window: &mut B, uploads: &mut []Upload, source: i32, image: i32,
+    sampler: &gfx.Sampler, encoding: gfx.Encoding, move decoded: image.Image) -> Result<gfx.Texture, string> {
+    existing := find_upload(&uploads, source, image, sampler, encoding)
+    if existing.id != 0 { return .Ok(existing) }
+    texture := window.upload_texture(decoded.pixels, decoded.width, decoded.height, encoding, sampler)?
+    uploads.push(Upload { source: source, image: image, sampler: copy_sampler(sampler), encoding: encoding, texture: texture })
+    .Ok(texture)
+}
+
+fn upload_handles(uploads: &[]Upload) -> []gfx.Texture {
+    mut handles: []gfx.Texture = []
+    for entry in uploads { handles.push(entry.texture) }
+    handles
+}
+
+fn rollback_uploads<B: gfx.Device>(window: &mut B, uploads: &[]Upload) {
+    for entry in uploads { window.free_texture(entry.texture) }
 }
 
 fn copy_sampler(s: &gfx.Sampler) -> gfx.Sampler { gfx.Sampler { mag: s.mag, min: s.min, mips: s.mips, wrap: s.wrap } }
@@ -138,4 +166,99 @@ fn copy_sampler(s: &gfx.Sampler) -> gfx.Sampler { gfx.Sampler { mag: s.mag, min:
 // Whether two samplers would sample the same way.
 fn same_sampler(a: &gfx.Sampler, b: &gfx.Sampler) -> bool {
     a.mag == b.mag && a.min == b.min && a.mips == b.mips && a.wrap == b.wrap
+}
+
+struct DecodedImage { index: i32, pixels: image.Image }
+struct TextureSource { path: string, from_model: bool, images: []embedded.Image, decoded: []DecodedImage }
+struct TextureLoad { sources: []TextureSource, uploads: []Upload }
+struct TextureBinding { entity: ecs.Entity, textures: gfx.Textures }
+
+fn load_source(load: &mut TextureLoad, path: string, from_model: bool) -> Result<i32, string> {
+    for i in 0..load.sources.len {
+        if load.sources[i].path == path && load.sources[i].from_model == from_model { return .Ok(i) }
+    }
+    mut source := TextureSource { path: path.clone(), from_model: from_model, images: [], decoded: [] }
+    if from_model {
+        doc := gltf.load(path)
+        if !doc.ok { return .Err(doc.error.clone()) }
+        parsed := json.Doc::parse_text(doc.json_text.clone())
+        source.images = embedded.images(&doc, &parsed)?
+    } else {
+        pixels := image.read_rgba(path)?
+        source.decoded.push(DecodedImage { index: -1, pixels: move pixels })
+    }
+    index := load.sources.len
+    load.sources.push(move source)
+    .Ok(index)
+}
+
+fn decoded_image(source: &mut TextureSource, index: i32) -> Result<image.Image, string> {
+    for item in &source.decoded {
+        if item.index == index { return .Ok(item.pixels.clone()) }
+    }
+    if index < 0 || index >= source.images.len { return .Err("image " + index.str() + " does not exist") }
+    pixels := image.decode(&source.images[index].data)?
+    source.decoded.push(DecodedImage { index: index, pixels: pixels.clone() })
+    .Ok(pixels)
+}
+
+fn upload_ref<B: gfx.Device>(window: &mut B, load: &mut TextureLoad, base_dir: string,
+    reference: &Option<scenegraph.TextureRef>, encoding: gfx.Encoding) -> Result<gfx.Texture, string> {
+    match reference {
+        .None => .Ok(gfx.no_texture()),
+        .Some(ref) => {
+            if ref.path.len == 0 { return .Err("empty texture path") }
+            path := filepath.normalize(filepath.join(base_dir, ref.path))
+            match upload_source(&mut window, &mut load, path, ref, encoding) {
+                .Ok(handle) => .Ok(handle),
+                .Err(reason) => .Err("texture '" + path + "': " + reason),
+            }
+        },
+    }
+}
+
+fn upload_source<B: gfx.Device>(window: &mut B, load: &mut TextureLoad, path: string,
+    reference: &scenegraph.TextureRef, encoding: gfx.Encoding) -> Result<gfx.Texture, string> {
+    index := reference.image.unwrap_or(-1)
+    if reference.image.is_some() && index < 0 { return .Err("negative image index") }
+    source := load_source(&mut load, path, reference.image.is_some())?
+    existing := find_upload(&load.uploads, source, index, &reference.sampler, encoding)
+    if existing.id != 0 { return .Ok(existing) }
+    pixels := decoded_image(&mut load.sources[source], index)?
+    upload_decoded(&mut window, &mut load.uploads, source, index, &reference.sampler, encoding, move pixels)
+}
+
+fn stage_bindings<B: gfx.Device>(window: &mut B, graph: &scenegraph.Graph, load: &mut TextureLoad,
+    base_dir: string) -> Result<[]TextureBinding, string> {
+    refs := graph.texture_sources()
+    mut bindings: []TextureBinding = []
+    for i in 0..refs.len() {
+        entity := refs.entities()[i]
+        if !graph.has_material(entity) { return .Err("texture reference on a node without a material") }
+        maps := refs.at(i)
+        base := upload_ref(&mut window, &mut load, base_dir, &maps.base, .Srgb)?
+        roughness := upload_ref(&mut window, &mut load, base_dir, &maps.metallic_roughness, .Linear)?
+        normal := upload_ref(&mut window, &mut load, base_dir, &maps.normal, .Linear)?
+        occlusion := upload_ref(&mut window, &mut load, base_dir, &maps.occlusion, .Linear)?
+        emissive := upload_ref(&mut window, &mut load, base_dir, &maps.emissive, .Srgb)?
+        bindings.push(TextureBinding { entity: entity, textures: gfx.Textures {
+            base: base, metallic_roughness: roughness, normal: normal, occlusion: occlusion, emissive: emissive } })
+    }
+    .Ok(bindings)
+}
+
+// Resolve every material first. The graph and its old handles survive a
+// failed load; only handles from this attempt are released in that case.
+pub fn hydrate<B: gfx.Device>(window: &mut B, graph: &mut scenegraph.Graph, base_dir: string) -> Result<[]gfx.Texture, string> {
+    mut load := TextureLoad { sources: [], uploads: [] }
+    match stage_bindings(&mut window, &graph, &mut load, base_dir) {
+        .Ok(bindings) => {
+            for binding in bindings { _ := graph.set_textures(binding.entity, binding.textures.clone()) }
+            .Ok(upload_handles(&load.uploads))
+        },
+        .Err(reason) => {
+            rollback_uploads(&mut window, &load.uploads)
+            .Err(reason)
+        },
+    }
 }
