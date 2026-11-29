@@ -1,0 +1,328 @@
+// Dynamic AABB tree. Leaves keep exact bounds inside a slightly wider proxy,
+// so small motions do not change the tree. Stable body IDs never encode slots.
+import ..math
+import std.array as array
+import std.map as map
+
+const NONE: i32 = -1
+const MARGIN: f32 = 0.1
+const SHRINK_SLACK: f32 = 8.0 * MARGIN
+const MAX_F32: f32 = 3.4028234663852886e38
+
+struct Bounds {
+    lo: math.Vec3,
+    hi: math.Vec3,
+}
+
+fn finite(value: math.Vec3) -> bool { value.x.is_finite() && value.y.is_finite() && value.z.is_finite() }
+
+fn valid(box: Bounds) -> bool {
+    finite(box.lo) && finite(box.hi) &&
+        box.lo.x <= box.hi.x && box.lo.y <= box.hi.y && box.lo.z <= box.hi.z
+}
+
+fn covers(outer: &Bounds, inner: &Bounds) -> bool {
+    outer.lo.x <= inner.lo.x && outer.lo.y <= inner.lo.y && outer.lo.z <= inner.lo.z &&
+        outer.hi.x >= inner.hi.x && outer.hi.y >= inner.hi.y && outer.hi.z >= inner.hi.z
+}
+
+fn stays_compact(proxy: &Bounds, sweep: &Bounds) -> bool {
+    old := math.sub(proxy.hi, proxy.lo)
+    desired := math.sub(sweep.hi, sweep.lo)
+    old.x <= desired.x + SHRINK_SLACK &&
+        old.y <= desired.y + SHRINK_SLACK &&
+        old.z <= desired.z + SHRINK_SLACK
+}
+
+fn intersects(a: &Bounds, b: &Bounds) -> bool {
+    a.lo.x <= b.hi.x && a.hi.x >= b.lo.x &&
+        a.lo.y <= b.hi.y && a.hi.y >= b.lo.y &&
+        a.lo.z <= b.hi.z && a.hi.z >= b.lo.z
+}
+
+fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn merge(a: &Bounds, b: &Bounds) -> Bounds {
+    Bounds {
+        lo: math.vec3(min(a.lo.x, b.lo.x), min(a.lo.y, b.lo.y), min(a.lo.z, b.lo.z)),
+        hi: math.vec3(max(a.hi.x, b.hi.x), max(a.hi.y, b.hi.y), max(a.hi.z, b.hi.z)),
+    }
+}
+
+fn padded(box: &Bounds, margin: f32) -> Bounds {
+    offset := math.vec3(margin, margin, margin)
+    Bounds { lo: math.sub(box.lo, offset), hi: math.add(box.hi, offset) }
+}
+
+fn projected(value: f32, delta: f32) -> f32 {
+    shifted := value + delta
+    if shifted.is_finite() { return shifted }
+    if delta > 0.0 { MAX_F32 } else { -MAX_F32 }
+}
+
+fn sweep(box: &Bounds, forward: math.Vec3) -> Bounds {
+    Bounds {
+        lo: math.vec3(projected(box.lo.x, min(0.0, forward.x)), projected(box.lo.y, min(0.0, forward.y)), projected(box.lo.z, min(0.0, forward.z))),
+        hi: math.vec3(projected(box.hi.x, max(0.0, forward.x)), projected(box.hi.y, max(0.0, forward.y)), projected(box.hi.z, max(0.0, forward.z))),
+    }
+}
+
+// f64 keeps the comparison finite even across the full f32 coordinate range.
+fn area(box: &Bounds) -> f64 {
+    x := f64(box.hi.x) - f64(box.lo.x)
+    y := f64(box.hi.y) - f64(box.lo.y)
+    z := f64(box.hi.z) - f64(box.lo.z)
+    x * y + x * z + y * z
+}
+
+struct Node {
+    proxy: Bounds,
+    exact: Bounds,
+    parent: i32,
+    left: i32,
+    right: i32,
+    height: i32,
+    id: i32,
+}
+
+pub enum Update {
+    Invalid,
+    Contained,
+    Moved,
+}
+
+pub struct Tree {
+    nodes: []Node,
+    ids: map.Map<i32, i32>,
+    root: i32,
+    free: i32,
+}
+
+impl Tree {
+    pub fn new() -> Self {
+        Self { nodes: [], ids: map.Map<i32, i32>::new(), root: NONE, free: NONE }
+    }
+
+    pub fn len(&self) -> i32 { self.ids.len() }
+
+    pub fn insert(&mut self, id: i32, lo: math.Vec3, hi: math.Vec3) -> bool {
+        bounds := Bounds { lo: lo, hi: hi }
+        if !valid(bounds) || self.ids.contains(id) { return false }
+        proxy := padded(&bounds, MARGIN)
+        index := self.allocate(Node { proxy: proxy, exact: bounds, parent: NONE, left: NONE, right: NONE, height: 0, id: id })
+        self.ids.put(id, index)
+        self.attach(index)
+        true
+    }
+
+    pub fn update(&mut self, id: i32, lo: math.Vec3, hi: math.Vec3) -> bool {
+        index := self.ids.get_or(id, NONE)
+        bounds := Bounds { lo: lo, hi: hi }
+        if index == NONE || !valid(bounds) { return false }
+        _ := self.update_leaf(index, bounds, bounds)
+        true
+    }
+
+    // A moved proxy invalidates cached pairs. Even when a proxy stays in
+    // place, exact bounds follow the body. Forward fattens a replacement
+    // proxy in the direction of travel; use a swept exact box for CCD.
+    pub fn update_tracked(&mut self, id: i32, lo: math.Vec3, hi: math.Vec3, forward: math.Vec3) -> Update {
+        index := self.ids.get_or(id, NONE)
+        bounds := Bounds { lo: lo, hi: hi }
+        if index == NONE || !valid(bounds) || !finite(forward) { return .Invalid }
+        self.update_leaf(index, bounds, sweep(&bounds, forward))
+    }
+
+    fn update_leaf(&mut self, index: i32, bounds: Bounds, sweep: Bounds) -> Update {
+        self.nodes[index].exact = bounds
+        proxy := &self.nodes[index].proxy
+        // Refit after a large shrink even when the old proxy still contains it.
+        if covers(proxy, &bounds) && stays_compact(proxy, &sweep) { return .Contained }
+        self.detach(index)
+        self.nodes[index].proxy = padded(&sweep, MARGIN)
+        self.attach(index)
+        .Moved
+    }
+
+    pub fn remove(&mut self, id: i32) -> bool {
+        index := self.ids.get_or(id, NONE)
+        if index == NONE { return false }
+        self.detach(index)
+        self.recycle(index)
+        _ := self.ids.remove(id)
+        true
+    }
+
+    // Inclusive overlap on all axes. Output order depends only on IDs.
+    pub fn query(&self, lo: math.Vec3, hi: math.Vec3, out: &mut []i32) {
+        out.clear()
+        bounds := Bounds { lo: lo, hi: hi }
+        if valid(bounds) { self.collect(&bounds, NONE, &mut out) }
+    }
+
+    // Find other proxies overlapping this proxy, ordered by ID. Pair caches
+    // retain these candidates while both proxies remain in place.
+    pub fn query_proxy(&self, id: i32, out: &mut []i32) {
+        out.clear()
+        index := self.ids.get_or(id, NONE)
+        if index != NONE { self.collect(&self.nodes[index].proxy, index, &mut out) }
+    }
+
+    fn collect(&self, bounds: &Bounds, proxy_index: i32, out: &mut []i32) {
+        mut index := self.root
+        while index != NONE {
+            node := &self.nodes[index]
+            if intersects(&node.proxy, bounds) {
+                if node.left != NONE {
+                    index = node.left
+                    continue
+                }
+                if index != proxy_index && (proxy_index != NONE || intersects(&node.exact, bounds)) { out.push(node.id) }
+            }
+            index = self.after(index)
+        }
+        array.sort(&mut out)
+    }
+
+    // Continue at the next right sibling without allocating a traversal stack.
+    fn after(&self, from: i32) -> i32 {
+        mut child := from
+        mut parent := self.nodes[child].parent
+        while parent != NONE {
+            if self.nodes[parent].left == child { return self.nodes[parent].right }
+            child = parent
+            parent = self.nodes[child].parent
+        }
+        NONE
+    }
+
+    fn allocate(&mut self, node: Node) -> i32 {
+        index := self.free
+        if index == NONE {
+            self.nodes.push(node)
+            return self.nodes.len - 1
+        }
+        self.free = self.nodes[index].parent
+        self.nodes[index] = node
+        index
+    }
+
+    fn recycle(&mut self, index: i32) {
+        self.nodes[index].parent = self.free
+        self.free = index
+    }
+
+    fn replace_child(&mut self, parent: i32, old: i32, next: i32) {
+        if parent == NONE {
+            self.root = next
+        } else if self.nodes[parent].left == old {
+            self.nodes[parent].left = next
+        } else {
+            self.nodes[parent].right = next
+        }
+        self.nodes[next].parent = parent
+    }
+
+    fn refresh(&mut self, index: i32) {
+        left := self.nodes[index].left
+        right := self.nodes[index].right
+        self.nodes[index].proxy = merge(&self.nodes[left].proxy, &self.nodes[right].proxy)
+        self.nodes[index].height = 1 + self.nodes[left].height.max(self.nodes[right].height)
+    }
+
+    fn cost(&self, index: i32, proxy: &Bounds) -> f64 {
+        current := &self.nodes[index]
+        joined := area(&merge(&current.proxy, proxy))
+        if current.left == NONE { return joined }
+        joined - area(&current.proxy)
+    }
+
+    fn attach(&mut self, leaf: i32) {
+        if self.root == NONE {
+            self.root = leaf
+            self.nodes[leaf].parent = NONE
+            return
+        }
+
+        proxy := self.nodes[leaf].proxy
+        mut sibling := self.root
+        while self.nodes[sibling].left != NONE {
+            left := self.nodes[sibling].left
+            right := self.nodes[sibling].right
+            left_cost := self.cost(left, &proxy)
+            right_cost := self.cost(right, &proxy)
+            if left_cost < right_cost || (left_cost == right_cost && self.nodes[left].height <= self.nodes[right].height) {
+                sibling = left
+            } else {
+                sibling = right
+            }
+        }
+
+        ancestor := self.nodes[sibling].parent
+        parent := self.allocate(Node {
+            proxy: merge(&self.nodes[sibling].proxy, &proxy), exact: proxy,
+            parent: ancestor, left: sibling, right: leaf, height: 1, id: 0,
+        })
+        self.replace_child(ancestor, sibling, parent)
+        self.nodes[sibling].parent = parent
+        self.nodes[leaf].parent = parent
+        self.refit(ancestor)
+    }
+
+    fn detach(&mut self, leaf: i32) {
+        if self.root == leaf {
+            self.root = NONE
+            return
+        }
+        parent := self.nodes[leaf].parent
+        ancestor := self.nodes[parent].parent
+        sibling := if self.nodes[parent].left == leaf { self.nodes[parent].right } else { self.nodes[parent].left }
+        self.replace_child(ancestor, parent, sibling)
+        self.recycle(parent)
+        self.refit(ancestor)
+    }
+
+    fn refit(&mut self, first: i32) {
+        mut index := first
+        while index != NONE {
+            self.refresh(index)
+            top := self.balance(index)
+            index = self.nodes[top].parent
+        }
+    }
+
+    // AVL-height rotations keep update and traversal paths bounded. Child order
+    // is unconstrained, so equally tall candidates are chosen by merged area.
+    fn balance(&mut self, index: i32) -> i32 {
+        left := self.nodes[index].left
+        right := self.nodes[index].right
+        gap := self.nodes[left].height - self.nodes[right].height
+        if gap >= -1 && gap <= 1 { return index }
+
+        promote := if gap > 0 { left } else { right }
+        outside := if gap > 0 { right } else { left }
+        a := self.nodes[promote].left
+        b := self.nodes[promote].right
+        a_height := self.nodes[a].height
+        b_height := self.nodes[b].height
+        outside_proxy := &self.nodes[outside].proxy
+        use_a := a_height < b_height || (a_height == b_height &&
+            area(&merge(outside_proxy, &self.nodes[a].proxy)) <= area(&merge(outside_proxy, &self.nodes[b].proxy)))
+        transferred := if use_a { a } else { b }
+        retained := if use_a { b } else { a }
+
+        ancestor := self.nodes[index].parent
+        self.replace_child(ancestor, index, promote)
+        self.nodes[index].parent = promote
+        self.nodes[index].left = outside
+        self.nodes[index].right = transferred
+        self.nodes[transferred].parent = index
+        self.nodes[promote].left = index
+        self.nodes[promote].right = retained
+        self.refresh(index)
+        self.refresh(promote)
+
+        promote
+    }
+}

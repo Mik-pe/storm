@@ -1,0 +1,231 @@
+import ..src.math
+import ..src.physics.broadphase
+import std.array as array
+
+struct Entry {
+    id: i32,
+    occupied: bool,
+    lo: math.Vec3,
+    hi: math.Vec3,
+}
+
+fn overlaps(lo: math.Vec3, hi: math.Vec3, entry: &Entry) -> bool {
+    !(entry.lo.x > hi.x || entry.hi.x < lo.x ||
+        entry.lo.y > hi.y || entry.hi.y < lo.y ||
+        entry.lo.z > hi.z || entry.hi.z < lo.z)
+}
+
+fn oracle(entries: &[]Entry, lo: math.Vec3, hi: math.Vec3) -> []i32 {
+    mut expected: []i32 = []
+    for i in 0..entries.len {
+        row := &entries[i]
+        if row.occupied && overlaps(lo, hi, row) { expected.push(row.id) }
+    }
+    array.sort(&mut expected)
+    expected
+}
+
+fn sample(state: &mut u64, limit: i32) -> i32 {
+    state = state.bit_xor(state.shl(13))
+    state = state.bit_xor(state.shr(7))
+    state = state.bit_xor(state.shl(17))
+    i32(state % u64(limit))
+}
+
+fn point(state: &mut u64) -> math.Vec3 {
+    x := f32(sample(&mut state, 1024) - 512) / 8.0
+    y := f32(sample(&mut state, 1024) - 512) / 8.0
+    z := f32(sample(&mut state, 1024) - 512) / 8.0
+    math.vec3(x, y, z)
+}
+
+@test fn broadphase_handles_inclusive_zero_width_and_extreme_bounds() {
+    mut tree := broadphase.Tree::new()
+    mut found: []i32 = [123]
+    zero := math.vec3(0.0, 0.0, 0.0)
+    one := math.vec3(1.0, 1.0, 1.0)
+    tree.query(zero, one, &mut found)
+    assert(tree.len() == 0 && found.len == 0)
+
+    assert(tree.insert(-2147483648, one, one))
+    assert(tree.insert(2147483647, zero, one))
+    assert(!tree.insert(2147483647, one, one))
+    assert(!tree.insert(0, one, zero))
+    bad := math.vec3(f32.from_bits(2143289344), 0.0, 0.0)
+    assert(!tree.insert(0, bad, one))
+    assert(!tree.update(2147483647, one, zero))
+    assert(!tree.update(0, zero, one) && !tree.remove(0))
+    tree.query(one, one, &mut found)
+    assert(found == [-2147483648, 2147483647])
+    tree.query(one, zero, &mut found)
+    assert(found.len == 0 && tree.len() == 2)
+
+    huge := math.vec3(3.0e38, 3.0e38, 3.0e38)
+    tiny := math.vec3(-3.0e38, -3.0e38, -3.0e38)
+    assert(tree.insert(0, tiny, huge))
+    assert(tree.insert(-1, huge, huge))
+    tree.query(huge, huge, &mut found)
+    assert(found == [-1, 0])
+    assert(tree.remove(-1) && tree.remove(0))
+    assert(tree.remove(-2147483648) && tree.remove(2147483647))
+    assert(tree.len() == 0)
+    assert(tree.insert(2147483647, zero, zero))
+    tree.query(zero, zero, &mut found)
+    assert(found == [2147483647])
+}
+
+@test fn broadphase_reports_exact_bounds_inside_the_movement_proxy() {
+    mut tree := broadphase.Tree::new()
+    mut found: []i32 = []
+    zero := math.vec3(0.0, 0.0, 0.0)
+    one := math.vec3(1.0, 1.0, 1.0)
+    before := math.vec3(0.01, 0.5, 0.5)
+    after := math.vec3(1.04, 0.5, 0.5)
+    assert(tree.insert(8, zero, one))
+    tree.query(after, after, &mut found)
+    assert(found.len == 0)
+    shift := math.vec3(0.05, 0.0, 0.0)
+    assert(tree.update(8, shift, math.add(one, shift)))
+    tree.query(before, before, &mut found)
+    assert(found.len == 0)
+    tree.query(after, after, &mut found)
+    assert(found == [8])
+}
+
+@test fn broadphase_matches_brute_force_after_mixed_motion_and_slot_reuse() {
+    count := 383
+    mut random: u64 = 9087882231
+    mut tree := broadphase.Tree::new()
+    mut rows: []Entry = []
+    for i in 0..count {
+        id := (i * 127) % count - 191
+        lo := point(&mut random)
+        hi := math.add(lo, math.vec3(2.0, 1.0, 4.0))
+        assert(tree.insert(id, lo, hi))
+        rows.push(Entry { id: id, occupied: true, lo: lo, hi: hi })
+    }
+
+    mut found: []i32 = []
+    mut live := count
+    for turn in 0..1200 {
+        index := sample(&mut random, count)
+        if turn % 4 == 0 && rows[index].occupied {
+            assert(tree.remove(rows[index].id))
+            rows[index].occupied = false
+            live -= 1
+        } else if turn % 4 != 0 {
+            lo := if turn % 7 == 0 { math.add(rows[index].lo, math.vec3(0.02, -0.01, 0.01)) } else { point(&mut random) }
+            hi := math.add(lo, math.vec3(2.0, 1.0, 4.0))
+            if rows[index].occupied {
+                assert(tree.update(rows[index].id, lo, hi))
+            } else {
+                assert(tree.insert(rows[index].id, lo, hi))
+                rows[index].occupied = true
+                live += 1
+            }
+            rows[index].lo = lo
+            rows[index].hi = hi
+        }
+
+        lo := if turn % 3 == 0 { rows[index].lo } else { point(&mut random) }
+        hi := math.add(lo, math.vec3(11.0, 9.0, 14.0))
+        tree.query(lo, hi, &mut found)
+        assert(found == oracle(&rows, lo, hi))
+        assert(tree.len() == live)
+    }
+    lo := math.vec3(-200.0, -200.0, -200.0)
+    hi := math.vec3(200.0, 200.0, 200.0)
+    tree.query(lo, hi, &mut found)
+    assert(found == oracle(&rows, lo, hi))
+}
+
+@test fn broadphase_filters_a_huge_floor_and_vertical_world_in_either_order() {
+    mut ascending := broadphase.Tree::new()
+    mut descending := broadphase.Tree::new()
+    count := 1024
+    floor_lo := math.vec3(-1.0e9, -1.0, -1.0e9)
+    floor_hi := math.vec3(1.0e9, 1.0, 1.0e9)
+    assert(ascending.insert(-7, floor_lo, floor_hi))
+    for i in 0..count {
+        id := count - 1 - i
+        low := f32(i * 4)
+        high := f32(id * 4)
+        assert(ascending.insert(i, math.vec3(-0.5, low, -0.5), math.vec3(0.5, low + 1.0, 0.5)))
+        assert(descending.insert(id, math.vec3(-0.5, high, -0.5), math.vec3(0.5, high + 1.0, 0.5)))
+    }
+    assert(descending.insert(-7, floor_lo, floor_hi))
+
+    mut a: []i32 = []
+    mut b: []i32 = []
+    for i in 0..count {
+        mid := math.vec3(0.0, f32(i * 4) + 0.5, 0.0)
+        ascending.query(mid, mid, &mut a)
+        descending.query(mid, mid, &mut b)
+        assert(a == b)
+        if i == 0 { assert(a == [-7, 0]) } else { assert(a == [i]) }
+    }
+    far := math.vec3(1.0e8, 0.0, -1.0e8)
+    ascending.query(far, far, &mut a)
+    assert(a == [-7])
+}
+
+@test fn broadphase_predicts_proxy_pairs_without_polluting_exact_queries() {
+    mut tree := broadphase.Tree::new()
+    mut found: []i32 = []
+    zero := math.vec3(0.0, 0.0, 0.0)
+    box_hi := math.vec3(0.5, 0.5, 0.5)
+    body := math.vec3(0.3, 0.4, 0.1)
+    neighbor := math.vec3(2.0, 0.0, 0.0)
+    assert(tree.insert(9, zero, box_hi))
+    assert(tree.insert(-8, neighbor, math.add(neighbor, box_hi)))
+    assert(tree.insert(12, math.vec3(2.4, 0.0, 0.0), math.vec3(2.5, 0.5, 0.5)))
+    tree.query_proxy(9, &mut found)
+    assert(found.len == 0)
+    backwards := math.vec3(-2.0, 0.0, 0.0)
+    assert(tree.update_tracked(9, zero, box_hi, backwards) == .Contained)
+    shift_left := math.vec3(-0.12, 0.0, 0.0)
+    assert(tree.update_tracked(9, shift_left, math.add(box_hi, shift_left), backwards) == .Moved)
+    tree.query_proxy(9, &mut found)
+    assert(found.len == 0)
+
+    forward := math.vec3(2.0, 0.0, 0.0)
+    shift_right := math.vec3(0.12, 0.0, 0.0)
+    assert(tree.update_tracked(9, shift_right, math.add(box_hi, shift_right), forward) == .Moved)
+    tree.query_proxy(9, &mut found)
+    assert(found == [-8, 12])
+    tree.query_proxy(-8, &mut found)
+    assert(found == [9, 12])
+    tree.query(neighbor, neighbor, &mut found)
+    assert(found == [-8])
+    tree.query(body, body, &mut found)
+    assert(found == [9])
+
+    offset := math.vec3(0.84, 0.0, 0.0)
+    assert(tree.update_tracked(9, offset, math.add(box_hi, offset), forward) == .Contained)
+    tree.query_proxy(9, &mut found)
+    assert(found == [-8, 12])
+    invalid := math.vec3(f32.from_bits(2143289344), 0.0, 0.0)
+    assert(tree.update_tracked(9, zero, box_hi, invalid) == .Invalid)
+    tree.query(zero, zero, &mut found)
+    assert(found.len == 0)
+    assert(tree.update_tracked(9, offset, math.add(box_hi, offset), zero) == .Moved)
+    tree.query_proxy(9, &mut found)
+    assert(found.len == 0)
+    tree.query_proxy(404, &mut found)
+    assert(found.len == 0)
+}
+
+@test fn broadphase_predicts_finite_motion_at_coordinate_limits() {
+    mut tree := broadphase.Tree::new()
+    mut found: []i32 = []
+    large := math.vec3(3.0e38, 0.0, 0.0)
+    outer := math.vec3(3.4028234663852886e38, 0.0, 0.0)
+    assert(tree.insert(-1, large, large))
+    assert(tree.insert(1, outer, outer))
+    moved := math.vec3(3.1e38, 0.0, 0.0)
+    assert(tree.update_tracked(-1, moved, moved, large) == .Moved)
+    tree.query_proxy(-1, &mut found)
+    assert(found == [1])
+    tree.query(outer, outer, &mut found)
+    assert(found == [1])
+}
