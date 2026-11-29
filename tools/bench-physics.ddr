@@ -1,0 +1,333 @@
+capability stdio, unsafe
+
+// Run with `dunder run tools/bench-physics.ddr -- all world` or select one
+// fixture and `legacy`. Append `--no-sleep` to keep every World body active.
+// The first tick is cold; sorting and snapshot checks are outside the timer.
+
+import storm as math
+import storm.math.quat as quat
+import storm.physics as physics
+import storm.physics.dynamics as dynamics
+import storm.physics.world as worlds
+import std.array as array
+import std.math as angles
+import std.time as time
+import sys
+
+const DT: f32 = 1.0 / 60.0
+const CLOCK: time.MonotonicClock = .Raw
+const ACTIVE_SAMPLES: i32 = 31
+const SETTLED_TICK: i32 = 180
+const SETTLED_SAMPLES: i32 = 61
+
+enum Setup { Sparse, Vertical, Floor, Pile }
+
+struct Fixture { name: string, setup: Setup, count: i32, rigid: bool }
+
+enum Engine { Legacy, World }
+struct Legacy { bodies: []physics.Body, gravity: math.Vec3, dynamic: i32 }
+struct Persistent { world: worlds.World, ids: []worlds.BodyId }
+enum Simulation { Legacy(Legacy), World(Persistent) }
+
+fn jitter(index: i32, salt: i32) -> f32 {
+    f32((48271 * index + salt) % 23 - 11) / 11.0
+}
+
+fn seed_body(fixture: &Fixture, index: i32) -> physics.Body {
+    p := (4051 * index + 117) % fixture.count
+    match fixture.setup {
+        .Sparse => {
+            position := math.vec3(1.625 * f32(p % 16) + 0.07 * jitter(p, 13),
+                1.625 * f32(p / 256) + 0.07 * jitter(p, 17),
+                1.625 * f32((p / 16) % 16) + 0.07 * jitter(p, 19))
+            mut body := physics.box_body(position, math.vec3(0.35, 0.35, 0.35), 1.0)
+            body.velocity.x = 0.45
+            body
+        },
+        .Vertical => {
+            mut body := physics.box_body(math.vec3(0.0, 1.625 * f32(p), 0.0), math.vec3(0.35, 0.35, 0.35), 1.0)
+            body.velocity.y = 0.45
+            body
+        },
+        .Floor => {
+            position := math.vec3(1.125 * (f32(p % 32) - 15.5), 0.50 + 0.08 * (1.0 + jitter(p, 3)),
+                1.125 * (f32(p / 32) - 15.5))
+            physics.box_body(position, math.vec3(0.5, 0.5, 0.5), 1.0)
+        },
+        .Pile => {
+            position := math.vec3(1.125 * (f32(index % 8) - 3.5) + 0.02 * jitter(index, 13),
+                0.4999 + 0.9998 * f32(index / 64), 1.125 * (f32((index / 8) % 8) - 3.5) + 0.02 * jitter(index, 19))
+            physics.box_body(position, math.vec3(0.5, 0.5, 0.5), 1.0)
+        },
+    }
+}
+
+fn floor_fixture(fixture: &Fixture) -> bool { fixture.setup == .Floor || fixture.setup == .Pile }
+
+fn bodies_for(fixture: &Fixture) -> []physics.Body {
+    mut bodies: []physics.Body = []
+    bodies.reserve(fixture.count + 1)
+    if floor_fixture(fixture) {
+        bodies.push(physics.box_body(math.vec3(0.0, -0.5, 0.0), math.vec3(20.0, 0.5, 20.0), 0.0))
+    }
+    for i in 0..fixture.count { bodies.push(seed_body(fixture, i)) }
+    bodies
+}
+
+fn initial_yaw(index: i32) -> quat.Quat {
+    y: f32 = if (index / 64) % 2 == 0 { 0.059964004904031754 } else { -0.059964004904031754 }
+    quat.make(0.0, y, 0.0, 0.998200535774231)
+}
+
+fn simulation(fixture: &Fixture, engine: Engine, sleeping: bool) -> Simulation {
+    gravity := math.vec3(0.0, if floor_fixture(fixture) { -9.81 } else { 0.0 }, 0.0)
+    bodies := bodies_for(fixture)
+    match engine {
+        .Legacy => .Legacy(Legacy { bodies: move bodies, gravity: gravity, dynamic: fixture.count }),
+        .World => {
+            mut world := worlds.World::new(gravity)
+            world.set_sleep_enabled(sleeping)
+            mut ids: []worlds.BodyId = []
+            ids.reserve(bodies.len)
+            for i in 0..bodies.len {
+                body := bodies[i]
+                id := if fixture.rigid && i > 0 { world.spawn_rigid(body, initial_yaw(i - 1)) } else { world.spawn(body) }
+                ids.push(id)
+            }
+            .World(Persistent { world: move world, ids: move ids })
+        },
+    }
+}
+
+fn advance(state: &mut Simulation) -> worlds.Stats {
+    match &mut state {
+        .Legacy(legacy) => {
+            contacts := physics.step(&mut legacy.bodies, legacy.gravity, DT)
+            worlds.Stats { candidates: -1, contacts: contacts, awake: legacy.dynamic, sleeping: 0 }
+        },
+        .World(persistent) => persistent.world.step(DT),
+    }
+}
+
+fn states(sim: &Simulation) -> []physics.Body {
+    match sim {
+        .Legacy(legacy) => legacy.bodies.clone(),
+        .World(persistent) => {
+            mut bodies: []physics.Body = []
+            bodies.reserve(persistent.ids.len)
+            for id in persistent.ids { bodies.push(persistent.world.body(id).unwrap()) }
+            bodies
+        },
+    }
+}
+
+fn elapsed(start: i64) -> i64 {
+    end := CLOCK.now_ns()
+    assert(start >= 0 && end >= start)
+    end - start
+}
+
+fn micros(ns: i64) -> string { (f64(ns) / 1000.0).str() }
+
+fn percentile(samples: &[]i64, percent: i32) -> i64 {
+    samples[(samples.len * percent + 99) / 100 - 1]
+}
+
+fn sample_summary(move samples: []i64) -> string {
+    mut ordered := move samples
+    array.sort(&mut ordered)
+    " n=" + ordered.len.str() + " median_us=" + micros(percentile(&ordered, 50)) +
+        " p95_us=" + micros(percentile(&ordered, 95))
+}
+
+fn mix(hash: i64, value: f32) -> i64 {
+    bits := i64(value.to_bits()).bit_and(4294967295)
+    (16777619 * hash + bits) % 4294967291
+}
+
+fn checksum(fixture: &Fixture, bodies: &[]physics.Body) -> string {
+    mut hash: i64 = 17
+    mut grounded := 0
+    mut still := 0
+    mut minimum_y: f32 = 1000000.0
+    mut maximum_speed: f32 = 0.0
+    mut height_error: f32 = 0.0
+    mut dynamic := 0
+    for body in &bodies {
+        if body.inverse_mass == 0.0 { continue }
+        if body.grounded { grounded += 1 }
+        speed := math.length(body.velocity)
+        assert(body.position.x.is_finite() && body.position.y.is_finite() && body.position.z.is_finite() && speed.is_finite())
+        if speed <= 0.05 { still += 1 }
+        if speed > maximum_speed { maximum_speed = speed }
+        if body.position.y < minimum_y { minimum_y = body.position.y }
+        if floor_fixture(fixture) {
+            expected := if fixture.setup == .Pile { 0.5 + f32(dynamic / 64) } else { 0.5 }
+            error := (body.position.y - expected).abs()
+            if error > height_error { height_error = error }
+        }
+        dynamic += 1
+        for value in [body.position.x, body.position.y, body.position.z, body.velocity.x, body.velocity.y, body.velocity.z] {
+            hash = mix(hash, value)
+        }
+    }
+    assert(dynamic == fixture.count)
+    " checksum=" + hash.str() + " grounded=" + grounded.str() + " still=" + still.str() +
+        " min_y=" + minimum_y.str() + " max_speed=" + maximum_speed.str() +
+        (if floor_fixture(fixture) { " max_height_error=" + height_error.str() } else { "" })
+}
+
+fn maximum(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn angle(cosine: f32) -> f64 {
+    cos := angles.clamp(f64(cosine), -1.0, 1.0)
+    angles.atan2((1.0 - cos * cos).sqrt(), cos)
+}
+
+fn penetration(bodies: &[]dynamics.Body) -> f32 {
+    mut peak: f32 = 0.0
+    mut boxes: []dynamics.Bounds = []
+    for body in &bodies { boxes.push(dynamics.bounds(body)) }
+    for i in 0..bodies.len {
+        a := &boxes[i]
+        for j in (i + 1)..bodies.len {
+            b := &boxes[j]
+            if a.hi.x < b.lo.x || b.hi.x < a.lo.x || a.hi.y < b.lo.y || b.hi.y < a.lo.y || a.hi.z < b.lo.z || b.hi.z < a.lo.z { continue }
+            match dynamics.contact(&bodies[i], &bodies[j]) {
+                .None => {},
+                .Some(contact) => {
+                    for k in 0..contact.count { peak = maximum(peak, contact.points[k].depth) }
+                },
+            }
+        }
+    }
+    peak
+}
+
+fn rigid_quality(fixture: &Fixture, phase: string, state: &Simulation, bodies: &[]physics.Body) {
+    persistent := match state { .World(world) => world, .Legacy(_) => { return } }
+    mut layers: [i32; 6] = [0; 6]
+    mut rigid: []dynamics.Body = []
+    rigid.reserve(bodies.len)
+    mut drift: f32 = 0.0
+    mut omega: f32 = 0.0
+    mut tilt: f64 = 0.0
+    mut rotation: f64 = 0.0
+    mut hash: i64 = 17
+    for i in 0..bodies.len {
+        id := persistent.ids[i]
+        q := persistent.world.orientation(id).unwrap()
+        mut body := dynamics.Body::new(bodies[i])
+        body.orientation = q
+        rigid.push(move body)
+        if i == 0 { continue }
+        angular := math.length(persistent.world.angular_velocity(id).unwrap())
+        assert(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite() && angular.is_finite())
+        omega = maximum(omega, angular)
+        for value in [q.x, q.y, q.z, q.w] { hash = mix(hash, value) }
+        initial := seed_body(fixture, i - 1).position
+        delta := math.sub(bodies[i].position, initial)
+        drift = maximum(drift, math.length(math.vec3(delta.x, 0.0, delta.z)))
+        layer := (i - 1) / 64
+        if (bodies[i].position.y - (0.5 + f32(layer))).abs() <= 0.03 { layers[layer] += 1 }
+        tilt = angles.max(tilt, angle(quat.basis(q)[1].y))
+        rotation = angles.max(rotation, 2.0 * angle(quat.dot(q, initial_yaw(i - 1)).abs()))
+    }
+    mut layer_counts := ""
+    mut intact := 0
+    for i in 0..layers.len {
+        if i > 0 { layer_counts = layer_counts + "," }
+        layer_counts = layer_counts + layers[i].str()
+        if layers[i] == 64 { intact += 1 }
+    }
+    print(fixture.name + " " + phase + "_quality layer_counts=" + layer_counts + " intact_layers=" + intact.str() +
+        " max_drift_m=" + drift.str() + " max_penetration_m=" + penetration(&rigid).str() + " max_omega_rad_s=" +
+        omega.str() + " max_tilt_rad=" + tilt.str() + " max_rotation_rad=" + rotation.str() + " quaternion_checksum=" + hash.str())
+}
+
+fn measure(fixture: &Fixture, phase: string, state: &mut Simulation, count: i32) {
+    mut samples: []i64 = []
+    samples.reserve(count)
+    mut contacts: i64 = 0
+    mut candidates: i64 = 0
+    mut awake_first := 0
+    mut awake_last := 0
+    mut sleeping_last := 0
+    for i in 0..count {
+        started := CLOCK.now_ns()
+        stats := advance(&mut state)
+        sample := elapsed(started)
+        samples.push(sample)
+        contacts += i64(stats.contacts)
+        candidates += i64(stats.candidates)
+        if i == 0 { awake_first = stats.awake }
+        awake_last = stats.awake
+        sleeping_last = stats.sleeping
+    }
+    candidate_count := if candidates < 0 { "n/a" } else { candidates.str() }
+    bodies := states(state)
+    print(fixture.name + " " + phase + sample_summary(move samples) + " candidates_sum=" + candidate_count +
+        " contacts_sum=" + contacts.str() + " awake_first=" + awake_first.str() + " awake_last=" + awake_last.str() +
+        " sleeping_last=" + sleeping_last.str() + checksum(fixture, &bodies))
+    if fixture.rigid { rigid_quality(fixture, phase, state, &bodies) }
+}
+
+fn benchmark(fixture: &Fixture, engine: Engine, sleeping: bool) {
+    started := CLOCK.now_ns()
+    mut state := simulation(fixture, engine, sleeping)
+    setup := elapsed(started)
+    t0 := CLOCK.now_ns()
+    cold_stats := advance(&mut state)
+    cold := elapsed(t0)
+    rotation := if fixture.rigid { "free" } else { "locked" }
+    print(fixture.name + " rotation=" + rotation + " setup_us=" + micros(setup) + " cold_us=" + micros(cold) + " cold_contacts=" + cold_stats.contacts.str())
+    for _ in 0..5 { _ := advance(&mut state) }
+    measure(fixture, "active", &mut state, ACTIVE_SAMPLES)
+    if floor_fixture(fixture) {
+        for _ in (6 + ACTIVE_SAMPLES)..SETTLED_TICK { _ := advance(&mut state) }
+        measure(fixture, "settled", &mut state, SETTLED_SAMPLES)
+    }
+}
+
+fn main() -> i32 {
+    selected := if sys.arg_count() > 1 { sys.arg(1) } else { "all" }
+    driver := if sys.arg_count() > 2 { sys.arg(2) } else { "world" }
+    sleep_flag := if sys.arg_count() > 3 { sys.arg(3) } else { "" }
+    if sys.arg_count() > 4 || (driver != "world" && driver != "legacy") || (sleep_flag != "" && sleep_flag != "--no-sleep") {
+        _ := sys.eprint("Usage: bench-physics [all|sparse-1024|sparse-4096|vertical-1024|vertical-4096|floor-1024|pile-384|rigid-pile-384] [world|legacy] [--no-sleep]")
+        return 2
+    }
+    engine := if driver == "world" { Engine.World } else { Engine.Legacy }
+    mut clock_samples: []i64 = []
+    clock_samples.reserve(1001)
+    for _ in 0..1001 {
+        t0 := CLOCK.now_ns()
+        clock_samples.push(elapsed(t0))
+    }
+    print("engine=" + driver + " clock=CLOCK_MONOTONIC_RAW resolution_ns=" + CLOCK.resolution_ns().str() + sample_summary(move clock_samples))
+    sleeping := sleep_flag == ""
+    sleep := if engine == .Legacy { "unsupported" } else if sleeping { "enabled" } else { "disabled" }
+    print("dt=1/60 warmup=5 active_ticks=7..37 settled_ticks=181..241 sleep=" + sleep)
+    fixtures := [Fixture { name: "sparse-1024", setup: .Sparse, count: 1024, rigid: false },
+        Fixture { name: "sparse-4096", setup: .Sparse, count: 4096, rigid: false },
+        Fixture { name: "vertical-1024", setup: .Vertical, count: 1024, rigid: false },
+        Fixture { name: "vertical-4096", setup: .Vertical, count: 4096, rigid: false },
+        Fixture { name: "floor-1024", setup: .Floor, count: 1024, rigid: false },
+        Fixture { name: "pile-384", setup: .Pile, count: 384, rigid: false },
+        Fixture { name: "rigid-pile-384", setup: .Pile, count: 384, rigid: true }]
+    mut ran := false
+    for fixture in &fixtures {
+        if selected == "all" || selected == fixture.name {
+            if fixture.rigid && engine == .Legacy {
+                if selected == "all" { continue }
+                _ := sys.eprint("rigid-pile-384 requires the World engine")
+                return 2
+            }
+            benchmark(fixture, engine, sleeping)
+            ran = true
+        }
+    }
+    if ran { return 0 }
+    _ := sys.eprint("Unknown workload: " + selected)
+    2
+}
