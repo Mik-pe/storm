@@ -1042,13 +1042,73 @@ Studion och Blomsterskogen läser den aktiva glTF-scenen med nodtransformer, tri
 **Landat 2026-11-28 (uppgift 3, steg ii): `storm-scene` har samplern — `Spin`.** `packages/storm-scene/src/animation.ddr`: `Spin { target, times, keys }` med `[][f32; 4]`-nycklar, `spin(target, times, keys) -> Result<Spin, string>` och `sample_spin(s, time, playback, duration) -> Vec3`. Det är **inte** en fjärde spårtyp i `clip()`, som punkten ovan först skrev: ett importerat klipp har 21 spår mot 21 noder (beslut 4: leden vid namn), ett `Clip` är en nods tre kanaler — två former, och `Spin` är sitt eget spår. `spin()` vägrar vid laddning, med namn: tom eller olika längd (`rotation track needs as many times as keys, and at least one`), ej växande tid, ej ändlig/negativ tid, nyckel som inte är enhetskvaternion, **nyckel vid gimbal lock** (`rotation key 0 is -90° in pitch, which (pitch, yaw, roll) cannot carry`) och **segment vars båge passerar gränsen** (`rotation segment 0 passes 90° in pitch, …`), båda enligt beslut 2. `sample_spin` gör en binärsökning, en slerp och en `to_euler` per frame och tar klippets `duration` för sömmen med samma regel som `track()` (`duration − last + first`), så ett importerat spår och ett egenbyggt loopar i takt; wrappningen över duration är klippets, som i `sample()`. Interpolation finns inte som parameter: LINEAR är det enda samplern läser, och `STEP`/`CUBICSPLINE` på rotation vägras där `storm-gltf`-spåret översätts. Tester: `tests/animation.ddr`, 2 st — vägranarna (per nyckel med filens egen `b_Root_00`-nyckel `(−0,707108, 0, 0, 0,707105)`, per segment med ett par vars ändar är 20,5°/9,2° och bågen 90,0°, varje formatvägran) och samplingen (yaw 0°→90°→60° i sju punkter där slerp på en axel är vinkeln själv, sömmen i fyra, Clamp, icke-ändlig tid, en nyckel) — 28 i paketet = 28 `@test`; alla tre vägransgrenar röda när de bryts. Två lärdomar ur testet: ett par 0,06° från marginalen accepteras av design (gränsen är 0,1°), och ett första utkast skrev −90° på `y` (yaw) och accepterades — rätt beteende, fel test; x är pitch-komponenten. Byggtid 8 987 ms (1 710 funktioner). **Landat 2026-11-29 (uppgift 3, steg ii a+b): översättningen och namnbindingen.** Två delar. (a) `storm-scene`: `Graph::find(name) -> Option<Entity>` (en scan över `names`-poolen — hör hemma vid laddning, aldrig per frame) och `BoundSpin`, en `Spin` vars target är *löst* till en `Entity` en gång: `animation.bind(spin, &graph) -> Result<BoundSpin, string>` vägrar med namnet (`spinner: no node by that name to pose`), `BoundSpin::pose(&mut graph, time, playback, duration) -> bool` skriver spårets Euler-vinklar med `set_angles` och ger `false` för en nod som förstörts efter bindningen (annars no-op:ar `set_angles` den — den vaktar med `contains`). (b) `storm-assets`: `spins(&animation, &graph) -> Result<[]BoundSpin, string>` (`import assets.spins as model_spins`), som översätter varje `path = .Rotation`-spår till en `Spin` och binder det; ett `STEP`-rotationspår vägras med klippets och nodens namn (CUBICSPLINE vägras redan av läsaren), translation/scale-spår läses inte (nedan). Det bor i `storm-assets` och inte i appen: det är paketet där glTF och scene möts (`place_model`, `skin_bindings`-konsumenten), och `storm-gltf` importerar inte `storm-scene`. Tester: `storm-scene/tests/animation.ddr` (bind hittar, vägrar okänt namn, poserar 15°/75°/90° om y med samma sample som `sample_spin`, `false` efter destroy — 29 i paketet = 29 `@test`), `storm-assets/tests/suite.ddr` mot `animated_triangle.glb` (filens egna nycklar: 0,5 s = 15°, 2,5 s = 75°, clamp 90°; saknad nod och STEP vägras med namn; clip utan rotationsspår binder inget — 5 = 5 `@test`); varje vägran bevisad röd (exit 104) när kontrollen togs bort. **Mätt mot Fox.glb med Storms egen läsare:** 1 part (`fox1`), 3 klipp (`Survey` 3,42 s, `Walk` 0,71 s, `Run` 1,16 s), 21 spår var — 20 rotation (path 1) mot leder `b_Head_05` … `b_Hip_01`, 1 translation (path 0) mot `b_Hip_01`. **Inget target-namn finns bland part-namnen**, så `spins` på en `place_model`-graf vägrar alla 21 med namn: rotationsspåren binder till *skelettets leder*, och Storm läser ingen ledhierarki från glTF — `skin_bindings` ger (joint-namn, `Influence`-par) per part, ingen scengraf. **Kvar i steg (ii), i ordning:** (c) en ledhierarki i grafen från `skin.joints` med bind-pose-transformen per led (`nodes.transform`-formen, redan i läsaren) — då har `spins` något att binda till för en skinnad modell, och det är först då (a)+(b) syns i appen; translation/scale-spåret är därefter en egen, symmetrisk form (ett Vec3-spår bredvid `Spin`, samma bind/pose) — ett klipp med bara translation binder inget idag, utan fel. Bind-poses med en led i gimbal lock (`b_Root_00`): `set_angles` på en `Pose` med pitch −90° går inte att skriva — det är importens fråga, inte spårets, och får sin egen mätning när ledhierarkin finns.
 ## 5. Instancing
 
-Varje objekt är en egen draw call. Ompackningen av poolerna till GPU-data
-finns redan (`render.frame.gather` och `vertex_bytes`, testade i
-`packages/storm-render/tests/geometry.ddr`), så det som saknas är instansbufferten: en modellmatris
-+ material per instans, och ett indexerat draw med instansantal i stället för
-ett draw per objekt, så att många likadana objekt blir en draw call. Kontraktet
-hör hemma i `storm-gfx` (en systermetod till `mesh` som tar en instansslice),
-aldrig i appen; vilken backendmetod som bär det researchas när steget tas.
+**Researchad 2026-11-29.** Frågan var vilken backendmetod som bär instancing.
+Mätningen svarade på en annan fråga först: vad kostar en draw idag, och vad
+skulle en instansväg spara? Siffrorna kommer från en Dunder-probe som bygger
+scenen med appens egna anrop (`play.start`, `play_view.build`,
+`scene.Graph::drawables`) och räknar som `render.frame.vertex_bytes` räknar.
+
+**Vad en draw kostar idag.** Kontraktets `mesh(vertices, …)` tar hela geometrin
+som en `&[]f32`, och båda backends *kopierar* den in i framebufferten per draw:
+Vulkan `copy_bytes` till `r.vertex.mapped` + `CmdDraw(vertexCount, 1, 0, 0)`
+(`vulkan.ddr` `mesh_pass`), Metal `append_vertices` + `pass.triangles(count)`.
+Det är **ej indexerade draws med `instanceCount` hårdkodat till 1**, en
+modellmatris per draw i push-constants (`MESH_FLOATS` = 56 → 224 byte, under
+240-byte-gränsen men inte med marginal). `Drawable.mesh_index` pekar redan på
+ägarens mesh-rad (`share_mesh`), så geometri delas i *scenen* — det som inte
+delas är uppladdningen och draw call:en.
+
+**Mätta scener** (per pass = shadow + opaque + glass räknat ×2 per frame):
+
+| Scen | Draw:er | Unika former | Uppladdat/pass | Unikt | Sparat med instancing |
+|---|---|---|---|---|---|
+| Studio-galleriet | 8 | 8 | 1 111 104 B | 1 111 104 B | 0 % |
+| Spelets demobana | 5 | 2 | 157 248 B | 77 760 B | 50 % bytes, 5 → 2 draws |
+| Värsta banan (128 sfärer) | 128 | 1 | 2 949 120 B | 23 040 B | **99 % bytes, 128 → 1 draw** |
+
+Demobanans sfär är `gfx.sphere(24, 12)` = 1 584 verticar = 76 032 byte; med
+över 32 sfärer byter `play_view.sphere_geometry` till `sphere(16, 6)` = 480
+verticar = 23 040 byte. `INITIAL_VERTEX_BYTES` (6 MiB) rymmer värsta banan
+(2,95 MB/pass) — den är dimensionerad för dagens per-draw-kopiering, inte för
+en instansbuffert.
+
+**Hur andra motorer gör.** Bevy batchar per (mesh, material) och skriver
+instanserna som en `MeshInputUniform` per entity till en GPU-buffert, en
+indirect draw per batch; objekten måste dela shader och mesh, instansdata är
+position/rotation/skala (bevy #89, `batching::gpu_preprocessing`). Godot har
+två vägar: automatisk instancing i Forward+ för `MeshInstance3D` med samma
+mesh *och* material (opaques/alpha-test; alfa-blendade instanseras aldrig),
+och `MultiMesh` — en draw för tusentals, med avståndet att frustum-culling
+blir hel-eller-inget och den egna AABB:n måste ges av användaren. Samma
+mönster i båda: **en buffert med en instans-record per objekt, en draw per
+(mesh, material)-grupp, culling per grupp — aldrig per instans.**
+
+**Beslut.** Tre fakta avgör: (1) samma draw är billig redan vid 128 objekt
+(2,95 MB per pass ≈ 5,9 MB per frame att kopiera på CPU:n); (2) när
+objekten delar mesh är det enda som skiljer dem modellmatrisen och materialet
+— båda ryms i dagens push-record plus ett instans-index; (3) `Drawable` bär
+redan `mesh_index` och `material`. Grunden är därför **sortera `drawables` i
+(mesh, material)-grupper och rita varje grupp med ett indexerat draw med
+`instanceCount = gruppens längd`** — inte ett draw per objekt. Det finns inget
+att instansera i studion (8/8 unika) och demobanan vinner bara 50 % — den
+värdiga scenen är den med många likadana (spelets 128 sfärer, ett gräs-
+eller partikelfält). Kontraktet blir en systermetod till `mesh` i
+`storm-gfx`: `instanced(vertices, instances: &[]Instance, …)` med
+`Instance { model: Mat4, material: … }`, och `render.frame` samlar grupperna
+bredvid `gather`. Vulkan: `CmdDrawIndexed` med `instanceCount`; Metal:
+`drawIndexedPrimitives:…instancerange:`. Culling per grupp (en AABB över
+alla instanser), aldrig per instans — det är avvägningen både Bevy och Godot
+gör, och den är rätt för en motor med ≤ 128 objekt.
+
+**Kvar innan koden:** (a) `Instance`-posten och dess push-layout — 56
+floats idag; en instans separat från pushen (en uniform/vertex-buffer) är
+den enda vägen om recordet växer; (b) skuggpasset har samma form och samma
+vinst (där är materialet likgiltigt, så gruppen är mesh ensam); (c) en
+`CmdDrawIndexed` kräver en indexbuffert — `gfx.sphere`/`cube`/`plane` är
+triangle-soups idag, så steget föregås av indexerade primitiver i `storm-gfx`
+eller ett icke-indexerat `CmdDraw` med `firstInstance` per grupp (Vulkan
+räknar `firstInstance` mot instansbufferten, så det är samma instansväg).
+
 
 ## 7. Fler ljus
 
