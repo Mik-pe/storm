@@ -198,10 +198,12 @@ kartor byggs en gång vid start av `ibl.ddr`, alla från samma himmelmodell som
   `prefiltrad * (F0 * skala + bias)`.
 
 Kartorna binds på mesh-pipelinens descriptor set 0 som binding 2, 3 och 4;
-`shadow.ddr` äger setet och deklarerar bindingarna. Push constants är
-oförändrade (240 byte). Solens direkta term och skugguppslaget är orörda.
+`shadow.ddr` äger setet och deklarerar bindingarna. Push constants var vid
+landningen oförändrade (då 60 ord = 240 byte; blocket är sedan 3e 56 ord =
+224 byte, `MESH_FLOATS`). Solens direkta term och skugguppslaget är orörda.
 Matematiken (kubytornas baser, projektionen och BRDF-integralen) ligger i
-`storm-core` och har sju tester utan display. Felen på vägen står i
+`storm-core` och har sex tester utan display (två kubbas-, fyra BRDF-tester i
+`tests/suite.ddr`, räknade 2026-11-29). Felen på vägen står i
 [dogfood.md](dogfood.md#uppföljning-ibl) (fynd 46–50).
 
 ## 3. Texturer (UV i strömmen, sampling, glTF-bilder)
@@ -786,7 +788,11 @@ koden, till filerna och till andra motorer; det första svaret ändrar vad
    vilket är rätt om bakaren gjorde det.
 
 4. *Vad är kvar i kedjan när (b) är fyra rader?* Bara shadern — och det är
-   mätt, inte antaget. Dunder-sidan är klar: `storm-vulkan`:s
+   mätt, inte antaget. *(Mätningen nedan är från före (c); luckan den beskriver
+   stängdes när (c) landade — `mesh.frag` deklarerar `binding = 2` och
+   `storm.metal` `texture(6)`/`sampler(4)`, mätt 2026-11-29. Texten står kvar
+   som beviset för varför shaderns form är tolv rader och inget mer.)*
+   Dunder-sidan är klar: `storm-vulkan`:s
    `texture.ddr` skriver **fem** deskriptorer till set 1 per draw
    (`for b in 0..BINDINGS`, `ids` i bindingsordning) och ger `binding = 2`
    den **platta normalen** `(127,127,255)` när kartan saknas

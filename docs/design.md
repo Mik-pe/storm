@@ -472,9 +472,10 @@ vara **pixelidentiska** (AE = 0) om inte steget medvetet ändrar bilden.
    klustret som flyttade in i en post hos sin ägare (`r.depth.image`
    i stället för tre lösa fält på `Renderer`), med storleken pinnad i ett
    test. 2026-11-25: `ui.Atlas`, `ibl.Environment` och `shadow.Shadow`
-   följde, var och en med AE = 0 — `Renderer` har **72 fält** (121 före) —
+   följde, var och en med AE = 0 — `Renderer` hade då **72 fält** (121 före) —
     och 2026-11-26 `post.Stage` och `headless.Capture`: **60 fält**, sju
-   poster och 53 platta (§3b). Tabellens kluster är slut; RHI-delningen
+   poster och 53 platta (§3b). (Talängen är historik; dagens tal står i §3b
+   och är mätt: 62.) Tabellens kluster är slut; RHI-delningen
    (`09f37a2`) lade `presentation` och gav **61 fält**, 54 platta.*
 4. **`Result` istället för `stage`.** Felflöden testas i displayfria tester.
    *Status: klar 2026-11-23 — `VkResult` är en Dunder-enum med Khronos-värden
