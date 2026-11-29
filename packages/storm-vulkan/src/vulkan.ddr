@@ -133,7 +133,7 @@ unsafe fn open_renderer(registry: &mut Registry, title: string, width: i32, heig
     mut failed := initialize(&mut r, title, width, height, &target)
     if failed != .Ready {
         failure := device.describe(&r, failed)
-        _ := teardown(&mut r)
+        teardown(&mut r)
         _ := dl.close(loader)
         release(address)
         return .Err("Vulkan initialization failed at " + failure)
@@ -182,11 +182,12 @@ unsafe fn name(r: &state.Renderer) -> string {
     }
 }
 
-unsafe fn capture_next_at(r: &mut state.Renderer) -> bool {
-    if state.pass(&r) != .Idle { return false }
-    if r.captureFramebuffer == ptr(0) && headless.setup(&mut r) != .Ready { return false }
-    state.set_capture(&mut r, .Recording)
-    true
+unsafe fn capture_next_at(r: &mut state.Renderer) -> Result<(), string> {
+    if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
+    if state.pass(&r) != .Idle { return .Err("request capture before starting the frame") }
+    if !records.format_has_bytes(r.format) { return .Err("the render target format does not support capture") }
+    state.set_capture(&mut r, .Armed)
+    .Ok
 }
 
 unsafe fn set_trace_at(r: &mut state.Renderer, enabled: bool) {
@@ -225,52 +226,127 @@ fn draw_error(frames: i64, move message: string) -> DrawResult {
 }
 
 unsafe fn presenting(r: &state.Renderer) -> bool {
-    r.surface != ptr(0) && state.capture(r) != .Recording
+    r.surface != ptr(0) && state.capture(r) != .Armed
+}
+
+fn gpu_error(stage: string, code: i32) -> string {
+    stage + " (" + enums.result_name(code) + ")"
+}
+
+fn remember_loss(r: &mut state.Renderer, code: i32) {
+    match enums.result_of(code) {
+        .Some(.ErrorDeviceLost) => { r.frameFault = code },
+        _ => {},
+    }
+}
+
+unsafe fn wait_slot(r: &mut state.Renderer, slot: i32) -> i32 {
+    if r.fencePending[slot] == 0 { return 0 }
+    code := r.api.WaitForFences(r.device, 1, addr(&r.fences[slot]), 1, 18446744073709551615)
+    if code == 0 { r.fencePending[slot] = 0 }
+    remember_loss(&mut r, code)
+    code
+}
+
+unsafe fn submit(r: &mut state.Renderer, info: ptr) -> i32 {
+    slot := r.current
+    // Nothing which can abandon the recording lies between reset and submit.
+    reset := r.api.ResetFences(r.device, 1, addr(&r.fences[slot]))
+    if reset != 0 {
+        remember_loss(&mut r, reset)
+        return reset
+    }
+    code := r.api.QueueSubmit(r.queue, 1, info, r.fences[slot])
+    if code == 0 { r.fencePending[slot] = 1 }
+    remember_loss(&mut r, code)
+    code
+}
+
+unsafe fn discard_frame(r: &mut state.Renderer, retain_request: bool) -> Result<(), string> {
+    if !retain_request && state.capture(&r) == .Armed { state.set_capture(&mut r, .Off) }
+    recording := state.pass(&r) != .Idle
+    state.set_pass(&mut r, .Idle)
+    r.shadowRecorded = 0
+    if !recording && r.imageAcquired == 0 { return .Ok }
+    if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
+
+    mut reset := 0
+    if recording { reset = r.api.ResetCommandBuffer(r.commands[r.current], 0) }
+    remember_loss(&mut r, reset)
+    if r.imageAcquired != 0 && r.frameFault == 0 {
+        // Consume the acquire semaphore without executing any recorded draws.
+        // Retire the swapchain before acquiring again to release its image.
+        r.rebuildSurface = 1
+        mut release: vk.SubmitInfo = vk.SubmitInfo::new()
+        stage := enums.pipeline_stage(.AllCommands)
+        release.waitSemaphoreCount = 1
+        acquired := r.image_available[r.current]
+        release.pWaitSemaphores = addr(&acquired)
+        release.pWaitDstStageMask = addr(&stage)
+        released := submit(&mut r, addr(&release))
+        if released != 0 { return .Err(gpu_error("releasing an acquired image failed", released)) }
+        r.imageAcquired = 0
+    }
+    if reset != 0 { return .Err(gpu_error("discarding the command buffer failed", reset)) }
+    .Ok
+}
+
+unsafe fn abandoned(r: &mut state.Renderer, message: string, retain_request: bool) -> string {
+    match discard_frame(&mut r, retain_request) {
+        .Ok => message.clone(),
+        .Err(cancel) => message + "; canceling the frame failed: " + cancel,
+    }
 }
 
 unsafe fn resize_offscreen(r: &mut state.Renderer, size: &gfx.FrameSize) -> Result<(), string> {
     extent := size.pixels()?
     if extent.width > 8192 || extent.height > 8192 { return .Err("render target dimensions exceed 8192 pixels") }
-    if r.width == u32(extent.width) && r.height == u32(extent.height) { return .Ok }
+    if r.width == u32(extent.width) && r.height == u32(extent.height) && r.depth.view != ptr(0) { return .Ok }
     waited := r.api.DeviceWaitIdle(r.device)
-    if waited != 0 { return .Err("waiting for the offscreen target failed (" + enums.result_name(waited) + ")") }
-    capture := state.capture(&r) == .Recording
-    headless.destroy(&mut r)
+    if waited != 0 {
+        remember_loss(&mut r, waited)
+        return .Err(gpu_error("waiting for the offscreen target failed", waited))
+    }
+    headless.destroy_target(&mut r)
     post.destroy_target(&mut r)
     depth.destroy(&mut r)
     r.width = u32(extent.width)
     r.height = u32(extent.height)
     rebuilt := depth.create(&mut r, r.width, r.height)
     if rebuilt != .Ready { return .Err("could not resize the offscreen target at " + device.describe(&r, rebuilt)) }
-    if capture && !capture_next_at(&mut r) { return .Err("could not resize the capture target") }
     .Ok
 }
 
 unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
     if r.window.closed != 0 { return .Err("window is closed") }
     if state.pass(&r) != .Idle { return .Err("a frame is already being recorded") }
+    if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
+    if r.imageAcquired != 0 { discard_frame(&mut r, true)? }
     if r.surface == ptr(0) {
         match request.size {
             .Some(size) => { resize_offscreen(&mut r, size)? },
-            .None => {},
+            .None => {
+                if r.depth.view == ptr(0) {
+                    resize_offscreen(&mut r, &gfx.FrameSize { width: i32(r.width), height: i32(r.height), scale: 1.0 })?
+                }
+            },
         }
     }
     vertex_bytes := request.mesh_bytes
     slot := r.current
     trace_step(&r, "frame " + r.frameIndex.str() + " slot " + slot.str() + " wait fence")
     // The CPU is about to reuse the mapped mesh, UI and light buffers shared by both slots.
-    waited := r.api.WaitForFences(r.device, u32(r.fences.len), addr(&mut r.fences[0]), 1, 18446744073709551615)
-    if waited != 0 { return .Err("waiting for the frame fence failed") }
+    for i in 0..state.FRAME_COUNT {
+        waited := wait_slot(&mut r, i)
+        if waited != 0 { return .Err(gpu_error("waiting for the frame fence failed", waited)) }
+    }
     // Every set of the last frame is out of use now: its pool starts over.
     texture.begin_frame(&mut r)?
-    if r.presentation.context != ptr(0) && (r.resizePending != 0 || r.window.handle == ptr(0)) {
+    if r.presentation.context != ptr(0) && (r.rebuildSurface != 0 || r.resizePending != 0 || r.window.handle == ptr(0)) {
         (width, height) := presentation.drawable_size(&r.presentation)
         if width <= 0 || height <= 0 { return .Ok(.Unavailable) }
-        if u32(width) != r.width || u32(height) != r.height {
-            capture := state.capture(&r) == .Recording
-            failed := recreate(&mut r)
-            if failed != .Ready { return .Err("could not resize at " + device.describe(&r, failed)) }
-            if capture && !capture_next_at(&mut r) { return .Err("could not resize the capture target") }
+        if r.rebuildSurface != 0 || u32(width) != r.width || u32(height) != r.height {
+            recreate(&mut r)?
         }
         r.resizePending = 0
     }
@@ -289,6 +365,15 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
         failed := headless.setup(&mut r)
         if failed != .Ready { return .Err("could not initialize the offscreen target at " + device.describe(&r, failed)) }
     }
+    if state.capture(&r) == .Armed {
+        failed := headless.prepare_readback(&mut r)
+        if failed != .Ready { return .Err("could not prepare capture readback at " + device.describe(&r, failed)) }
+    }
+    reset := r.api.ResetCommandBuffer(r.commands[slot], 0)
+    if reset != 0 {
+        remember_loss(&mut r, reset)
+        return .Err(gpu_error("resetting the command buffer failed", reset))
+    }
     if present {
         mut acquired := r.api.AcquireNextImageKHR(r.device, r.swapchain, 18446744073709551615,
             r.image_available[slot], ptr(0), addr(&mut image_index))
@@ -300,27 +385,32 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
         if retry {
             (width, height) := presentation.drawable_size(&r.presentation)
             if width <= 0 || height <= 0 { return .Ok(.Unavailable) }
-            failed := recreate(&mut r)
-            if failed != .Ready { return .Err("swapchain is out of date and could not be recreated at " + device.describe(&r, failed)) }
+            r.rebuildSurface = 1
+            recreate(&mut r)?
             acquired = r.api.AcquireNextImageKHR(r.device, r.swapchain, 18446744073709551615,
                 r.image_available[slot], ptr(0), addr(&mut image_index))
             retry = records.is_out_of_date(enums.result_of(acquired))
         }
-        if retry { return .Ok(.Unavailable) }
-        if !records.is_success(enums.result_of(acquired)) {
-            return .Err("acquiring a swapchain image failed (" + enums.result_name(acquired) + ")")
+        if retry {
+            r.rebuildSurface = 1
+            return .Ok(.Unavailable)
         }
+        if !records.is_success(enums.result_of(acquired)) {
+            remember_loss(&mut r, acquired)
+            return .Err(gpu_error("acquiring a swapchain image failed", acquired))
+        }
+        r.imageAcquired = 1
         trace_step(&r, "acquired image " + i32(image_index).str())
     }
-    _ := r.api.ResetFences(r.device, 1, addr(&mut r.fences[slot]))
-    _ := r.api.ResetCommandBuffer(r.commands[slot], 0)
     // Per-frame cursors: every stream is appended anew, by the frame itself.
     r.vertexCursor = 0
     ui.reset(&mut r)
     mut begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo::new()
     begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
-    if r.api.BeginCommandBuffer(r.commands[slot], addr(&begin)) != 0 {
-        return .Err("beginning the command buffer failed")
+    begun := r.api.BeginCommandBuffer(r.commands[slot], addr(&begin))
+    if begun != 0 {
+        remember_loss(&mut r, begun)
+        return .Err(abandoned(&mut r, gpu_error("beginning the command buffer failed", begun), true))
     }
     mut clear_color: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
     mut pass: vk.RenderPassBeginInfo = vk.RenderPassBeginInfo::new()
@@ -416,21 +506,22 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.MeshDra
 
 unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
     if state.pass(&r) == .Idle { return draw_error(r.frameIndex, "end without begin") }
-    if state.pass(&r) != .Direct && state.pass(&r) != .Composite { return draw_error(r.frameIndex, "end requires a finished scene") }
+    if state.pass(&r) != .Direct && state.pass(&r) != .Composite {
+        return draw_error(r.frameIndex, abandoned(&mut r, "end requires a finished scene", false))
+    }
     slot := r.current
-    present_frame := presenting(&r)
-    capture := state.capture(&r) == .Recording
+    present_frame := r.imageAcquired != 0
+    capture := state.capture(&r) == .Armed
     r.api.CmdEndRenderPass(r.commands[slot])
     if capture {
         headless.copy_to_host(&r)
     } else if present_frame {
-        // The same scene pass writes every target. A swapchain image must be
-        // transitioned for the presentation engine.
         records.transition_image(&r, r.commands[slot], r.images[r.imageIndex], 0, 1, 1, &records.to_present())
     }
-    if r.api.EndCommandBuffer(r.commands[slot]) != 0 {
-        state.set_pass(&mut r, .Idle)
-        return draw_error(r.frameIndex, "ending the command buffer failed")
+    ended := r.api.EndCommandBuffer(r.commands[slot])
+    if ended != 0 {
+        remember_loss(&mut r, ended)
+        return draw_error(r.frameIndex, abandoned(&mut r, gpu_error("ending the command buffer failed", ended), false))
     }
     mut submit_info: vk.SubmitInfo = vk.SubmitInfo::new()
     wait_stage := enums.pipeline_stage(.ColorAttachmentOutput)
@@ -444,65 +535,68 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
     submit_info.commandBufferCount = 1
     submit_info.pCommandBuffers = addr(&r.commands[slot])
     trace_step(&r, "submit")
-    if r.api.QueueSubmit(r.queue, 1, addr(&submit_info), r.fences[slot]) != 0 {
-        state.set_pass(&mut r, .Idle)
-        return draw_error(r.frameIndex, "queue submission failed")
+    submitted := submit(&mut r, addr(&submit_info))
+    if submitted != 0 {
+        return draw_error(r.frameIndex, abandoned(&mut r, gpu_error("queue submission failed", submitted), false))
     }
-    if !present_frame {
-        if capture {
-            if r.api.WaitForFences(r.device, 1, addr(&mut r.fences[slot]), 1, 18446744073709551615) != 0 {
-                state.set_pass(&mut r, .Idle)
-                return draw_error(r.frameIndex, "waiting for capture readback failed")
-            }
-            state.set_capture(&mut r, .Ready)
-        }
-        state.set_pass(&mut r, .Idle)
-        r.current = (r.current + 1) % state.FRAME_COUNT
-        r.frameIndex = r.frameIndex + 1
-        return DrawResult { ok: true, error: "", frames: r.frameIndex }
-    }
-    mut image_index := u32(r.imageIndex)
-    mut present: vk.PresentInfoKHR = vk.PresentInfoKHR::new()
-    present.waitSemaphoreCount = 1
-    present.pWaitSemaphores = addr(&r.render_finished[r.imageIndex])
-    present.swapchainCount = 1
-    present.pSwapchains = addr(&r.swapchain)
-    present.pImageIndices = addr(&mut image_index)
-    trace_step(&r, "present")
-    presented := r.api.QueuePresentKHR(r.queue, addr(&present))
-    trace_step(&r, "presented " + presented.str())
+
     state.set_pass(&mut r, .Idle)
-    presented_result := enums.result_of(presented)
-    if records.is_out_of_date(presented_result) {
-        // The frame was not shown; build a new swapchain before the next one.
-        failed := recreate(&mut r)
-        if failed != .Ready { return draw_error(r.frameIndex, "swapchain is out of date and could not be recreated at " + device.describe(&r, failed)) }
-    } else if records.is_suboptimal(presented_result) {
-        // Shown, but the swapchain no longer matches the window: rebuild it
-        // now that presenting is done, and let the frame count as delivered.
-        failed := recreate(&mut r)
-        if failed != .Ready { return draw_error(r.frameIndex, "swapchain is suboptimal and could not be recreated at " + device.describe(&r, failed)) }
-    } else if presented != 0 {
-        return draw_error(r.frameIndex, "presenting failed (" + enums.result_name(presented) + ")")
+    r.imageAcquired = 0
+    if r.shadowRecorded != 0 { r.shadow.shadowInitialized = 1 }
+    r.shadowRecorded = 0
+    r.current = (slot + 1) % state.FRAME_COUNT
+    if capture {
+        waited := wait_slot(&mut r, slot)
+        if waited != 0 {
+            state.set_capture(&mut r, .Off)
+            return draw_error(r.frameIndex, gpu_error("waiting for capture readback failed", waited))
+        }
+        headless.completed(&mut r)
     }
-    r.current = (r.current + 1) % state.FRAME_COUNT
+    if present_frame {
+        mut image_index := u32(r.imageIndex)
+        mut present: vk.PresentInfoKHR = vk.PresentInfoKHR::new()
+        present.waitSemaphoreCount = 1
+        present.pWaitSemaphores = addr(&r.render_finished[r.imageIndex])
+        present.swapchainCount = 1
+        present.pSwapchains = addr(&r.swapchain)
+        present.pImageIndices = addr(&mut image_index)
+        trace_step(&r, "present")
+        presented := r.api.QueuePresentKHR(r.queue, addr(&present))
+        trace_step(&r, "presented " + presented.str())
+        if presented != 0 { r.rebuildSurface = 1 }
+        result := enums.result_of(presented)
+        if records.is_out_of_date(result) { return DrawResult { ok: true, error: "", frames: r.frameIndex } }
+        if !records.is_success(result) {
+            remember_loss(&mut r, presented)
+            return draw_error(r.frameIndex, gpu_error("presenting failed", presented))
+        }
+    }
     r.frameIndex = r.frameIndex + 1
     DrawResult { ok: true, error: "", frames: r.frameIndex }
 }
 
-// Rebuild everything that depends on the swapchain size.
-unsafe fn recreate(r: &mut state.Renderer) -> state.SetupStep {
-    _ := r.api.DeviceWaitIdle(r.device)
+// Rebuild everything that depends on the swapchain size. Leave a failed
+// rebuild pending so a subsequent start retries even at the same extent.
+unsafe fn recreate(r: &mut state.Renderer) -> Result<(), string> {
+    r.rebuildSurface = 1
+    waited := r.api.DeviceWaitIdle(r.device)
+    if waited != 0 {
+        remember_loss(&mut r, waited)
+        return .Err(gpu_error("waiting to rebuild the swapchain failed", waited))
+    }
+    for i in 0..state.FRAME_COUNT { r.fencePending[i] = 0 }
     pipeline.destroy_framebuffers(&mut r)
-    headless.destroy(&mut r)
+    headless.destroy_target(&mut r)
     post.destroy_target(&mut r)
     depth.destroy(&mut r)
     device.destroy_swapchain(&mut r)
     mut step := device.setup_swapchain_only(&mut r)
-    if step != .Ready { return step }
-    step = depth.create(&mut r, r.width, r.height)
-    if step != .Ready { return step }
-    pipeline.setup_frames_only(&mut r)
+    if step == .Ready { step = depth.create(&mut r, r.width, r.height) }
+    if step == .Ready { step = pipeline.setup_frames_only(&mut r) }
+    if step != .Ready { return .Err("could not recreate the swapchain at " + device.describe(&r, step)) }
+    r.rebuildSurface = 0
+    .Ok
 }
 
 // ---- the contract: every promise in gfx.Backend, kept with Vulkan ----
@@ -566,8 +660,7 @@ impl gfx.Device for Window {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            if !capture_next_at(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()) { return .Err("could not set up the capture target") }
-            .Ok
+            return capture_next_at(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
         }
     }
 
@@ -576,7 +669,9 @@ impl gfx.Device for Window {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return headless.read(ffi.from_ptr<state.Renderer>(address).as_ref(&r_owner).unwrap())
+            r := ffi.from_ptr<state.Renderer>(address).as_ref(&r_owner).unwrap()
+            if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
+            return headless.read(&r)
         }
     }
 
@@ -747,6 +842,15 @@ impl gfx.Device for Window {
         }
     }
 
+    fn cancel_frame(&mut self) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut r_owner: u8 = 0
+            return discard_frame(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), false)
+        }
+    }
+
     fn close(move self) {
         unsafe {
             mut reg_owner: u8 = 0
@@ -768,8 +872,9 @@ impl gfx.Backend for Window {
 
 // ---- Teardown ----
 
-unsafe fn teardown(r: &mut state.Renderer) -> ptr {
+unsafe fn teardown(r: &mut state.Renderer) {
     if r.device != ptr(0) {
+        _ := discard_frame(&mut r, false)
         _ := r.api.DeviceWaitIdle(r.device)
         // Only a successfully created device owns these resources.
         headless.destroy(&mut r)
@@ -781,10 +886,8 @@ unsafe fn teardown(r: &mut state.Renderer) -> ptr {
         shadow.destroy(&mut r)
         depth.destroy(&mut r)
     }
-    loader := r.loader
     device.destroy(&mut r)
     sdl.close(&mut r.window)
-    loader
 }
 
 unsafe fn close_window(registry: &mut Registry, window: Window) {
@@ -792,7 +895,9 @@ unsafe fn close_window(registry: &mut Registry, window: Window) {
     if address != ptr(0) {
         registry.active = ptr(0)
         mut r_owner: u8 = 0
-        loader := teardown(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
+        r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()
+        loader := r.loader
+        teardown(&mut r)
         if loader != ptr(0) { _ := dl.close(loader) }
         release(address)
     }

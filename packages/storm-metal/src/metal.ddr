@@ -350,7 +350,7 @@ unsafe fn record_begin(r: &mut Renderer, vertex_bytes: u64) -> Result<gfx.FrameS
         if r.window.window != ptr(0) { appkit.sync(&r.objc, &r.window) }
         r.drawable = objc.send(&r.objc, presentation_layer(&r), r.objc.sel.next_drawable)
         if r.drawable == ptr(0) {
-            cancel_begin(&mut r)
+            release_recording(&mut r)
             return .Ok(.Unavailable)
         }
         r.target = objc.send(&r.objc, r.drawable, r.objc.sel.texture)
@@ -382,8 +382,10 @@ unsafe fn record_begin(r: &mut Renderer, vertex_bytes: u64) -> Result<gfx.FrameS
     .Ok(.Ready)
 }
 
-// Give up on the frame that was being begun: its pool goes with it.
-unsafe fn cancel_begin(r: &mut Renderer) {
+// Release a recording without committing it. Early begin failures keep an
+// armed capture for the next drawable.
+unsafe fn release_recording(r: &mut Renderer) {
+    if r.encoder != ptr(0) { _ := record_end_pass(&mut r) }
     if r.pool != ptr(0) { r.objc.poolPop(r.pool) }
     r.pool = ptr(0)
     r.drawable = ptr(0)
@@ -395,7 +397,7 @@ unsafe fn cancel_begin(r: &mut Renderer) {
 }
 
 unsafe fn refuse<T>(r: &mut Renderer, move message: string) -> Result<T, string> {
-    cancel_begin(&mut r)
+    release_recording(&mut r)
     .Err(message)
 }
 
@@ -629,23 +631,29 @@ unsafe fn finish(r: &mut Renderer) -> Result<(), string> {
     .Ok
 }
 
+unsafe fn disarm_capture(r: &mut Renderer) {
+    if r.capturing == 0 { return }
+    readable_drawables(&r, false)
+    r.capturing = 0
+}
+
+unsafe fn cancel_recording(r: &mut Renderer) {
+    release_recording(&mut r)
+    disarm_capture(&mut r)
+}
+
 unsafe fn record_end(r: &mut Renderer) -> Result<i64, string> {
     if r.pool == ptr(0) { return .Err("end without begin") }
-    // A pass a caller left open is closed here, so nothing outlives the frame.
-    missing_post := r.pass == .FilteredScene
-    if r.encoder != ptr(0) { _ := record_end_pass(&mut r) }
-    outcome: Result<(), string> = if missing_post { .Err("the filtered scene was never composited") } else { finish(&mut r) }
-    if r.capturing != 0 {
-        readable_drawables(&r, false)
-        r.capturing = 0
+    if r.pass != .Main && r.pass != .Composite {
+        reason := if r.pass == .FilteredScene { "the filtered scene was never composited" } else { "end requires a finished scene" }
+        cancel_recording(&mut r)
+        return .Err(reason)
     }
-    r.objc.poolPop(r.pool)
-    r.pool = ptr(0)
-    r.drawable = ptr(0)
-    r.target = ptr(0)
-    r.command_buffer = ptr(0)
+    record_end_pass(&mut r)?
+    outcome := finish(&mut r)
+    cancel_recording(&mut r)
     r.frame_slot = (r.frame_slot + 1) % IN_FLIGHT
-    if outcome.is_err() { return .Err(outcome.unwrap_err()) }
+    outcome?
     r.frames = r.frames + 1
     .Ok(r.frames)
 }
@@ -653,12 +661,8 @@ unsafe fn record_end(r: &mut Renderer) -> Result<i64, string> {
 // Release everything the renderer holds, in the reverse of the order it was
 // made, each exactly once.
 unsafe fn destroy(r: &mut Renderer) {
-    if r.encoder != ptr(0) { _ := record_end_pass(&mut r) }
+    cancel_recording(&mut r)
     _ := retire_all(&mut r)
-    if r.pool != ptr(0) {
-        r.objc.poolPop(r.pool)
-        r.pool = ptr(0)
-    }
     for i in 0..IN_FLIGHT { device.release_buffer(&r.objc, &mut r.vertices[i]) }
     texture.destroy(&r.objc, &mut r.textures)
     texture.destroy_flat(&r.objc, &mut r.flat)
@@ -738,8 +742,9 @@ impl gfx.Device for Renderer {
     fn capture_next(&mut self) -> Result<(), string> {
         unsafe {
             if self.pool != ptr(0) { return .Err("request capture before starting the frame") }
-            readable_drawables(&self, true)
+            if self.capturing == 0 { readable_drawables(&self, true) }
         }
+        self.captured = .None
         self.capturing = 1
         .Ok
     }
@@ -850,6 +855,11 @@ impl gfx.Device for Renderer {
 
     fn end(&mut self) -> Result<i64, string> {
         unsafe { record_end(&mut self) }
+    }
+
+    fn cancel_frame(&mut self) -> Result<(), string> {
+        unsafe { cancel_recording(&mut self) }
+        .Ok
     }
 
     fn close(move mut self) {

@@ -19,20 +19,31 @@ pub struct Capture {
     memory: ptr,
     view: ptr,
     readback: state.Buffer,
+    capturedWidth: u32,
+    capturedHeight: u32,
+    capturedFormat: u32,
 }
 
-pub unsafe fn destroy(r: &mut state.Renderer) {
+pub unsafe fn destroy_target(r: &mut state.Renderer) {
     r.api.DestroyFramebuffer(r.device, r.captureFramebuffer, ptr(0))
     r.api.DestroyImageView(r.device, r.capture.view, ptr(0))
     r.api.DestroyImage(r.device, r.capture.image, ptr(0))
     r.api.FreeMemory(r.device, r.capture.memory, ptr(0))
-    if r.capture.readback.mapped != ptr(0) { r.api.UnmapMemory(r.device, r.capture.readback.memory) }
-    r.api.DestroyBuffer(r.device, r.capture.readback.handle, ptr(0))
-    r.api.FreeMemory(r.device, r.capture.readback.memory, ptr(0))
     r.captureFramebuffer = ptr(0)
     r.capture.view = ptr(0)
     r.capture.image = ptr(0)
     r.capture.memory = ptr(0)
+}
+
+unsafe fn release_readback(r: &state.Renderer, buffer: &state.Buffer) {
+    if buffer.mapped != ptr(0) { r.api.UnmapMemory(r.device, buffer.memory) }
+    r.api.DestroyBuffer(r.device, buffer.handle, ptr(0))
+    r.api.FreeMemory(r.device, buffer.memory, ptr(0))
+}
+
+pub unsafe fn destroy(r: &mut state.Renderer) {
+    destroy_target(&mut r)
+    release_readback(&r, &r.capture.readback)
     r.capture.readback = zeroed()
     state.set_capture(&mut r, .Off)
 }
@@ -63,29 +74,52 @@ unsafe fn create(r: &mut state.Renderer) -> i32 {
     mut framebuffer := ptr(0)
     code = device.color_framebuffer(&r, r.capture.view, addr(&mut framebuffer))
     r.captureFramebuffer = framebuffer
-    if code != 0 { return code }
+    code
+}
+
+unsafe fn create_readback(r: &state.Renderer, bytes: u64, result: &mut state.Buffer) -> i32 {
     mut buffer: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
-    buffer.size = readback_size(r.width, r.height)
+    buffer.size = bytes
     buffer.usage = enums.buffer_usage(.TransferDst)
     buffer.sharingMode = enums.sharing_mode(.Exclusive)
-    code = r.api.CreateBuffer(r.device, addr(&buffer), ptr(0), addr(&mut r.capture.readback.handle))
+    mut code := r.api.CreateBuffer(r.device, addr(&buffer), ptr(0), addr(&mut result.handle))
     if code != 0 { return code }
-    r.api.GetBufferMemoryRequirements(r.device, r.capture.readback.handle, addr(&mut req))
-    memory = ptr(0)
-    code = device.allocate(&r, &req, .Some(enums.Memory.HostVisibleCoherent), addr(&mut memory))
-    r.capture.readback.memory = memory
+    mut req: vk.MemoryRequirements = zeroed()
+    r.api.GetBufferMemoryRequirements(r.device, result.handle, addr(&mut req))
+    code = device.allocate(&r, &req, .Some(enums.Memory.HostVisibleCoherent), addr(&mut result.memory))
     if code != 0 { return code }
-    code = r.api.BindBufferMemory(r.device, r.capture.readback.handle, r.capture.readback.memory, 0)
+    code = r.api.BindBufferMemory(r.device, result.handle, result.memory, 0)
     if code != 0 { return code }
-    r.capture.readback.capacity = buffer.size
-    r.api.MapMemory(r.device, r.capture.readback.memory, 0, buffer.size, 0, addr(&mut r.capture.readback.mapped))
+    result.capacity = bytes
+    r.api.MapMemory(r.device, result.memory, 0, bytes, 0, addr(&mut result.mapped))
+}
+
+pub unsafe fn prepare_readback(r: &mut state.Renderer) -> state.SetupStep {
+    required := readback_size(r.width, r.height)
+    if r.capture.readback.mapped != ptr(0) && r.capture.readback.capacity >= required { return .Ready }
+    mut buffer: state.Buffer = zeroed()
+    code := create_readback(&r, required, &mut buffer)
+    if code != 0 {
+        release_readback(&r, &buffer)
+        return device.fail(&mut r, code, .CaptureTarget)
+    }
+    release_readback(&r, &r.capture.readback)
+    r.capture.readback = buffer
+    .Ready
+}
+
+pub fn completed(r: &mut state.Renderer) {
+    r.capture.capturedWidth = r.width
+    r.capture.capturedHeight = r.height
+    r.capture.capturedFormat = r.format
+    state.set_capture(&mut r, .Ready)
 }
 
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     if r.width == 0 || r.height == 0 || !records.format_has_bytes(r.format) { return .CaptureTarget }
     result := create(&mut r)
     if result != 0 {
-        destroy(&mut r)
+        destroy_target(&mut r)
         return device.fail(&mut r, result, .CaptureTarget)
     }
     .Ready
@@ -111,10 +145,10 @@ pub unsafe fn read(r: &state.Renderer) -> Result<gfx.Readback, string> {
     if state.capture(&r) != .Ready || r.capture.readback.mapped == ptr(0) {
         return .Err("no frame has been captured")
     }
-    red := if records.format_is_bgra(r.format) { usize(2) } else { usize(0) }
+    red := if records.format_is_bgra(r.capture.capturedFormat) { usize(2) } else { usize(0) }
     blue := usize(2) - red
     mut rgba: []u8 = []
-    count := i32(r.width * r.height)
+    count := i32(r.capture.capturedWidth * r.capture.capturedHeight)
     rgba.reserve(count * 4)
     for pixel in 0..count {
         at := usize(r.capture.readback.mapped) + usize(pixel) * 4
@@ -123,5 +157,5 @@ pub unsafe fn read(r: &state.Renderer) -> Result<gfx.Readback, string> {
         rgba.push(load_u8(ptr(at + blue)))
         rgba.push(load_u8(ptr(at + 3)))
     }
-    .Ok(gfx.Readback { width: i32(r.width), height: i32(r.height), rgba: move rgba })
+    .Ok(gfx.Readback { width: i32(r.capture.capturedWidth), height: i32(r.capture.capturedHeight), rgba: move rgba })
 }

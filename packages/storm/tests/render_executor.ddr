@@ -25,15 +25,26 @@ struct Recorder {
     capabilities: gfx.Features,
     unavailable: bool,
     fail_start: bool,
+    fail_step: string,
+    fail_cancel: bool,
+    recording: bool,
+    cancels: i32,
 }
 
 impl Recorder {
     fn new(capabilities: gfx.Features) -> Self {
         Self {
             passes: [], meshes: 0, shadows: 0, skies: 0, posts: 0, began: 0, mesh_bytes: 0,
-            size: .None, capabilities: capabilities, unavailable: false, fail_start: false
+            size: .None, capabilities: capabilities, unavailable: false, fail_start: false,
+            fail_step: "", fail_cancel: false, recording: false, cancels: 0
         }
     }
+    fn check(&self, step: string) -> Result<(), string> {
+        assert(self.recording)
+        if self.fail_step == step { return .Err(step + " refused") }
+        .Ok
+    }
+
 }
 
 impl gfx.Device for Recorder {
@@ -45,21 +56,23 @@ impl gfx.Device for Recorder {
     }
     fn free_texture(&mut self, texture: gfx.Texture) { _ := texture.id }
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
+        assert(!self.recording)
         self.began += 1
         if self.fail_start { return .Err("no render target") }
         if self.unavailable { return .Ok(.Unavailable) }
         self.mesh_bytes = request.mesh_bytes
         self.size = request.size.clone()
+        self.recording = true
         .Ok(.Ready)
     }
     // The frame's light: recorded as its own step, before any pass.
-    fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> { _ := sky.sun[0]; self.passes.push("light".clone()); .Ok }
+    fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> { _ := sky.sun[0]; self.passes.push("light".clone()); self.check("light") }
     fn shadow_begin(&mut self) -> Result<(), string> { self.passes.push("shadow".clone()); .Ok }
     fn shadow_mesh(&mut self, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
         _ := model[0]
         assert(vertices.len > 0)
         self.shadows += 1
-        .Ok
+        self.check("shadow mesh")
     }
     fn shadow_end(&mut self) -> Result<(), string> { .Ok }
     fn begin_scene(&mut self, filtered: bool) -> Result<(), string> { _ := filtered; self.passes.push("sky".clone()); .Ok }
@@ -76,12 +89,23 @@ impl gfx.Device for Recorder {
             self.passes.push("opaque".clone())
         }
         self.meshes += 1
-        .Ok
+        self.check("mesh")
     }
-    fn post_process(&mut self, settings: &gfx.PostProcess) -> Result<(), string> { _ := settings.strength; self.passes.push("post".clone()); self.posts += 1; .Ok }
+    fn post_process(&mut self, settings: &gfx.PostProcess) -> Result<(), string> { _ := settings.strength; self.passes.push("post".clone()); self.posts += 1; self.check("post") }
     fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> { _ := pixels.len; _ := width; _ := height; .Ok }
     fn ui_draw(&mut self, vertices: []f32, screen: [f32; 2]) -> Result<(), string> { _ := vertices.len; _ := screen[0]; .Ok }
-    fn end(&mut self) -> Result<i64, string> { .Ok(0) }
+    fn end(&mut self) -> Result<i64, string> {
+        assert(self.recording)
+        self.recording = false
+        .Ok(0)
+    }
+    fn cancel_frame(&mut self) -> Result<(), string> {
+        assert(self.recording)
+        self.recording = false
+        self.cancels += 1
+        if self.fail_cancel { return .Err("target could not be released") }
+        .Ok
+    }
     fn close(move self) {}
 }
 
@@ -221,7 +245,7 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
         _ => assert(false),
     }
     assert(window.passes.len == 0 && window.meshes == 0 && window.shadows == 0 && window.skies == 0)
-    assert(window.began == 1)
+    assert(window.began == 1 && window.cancels == 0)
     // The plan was still built: the next available frame needs no rebuild,
     // which is only observable as "the same frame again is complete".
     window.unavailable = false
@@ -241,7 +265,7 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
         .Err(reason) => assert(reason == "no render target"),
         .Ok(_) => assert(false),
     }
-    assert(window.passes.len == 0 && window.meshes == 0)
+    assert(window.passes.len == 0 && window.meshes == 0 && window.cancels == 0)
 }
 
 // Glass joins the plan when it appears and leaves it when it goes: the
@@ -256,15 +280,18 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
     // shadow, sky, opaque, ui
     assert(ready(draw(&mut renderer, &mut window, &world, true, &plain())) == 4)
     assert(names(&window) == ["light", "shadow", "sky", "opaque"])
+    _ := window.end().unwrap()
     // Glass appears: a fifth step, a transparent pass after the opaque one.
     pane := shape(&mut world, .Cube, core.vec3(1.0, 1.0, 4.0), 0.4)
     world.propagate()
     assert(ready(draw(&mut renderer, &mut window, &world, true, &plain())) == 5)
     assert(names(&window) == ["light", "shadow", "sky", "opaque", "light", "shadow", "sky", "opaque", "transparent"])
+    _ := window.end().unwrap()
     // Same conditions again: the plan is kept, and the frame is the same.
     assert(ready(draw(&mut renderer, &mut window, &world, true, &plain())) == 5)
     assert(names(&window).len == 14)
     assert(window.mesh_bytes == (CUBE * 4) * 2 + CUBE * 4)
+    _ := window.end().unwrap()
     // Glass hidden: back to four steps, and the request carries one solid
     // twice again.
     world.set_visible(pane, false)
@@ -312,6 +339,7 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
     mut renderer := scene_renderer.Renderer::new()
     assert(ready(draw(&mut renderer, &mut window, &world, false, &plain())) == 3)
     assert(names(&window) == ["light", "sky", "opaque"] && window.posts == 0)
+    _ := window.end().unwrap()
     aa := gfx.PostProcess { antialias: true, strength: 0.0 }
     assert(ready(draw(&mut renderer, &mut window, &world, false, &aa)) == 4)
     n := names(&window)
@@ -330,4 +358,34 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
     assert(ready(draw(&mut renderer, &mut window, &world, false, &plain())) == 3)
     match window.size { .Some(s) => assert(s.width == 640 && s.height == 360 && s.scale == 1.0), .None => assert(false) }
     assert(window.mesh_bytes == 0)
+}
+
+@test fn any_failed_recording_is_canceled_and_the_next_frame_can_start() {
+    mut world := scenegraph.Graph::new()
+    solids(&mut world, 1)
+    mut window := Recorder::new(gfx.full_features())
+    mut renderer := scene_renderer.Renderer::new()
+    for stage in ["light", "shadow mesh", "mesh", "post"] {
+        window.fail_step = stage.clone()
+        result := draw(&mut renderer, &mut window, &world, true, &graded())
+        assert(result.is_err() && result.unwrap_err() == stage + " refused")
+        assert(!window.recording)
+    }
+    assert(window.cancels == 4)
+    window.fail_step = ""
+    assert(ready(draw(&mut renderer, &mut window, &world, true, &graded())) == 5)
+    assert(window.recording)
+    assert(window.end().is_ok())
+}
+
+@test fn cancellation_failure_preserves_the_original_recording_error() {
+    mut world := scenegraph.Graph::new()
+    solids(&mut world, 1)
+    mut window := Recorder::new(gfx.full_features())
+    mut renderer := scene_renderer.Renderer::new()
+    window.fail_step = "mesh"
+    window.fail_cancel = true
+    result := draw(&mut renderer, &mut window, &world, false, &plain())
+    assert(result.is_err() && result.unwrap_err() == "mesh refused; canceling the frame failed: target could not be released")
+    assert(window.cancels == 1)
 }
