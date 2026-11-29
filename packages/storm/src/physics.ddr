@@ -1,6 +1,7 @@
 // Translational rigid bodies in metres and seconds. Box extents are measured
 // from the centre. A sphere stores its radius on all three axes.
 import .math as core
+import std.array as array
 import std.math as _
 
 pub enum Shape { Sphere, Box }
@@ -155,35 +156,86 @@ fn resolve(bodies: &mut []Body, i: i32, j: i32, hit: &Contact) -> bool {
 
 struct Pair { a: i32, b: i32 }
 
-// Keep the application-owned body array in stable entity order. Sort indices
-// along X so distant pairs never enter the iterative contact solver.
-fn candidates(bodies: &[]Body, order: &mut []i32, pairs: &mut []Pair) {
-    for i in 1..order.len {
-        id := order[i]
-        left := bodies[id].position.x - bodies[id].half_extents.x
-        mut j := i
-        while j > 0 {
-            other := order[j - 1]
-            if bodies[other].position.x - bodies[other].half_extents.x <= left { break }
-            order[j] = other
-            j = j - 1
+struct Interval { id: i32, rank: i32, lo: f32, hi: f32 }
+
+fn by_start(a: &Interval, b: &Interval) -> Ordering {
+    if a.lo < b.lo { return .Less }
+    if b.lo < a.lo { return .Greater }
+    a.rank.cmp(b.rank)
+}
+
+fn by_rank(a: &Pair, b: &Pair) -> Ordering {
+    if a.a != b.a { return a.a.cmp(b.a) }
+    a.b.cmp(b.b)
+}
+
+// An already ordered projection only needs a scan. The stable tie-breaker
+// is its previous order, including when two endpoints meet on a substep.
+fn sort_intervals(values: &mut []Interval) {
+    for i in 1..values.len {
+        if by_start(&values[i - 1], &values[i]) == .Greater {
+            array.sort_by(&mut values, by_start)
+            return
         }
-        order[j] = id
     }
-    pairs.clear()
-    for p in 0..order.len {
-        i := order[p]
-        a := &bodies[i]
-        right := a.position.x + a.half_extents.x
-        for q in p + 1..order.len {
-            j := order[q]
-            b := &bodies[j]
-            if b.position.x - b.half_extents.x > right { break }
+}
+
+fn intersecting(bodies: &[]Body, projection: &[]Interval, pairs: &mut []Pair) {
+    for i in 0..projection.len {
+        left := &projection[i]
+        a := &bodies[left.id]
+        for j in i + 1..projection.len {
+            right := &projection[j]
+            if right.lo > left.hi { break }
+            b := &bodies[right.id]
             if a.inverse_mass == 0.0 && b.inverse_mass == 0.0 { continue }
-            if (a.position.y - b.position.y).abs() > a.half_extents.y + b.half_extents.y ||
+            if a.position.x + a.half_extents.x < b.position.x - b.half_extents.x ||
+            b.position.x + b.half_extents.x < a.position.x - a.half_extents.x ||
+            (a.position.y - b.position.y).abs() > a.half_extents.y + b.half_extents.y ||
             (a.position.z - b.position.z).abs() > a.half_extents.z + b.half_extents.z { continue }
-            pairs.push(Pair { a: i, b: j })
+            if left.rank < right.rank { pairs.push(Pair { a: left.rank, b: right.rank }) }
+            else { pairs.push(Pair { a: right.rank, b: left.rank }) }
         }
+    }
+}
+
+// Sweep the widest distribution of centres. Keep the legacy solver's X
+// order even when the useful spatial separation is vertical or in depth.
+fn candidates(bodies: &[]Body, order: &mut []Interval, other: &mut []Interval, pairs: &mut []Pair) {
+    pairs.clear()
+    if order.len < 2 { return }
+    mut low := bodies[order[0].id].position
+    mut high := low
+    for i in 0..order.len {
+        id := order[i].id
+        b := &bodies[id]
+        c := b.position
+        low = core.vec3(lesser(low.x, c.x), lesser(low.y, c.y), lesser(low.z, c.z))
+        high = core.vec3(greater(high.x, c.x), greater(high.y, c.y), greater(high.z, c.z))
+        order[i] = Interval { id: id, rank: i, lo: c.x - b.half_extents.x, hi: c.x + b.half_extents.x }
+    }
+    sort_intervals(&mut order)
+    for i in 0..order.len { order[i].rank = i }
+    span := core.sub(high, low)
+    if span.x >= span.y && span.x >= span.z {
+        intersecting(bodies, order, &mut pairs)
+    } else {
+        other.clear()
+        other.reserve(order.len)
+        for i in 0..order.len {
+            id := order[i].id
+            b := &bodies[id]
+            center := if span.y >= span.z { b.position.y } else { b.position.z }
+            radius := if span.y >= span.z { b.half_extents.y } else { b.half_extents.z }
+            other.push(Interval { id: id, rank: i, lo: center - radius, hi: center + radius })
+        }
+        sort_intervals(&mut other)
+        intersecting(bodies, other, &mut pairs)
+        array.sort_by(&mut pairs, by_rank)
+    }
+    for i in 0..pairs.len {
+        ranked := pairs[i]
+        pairs[i] = Pair { a: order[ranked.a].id, b: order[ranked.b].id }
     }
 }
 
@@ -238,12 +290,13 @@ pub fn step(bodies: &mut []Body, gravity: core.Vec3, dt: f32) -> i32 {
     if !dt.is_finite() || dt <= 0.0 || bodies.len == 0 { return 0 }
     count := subdivisions(bodies, gravity, dt)
     h := dt / f32(count)
-    mut order: []i32 = []
+    mut order: []Interval = []
+    mut projected: []Interval = []
     order.reserve(bodies.len)
     mut platforms: []i32 = []
     for i in 0..bodies.len {
         bodies[i].platform = -1
-        if bodies[i].one_way && bodies[i].inverse_mass == 0.0 { platforms.push(i) } else { order.push(i) }
+        if bodies[i].one_way && bodies[i].inverse_mass == 0.0 { platforms.push(i) } else { order.push(Interval { id: i, rank: i, lo: 0.0, hi: 0.0 }) }
     }
     mut pairs: []Pair = []
     mut contacts := 0
@@ -256,7 +309,7 @@ pub fn step(bodies: &mut []Body, gravity: core.Vec3, dt: f32) -> i32 {
             bodies[i].position = core.add(bodies[i].position, core.scale(bodies[i].velocity, h))
             if land(&mut bodies, i, before, platforms) && substep + 1 == count { contacts += 1 }
         }
-        candidates(bodies, &mut order, &mut pairs)
+        candidates(bodies, &mut order, &mut projected, &mut pairs)
         for _iteration in 0..8 {
             mut any := false
             for pair in pairs {
