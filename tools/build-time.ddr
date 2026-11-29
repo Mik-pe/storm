@@ -7,21 +7,23 @@
 // for a fast one (a stale binary passes every later check). The budget is
 // wall clock around `dunder build` (BUDGET_MS, a repo rule in AGENTS.md, not
 // a target to tune per machine). The verdict is followed by where the time
-// went — the compiler's own `compiler=` phase, module loading and the number
-// of functions it emitted — read from `--timings=json`, so an over-budget
-// build says which half grew instead of leaving one number to explain both
-// (dogfood 98). Exit status: 0 within budget, 1 over, 2 when the build failed.
+// went — the compiler's own `--timings` line, one `name=Nms` pair per phase
+// and the counts it reports — so an over-budget build says which phase grew
+// instead of leaving one number to explain it (dogfood 98). The line is read
+// from stdout, where Dunder 1.0 writes it; `--timings=json` is gone, and a
+// compiler that writes neither reports unknown rather than zero. Exit
+// status: 0 within budget, 1 over, 2 when the build failed.
 capability process, filesystem, stdio
 
-import std.json as json
+import std.parse as parse
 import std.process as process
 import std.text as text
 import sys
 
 pub const BUDGET_MS: i64 = 20000
 
-// How the compiler's `--timings=json` line begins on stderr.
-pub const TIMINGS_PREFIX: string = "{\"kind\":\"timings\""
+// How the compiler's `--timings` line begins on stdout (Dunder 1.0).
+pub const TIMINGS_PREFIX: string = "build-v2 timings: "
 
 // The binary `dunder build` writes for the host, where dunder.toml puts it.
 fn binary() -> string {
@@ -45,51 +47,96 @@ fn installed_compiler() -> string {
     }
 }
 
-// One phase of the compiler's own accounting, in whole milliseconds; the JSON
-// reports nanoseconds. `.None` when the phase is absent, so a missing field
-// prints as unknown instead of as zero.
-fn phase_ms(doc: &json.Doc, phase: string) -> Option<i64> {
-    phases := doc.field(0, "phases")
-    match doc.get_i64(phases, phase) {
-        .Some(ns) => .Some(ns / 1000000),
+// The name of a `name=Nms` pair, or `.None` when the word is not that shape
+// (the counts in parentheses, the trailing `; ssa`).
+fn phase_name(word: string) -> Option<string> {
+    eq := text.find(word, "=")
+    match eq {
+        .Some(at) => {
+            if !text.ends_with(word, "ms") { return .None }
+            if phase_ms(word.clone()).is_none() { return .None }
+            .Some(word[0..at].clone())
+        },
         .None => .None,
     }
 }
 
-fn emitted_functions(doc: &json.Doc) -> i64 {
-    functions := doc.field(0, "functions")
-    match doc.get_i64(functions, "emitted") {
-        .Some(n) => n,
-        .None => -1,
+// Its whole milliseconds, or `.None` for the same reasons.
+fn phase_ms(word: string) -> Option<i64> {
+    eq := text.find(word, "=")
+    match eq {
+        .Some(at) => {
+            if !text.ends_with(word, "ms") { return .None }
+            digits := word[at + 1..word.len - 2].clone()
+            n := parse.integer(digits)
+            if n.ok { return .Some(n.value) }
+            .None
+        },
+        .None => .None,
     }
 }
 
-// A number the report could not read, printed as such rather than as 0.
-fn ms_text(value: Option<i64>) -> string {
-    match value {
-        .Some(ms) => ms.str() + " ms",
-        .None => "unknown".clone(),
-    }
-}
-
-// The timings line of `--timings=json`, or `.None` when none was written (an
-// older compiler, or a build that failed before reporting).
-fn timings_line(diagnostics: &[]string) -> Option<string> {
-    for i in 0..diagnostics.len {
-        if text.starts_with(diagnostics[i], TIMINGS_PREFIX) { return .Some(diagnostics[i].clone()) }
+// A count from the parenthesised tail: `fns=2841`. `.None` when absent.
+fn count(words: &[]string, name: string) -> Option<i64> {
+    prefix := name + "="
+    for i in 0..words.len {
+        if text.starts_with(words[i].clone(), prefix) {
+            n := parse.integer(words[i][prefix.len..words[i].len].clone())
+            if n.ok { return .Some(n.value) }
+            return .None
+        }
     }
     .None
 }
 
-// Splits the compiler's stderr into lines (the timings line included).
-fn stderr_lines(stderr: string) -> []string {
+// The timings line among the compiler's stdout lines, or `.None` when none
+// was written (a compiler without `--timings`, or a build that failed first).
+fn timings_line(lines: &[]string) -> Option<string> {
+    for i in 0..lines.len {
+        if text.starts_with(lines[i].clone(), TIMINGS_PREFIX) { return .Some(lines[i].clone()) }
+    }
+    .None
+}
+
+// Non-empty lines of a stream.
+fn stream_lines(stream: string) -> []string {
     mut out: []string = []
-    mut cursor := text.lines(stderr.as_str())
+    mut cursor := text.lines(stream.as_str())
     while cursor.advance() {
         line := cursor.current().to_string()
         if line.len > 0 { out.push(move line) }
     }
     out
+}
+
+// The compiler's accounting as one line of text: every phase in the order the
+// compiler wrote them, then the counts. Reads only what the line says.
+fn describe_timings(line: string) -> string {
+    body := line[TIMINGS_PREFIX.len..line.len].clone()
+    mut words := text.split(body, " ")
+    mut out: string = "storm: compiler"
+    for i in 0..words.len {
+        words[i] = text.replace(text.replace(text.trim(words[i].clone()), "(", ""), ";", "")
+        name := phase_name(words[i].clone())
+        match name {
+            .Some(n) => {
+                if text.ends_with(out.clone(), " ms") { out = out + "," }
+                out = out + " " + n + " " + ms_text(phase_ms(words[i].clone())) + " ms"
+            },
+            .None => {},
+        }
+    }
+    if text.ends_with(out.clone(), " ms") { out = out + ";" }
+    out = out + " types " + ms_text(count(&words, "types")) + ", functions " + ms_text(count(&words, "fns")) + ", bodies " + ms_text(count(&words, "bodies"))
+    out
+}
+
+// A number the report could not read, printed as such rather than as 0.
+fn ms_text(value: Option<i64>) -> string {
+    match value {
+        .Some(n) => n.str(),
+        .None => "unknown".clone(),
+    }
 }
 
 fn main() -> i32 {
@@ -98,17 +145,18 @@ fn main() -> i32 {
     _ := sys.remove_file(binary())
 
     started := sys.now_ms()
-    mut output := process.run("dunder", ["build", "--timings=json"])
-    if output.code == 127 { output = process.run(installed_compiler(), ["build", "--timings=json"]) }
+    mut output := process.run("dunder", ["build", "--timings"])
+    if output.code == 127 { output = process.run(installed_compiler(), ["build", "--timings"]) }
     elapsed := sys.now_ms() - started
-    stderr := output.stderr_text()
 
     // Everything the compiler said that is not the timings line is a
     // diagnostic; keep it visible, in order, on the stream it came from.
-    diagnostics := stderr_lines(stderr)
-    for i in 0..diagnostics.len {
-        if !text.starts_with(diagnostics[i], TIMINGS_PREFIX) { _ := sys.eprint(diagnostics[i]) }
+    stdout := stream_lines(output.stdout_text())
+    stderr := stream_lines(output.stderr_text())
+    for i in 0..stdout.len {
+        if !text.starts_with(stdout[i].clone(), TIMINGS_PREFIX) { _ := sys.eprint(stdout[i].clone()) }
     }
+    for i in 0..stderr.len { _ := sys.eprint(stderr[i].clone()) }
 
     // Both halves matter: a compiler that never started, and one that
     // started and said no. A failed build is fast, and must not read as one.
@@ -119,16 +167,9 @@ fn main() -> i32 {
 
     verdict := if elapsed < BUDGET_MS { "ok" } else { "OVER BUDGET" }
     print("storm: build " + elapsed.str() + " ms of " + BUDGET_MS.str() + " ms budget, " + verdict)
-    match timings_line(&diagnostics) {
-        .Some(line) => {
-            match json.Doc::parse(line) {
-                .Ok(doc) => {
-                    _ := sys.eprint("storm: compiler " + ms_text(phase_ms(&doc, "compiler")) + ", module load " + ms_text(phase_ms(&doc, "module_load_lex_resolve")) + ", " + emitted_functions(&doc).str() + " functions emitted")
-                },
-                .Err(_) => { _ := sys.eprint("storm: compiler phases unknown (timings line did not parse)") },
-            }
-        },
-        .None => { _ := sys.eprint("storm: compiler phases unknown (no --timings=json line)") },
+    match timings_line(&stdout) {
+        .Some(line) => { _ := sys.eprint(describe_timings(line)) },
+        .None => { _ := sys.eprint("storm: compiler phases unknown (no " + TIMINGS_PREFIX + "line on stdout)") },
     }
     if elapsed < BUDGET_MS { return 0 }
     return 1
