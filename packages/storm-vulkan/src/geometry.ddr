@@ -1,0 +1,142 @@
+capability unsafe
+
+import gfx
+import gfx.texture_ids as ids
+import sys
+import std.ffi as ffi
+import .device
+import .state
+
+@repr(C)
+pub struct Mesh {
+    buffer: state.Buffer,
+    id: i64,
+    index_offset: u64,
+    corners: u32,
+    indexed: u32,
+}
+
+@link("c")
+extern "C" {
+    @link_name("calloc") fn allocate(count: usize, bytes: usize) -> ptr
+    @link_name("free") fn deallocate(memory: ptr)
+    @link_name("memcpy") fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
+}
+
+// VkIndexType from vulkan_core.h.
+enum IndexType { UInt32 = 1 }
+
+unsafe fn identity(index: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("geometry identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(index, 2 * serial + 2))
+        }
+    }
+    .Err("geometry identities are exhausted")
+}
+
+unsafe fn slot(r: &state.Renderer, index: i32) -> ptr {
+    ptr(usize(r.meshes.table) + usize(index) * size_of(Mesh))
+}
+
+pub unsafe fn live(r: &state.Renderer, handle: gfx.GeometryHandle) -> bool {
+    index := ids.index(handle.id)
+    if handle.id <= 0 || index < 0 || index >= r.meshes.count { return false }
+    owner: u8 = 0
+    ffi.from_ptr<Mesh>(slot(r, index)).as_ref(&owner).unwrap().id == handle.id
+}
+
+pub unsafe fn get(r: &state.Renderer, handle: gfx.GeometryHandle) -> Result<Mesh, string> {
+    if !live(r, handle) { return .Err("expired or foreign geometry handle") }
+    owner: u8 = 0
+    .Ok(ffi.from_ptr<Mesh>(slot(r, ids.index(handle.id))).as_ref(&owner).unwrap().clone())
+}
+
+unsafe fn reserve(r: &mut state.Renderer) -> bool {
+    if r.meshes.count < r.meshes.capacity { return true }
+    capacity := if r.meshes.capacity == 0 { 16 } else { (r.meshes.capacity * 2).min(65535) }
+    if capacity <= r.meshes.capacity { return false }
+    table := allocate(usize(capacity), size_of(Mesh))
+    if table == ptr(0) { return false }
+    if r.meshes.table != ptr(0) {
+        _ := copy_bytes(table, r.meshes.table, usize(r.meshes.count) * size_of(Mesh))
+        deallocate(r.meshes.table)
+    }
+    r.meshes.table = table
+    r.meshes.capacity = capacity
+    true
+}
+
+pub unsafe fn upload(r: &mut state.Renderer, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
+    gfx.validate_geometry(source)?
+    mut index := 0
+    while index < r.meshes.count {
+        owner: u8 = 0
+        if ffi.from_ptr<Mesh>(slot(&r, index)).as_ref(&owner).unwrap().buffer.handle == ptr(0) { break }
+        index += 1
+    }
+    if index == r.meshes.count && !reserve(&mut r) { return .Err("could not grow the retained geometry table") }
+    id := identity(index)?
+    vertex_bytes := u64(source.vertices.len) * 4
+    index_bytes := u64(source.indices.len) * 4
+    indexed := index_bytes > 0
+    mut buffer := match device.create_geometry_buffer(&r, vertex_bytes + index_bytes, indexed) {
+        .Ok(made) => made,
+        .Err(code) => { return .Err("could not allocate retained geometry (" + code.str() + ")") },
+    }
+    _ := copy_bytes(buffer.mapped, addr(&source.vertices[0]), usize(vertex_bytes))
+    if indexed { _ := copy_bytes(ptr(usize(buffer.mapped) + usize(vertex_bytes)), addr(&source.indices[0]), usize(index_bytes)) }
+    r.api.UnmapMemory(r.device, buffer.memory)
+    buffer.mapped = ptr(0)
+    mut owner: u8 = 0
+    place := ffi.from_ptr_mut<Mesh>(slot(&r, index)).as_mut(&mut owner).unwrap()
+    place = Mesh { buffer: buffer, id: id, index_offset: vertex_bytes,
+        corners: u32(source.corner_count()), indexed: if indexed { 1 } else { 0 } }
+    if index == r.meshes.count { r.meshes.count += 1 }
+    .Ok(gfx.GeometryHandle { id: id })
+}
+
+pub unsafe fn record(r: &state.Renderer, mesh: &Mesh) {
+    command := r.commands[r.current]
+    offset: u64 = 0
+    r.api.CmdBindVertexBuffers(command, 0, 1, addr(&mesh.buffer.handle), addr(&offset))
+    if mesh.indexed != 0 {
+        r.api.CmdBindIndexBuffer(command, mesh.buffer.handle, mesh.index_offset, u32(i32(IndexType.UInt32)))
+        r.api.CmdDrawIndexed(command, mesh.corners, 1, 0, 0, 0)
+    } else {
+        r.api.CmdDraw(command, mesh.corners, 1, 0, 0)
+    }
+}
+
+pub unsafe fn free(r: &mut state.Renderer, handle: gfx.GeometryHandle) {
+    if !live(&r, handle) { return }
+    mut owner: u8 = 0
+    place := ffi.from_ptr_mut<Mesh>(slot(&r, ids.index(handle.id))).as_mut(&mut owner).unwrap()
+    place.id = 0
+    r.meshes.retired += 1
+}
+
+unsafe fn destroy_mesh(r: &state.Renderer, index: i32, all: bool) {
+    mut owner: u8 = 0
+    place := ffi.from_ptr_mut<Mesh>(slot(r, index)).as_mut(&mut owner).unwrap()
+    if place.buffer.handle != ptr(0) && (all || place.id == 0) {
+        device.destroy_vertex_buffer(r, &place.buffer)
+        place = zeroed()
+    }
+}
+
+// The frame's fences have all completed. The next recording may reuse slots.
+pub unsafe fn collect(r: &mut state.Renderer) {
+    if r.meshes.retired == 0 { return }
+    for i in 0..r.meshes.count { destroy_mesh(&r, i, false) }
+    r.meshes.retired = 0
+}
+
+pub unsafe fn destroy(r: &mut state.Renderer) {
+    for i in 0..r.meshes.count { destroy_mesh(&r, i, true) }
+    if r.meshes.table != ptr(0) { deallocate(r.meshes.table) }
+    r.meshes = zeroed()
+}

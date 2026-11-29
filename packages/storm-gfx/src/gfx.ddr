@@ -12,6 +12,7 @@
 // the top-left corner. A backend whose platform differs absorbs the
 // difference (docs/design.md, principle 7).
 
+import std.array as array
 import std.math as _
 
 pub enum Key {
@@ -435,6 +436,22 @@ pub trait Device {
         .Err("this device does not support legacy mesh drawing")
     }
 
+    // Retained geometry is optional. Upload borrows the source until the
+    // call returns. Handles belong to the issuing device. Free invalidates
+    // a handle immediately and keeps recorded draws alive through submission.
+    fn supports_geometry(&self) -> bool { false }
+    fn upload_geometry(&mut self, geometry: &GeometryView) -> Result<GeometryHandle, string> {
+        .Err("this device does not support retained geometry")
+    }
+    fn geometry_live(&self, handle: GeometryHandle) -> bool { false }
+    fn free_geometry(&mut self, handle: GeometryHandle) {}
+    fn draw_geometry(&mut self, handle: GeometryHandle, draw: &MeshDraw) -> Result<(), string> {
+        .Err("this device does not support retained geometry")
+    }
+    fn shadow_geometry(&mut self, handle: GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
+        .Err("this device does not support retained geometry shadows")
+    }
+
     // Finish the sampled scene and open its display target for native-resolution UI.
     fn post_process(&mut self, settings: &PostProcess) -> Result<(), string> { .Err("this device does not support post-processing") }
 
@@ -600,15 +617,80 @@ pub struct Geometry {
     indices: []u32,
 }
 
+// Borrowed upload data; the GPU resource owns its own copy after upload.
+pub struct GeometryView { vertices: &[]f32, indices: &[]u32 }
+pub struct GeometryHandle { id: i64 }
+
+pub fn geometry_view(vertices: &[]f32, indices: &[]u32) -> GeometryView from (vertices, indices) {
+    GeometryView { vertices: vertices, indices: indices }
+}
+
+impl GeometryView {
+    pub fn vertex_count(&self) -> i32 { self.vertices.len / VERTEX_FLOATS }
+    pub fn corner_count(&self) -> i32 {
+        if self.indices.len > 0 { self.indices.len } else { self.vertex_count() }
+    }
+
+    pub fn valid(&self) -> bool {
+        if self.vertices.len % VERTEX_FLOATS != 0 || self.corner_count() % 3 != 0 { return false }
+        count := u32(self.vertex_count())
+        for i in 0..self.indices.len { if self.indices[i] >= count { return false } }
+        true
+    }
+}
+
+pub fn validate_geometry(source: &GeometryView) -> Result<(), string> {
+    if source.vertices.len == 0 || !source.valid() { return .Err("geometry must contain complete triangles and valid indices") }
+    for i in 0..source.vertices.len {
+        if !source.vertices[i].is_finite() { return .Err("geometry contains a non-finite vertex value") }
+    }
+    .Ok
+}
+
 // A surface drawn as a soup: every vertex in order, no index list.
 pub fn soup(move vertices: []f32) -> Geometry {
     Geometry { vertices: move vertices, indices: [] }
 }
 
+struct GeometryCorner { bits: [i32; VERTEX_FLOATS], corner: i32 }
+
+fn by_geometry_corner(a: &GeometryCorner, b: &GeometryCorner) -> Ordering {
+    for word in 0..VERTEX_FLOATS {
+        if a.bits[word] < b.bits[word] { return .Less }
+        if a.bits[word] > b.bits[word] { return .Greater }
+    }
+    .Equal
+}
+
+// Index a triangle stream by all vertex attributes, keeping its winding and
+// seams. Signed zeros retain their original bit patterns too.
+pub fn index_triangles(vertices: &[]f32) -> Result<Geometry, string> {
+    validate_geometry(&geometry_view(vertices, &[]))?
+    count := vertices.len / VERTEX_FLOATS
+    mut corners: []GeometryCorner = []
+    corners.reserve(count)
+    for corner in 0..count {
+        mut bits: [i32; VERTEX_FLOATS] = [0; VERTEX_FLOATS]
+        for word in 0..VERTEX_FLOATS { bits[word] = vertices[corner * VERTEX_FLOATS + word].to_bits() }
+        corners.push(GeometryCorner { bits: bits, corner: corner })
+    }
+    array.sort_by(&mut corners, by_geometry_corner)
+    mut indexed := Geometry { vertices: [], indices: [] }
+    array.resize(&mut indexed.indices, count, u32(0))
+    for i in 0..count {
+        if i == 0 || by_geometry_corner(&corners[i - 1], &corners[i]) != .Equal {
+            offset := corners[i].corner * VERTEX_FLOATS
+            for word in 0..VERTEX_FLOATS { indexed.vertices.push(vertices[offset + word]) }
+        }
+        indexed.indices[corners[i].corner] = u32(indexed.vertices.len / VERTEX_FLOATS - 1)
+    }
+    .Ok(move indexed)
+}
+
 // The bytes a backend uploads for the surface: the vertices and, when
 // there are any, the indices (four bytes each, after the vertices).
 pub fn geometry_bytes(geometry: &Geometry) -> u64 {
-    u64(geometry.vertices.len + geometry.indices.len) * 4
+    (u64(geometry.vertices.len) + u64(geometry.indices.len)) * 4
 }
 
 impl Geometry {
@@ -616,19 +698,11 @@ impl Geometry {
     // else the vertex count. The stream must be whole vertices and a
     // whole number of triangles either way; `valid` is what a backend
     // checks before it uploads.
-    pub fn corner_count(&self) -> i32 {
-        if self.indices.len > 0 { return self.indices.len }
-        self.vertices.len / VERTEX_FLOATS
-    }
+    pub fn view(&self) -> GeometryView from self { geometry_view(&self.vertices, &self.indices) }
+    pub fn corner_count(&self) -> i32 { self.view().corner_count() }
     pub fn triangle_count(&self) -> i32 { self.corner_count() / 3 }
     pub fn indexed(&self) -> bool { self.indices.len > 0 }
-    pub fn valid(&self) -> bool {
-        if self.vertices.len % VERTEX_FLOATS != 0 { return false }
-        if self.corner_count() % 3 != 0 { return false }
-        if self.indices.len == 0 { return true }
-        for i in self.indices { if i >= u32(self.vertices.len / VERTEX_FLOATS) { return false } }
-        true
-    }
+    pub fn valid(&self) -> bool { self.view().valid() }
     // The same surface as a soup: each index visits its vertex. What a
     // consumer without an index path draws, and what it costs: one vertex
     // per corner instead of one per file vertex.

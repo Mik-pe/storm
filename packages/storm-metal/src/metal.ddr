@@ -26,6 +26,7 @@ import std.sys as sys
 import .appkit as appkit
 import .capture as capture
 import .device as device
+import .geometry
 import .enums as enums
 import .ibl as ibl
 import .objc as objc
@@ -77,6 +78,7 @@ pub struct Renderer {
     environment: ibl.Environment,
     // Material textures: slot 0 is the white fallback (texture.ddr).
     textures: []texture.Texture,
+    meshes: []geometry.Mesh,
     // The flat normal a missing normal map binds.
     flat: texture.Flat,
     atlas: ui.Atlas,
@@ -139,7 +141,7 @@ unsafe fn empty() -> Renderer {
         depth_write: ptr(0), depth_test: ptr(0), depth_off: ptr(0),
         shadow_sampler: ptr(0), shadow_map: ptr(0), depth_buffer: ptr(0), scene_color: ptr(0),
         environment: ibl.empty(),
-        textures: [],
+        textures: [], meshes: [],
         flat: texture.Flat { image: ptr(0), sampler: ptr(0) },
         atlas: ui.empty(),
         vertices: [no_buffer(), no_buffer()],
@@ -434,14 +436,26 @@ unsafe fn record_shadow(r: &mut Renderer) -> Result<(), string> {
     .Ok
 }
 
-unsafe fn record_shadow_mesh(r: &mut Renderer, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
-    if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
-    if !append_vertices(&mut r, &vertices) { return .Err(NOT_A_MESH) }
+unsafe fn shadow_model(r: &mut Renderer, model: &[f32; 16]) {
     mut push: [f32; SHADOW_FLOATS] = [0.0; SHADOW_FLOATS]
     for i in 0..16 { push[i] = r.sky.light_vp[i] }
     for i in 0..16 { push[16 + i] = model[i] }
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push[0]), u64(SHADOW_FLOATS * 4), 1)
+}
+
+unsafe fn record_shadow_mesh(r: &mut Renderer, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
+    if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
+    if !append_vertices(&mut r, &vertices) { return .Err(NOT_A_MESH) }
+    shadow_model(&mut r, model)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
+    .Ok
+}
+
+unsafe fn record_shadow_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
+    if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
+    mesh := geometry.get(&r.meshes, handle)?
+    shadow_model(&mut r, model)
+    geometry.record(&r.objc, r.encoder, &mesh)
     .Ok
 }
 
@@ -551,23 +565,41 @@ unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
     }
 }
 
-unsafe fn record_mesh(r: &mut Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
-    require_main(&r)?
+unsafe fn mesh_ready(r: &Renderer, draw: &gfx.MeshDraw) -> Result<(), string> {
+    require_main(r)?
     textures := &draw.material.textures
     for id in [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id] {
         if id != 0 && !texture.live(&r.textures, id) { return .Err("invalid or expired texture handle") }
     }
+    .Ok
+}
+
+unsafe fn mesh_material(r: &mut Renderer, draw: &gfx.MeshDraw) {
+    textures := &draw.material.textures
     if draw.surface == .Blended {
         use_pipeline(&mut r, r.glass_pipeline.state, r.glass_pipeline.cull, r.depth_test)
     } else {
         use_pipeline(&mut r, r.mesh_pipeline.state, r.mesh_pipeline.cull, r.depth_write)
     }
-    if !append_vertices(&mut r, &vertices) { return .Err(NOT_A_MESH) }
     push := draw_data.pack_mesh(draw, textures.normal.id != 0)
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
     pass.fragment_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
     bind_material_textures(&mut r, textures)
+}
+
+unsafe fn record_mesh(r: &mut Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
+    mesh_ready(&r, draw)?
+    if !append_vertices(&mut r, vertices) { return .Err(NOT_A_MESH) }
+    mesh_material(&mut r, draw)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
+    .Ok
+}
+
+unsafe fn record_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
+    mesh_ready(&r, draw)?
+    mesh := geometry.get(&r.meshes, handle)?
+    mesh_material(&mut r, draw)
+    geometry.record(&r.objc, r.encoder, &mesh)
     .Ok
 }
 
@@ -664,6 +696,7 @@ unsafe fn destroy(r: &mut Renderer) {
     cancel_recording(&mut r)
     _ := retire_all(&mut r)
     for i in 0..IN_FLIGHT { device.release_buffer(&r.objc, &mut r.vertices[i]) }
+    geometry.destroy(&r.objc, &mut r.meshes)
     texture.destroy(&r.objc, &mut r.textures)
     texture.destroy_flat(&r.objc, &mut r.flat)
     ui.destroy(&r.objc, &mut r.atlas)
@@ -809,6 +842,26 @@ impl gfx.Device for Renderer {
 
     fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string> {
         unsafe { record_sky(&mut self, &inv_view_projection) }
+    }
+
+    fn supports_geometry(&self) -> bool { true }
+
+    fn upload_geometry(&mut self, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
+        unsafe { geometry.upload(&self.objc, self.device, &mut self.meshes, source) }
+    }
+
+    fn geometry_live(&self, handle: gfx.GeometryHandle) -> bool { geometry.live(&self.meshes, handle) }
+
+    fn free_geometry(&mut self, handle: gfx.GeometryHandle) {
+        unsafe { geometry.free(&self.objc, &mut self.meshes, handle) }
+    }
+
+    fn draw_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
+        unsafe { record_geometry(&mut self, handle, draw) }
+    }
+
+    fn shadow_geometry(&mut self, handle: gfx.GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
+        unsafe { record_shadow_geometry(&mut self, handle, model) }
     }
 
     fn draw_mesh(&mut self, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {

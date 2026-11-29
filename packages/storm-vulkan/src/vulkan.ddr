@@ -23,6 +23,7 @@ import std.sys as sys
 import vk.api as api
 import .depth as depth
 import .device as device
+import .geometry
 import vk.enums as enums
 import .headless as headless
 import .ibl as ibl
@@ -341,6 +342,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
         if waited != 0 { return .Err(gpu_error("waiting for the frame fence failed", waited)) }
     }
     // Every set of the last frame is out of use now: its pool starts over.
+    geometry.collect(&mut r)
     texture.begin_frame(&mut r)?
     if r.presentation.context != ptr(0) && (r.rebuildSurface != 0 || r.resizePending != 0 || r.window.handle == ptr(0)) {
         (width, height) := presentation.drawable_size(&r.presentation)
@@ -469,27 +471,18 @@ unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawRes
     DrawResult { ok: true, error: "", frames: r.frameIndex }
 }
 
-unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> DrawResult {
-    if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "mesh requires an open scene") }
-    if vertices.len % gfx.VERTEX_FLOATS != 0 { return draw_error(r.frameIndex, "vertices must be [x,y,z,nx,ny,nz,u,v]") }
-    for i in 0..vertices.len {
-        if !vertices[i].is_finite() { return draw_error(r.frameIndex, "non-finite vertex value") }
-    }
-    bytes := u64(vertices.len) * 4
-    offset := r.vertexCursor
-    if offset > r.vertex.capacity || bytes > r.vertex.capacity - offset {
-        return draw_error(r.frameIndex, "vertex list exceeds the mapped vertex buffer")
-    }
+unsafe fn mesh_ready(r: &state.Renderer) -> Result<(), string> {
+    if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return .Err("mesh requires an open scene") }
+    .Ok
+}
+
+unsafe fn mesh_material(r: &mut state.Renderer, draw: &gfx.MeshDraw) -> Result<(), string> {
     textures := &draw.material.textures
     material_set := texture.bind(&mut r, textures)
     if material_set == ptr(0) {
-        if !texture.valid_material(&r, textures) { return draw_error(r.frameIndex, "invalid or expired texture handle") }
-        return draw_error(r.frameIndex, "the frame's material descriptor sets are used up")
+        if !texture.valid_material(&r, textures) { return .Err("invalid or expired texture handle") }
+        return .Err("the frame's material descriptor sets are used up")
     }
-    if vertices.len > 0 {
-        _ := copy_bytes(ptr(usize(r.vertex.mapped) + usize(offset)), addr(&vertices[0]), usize(bytes))
-    }
-    r.vertexCursor = offset + bytes
     slot := r.current
     push := draw_data.pack_mesh(draw, textures.normal.id != 0)
     if draw.surface == .Blended {
@@ -498,10 +491,38 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.MeshDra
         r.api.CmdBindPipeline(r.commands[slot], 0, r.pipeline)
     }
     r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
-    r.api.CmdBindVertexBuffers(r.commands[slot], 0, 1, addr(&r.vertex.handle), addr(&offset))
     r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.MESH_BYTES, addr(&push))
+    .Ok
+}
+
+unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
+    mesh_ready(&r)?
+    if vertices.len % gfx.VERTEX_FLOATS != 0 { return .Err("vertices must be [x,y,z,nx,ny,nz,u,v]") }
+    for i in 0..vertices.len {
+        if !vertices[i].is_finite() { return .Err("non-finite vertex value") }
+    }
+    bytes := u64(vertices.len) * 4
+    offset := r.vertexCursor
+    if offset > r.vertex.capacity || bytes > r.vertex.capacity - offset {
+        return .Err("vertex list exceeds the mapped vertex buffer")
+    }
+    mesh_material(&mut r, draw)?
+    if vertices.len > 0 {
+        _ := copy_bytes(ptr(usize(r.vertex.mapped) + usize(offset)), addr(&vertices[0]), usize(bytes))
+    }
+    r.vertexCursor = offset + bytes
+    slot := r.current
+    r.api.CmdBindVertexBuffers(r.commands[slot], 0, 1, addr(&r.vertex.handle), addr(&offset))
     r.api.CmdDraw(r.commands[slot], u32(vertices.len / gfx.VERTEX_FLOATS), 1, 0, 0)
-    DrawResult { ok: true, error: "", frames: r.frameIndex }
+    .Ok
+}
+
+unsafe fn retained_pass(r: &mut state.Renderer, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
+    mesh_ready(&r)?
+    mesh := geometry.get(&r, handle)?
+    mesh_material(&mut r, draw)?
+    geometry.record(&r, &mesh)
+    .Ok
 }
 
 unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
@@ -761,12 +782,59 @@ impl gfx.Device for Window {
         }
     }
 
+    fn supports_geometry(&self) -> bool { true }
+
+    fn upload_geometry(&mut self, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            geometry.upload(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), source)
+        }
+    }
+
+    fn geometry_live(&self, handle: gfx.GeometryHandle) -> bool {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return false }
+            owner: u8 = 0
+            geometry.live(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle)
+        }
+    }
+
+    fn free_geometry(&mut self, handle: gfx.GeometryHandle) {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return }
+            mut owner: u8 = 0
+            geometry.free(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+        }
+    }
+
+    fn draw_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            retained_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, draw)
+        }
+    }
+
+    fn shadow_geometry(&mut self, handle: gfx.GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            owner: u8 = 0
+            shadow.retained(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle, model)
+        }
+    }
+
     fn draw_mesh(&mut self, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
         unsafe {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return drawn(mesh_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), vertices, draw))
+            return mesh_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), vertices, draw)
         }
     }
 
@@ -898,6 +966,7 @@ unsafe fn teardown(r: &mut state.Renderer) {
         post.destroy(&mut r)
         pipeline.destroy(&mut r)
         ibl.destroy(&mut r)
+        geometry.destroy(&mut r)
         texture.destroy(&mut r)
         shadow.destroy(&mut r)
         depth.destroy(&mut r)

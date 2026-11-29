@@ -1,0 +1,83 @@
+capability unsafe
+
+import gfx
+import gfx.texture_ids as ids
+import sys
+import .device
+import .objc
+import .pass
+
+pub struct Mesh {
+    buffer: device.Buffer,
+    id: i64,
+    index_offset: u64,
+    corners: u64,
+    indexed: bool,
+}
+
+unsafe fn identity(slot: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("geometry identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(slot, 2 * serial + 1))
+        }
+    }
+    .Err("geometry identities are exhausted")
+}
+
+pub fn live(meshes: &[]Mesh, handle: gfx.GeometryHandle) -> bool {
+    index := ids.index(handle.id)
+    handle.id > 0 && index >= 0 && index < meshes.len && meshes[index].id == handle.id
+}
+
+pub fn get(meshes: &[]Mesh, handle: gfx.GeometryHandle) -> Result<Mesh, string> {
+    if !live(meshes, handle) { return .Err("expired or foreign geometry handle") }
+    .Ok(meshes[ids.index(handle.id)].clone())
+}
+
+pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, meshes: &mut []Mesh, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
+    gfx.validate_geometry(source)?
+    mut slot := 0
+    while slot < meshes.len && meshes[slot].id != 0 { slot += 1 }
+    if slot >= 65535 { return .Err("the retained geometry table is full") }
+    id := identity(slot)?
+    vertex_bytes := u64(source.vertices.len) * 4
+    index_bytes := u64(source.indices.len) * 4
+    capacity := vertex_bytes + index_bytes
+    mut buffer := device.vertex_buffer(rt, gpu, capacity, capacity)?
+    mut cursor: u64 = 0
+    ok := device.append(&buffer, &mut cursor, vertex_bytes, addr(&source.vertices[0])) &&
+        (source.indices.len == 0 || device.append(&buffer, &mut cursor, index_bytes, addr(&source.indices[0])))
+    if !ok {
+        device.release_buffer(rt, &mut buffer)
+        return .Err("could not fill the retained geometry buffer")
+    }
+    mesh := Mesh { buffer: buffer, id: id, index_offset: vertex_bytes, corners: u64(source.corner_count()), indexed: source.indices.len > 0 }
+    if slot == meshes.len { meshes.push(mesh) } else { meshes[slot] = mesh }
+    .Ok(gfx.GeometryHandle { id: id })
+}
+
+pub unsafe fn record(rt: &objc.Runtime, encoder: ptr, mesh: &Mesh) {
+    pass.vertex_buffer(rt, encoder, mesh.buffer.handle, 0, 0)
+    if mesh.indexed {
+        pass.indexed_triangles(rt, encoder, mesh.buffer.handle, mesh.index_offset, mesh.corners)
+    } else {
+        pass.triangles(rt, encoder, mesh.corners)
+    }
+}
+
+// The command buffer retains buffers it has recorded. Drop the owner's
+// reference now, while the handle immediately becomes unavailable.
+pub unsafe fn free(rt: &objc.Runtime, meshes: &mut []Mesh, handle: gfx.GeometryHandle) {
+    if !live(&meshes, handle) { return }
+    slot := ids.index(handle.id)
+    device.release_buffer(rt, &mut meshes[slot].buffer)
+    meshes[slot].id = 0
+}
+
+pub unsafe fn destroy(rt: &objc.Runtime, meshes: &mut []Mesh) {
+    for i in 0..meshes.len { device.release_buffer(rt, &mut meshes[i].buffer) }
+    meshes.clear()
+}
