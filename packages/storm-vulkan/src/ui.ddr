@@ -3,18 +3,19 @@ capability unsafe
 import std.ffi as ffi
 import .device as device
 import gfx
+import gfx.texture_ids as ids
 import vk.enums as enums
 import vk.layout as vk2
 import .pipeline as pipelines
 import .shader as shader
 import .state as state
 import .records as records
+import .texture as textures
 
 // Immediate-mode UI drawing.
 //
-// A growing vertex stream holds solid rectangles and glyph quads. Rectangles
-// use uv.x < 0 and are filled with the vertex colour; glyphs sample the
-// coverage atlas uploaded from the text package.
+// A growing vertex stream holds solid rectangles, glyphs and images.
+// Only atlas batches use uv.x < 0 for a solid fill.
 
 // The coverage bytes are widened to f32 before upload, so the atlas is a
 // single-channel float image (finding 30: linear-tiled R8 did not sample here).
@@ -28,6 +29,9 @@ pub struct Atlas {
     pipeline: ptr,
     pipelineLayout: ptr,
     texture: state.SampledTexture,
+    imagePool: ptr,
+    imageSets: [ptr; textures.CAPACITY],
+    imageIds: [i64; textures.CAPACITY],
     atlasImage: ptr,
     atlasMemory: ptr,
     atlasView: ptr,
@@ -49,6 +53,8 @@ extern "C" {
     fn release(address: ptr)
     @link_name("memcpy")
     fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
+    @link_name("memset")
+    fn fill_bytes(destination: ptr, value: i32, bytes: usize) -> ptr
 }
 
 const ATLAS_SIZE: u32 = 1024
@@ -59,51 +65,47 @@ const ATLAS_SIZE: u32 = 1024
 // inverts whatever is underneath and painted a box around every glyph (dogfood
 // finding 40).
 
-@repr(C)
-struct AtlasImage { image: ptr, memory: ptr, mapped: ptr }
-
 unsafe fn create_atlas(r: &mut state.Renderer) -> state.SetupStep {
-    mut words: [u32; 22] = [0; 22]
-    words[0] = 14
-    words[5] = 1
-    words[6] = enums.format(.R32_SFLOAT)
-    words[7] = ATLAS_SIZE
-    words[8] = ATLAS_SIZE
-    words[9] = 1
-    words[10] = 1
-    words[11] = 1
-    words[12] = 1
-    words[13] = 1 // OPTIMAL: linear-tiled images are not sampleable here
-    words[14] = 6 // VK_IMAGE_USAGE_SAMPLED_BIT | TRANSFER_DST_BIT
-    mut image := ptr(0)
-    mut code := r.api.CreateImage(r.device, addr(&mut words[0]), ptr(0), addr(&mut image))
+    format := enums.format(.R32_SFLOAT)
+    info := device.image_2d_info(format, ATLAS_SIZE, ATLAS_SIZE, .Optimal, .TransferDstSampled)
+    mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut r.atlas.atlasImage))
     if code != 0 { return device.fail(&mut r, code, .Ui) }
     mut requirements: vk2.MemoryRequirements = zeroed()
-    r.api.GetImageMemoryRequirements(r.device, image, addr(&mut requirements))
-    mut memory := ptr(0)
-    code = device.allocate(&r, &requirements, .Some(enums.Memory.HostVisibleCoherent), addr(&mut memory))
+    r.api.GetImageMemoryRequirements(r.device, r.atlas.atlasImage, addr(&mut requirements))
+    code = device.allocate(&r, &requirements, .None, addr(&mut r.atlas.atlasMemory))
     if code != 0 { return device.fail(&mut r, code, .Ui) }
-    if memory == ptr(0) { return .Ui }
-    code = r.api.BindImageMemory(r.device, image, memory, 0)
+    if r.atlas.atlasMemory == ptr(0) { return .Ui }
+    code = r.api.BindImageMemory(r.device, r.atlas.atlasImage, r.atlas.atlasMemory, 0)
     if code != 0 { return device.fail(&mut r, code, .Ui) }
     mut view_info: vk2.ImageViewCreateInfo = vk2.ImageViewCreateInfo::new()
-    view_info.image = image
+    view_info.image = r.atlas.atlasImage
     view_info.viewType = enums.image_view_type(.Type2D)
-    view_info.format = enums.format(.R32_SFLOAT)
+    view_info.format = format
     view_info.subresourceRange.aspectMask = enums.image_aspect(.Color)
     view_info.subresourceRange.levelCount = 1
     view_info.subresourceRange.layerCount = 1
-    mut view := ptr(0)
-    code = r.api.CreateImageView(r.device, addr(&view_info), ptr(0), addr(&mut view))
+    code = r.api.CreateImageView(r.device, addr(&view_info), ptr(0), addr(&mut r.atlas.atlasView))
     if code != 0 { return device.fail(&mut r, code, .Ui) }
 
-    r.atlas.atlasImage = image
-    r.atlas.atlasMemory = memory
-    r.atlas.atlasView = view
+    code = clear_atlas(&mut r)
+    if code != 0 { return device.fail(&mut r, code, .Ui) }
     code = device.sampled_texture(&r.api, r.device, &mut r.atlas.texture)
     if code != 0 { return device.fail(&mut r, code, .Ui) }
-    device.sample_view(&r, &r.atlas.texture, view)
+    device.sample_view(&r, &r.atlas.texture, r.atlas.atlasView)
     .Ready
+}
+
+unsafe fn clear_atlas(r: &mut state.Renderer) -> i32 {
+    bytes := u64(ATLAS_SIZE) * u64(ATLAS_SIZE) * 4
+    mut staging := ptr(0)
+    mut memory := ptr(0)
+    mut mapped := ptr(0)
+    code := device.staging_buffer(&r, bytes, addr(&mut staging), addr(&mut memory), addr(&mut mapped))
+    if code != 0 { return code }
+    _ := fill_bytes(mapped, 0, usize(bytes))
+    copied := record_atlas_copy(&mut r, staging, i32(ATLAS_SIZE), i32(ATLAS_SIZE), true)
+    device.release_staging(&r, staging, memory)
+    copied
 }
 
 unsafe fn create_pipeline(r: &mut state.Renderer) -> state.SetupStep {
@@ -122,7 +124,7 @@ unsafe fn create_pipeline(r: &mut state.Renderer) -> state.SetupStep {
     // never touch depth. One vertex is gfx.UI_FLOATS floats: xy = position,
     // zw = uv, rgba.
     mut push_range: vk2.PushConstantRange = zeroed()
-    push_range.stageFlags = enums.shader_stage(.Vertex)
+    push_range.stageFlags = enums.shader_stage(.VertexFragment)
     push_range.size = gfx.UI_PUSH_BYTES
     mut layout_info: vk2.PipelineLayoutCreateInfo = vk2.PipelineLayoutCreateInfo::new()
     layout_info.setLayoutCount = 1
@@ -145,11 +147,33 @@ unsafe fn create_pipeline(r: &mut state.Renderer) -> state.SetupStep {
     .Ready
 }
 
+unsafe fn create_image_sets(r: &mut state.Renderer) -> state.SetupStep {
+    count := u32(textures.CAPACITY)
+    size := vk2.DescriptorPoolSize { type: enums.descriptor_type(.CombinedImageSampler), descriptorCount: count }
+    mut pool: vk2.DescriptorPoolCreateInfo = vk2.DescriptorPoolCreateInfo::new()
+    pool.maxSets = count
+    pool.poolSizeCount = 1
+    pool.pPoolSizes = addr(&size)
+    mut code := r.api.CreateDescriptorPool(r.device, addr(&pool), ptr(0), addr(&mut r.atlas.imagePool))
+    if code != 0 { return device.fail(&mut r, code, .Ui) }
+
+    layouts: [ptr; textures.CAPACITY] = [r.atlas.texture.layout; textures.CAPACITY]
+    mut allocation: vk2.DescriptorSetAllocateInfo = vk2.DescriptorSetAllocateInfo::new()
+    allocation.descriptorPool = r.atlas.imagePool
+    allocation.descriptorSetCount = count
+    allocation.pSetLayouts = addr(&layouts[0])
+    code = r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut r.atlas.imageSets[0]))
+    if code != 0 { return device.fail(&mut r, code, .Ui) }
+    .Ready
+}
+
 // Each helper hands back the step that fell with the driver's code recorded;
 // setup() forwards it. Rewriting both as `.Ui` with a text of its own once
 // reported a pipeline failure as "no atlas" (dogfood 128).
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     mut step := create_atlas(&mut r)
+    if step != .Ready { return step }
+    step = create_image_sets(&mut r)
     if step != .Ready { return step }
     step = create_pipeline(&mut r)
     if step != .Ready { return step }
@@ -185,7 +209,7 @@ pub unsafe fn upload_atlas(r: &mut state.Renderer, pixels: []u8, width: i32, hei
     widened.reserve(pixels.len)
     for i in 0..pixels.len { widened.push(f32(pixels[i]) / 255.0) }
     _ := copy_bytes(mapped, ptr(usize(addr(&widened[0]))), usize(pixels_count * 4))
-    code = record_atlas_copy(&mut r, staging, width, height)
+    code = record_atlas_copy(&mut r, staging, width, height, false)
     device.release_staging(&r, staging, staging_memory)
     if code != 0 { _ := device.fail(&mut r, code, .Ui); return .Err("atlas upload failed at " + device.describe(&r, .Ui)) }
     .Ok
@@ -194,7 +218,7 @@ pub unsafe fn upload_atlas(r: &mut state.Renderer, pixels: []u8, width: i32, hei
 // Record and submit the staging-to-atlas copy on a one-time command buffer.
 // One cleanup at the end: every step is skipped once an earlier one failed,
 // and the command buffer is freed if it was ever allocated.
-unsafe fn record_atlas_copy(r: &mut state.Renderer, staging: ptr, width: i32, height: i32) -> i32 {
+unsafe fn record_atlas_copy(r: &mut state.Renderer, staging: ptr, width: i32, height: i32, initial: bool) -> i32 {
     mut alloc: vk2.CommandBufferAllocateInfo = vk2.CommandBufferAllocateInfo::new()
     alloc.commandPool = r.pool
     alloc.level = 0
@@ -207,7 +231,12 @@ unsafe fn record_atlas_copy(r: &mut state.Renderer, staging: ptr, width: i32, he
         code = r.api.BeginCommandBuffer(cmd, addr(&begin))
     }
     if code == 0 {
-        records.transition_image(&r, cmd, r.atlas.atlasImage, 0, 1, 1, records.transition(.Undefined, .TransferDstOptimal, .None, .TransferWrite, .FragmentShader, .Transfer))
+        transition := if initial {
+            records.transition(.Undefined, .TransferDstOptimal, .None, .TransferWrite, .TopOfPipe, .Transfer)
+        } else {
+            records.transition(.ShaderReadOnlyOptimal, .TransferDstOptimal, .ShaderRead, .TransferWrite, .FragmentShader, .Transfer)
+        }
+        records.transition_image(&r, cmd, r.atlas.atlasImage, 0, 1, 1, transition)
         mut copy: vk2.BufferImageCopy = zeroed()
         copy.imageSubresource.aspectMask = enums.image_aspect(.Color)
         copy.imageSubresource.mipLevel = 0
@@ -270,25 +299,84 @@ unsafe fn reserve(r: &mut state.Renderer, bytes: u64) -> Result<(), string> {
     .Ok
 }
 
+// The texture table reserves retired slots until the frame fence. Updating
+// a set for its next generation therefore cannot change a recorded draw.
+unsafe fn prepare_image_set(r: &mut state.Renderer, id: i64) {
+    slot := ids.index(id)
+    set := r.atlas.imageSets[slot]
+    if r.atlas.imageIds[slot] == id { return }
+    mut owner: u8 = 0
+    table := ffi.from_ptr<textures.Table>(r.material.table).as_ref(&owner).unwrap()
+    image := vk2.DescriptorImageInfo {
+        sampler: textures.sampler_of(table, id),
+        imageView: textures.view_of(table, id), imageLayout: enums.image_layout(.ShaderReadOnlyOptimal)
+    }
+    mut write: vk2.WriteDescriptorSet = vk2.WriteDescriptorSet::new()
+    write.dstSet = set
+    write.descriptorCount = 1
+    write.descriptorType = enums.descriptor_type(.CombinedImageSampler)
+    write.pImageInfo = addr(&image)
+    r.api.UpdateDescriptorSets(r.device, 1, addr(&write), 0, ptr(0))
+    r.atlas.imageIds[slot] = id
+}
+
 // Append UI data without overwriting any geometry already recorded.
-pub unsafe fn draw(r: &mut state.Renderer, vertices: []f32, screen: [f32; 2]) -> Result<(), string> {
+pub unsafe fn draw(r: &mut state.Renderer, vertices: &[]f32, batches: &[]gfx.UiBatch, screen: [f32; 2]) -> Result<(), string> {
     if state.pass(&r) != .Direct && state.pass(&r) != .Composite { return .Err("the UI was drawn outside a color pass") }
+    gfx.validate_ui(vertices, batches, screen)?
+    for i in 0..batches.len {
+        match batches[i].source {
+            .Atlas => {},
+            .Image(handle) => {
+                if !textures.valid_handle(&r, handle.id) { return .Err("the UI image is an invalid or expired texture handle") }
+            },
+        }
+    }
     if vertices.len == 0 { return .Ok }
-    if vertices.len % gfx.UI_FLOATS != 0 { return .Err("UI vertices must be [x, y, u, v, r, g, b, a] tuples") }
     bytes := u64(vertices.len) * 4
     reserve(&mut r, bytes)?
     _ := copy_bytes(ptr(usize(r.atlas.vertex.mapped) + usize(r.atlas.cursor)), ptr(usize(addr(&vertices[0]))), usize(bytes))
     slot := r.current
-    r.api.CmdBindPipeline(r.commands[slot], 0, r.atlas.pipeline)
-    r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.atlas.pipelineLayout, 0, 1, addr(&r.atlas.texture.set), 0, ptr(0))
-    mut push := [screen[0], screen[1], 0.0, 0.0]
-    r.api.CmdPushConstants(r.commands[slot], r.atlas.pipelineLayout, enums.shader_stage(.Vertex), 0, gfx.UI_PUSH_BYTES, addr(&mut push[0]))
+    cmd := r.commands[slot]
+    r.api.CmdBindPipeline(cmd, 0, r.atlas.pipeline)
     mut offset: u64 = r.atlas.cursor
-    r.api.CmdBindVertexBuffers(r.commands[slot], 0, 1, addr(&r.atlas.vertex.handle), addr(&mut offset))
-    count := i32(vertices.len) / gfx.UI_FLOATS
-    r.api.CmdDraw(r.commands[slot], u32(count), 1, 0, 0)
+    r.api.CmdBindVertexBuffers(cmd, 0, 1, addr(&r.atlas.vertex.handle), addr(&mut offset))
+    mut push: [f32; 4] = [screen[0], screen[1], -1.0, 0.0]
+    if batches.len == 0 {
+        draw_batch(&r, cmd, r.atlas.texture.set, 0, vertices.len / gfx.UI_FLOATS, 0.0, &mut push, ptr(0))
+    } else {
+        mut previous := ptr(0)
+        for i in 0..batches.len {
+            batch := &batches[i]
+            id := match batch.source {
+                .Atlas => i64(0),
+                .Image(handle) => handle.id,
+            }
+            mut set := r.atlas.texture.set
+            mut mode: f32 = 0.0
+            if id != 0 {
+                prepare_image_set(&mut r, id)
+                set = r.atlas.imageSets[ids.index(id)]
+                mode = 1.0
+            }
+            draw_batch(&r, cmd, set, batch.first, batch.count, mode, &mut push, previous)
+            previous = set
+        }
+    }
     r.atlas.cursor = r.atlas.cursor + bytes
     .Ok
+}
+
+unsafe fn draw_batch(r: &state.Renderer, cmd: ptr, set: ptr, first: i32, count: i32,
+    mode: f32, push: &mut [f32; 4], previous: ptr) {
+    if set != previous {
+        r.api.CmdBindDescriptorSets(cmd, 0, r.atlas.pipelineLayout, 0, 1, addr(&set), 0, ptr(0))
+    }
+    if push[2] != mode {
+        push[2] = mode
+        r.api.CmdPushConstants(cmd, r.atlas.pipelineLayout, enums.shader_stage(.VertexFragment), 0, gfx.UI_PUSH_BYTES, addr(&mut push[0]))
+    }
+    r.api.CmdDraw(cmd, u32(count), 1, u32(first), 0)
 }
 
 // The caller has waited for all fences and can recycle the stream.
@@ -311,6 +399,7 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
     r.atlas.vertex = zeroed()
     if r.atlas.pipeline != ptr(0) { r.api.DestroyPipeline(r.device, r.atlas.pipeline, ptr(0)) }
     if r.atlas.pipelineLayout != ptr(0) { r.api.DestroyPipelineLayout(r.device, r.atlas.pipelineLayout, ptr(0)) }
+    r.api.DestroyDescriptorPool(r.device, r.atlas.imagePool, ptr(0))
     device.destroy_texture(&r, &r.atlas.texture)
     if r.atlas.atlasView != ptr(0) { r.api.DestroyImageView(r.device, r.atlas.atlasView, ptr(0)) }
     if r.atlas.atlasImage != ptr(0) { r.api.DestroyImage(r.device, r.atlas.atlasImage, ptr(0)) }
