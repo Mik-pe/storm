@@ -259,6 +259,38 @@ impl Renderer {
     pub fn draw_view<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph,
         size: &gfx.FrameSize, view: &View, shadows_enabled: bool,
         finish: &gfx.PostProcess) -> Result<Draw, string> {
+        bytes := self.prepare_view(&mut window, world, view, shadows_enabled, finish)?
+        match begin_view(&mut window, size, view, bytes)? {
+            .Unavailable => { return .Ok(.Skipped) },
+            .Ready => {},
+        }
+        outcome := match self.record_view(&mut window, world, view) {
+            .Ok => self.finish_view(&mut window, finish),
+            .Err(message) => .Err(message.clone()),
+        }
+        match outcome {
+            .Ok(value) => .Ok(value),
+            .Err(message) => .Err(gfx.cancel_after_error(&mut window, message)),
+        }
+    }
+
+    pub fn prepare_view<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph, view: &View,
+        shadows_enabled: bool, finish: &gfx.PostProcess) -> Result<u64, string> {
+        self.primitives.prepare(&mut window)?
+        self.measure_view(&window, world, view, shadows_enabled, finish)
+    }
+
+    // The project can update its scene between sizing and recording. Rebuild
+    // the draw list within the stream budget reserved at acquisition.
+    pub fn refresh_view<B: gfx.Device>(&mut self, window: &B, world: &scenegraph.Graph, view: &View,
+        shadows_enabled: bool, finish: &gfx.PostProcess, budget: u64) -> Result<(), string> {
+        bytes := self.measure_view(window, world, view, shadows_enabled, finish)?
+        if bytes > budget { return .Err("the scene grew beyond its acquired vertex budget") }
+        .Ok
+    }
+
+    fn measure_view<B: gfx.Device>(&mut self, window: &B, world: &scenegraph.Graph, view: &View,
+        shadows_enabled: bool, finish: &gfx.PostProcess) -> Result<u64, string> {
         eye := core.vec3(view.mesh.eye[0], view.mesh.eye[1], view.mesh.eye[2])
         gather(&mut self.geometry, world, eye)
         supported := window.features()
@@ -274,28 +306,14 @@ impl Renderer {
             self.filtered = filtered
         }
 
-        self.primitives.prepare(&mut window)?
-        self.geometry.resolve_geometry(&window, world)
+        self.geometry.resolve_geometry(window, world)
         counts := self.primitives.transient_counts()
         solids := vertex_bytes(&self.geometry.solids, world, &self.geometry, counts[0], counts[1], counts[2])
         glass := vertex_bytes(&self.geometry.glass, world, &self.geometry, counts[0], counts[1], counts[2])
-        request := gfx.FrameRequest { mesh_bytes: solids + glass + (if shadows { solids } else { u64(0) }), size: .Some(size.clone()) }
-        match window.start_frame(&request)? {
-            .Ready => {},
-            .Unavailable => { return .Ok(.Skipped) },
-        }
-        match self.record_plan(&mut window, world, view, filtered, shadows, finish) {
-            .Ok => .Ok(.Ready(self.plan.steps.len)),
-            .Err(message) => .Err(gfx.cancel_after_error(&mut window, message)),
-        }
+        .Ok(solids + glass + (if shadows { solids } else { u64(0) }))
     }
 
-    fn record_plan<B: gfx.Device>(&self, window: &mut B, world: &scenegraph.Graph, view: &View,
-        filtered: bool, shadows: bool, finish: &gfx.PostProcess) -> Result<(), string> {
-        // The frame's light, once: every pass below shades by it, and none
-        // of them carries it.
-        window.set_sky(&view.sky)?
-
+    pub fn record_view<B: gfx.Device>(&self, window: &mut B, world: &scenegraph.Graph, view: &View) -> Result<(), string> {
         for step in &self.plan.steps {
             match step.kind {
                 .Shadow => {
@@ -304,15 +322,30 @@ impl Renderer {
                     window.shadow_end()?
                 },
                 .Sky => {
-                    window.begin_scene(filtered)?
+                    window.begin_scene(self.filtered)?
                     window.sky(&view.inverse_projection.m)?
                 },
-                .Opaque => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.solids, view, shadows, .Opaque)?,
+                .Opaque => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.solids, view, self.shadows, .Opaque)?,
                 .Transparent => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.glass, view, false, .Transparent)?,
-                .PostProcess => window.post_process(finish)?,
-                .Ui => return .Ok,
+                .PostProcess | .Ui => return .Ok,
             }
         }
         .Err("frame has no overlay stage")
+    }
+
+    pub fn finish_view<B: gfx.Device>(&self, window: &mut B, finish: &gfx.PostProcess) -> Result<Draw, string> {
+        if self.filtered { window.post_process(finish)? }
+        .Ok(.Ready(self.plan.steps.len))
+    }
+}
+
+pub fn begin_view<B: gfx.Device>(window: &mut B, size: &gfx.FrameSize, view: &View, mesh_bytes: u64) -> Result<gfx.FrameStart, string> {
+    request := gfx.FrameRequest { mesh_bytes: mesh_bytes, size: .Some(size.clone()) }
+    match window.start_frame(&request)? {
+        .Unavailable => .Ok(.Unavailable),
+        .Ready => match window.set_sky(&view.sky) {
+            .Ok => .Ok(.Ready),
+            .Err(message) => .Err(gfx.cancel_after_error(&mut window, message)),
+        },
     }
 }

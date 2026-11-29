@@ -193,7 +193,7 @@ fn switch_scene<B: gfx.Device>(project: &mut Project, device: &mut B, id: string
 
 fn lifecycle() -> runtime.ProjectLifecycle<MemoryDevice, Project> {
     runtime.ProjectLifecycle<MemoryDevice, Project> {
-        setup: .Some(setup<MemoryDevice>), switch_scene: .Some(switch_scene<MemoryDevice>), release: .Some(release<MemoryDevice>),
+        setup: .Some(setup<MemoryDevice>), switch_scene: .Some(switch_scene<MemoryDevice>), release: .Some(release<MemoryDevice>), render: .None,
     }
 }
 
@@ -280,5 +280,182 @@ impl runtime.Project for Project {
         reason := if mode == .FailUi { "overlay refused" } else { "submit refused" }
         assert(result.is_err() && result.unwrap_err() == reason)
         assert(!sys.metadata(shot).ok)
+    }
+}
+
+enum RenderFailure { None, Auxiliary, Primary }
+enum RenderPhase { Idle, Acquired, Lit, Target, TargetDone, Scene, Sky, Extra, Post, Hud }
+
+struct RenderDevice {
+    phase: RenderPhase, failure: RenderFailure, attempts: i32, cancelled: i32, released: bool,
+}
+
+impl RenderDevice {
+    fn advance(&mut self, expected: RenderPhase, next: RenderPhase) {
+        assert(self.phase == expected)
+        self.phase = next
+    }
+}
+
+impl gfx.Device for RenderDevice {
+    fn device_name(&self) -> string { "hooks" }
+    fn features(&self) -> gfx.Features { gfx.Features { shadows: false, environment: false, post_process: true } }
+    fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
+        assert(self.phase == .Idle && request.mesh_bytes == 2 * u64(gfx.VERTEX_BYTES) * 3)
+        self.attempts += 1
+        if self.attempts == 1 { return .Ok(.Unavailable) }
+        self.phase = .Acquired
+        .Ok(.Ready)
+    }
+    fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> {
+        self.advance(.Acquired, .Lit)
+        .Ok
+    }
+    fn create_target(&mut self, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+        assert(self.phase == .Idle && self.attempts == 0 && desc.width == 3 && desc.height == 2)
+        .Ok(gfx.RenderTarget { id: 7 })
+    }
+    fn release_target(&mut self, handle: gfx.RenderTarget) -> Result<(), string> {
+        assert(self.phase == .Idle && handle.id == 7 && !self.released)
+        self.released = true
+        .Ok
+    }
+    fn begin_target(&mut self, handle: gfx.RenderTarget, clear: [f32; 4]) -> Result<(), string> {
+        assert(self.attempts == 2 && handle.id == 7 && clear[0] == 0.5)
+        self.advance(.Lit, .Target)
+        .Ok
+    }
+    fn end_target(&mut self) -> Result<(), string> {
+        self.advance(.Target, .TargetDone)
+        .Ok
+    }
+    fn target_texture(&self, handle: gfx.RenderTarget) -> Result<gfx.Texture, string> {
+        assert(self.phase == .TargetDone && handle.id == 7)
+        .Ok(gfx.Texture { id: 7 })
+    }
+    fn begin_scene(&mut self, filtered: bool) -> Result<(), string> {
+        assert(filtered)
+        self.advance(.TargetDone, .Scene)
+        .Ok
+    }
+    fn sky(&mut self, inverse: &[f32; 16]) -> Result<(), string> {
+        self.advance(.Scene, .Sky)
+        .Ok
+    }
+    fn draw_mesh(&mut self, geometry: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
+        assert(geometry.len == gfx.VERTEX_FLOATS * 3)
+        if self.phase == .Sky { self.phase = .Extra }
+        else { assert(self.phase == .Target) }
+        .Ok
+    }
+    fn post_process(&mut self, finish: &gfx.PostProcess) -> Result<(), string> {
+        self.advance(.Extra, .Post)
+        .Ok
+    }
+    fn draw_ui(&mut self, vertices: &[]f32, batches: &[]gfx.UiBatch, screen: [f32; 2]) -> Result<(), string> {
+        assert(batches.len == 1)
+        match batches[0].source { .Image(texture) => assert(texture.id == 7), _ => assert(false) }
+        self.advance(.Post, .Hud)
+        .Ok
+    }
+    fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        .Err("unexpected texture upload")
+    }
+    fn free_texture(&mut self, handle: gfx.Texture) { assert(false) }
+    fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> {
+        .Err("unexpected glyph upload")
+    }
+    fn end(&mut self) -> Result<i64, string> {
+        self.advance(.Hud, .Idle)
+        .Ok(1)
+    }
+    fn cancel_frame(&mut self) -> Result<(), string> {
+        assert(self.phase == if self.failure == .Auxiliary { .Target } else { .Extra })
+        self.phase = .Idle
+        self.cancelled += 1
+        .Ok
+    }
+    fn close(move self) {
+        assert(self.phase == .Idle && self.released && self.attempts == 2)
+        assert(self.cancelled == if self.failure == .None { 0 } else { 1 })
+    }
+}
+
+struct RenderProject {
+    world: scene.Graph, target: gfx.RenderTarget, image: gfx.Texture,
+}
+
+impl runtime.Project for RenderProject {
+    fn graph(&self) -> &scene.Graph from self { &self.world }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> runtime.Output {
+        mut output := runtime.Output::new(&input.Camera::new(core.vec3(0.0, 0.0, 0.0)), 2.0, gfx.no_sky())
+        output.finish.antialias = true
+        output
+    }
+    fn hud(&self) -> runtime.Hud { .Graphics }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &runtime.HudFrame) -> runtime.Action {
+        canvas.draw_image(&ui.Image::new(self.image), layout.rect(0.0, 0.0, frame.width, frame.height))
+        .Idle
+    }
+}
+
+fn setup_render(project: &mut RenderProject, device: &mut RenderDevice, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    project.target = device.create_target(gfx.RenderTargetDesc { width: 3, height: 2 })?
+    .Ok
+}
+
+fn release_render(project: &mut RenderProject, device: &mut RenderDevice) {
+    assert(device.release_target(project.target).is_ok())
+}
+
+fn draw_extra(device: &mut RenderDevice) -> Result<(), string> {
+    mut stream: []f32 = []
+    for _ in 0..gfx.VERTEX_FLOATS * 3 { stream.push(0.0) }
+    unit := core.identity()
+    material := gfx.MeshMaterial::new([1.0; 4])
+    device.draw_mesh(&stream, &gfx.MeshDraw {
+        mvp: unit.m.clone(), model: unit.m.clone(), material: material,
+        view: gfx.mesh_view([0.0, 0.0, -2.0]), shadows: false, surface: .Opaque,
+    })
+}
+
+fn auxiliary(project: &mut RenderProject, device: &mut RenderDevice, size: &gfx.FrameSize, output: &runtime.Output) -> Result<(), string> {
+    assert(size.width == 4 && size.scale == 2.0)
+    device.begin_target(project.target, [0.5, 0.5, 0.5, 1.0])?
+    draw_extra(&mut device)?
+    if device.failure == .Auxiliary { return .Err("auxiliary refused") }
+    device.end_target()?
+    project.image = device.target_texture(project.target)?
+    .Ok
+}
+
+fn primary(project: &mut RenderProject, device: &mut RenderDevice, size: &gfx.FrameSize, output: &runtime.Output) -> Result<(), string> {
+    assert(project.image.id == 7 && output.finish.antialias)
+    draw_extra(&mut device)?
+    if device.failure == .Primary { return .Err("primary refused") }
+    .Ok
+}
+
+fn stream_bytes(project: &RenderProject, size: &gfx.FrameSize, output: &runtime.Output) -> u64 {
+    assert(project.target.id == 7 && output.finish.antialias)
+    2 * u64(gfx.VERTEX_BYTES) * 3
+}
+
+@test fn project_render_hooks_share_the_acquired_frame_and_cancel_on_failure() {
+    mut hooks := runtime.ProjectLifecycle<RenderDevice, RenderProject>::new()
+    hooks.setup = .Some(setup_render)
+    hooks.release = .Some(release_render)
+    hooks.render = .Some(runtime.ProjectRender<RenderDevice, RenderProject> {
+        mesh_bytes: .Some(stream_bytes), auxiliary: .Some(auxiliary), primary: .Some(primary),
+    })
+    for failure in [RenderFailure.None, .Auxiliary, .Primary] {
+        gpu := RenderDevice { phase: .Idle, failure: failure, attempts: 0, cancelled: 0, released: false }
+        project := RenderProject { world: scene.Graph::new(), target: gfx.RenderTarget { id: 0 }, image: gfx.no_texture() }
+        result := runtime.run_on(move gpu, Host { samples: 0, lifecycle: false }, &[], move project, hooks.clone(), .Game, "")
+        match failure {
+            .None => assert(result.is_ok()),
+            .Auxiliary => assert(result.is_err() && result.unwrap_err() == "auxiliary refused"),
+            .Primary => assert(result.is_err() && result.unwrap_err() == "primary refused"),
+        }
     }
 }

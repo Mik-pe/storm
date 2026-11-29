@@ -94,10 +94,22 @@ pub struct ProjectLifecycle<B, P> {
     setup: Option<fn(&mut P, &mut B, &[]string, &gfx.FrameSize) -> Result<(), string>>,
     switch_scene: Option<fn(&mut P, &mut B, string) -> Result<(), string>>,
     release: Option<fn(&mut P, &mut B)>,
+    render: Option<ProjectRender<B, P>>,
 }
 
 impl ProjectLifecycle<B, P> {
-    pub fn new() -> Self { Self { setup: .None, switch_scene: .None, release: .None } }
+    pub fn new() -> Self { Self { setup: .None, switch_scene: .None, release: .None, render: .None } }
+}
+
+// Callback work shares the acquired frame, its light and its vertex stream.
+pub struct ProjectRender<B, P> {
+    mesh_bytes: Option<fn(&P, &gfx.FrameSize, &Output) -> u64>,
+    auxiliary: Option<fn(&mut P, &mut B, &gfx.FrameSize, &Output) -> Result<(), string>>,
+    primary: Option<fn(&mut P, &mut B, &gfx.FrameSize, &Output) -> Result<(), string>>,
+}
+
+impl ProjectRender<B, P> {
+    pub fn new() -> Self { Self { mesh_bytes: .None, auxiliary: .None, primary: .None } }
 }
 
 pub enum Mode { Workspace, Running, Paused }
@@ -322,6 +334,41 @@ fn load_atlas<B: gfx.Device>(window: &mut B, font: string, density: f32, game_la
     .Ok(move atlas)
 }
 
+fn record_project<B: gfx.Device, P: Project>(renderer: &mut scene_renderer.Renderer, project: &mut P, window: &mut B,
+    size: &gfx.FrameSize, output: &Output, hooks: &ProjectRender<B, P>, scene_bytes: u64) -> Result<scene_renderer.Draw, string> {
+    match &hooks.auxiliary {
+        .Some(draw) => {
+            draw(&mut project, &mut window, size, output)?
+            renderer.refresh_view(&window, project.graph(), &output.view, output.shadows, &output.finish, scene_bytes)?
+        },
+        .None => {},
+    }
+    renderer.record_view(&mut window, project.graph(), &output.view)?
+    match &hooks.primary {
+        .Some(draw) => { draw(&mut project, &mut window, size, output)? },
+        .None => {},
+    }
+    renderer.finish_view(&mut window, &output.finish)
+}
+
+fn draw_project<B: gfx.Device, P: Project>(renderer: &mut scene_renderer.Renderer, project: &mut P, window: &mut B,
+    size: &gfx.FrameSize, output: &Output, hooks: &ProjectRender<B, P>) -> Result<scene_renderer.Draw, string> {
+    scene_bytes := renderer.prepare_view(&mut window, project.graph(), &output.view, output.shadows, &output.finish)?
+    supplied := match &hooks.mesh_bytes {
+        .Some(measure) => measure(&project, size, output),
+        .None => u64(0),
+    }
+    if supplied > 18446744073709551615 - scene_bytes { return .Err("the requested vertex budget is too large") }
+    match scene_renderer.begin_view(&mut window, size, &output.view, scene_bytes + supplied)? {
+        .Unavailable => { return .Ok(.Skipped) },
+        .Ready => {},
+    }
+    match record_project(&mut renderer, &mut project, &mut window, size, output, hooks, scene_bytes) {
+        .Ok(drawn) => .Ok(drawn),
+        .Err(message) => .Err(gfx.cancel_after_error(&mut window, message)),
+    }
+}
+
 fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: &mut Events<B, H>,
     argv: &[]string, project: &mut P, workspace: &mut W,
     hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
@@ -455,7 +502,10 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
         }
         frame_size := frame.size()
         drawn := if playing {
-            renderer.draw_view(&mut window, project.graph(), &frame_size, &output.view, output.shadows, &output.finish)
+            match &hooks.render {
+                .Some(render) => draw_project(&mut renderer, &mut project, &mut window, &frame_size, &output, render),
+                .None => renderer.draw_view(&mut window, project.graph(), &frame_size, &output.view, output.shadows, &output.finish),
+            }
         } else {
             renderer.draw_view(&mut window, workspace.graph(), &frame_size, &output.view, output.shadows, &output.finish)
         }

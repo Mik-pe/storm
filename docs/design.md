@@ -57,6 +57,17 @@ frigör resurser innan enheten stängs. Initiering och scenbyte returnerar
 misslyckas. `ProjectLifecycle::new()` skapar en tom uppsättning
 som skickas till `run` eller `run_on` när spelet saknar egna krokar.
 
+Med `ProjectLifecycle.render` kan spelet lägga till två ritsteg i den
+vanliga bildloopen. `ProjectRender.auxiliary` körs efter att en bildruta
+har kunnat öppnas och fått sin belysning, före motorns skugg- och scenpass.
+En andra kamera kan rita mellan `begin_target` och `end_target` och sedan
+spara `target_texture` i projektets tillstånd för `draw_hud`.
+`ProjectRender.primary` ritar i huvudscenens öppna färg- och djuppass
+efter motorns geometri och före efterbehandling och HUD. Valfria
+`mesh_bytes` räknar de extra vertexbyte som båda stegen delar. Uppladdad
+geometri använder sin egen buffert. Ett fel från ett ritsteg avbryter
+bildrutan, och `release` körs innan enheten stängs.
+
 Motorns klocka ackumulerar fönstrets tid och driver `fixed_update` vid
 60 Hz. `sample` kan läsa indata som behövs en gång per bildruta, medan
 `commands` låter spelet bestämma bindningar för paus, omstart och
