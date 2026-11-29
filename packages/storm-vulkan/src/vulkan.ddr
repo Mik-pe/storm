@@ -29,6 +29,8 @@ import .headless as headless
 import .ibl as ibl
 import vk.layout as vk
 import .pipeline as pipeline
+import .programs
+import gfx.shaders
 import .post as post
 import .shadow as shadow
 import .ui as ui
@@ -345,6 +347,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     }
     // Every set of the last frame is out of use now: its pool starts over.
     geometry.collect(&mut r)
+    programs.retire(&mut r)
     texture.begin_frame(&mut r)?
     if r.presentation.context != ptr(0) && (r.rebuildSurface != 0 || r.resizePending != 0 || r.window.handle == ptr(0)) {
         (width, height) := presentation.drawable_size(&r.presentation)
@@ -459,6 +462,7 @@ unsafe fn open_main_pass(r: &mut state.Renderer, filtered: bool) -> BeginResult 
     device.set_frame_viewport(&r)
     r.api.CmdBeginRenderPass(r.commands[r.current], addr(&pass), 0)
     r.api.CmdBindDescriptorSets(r.commands[r.current], 0, r.pipelineLayout, 0, 1, addr(&r.shadowSet), 0, ptr(0))
+    r.programs.disturbed = 0
     trace_step(&r, "render pass begun")
     BeginResult { ok: true, error: "" }
 }
@@ -495,6 +499,7 @@ unsafe fn mesh_material(r: &mut state.Renderer, draw: &gfx.MeshDraw) -> Result<(
         if draw.surface == .Blended { r.transparentPipeline } else { r.pipeline }
     }
     r.api.CmdBindPipeline(r.commands[slot], 0, selected)
+    programs.restore_scene(&mut r)
     r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
     r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.MESH_BYTES, addr(&push))
     .Ok
@@ -527,6 +532,24 @@ unsafe fn retained_pass(r: &mut state.Renderer, handle: gfx.GeometryHandle, draw
     mesh := geometry.get(&r, handle)?
     mesh_material(&mut r, draw)?
     geometry.record(&r, &mesh)
+    .Ok
+}
+
+unsafe fn programmable_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+    if vertices.len % (gfx.VERTEX_FLOATS * 3) != 0 { return .Err("programmable vertices must form whole mesh triangles") }
+    for value in &vertices { if !value.is_finite() { return .Err("non-finite vertex value") } }
+    bytes := u64(vertices.len) * 4
+    offset := r.vertexCursor
+    if offset > r.vertex.capacity || bytes > r.vertex.capacity - offset {
+        return .Err("vertex list exceeds the mapped vertex buffer")
+    }
+    programs.bind(&mut r, draw)?
+    if vertices.len == 0 { return .Ok }
+    _ := copy_bytes(ptr(usize(r.vertex.mapped) + usize(offset)), addr(&vertices[0]), usize(bytes))
+    r.vertexCursor = offset + bytes
+    cmd := r.commands[r.current]
+    r.api.CmdBindVertexBuffers(cmd, 0, 1, addr(&r.vertex.handle), addr(&offset))
+    r.api.CmdDraw(cmd, u32(vertices.len / gfx.VERTEX_FLOATS), 1, 0, 0)
     .Ok
 }
 
@@ -933,6 +956,48 @@ impl gfx.Device for Window {
         .Ok
     }
 
+    fn supports_pipelines(&self) -> bool { true }
+
+    fn create_pipeline(&mut self, desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            programs.create(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), desc, bundle)
+        }
+    }
+
+    fn free_pipeline(&mut self, handle: gfx.Pipeline) {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return }
+            mut owner: u8 = 0
+            programs.free(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+        }
+    }
+
+    fn draw_pipeline(&mut self, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            return programmable_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), vertices, draw)
+        }
+    }
+
+    fn draw_pipeline_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap()
+            mesh := geometry.get(&r, handle)?
+            programs.bind(&mut r, draw)?
+            geometry.record(&r, &mesh)
+            .Ok
+        }
+    }
+
     fn free_texture(&mut self, handle: gfx.Texture) {
         unsafe {
             address := renderer(self.clone())
@@ -1025,6 +1090,7 @@ unsafe fn teardown(r: &mut state.Renderer) {
         headless.destroy(&mut r)
         ui.destroy(&mut r)
         post.destroy(&mut r)
+        programs.destroy(&mut r)
         pipeline.destroy(&mut r)
         ibl.destroy(&mut r)
         geometry.destroy(&mut r)

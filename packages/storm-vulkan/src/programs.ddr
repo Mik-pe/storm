@@ -1,0 +1,244 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import gfx.texture_ids as ids
+import sys
+import vk.enums as enums
+import vk.layout as vk
+import .device
+import .pipeline
+import .records
+import .state
+import .spirv_abi
+import .texture
+
+pub const CAPACITY: i32 = 64
+const PARAMETER_BYTES: u32 = 64
+
+@repr(C)
+pub struct Entry { id: i64, direct: ptr, target: ptr }
+
+@repr(C)
+pub struct Binding { id: i64, set: ptr }
+
+@repr(C)
+pub struct Table {
+    set_layout: ptr,
+    layout: ptr,
+    pool: ptr,
+    ready: u32,
+    disturbed: u32,
+    format: u32,
+    slots: [Entry; CAPACITY],
+    bindings: [Binding; texture.CAPACITY],
+}
+
+unsafe fn identity(slot: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("pipeline identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(slot, 2 * (serial + 1)))
+        }
+    }
+    .Err("pipeline identities are exhausted")
+}
+
+fn why(operation: string, code: i32) -> string { operation + " (" + enums.result_name(code) + ")" }
+
+unsafe fn initialize(r: &mut state.Renderer) -> Result<(), string> {
+    binding := vk.DescriptorSetLayoutBinding {
+        binding: 0, descriptorType: enums.descriptor_type(.CombinedImageSampler), descriptorCount: 1,
+        stageFlags: enums.shader_stage(.Fragment), pImmutableSamplers: ptr(0)
+    }
+    mut set_layout := vk.DescriptorSetLayoutCreateInfo::new()
+    set_layout.bindingCount = 1
+    set_layout.pBindings = addr(&binding)
+    mut code := r.api.CreateDescriptorSetLayout(r.device, addr(&set_layout), ptr(0), addr(&mut r.programs.set_layout))
+    if code != 0 { return .Err(why("creating the shader texture layout failed", code)) }
+
+    push := vk.PushConstantRange { stageFlags: enums.shader_stage(.VertexFragment), offset: 0, size: PARAMETER_BYTES }
+    mut layout := vk.PipelineLayoutCreateInfo::new()
+    layout.pushConstantRangeCount = 1
+    layout.pPushConstantRanges = addr(&push)
+    layout.setLayoutCount = 1
+    layout.pSetLayouts = addr(&r.programs.set_layout)
+    code = r.api.CreatePipelineLayout(r.device, addr(&layout), ptr(0), addr(&mut r.programs.layout))
+    if code != 0 { return .Err(why("creating the shader pipeline layout failed", code)) }
+
+    // Each texture slot keeps its own set until its last submitted use is
+    // complete. A revoked slot cannot be reused while a frame refers to it.
+    count := u32(texture.CAPACITY)
+    size := vk.DescriptorPoolSize { type: binding.descriptorType, descriptorCount: count }
+    mut pool := vk.DescriptorPoolCreateInfo::new()
+    pool.maxSets = count
+    pool.poolSizeCount = 1
+    pool.pPoolSizes = addr(&size)
+    code = r.api.CreateDescriptorPool(r.device, addr(&pool), ptr(0), addr(&mut r.programs.pool))
+    if code != 0 { return .Err(why("creating the shader texture pool failed", code)) }
+
+    layouts: [ptr; texture.CAPACITY] = [r.programs.set_layout; texture.CAPACITY]
+    mut sets: [ptr; texture.CAPACITY] = [ptr(0); texture.CAPACITY]
+    mut allocation := vk.DescriptorSetAllocateInfo::new()
+    allocation.descriptorPool = r.programs.pool
+    allocation.descriptorSetCount = count
+    allocation.pSetLayouts = addr(&layouts[0])
+    code = r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut sets[0]))
+    if code != 0 { return .Err(why("allocating shader texture sets failed", code)) }
+    for i in 0..texture.CAPACITY { r.programs.bindings[i] = Binding { id: -1, set: sets[i] } }
+    r.programs.format = r.format
+    r.programs.ready = 1
+    .Ok
+}
+
+unsafe fn open_module(r: &state.Renderer, words: &[]u32) -> Result<ptr, string> {
+    mut native := ptr(0)
+    code := device.shader_module(r, addr(&words[0]), usize(words.len) * 4, addr(&mut native))
+    if code != 0 { return .Err(why("creating a shader module failed", code)) }
+    .Ok(native)
+}
+
+fn plan(r: &state.Renderer, desc: &gfx.PipelineDesc, vertex: ptr, fragment: ptr, target: bool) -> pipeline.Plan {
+    cull := match desc.cull {
+        .None => enums.CullMode.None, .Front => .Front, .Back => .Back,
+    }
+    depth := match desc.depth {
+        .Off => pipeline.depth_off(), .Read => pipeline.depth_test_only(), .Write => pipeline.depth_write(),
+    }
+    pipeline.Plan {
+        vertex: vertex, fragment: fragment, layout: r.programs.layout, pass: if target { r.targets.pass } else { r.renderPass },
+        cull: cull, depth: depth, blend: if desc.surface == .Blended { .Some(records.alpha_over()) } else { .None },
+        vertices: .Mesh, viewport: .Frame, encoded: !target,
+    }
+}
+
+unsafe fn compile(r: &state.Renderer, spec: &pipeline.Plan, attributes: u32) -> Result<ptr, string> {
+    mut native := ptr(0)
+    mut description: pipeline.Description = zeroed()
+    pipeline.describe(&r, spec, &mut description)
+    available := description.mesh.attributes
+    all := [available.position, available.normal, available.uv, available.tangent]
+    mut selected: [vk.VertexInputAttributeDescription; 4] = zeroed()
+    mut total: i32 = 0
+    for i in 0..4 {
+        if attributes.bit_and(u32(1).shl(i)) == 0 { continue }
+        selected[total] = all[i]
+        total += 1
+    }
+    description.input.vertexAttributeDescriptionCount = u32(total)
+    description.input.pVertexAttributeDescriptions = addr(&selected[0])
+    code := pipeline.create(&r, &description, addr(&mut native))
+    if code != 0 {
+        if native != ptr(0) { r.api.DestroyPipeline(r.device, native, ptr(0)) }
+        return .Err(why("creating the programmable pipeline failed", code))
+    }
+    .Ok(native)
+}
+
+pub unsafe fn create(r: &mut state.Renderer, desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+    attributes := spirv_abi.validate(&bundle.vertex.words, true)?
+    _ := spirv_abi.validate(&bundle.fragment.words, false)?
+    if r.programs.ready == 0 {
+        started := initialize(&mut r)
+        if started.is_err() { destroy(&mut r); return .Err(started.unwrap_err()) }
+    }
+    pipeline.ensure_target_pipelines(&mut r)?
+    if r.programs.format != r.format { return .Err("the target format is incompatible with programmable pipelines") }
+
+    mut slot := 0
+    while slot < CAPACITY && r.programs.slots[slot].direct != ptr(0) { slot += 1 }
+    if slot == CAPACITY { return .Err("the programmable pipeline table is full") }
+    id := identity(slot)?
+    vertex := open_module(&r, &bundle.vertex.words)?
+    defer { r.api.DestroyShaderModule(r.device, vertex, ptr(0)) }
+    fragment := open_module(&r, &bundle.fragment.words)?
+    defer { r.api.DestroyShaderModule(r.device, fragment, ptr(0)) }
+    direct := compile(&r, &plan(&r, desc, vertex, fragment, false), attributes)?
+    match compile(&r, &plan(&r, desc, vertex, fragment, true), attributes) {
+        .Ok(target) => {
+            r.programs.slots[slot] = Entry { id: id, direct: direct, target: target }
+            .Ok(gfx.Pipeline { id: id })
+        },
+        .Err(reason) => {
+            r.api.DestroyPipeline(r.device, direct, ptr(0))
+            .Err(reason)
+        },
+    }
+}
+
+pub unsafe fn index_of(table: &Table, handle: gfx.Pipeline) -> i32 {
+    index := ids.index(handle.id)
+    if handle.id <= 0 || index < 0 || index >= CAPACITY { return -1 }
+    if table.slots[index].id != handle.id || table.slots[index].direct == ptr(0) { return -1 }
+    index
+}
+
+pub unsafe fn free(r: &mut state.Renderer, handle: gfx.Pipeline) {
+    index := index_of(&r.programs, handle)
+    if index < 0 { return }
+    r.programs.slots[index].id = 0
+    if state.pass(&r) != .Idle { return }
+    for i in 0..state.FRAME_COUNT { if r.fencePending[i] != 0 { return } }
+    retire(&mut r)
+}
+
+pub unsafe fn retire(r: &mut state.Renderer) {
+    if r.programs.ready == 0 { return }
+    for i in 0..CAPACITY {
+        if r.programs.slots[i].id == 0 && r.programs.slots[i].direct != ptr(0) {
+            entry := r.programs.slots[i]
+            drop_entry(&r, &entry)
+            r.programs.slots[i] = zeroed()
+        }
+    }
+}
+
+unsafe fn drop_entry(r: &state.Renderer, entry: &Entry) {
+    if entry.direct != ptr(0) { r.api.DestroyPipeline(r.device, entry.direct, ptr(0)) }
+    if entry.target != ptr(0) { r.api.DestroyPipeline(r.device, entry.target, ptr(0)) }
+}
+
+pub unsafe fn destroy(r: &mut state.Renderer) {
+    for i in 0..CAPACITY { drop_entry(&r, &r.programs.slots[i]) }
+    if r.programs.pool != ptr(0) { r.api.DestroyDescriptorPool(r.device, r.programs.pool, ptr(0)) }
+    if r.programs.layout != ptr(0) { r.api.DestroyPipelineLayout(r.device, r.programs.layout, ptr(0)) }
+    if r.programs.set_layout != ptr(0) { r.api.DestroyDescriptorSetLayout(r.device, r.programs.set_layout, ptr(0)) }
+    r.programs = zeroed()
+}
+
+pub unsafe fn bind(r: &mut state.Renderer, draw: &gfx.PipelineDraw) -> Result<(), string> {
+    pass := state.pass(&r)
+    if !state.scene_pass(pass) { return .Err("a programmable pipeline requires an open scene") }
+    index := index_of(&r.programs, draw.pipeline)
+    if index < 0 { return .Err("invalid or expired pipeline handle") }
+    if r.programs.format != r.format { return .Err("the target is incompatible with this pipeline") }
+    for value in draw.parameters { if !value.is_finite() { return .Err("non-finite pipeline parameter") } }
+
+    id := draw.texture.id
+    texture_slot := if id == 0 { 0 } else { ids.index(id) }
+    if id != 0 && !texture.valid_handle(&r, id) { return .Err("invalid or expired texture handle") }
+    set := r.programs.bindings[texture_slot].set
+    if r.programs.bindings[texture_slot].id != id {
+        texture.write_sampled(&r, set, id)?
+        r.programs.bindings[texture_slot].id = id
+    }
+
+    cmd := r.commands[r.current]
+    entry := &r.programs.slots[index]
+    native := if pass == .Target { entry.target } else { entry.direct }
+    r.api.CmdBindPipeline(cmd, enums.pipeline_bind_point(.Graphics), native)
+    r.api.CmdBindDescriptorSets(cmd, enums.pipeline_bind_point(.Graphics), r.programs.layout, 0, 1, addr(&set), 0, ptr(0))
+    r.api.CmdPushConstants(cmd, r.programs.layout, enums.shader_stage(.VertexFragment), 0, PARAMETER_BYTES, addr(&draw.parameters[0]))
+    r.programs.disturbed = 1
+    .Ok
+}
+
+// The programmable layout uses set 0 for its texture rather than the scene light.
+pub unsafe fn restore_scene(r: &mut state.Renderer) {
+    if r.programs.disturbed == 0 { return }
+    r.api.CmdBindDescriptorSets(r.commands[r.current], enums.pipeline_bind_point(.Graphics), r.pipelineLayout,
+        0, 1, addr(&r.shadowSet), 0, ptr(0))
+    r.programs.disturbed = 0
+}
