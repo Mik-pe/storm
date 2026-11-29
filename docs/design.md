@@ -1,10 +1,11 @@
 # Storm — design från första principer
 
-> Status: **levande dokument** — uppmätt 2026-11-28 mot trädet efter
+> Status: **levande dokument** — uppmätt 2026-11-29 mot trädet efter
 > `storm-gfx`, Metal-backenden, Blomsterskogen, materialtexturerna (3b),
 > glTF-bilderna med samplare per textur (3c) och de linjära texturerna (3d,
 > steg 1–3), efter uppdelningen av Studio, renderare och modellinläsning,
-> och efter att pipeline.ddr fick förstöra det den skapar (§3b).
+> efter att pipeline.ddr fick förstöra det den skapar (§3b), och efter att
+> HUD-adaptern togs bort (§2.1).
 > Skrevs efter djupbufferten, av en
 > blend-bugg: två pipelines blenda med `ONE_MINUS_DST_COLOR`/`SRC_ALPHA`
 > (5/6) i stället för `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA` (6/7). Någon skrev
@@ -188,13 +189,13 @@ val står i storm-vulkan `records.ddr` (242): vertexformaten, `Blend` och
 `DisplayEncoding`/`FrameViewport`, descriptor-orden och vad ett
 swapchain-tal betyder Storm.
 
-Lagren i storm-vulkan (4 733 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-28 med `wc -l` per fil:
+Lagren i storm-vulkan (4 743 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-29 med `wc -l` per fil:
 
 | Lager | Moduler | Rader |
 |---|---|---|
 | FFI-bindings | `sdl.ddr` (Storms enda handskrivna FFI; Vulkan ligger i `storm-vk`), `surface.ddr` (en yta från en värd, §2.2) | 293 |
 | Storms värden ovanpå registret | `records.ddr` | 242 |
-| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 209 |
+| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 219 |
 | Orkestrering | `vulkan.ddr`, `state.ddr` | 989 |
 
 `ui.ddr` och `post.ddr` räknades förut som "app-nära kod". De är inte det:
@@ -205,7 +206,7 @@ och storm-metal har samma två moduler som backend-tjänster (`ui.ddr`,
 kontraktet, som anropar `ui_atlas`/`ui_draw`/`post_process` och inte vet att
 modulerna finns.
 
-Lagren i storm-metal (3 181 rader + inbäddad `shaders/storm.metal` via `@embed_file`; `shader.ddr` är `@embed_file`-raden), räknade 2026-11-28:
+Lagren i storm-metal (3 183 rader + inbäddad `shaders/storm.metal` via `@embed_file`; `shader.ddr` är `@embed_file`-raden), räknade 2026-11-29:
 
 | Lager | Moduler | Rader |
 |---|---|---|
@@ -214,7 +215,7 @@ Lagren i storm-metal (3 181 rader + inbäddad `shaders/storm.metal` via `@embed_
 | Fönstret och input | `appkit.ddr` | 523 |
 | Vad enheten gör, hur ett pass öppnas | `device.ddr`, `pass.ddr` | 387 |
 | Backend-tjänster | `ibl.ddr`, `ui.ddr`, `capture.ddr`, `texture.ddr` | 453 |
-| Orkestrering | `metal.ddr` | 880 |
+| Orkestrering | `metal.ddr` | 881 |
 
 `objc.ddr` var 280 rader när den räknades 2026-11-26 och är 730 nu
 (`9fa699c`, Mickes omskrivning): selektorer och klasser förregistreras,
@@ -290,9 +291,24 @@ tangenthändelser genom ett gemensamt gränssnitt. AppKit och SDL översätter
 plattformens indata till det formatet.
 
 Studio och First light använder `View<Action>` med samma tangentnavigering.
-`Project.draw_hud` levererar indata och tillstånd till spel. Det tidigare
-`Project.hud` går genom en kompatibilitetsadapter. Adaptern delar
-pekarfångst och reglagens intervallberäkning med typade vyer.
+`Project.draw_hud` är spelets enda HUD-ingång: värden äger `controls.Hud`
+(vy-tillståndet som håller pekarfångst och fokus mellan ramar) och bygger en
+`controls.Frame` per ram — storlek, pekare, tangentnavigering, textinmatning,
+hjul, paus och om nivån får redigeras. Spelet ritar genom
+`controls.draw_view` (spelisten: tillbaka, paus, steg, omstart, status och
+tick) eller sin egen `View<Action>` och ger tillbaka en `controls.Action`.
+Mätt 2026-11-29: fyra `Project`-implementationer i trädet (`src/app.ddr`,
+`tests/executor.ddr`, `storm-runtime/tests/suite.ddr`, `tests/rhi.ddr`),
+alla skriver `draw_hud`; den tidigare `Project.hud(&mut widgets.State, …)`
+med elva argument och `controls.draw` (tretton) var en adapter från
+`95cfac1` mellan den omedelbara widget-formen och vyn — den byggde en ny
+`view.State` per anrop och översatte pekarfångsten fram och tillbaka, och
+hade ingen implementatör och ingen anropare utöver sitt eget test. Båda är
+borta; `Hud` har ett fält, `interaction: view.State`, och `draw_hud` är
+obligatorisk i traiten som `graph` och `update` (en default som ingen
+överskrider är död kod). `ui.widgets.State` (`button`/`slider`/`row`) lever
+vidare i `storm-ui` med egna tester; `widgets.Pointer` är `Frame`-kontraktets
+pekare. Tre captures byte-identiska (spel, Fox, studio: 0 av 1 024 000).
 
 En vy kan infoga en klippt, skrollad eller modal undervy. Klippytorna
 skärs samman när vyn byggs. Ritning och pekarträffar läser samma
@@ -395,9 +411,8 @@ Två gränser till har samma regel, om än inte enums:
 - `device.ddr`, `pipeline.ddr` → `Result` och ägda strukturer (ägda
   strukturer: **genomfört i båda backends** — `storm-metal` byggdes så från
   början med en skapare och en förstörare per ägd resurs, och Vulkan-sidans
-  sju kluster står i §3b; `Renderer` har **46 fält på Metal** (48 rader med `:` varav två är
-  kommentarer, mätt 2026-11-28 efter att `last_light` + `scene_globals_bound`
-  byttes mot `sky: gfx.Sky`), och 66 på Vulkan).
+  sju kluster står i §3b; `Renderer` har **46 fält på Metal** (mätt
+  2026-11-29, 46 rader med `:` i strukturen) och **62 på Vulkan** (§1, §3b).
 - **`SetupStep` stannar — "`Result` för setup-kedjan" är avskrivet som
   mål (2026-11-27).** Punkten sa först "vulkan.ddr:s 17 setup-steg → en
   `Setup`-kedja med `Result` (kvar)". Mätt mot koden är det målet fel
@@ -620,8 +635,10 @@ plus `presentation`, som är kärnans (ytan, `surface.ddr` läser den):
   `pass`, `pendingPass`, `pendingClear`, `lastResult`, `captureOn`,
   `resizePending`, `trace`, `vertexCursor` hör hit). Nästan alla läses bara
   av `vulkan.ddr`; undantaget är `vertex` (device, shadow; `vulkan.ddr` läser
-  dess kapacitet, laddar upp och binder den); `window` (device pollar och
-  stänger den) och `pendingPass` (post) läses genom sina poster. `meshSetLayouts`
+  dess kapacitet, laddar upp och binder den) och `pendingPass` (post), läst
+  genom sin post; `window` pollas och stängs av `vulkan.ddr` (`sdl.poll`,
+  `sdl.close` står bara där, mätt 2026-11-29). `captureOn` är samma form som
+  `pass`: ett ord som bara `state.capture`/`state.set_capture` rör. `meshSetLayouts`
   var det elfte:
   skriven och läst på två rader i `pipeline.setup`, aldrig mer — en temporär som
   bodde på `Renderer` för att `addr(&…)` ville ha en lagrad plats. Sedan
