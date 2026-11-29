@@ -2,52 +2,59 @@ import std.math as _
 
 pub struct Block {
     matrix: [f64; 16],
-    full_factor: [f64; 16],
+    lower: [f64; 64],
     regularization: f64,
 }
 
-fn member(mask: i32, point: i32) -> bool { mask.bit_and(i32(1).shl(point)) != 0 }
-
-fn factor(matrix: &[f64; 16], count: i32, mask: i32, regularization: f64) -> [f64; 16] {
-    mut lower: [f64; 16] = [0.0; 16]
-    for i in 0..count {
-        if !member(mask, i) { continue }
-        for j in 0..i + 1 {
-            if !member(mask, j) { continue }
-            mut entry := matrix[i * 4 + j]
-            for k in 0..j { entry -= lower[i * 4 + k] * lower[j * 4 + k] }
-            lower[i * 4 + j] = if i == j { (entry + regularization).sqrt() } else { entry / lower[j * 4 + j] }
-        }
-    }
-    lower
-}
-
+// A Cholesky row depends only on the active contact points up through
+// its diagonal. All 15 possible supports of a four-point patch therefore
+// share this table of 15 rows. The same factors serve every solver iteration.
 pub fn prepare(matrix: &[f64; 16], count: i32) -> Block {
+    mut block := Block { matrix: matrix.clone(), lower: [0.0; 64], regularization: 0.0 }
+    if count == 1 { return block }
     mut scale := matrix[0]
     for i in 1..count { if matrix[i * 5] > scale { scale = matrix[i * 5] } }
-    if count == 1 { return Block { matrix: matrix.clone(), full_factor: [0.0; 16], regularization: 0.0 } }
-    // Four coplanar rows can describe only three independent directions.
-    regularization := scale * 0.00001
-    mask := i32(1).shl(count) - 1
-    Block { matrix: matrix.clone(), full_factor: factor(matrix, count, mask, regularization), regularization: regularization }
+    block.regularization = scale * 0.00001
+    for i in 0..count {
+        bit := i32(1).shl(i)
+        for previous in 0..bit {
+            row := 4 * (bit + previous)
+            for j in 0..i {
+                column_bit := i32(1).shl(j)
+                if previous.bit_and(column_bit) == 0 { continue }
+                prefix := previous.bit_and(2 * column_bit - 1) * 4
+                mut value := matrix[i * 4 + j]
+                for k in 0..j { value -= block.lower[row + k] * block.lower[prefix + k] }
+                block.lower[row + j] = value / block.lower[prefix + j]
+            }
+            mut diagonal := matrix[i * 5]
+            for k in 0..i { diagonal -= block.lower[row + k] * block.lower[row + k] }
+            block.lower[row + i] = (diagonal + block.regularization).sqrt()
+        }
+    }
+    block
 }
 
-fn solve_factor(lower: &[f64; 16], count: i32, mask: i32, rhs: &[f64; 4]) -> [f64; 4] {
-    mut value: [f64; 4] = [0.0; 4]
-    for i in 0..count {
-        if !member(mask, i) { continue }
-        mut row := rhs[i]
-        for j in 0..i { row -= lower[i * 4 + j] * value[j] }
-        value[i] = row / lower[i * 5]
-    }
-    for index in 0..count {
-        i := count - index - 1
-        if !member(mask, i) { continue }
-        mut row := value[i]
-        for j in i + 1..count { row -= lower[j * 4 + i] * value[j] }
-        value[i] = row / lower[i * 5]
-    }
-    value
+// L y = rhs, then L^T x = y on the selected support. Inactive rows have
+// zero impulse, so the substitutions need no compacted arrays.
+fn solve(block: &Block, mask: i32, b: &[f64; 4]) -> [f64; 4] {
+    r0 := 4
+    r1 := 4 * mask.bit_and(3)
+    r2 := 4 * mask.bit_and(7)
+    r3 := 4 * mask
+    has0 := mask.bit_and(1) != 0
+    has1 := mask.bit_and(2) != 0
+    has2 := mask.bit_and(4) != 0
+    has3 := mask.bit_and(8) != 0
+    y0 := if has0 { b[0] / block.lower[r0] } else { 0.0 }
+    y1 := if has1 { (b[1] - block.lower[r1] * y0) / block.lower[r1 + 1] } else { 0.0 }
+    y2 := if has2 { (b[2] - block.lower[r2] * y0 - block.lower[r2 + 1] * y1) / block.lower[r2 + 2] } else { 0.0 }
+    y3 := if has3 { (b[3] - block.lower[r3] * y0 - block.lower[r3 + 1] * y1 - block.lower[r3 + 2] * y2) / block.lower[r3 + 3] } else { 0.0 }
+    x3 := if has3 { y3 / block.lower[r3 + 3] } else { 0.0 }
+    x2 := if has2 { (y2 - block.lower[r3 + 2] * x3) / block.lower[r2 + 2] } else { 0.0 }
+    x1 := if has1 { (y1 - block.lower[r2 + 1] * x2 - block.lower[r3 + 1] * x3) / block.lower[r1 + 1] } else { 0.0 }
+    x0 := if has0 { (y0 - block.lower[r1] * x1 - block.lower[r2] * x2 - block.lower[r3] * x3) / block.lower[r0] } else { 0.0 }
+    [x0, x1, x2, x3]
 }
 
 pub fn impulses(block: &Block, count: i32, old: &[f32; 4], wanted: &[f32; 4]) -> [f32; 4] {
@@ -68,15 +75,10 @@ pub fn impulses(block: &Block, count: i32, old: &[f32; 4], wanted: &[f32; 4]) ->
     all := i32(1).shl(count) - 1
     for attempt in 0..all {
         mask := all - attempt
-        mut result: [f64; 4] = [0.0; 4]
-        if mask == all { result = solve_factor(&block.full_factor, count, mask, &rhs) }
-        else {
-            lower := factor(&block.matrix, count, mask, block.regularization)
-            result = solve_factor(&lower, count, mask, &rhs)
-        }
+        result := solve(block, mask, &rhs)
         mut valid := true
         for i in 0..count {
-            if member(mask, i) {
+            if mask.bit_and(i32(1).shl(i)) != 0 {
                 if result[i] < -0.0000001 { valid = false; break }
             } else {
                 mut velocity := -rhs[i]
