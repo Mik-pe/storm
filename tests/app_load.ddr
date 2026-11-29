@@ -1,0 +1,240 @@
+// `app.load`'s accepted path, and the two `Project` hooks that act on a
+// loaded game: `reload` (the --watch loop) and `restart`. `tests/launch.ddr`
+// pins the four refusals; without this file nothing proved that the flag
+// combination that *is* accepted reads the file, keeps the path for the watcher,
+// swaps the scene when the file changes and leaves it alone otherwise, or
+// that a restart returns to tick 0 with the scene's name intact.
+capability filesystem, stdio
+
+import core
+import gfx
+import input
+import play
+import ..src.play_view as view
+import runtime
+import runtime.watch as watch
+import std.text as text
+import sys
+
+import ..src.app as app
+
+fn scene_path(tag: string) -> string { "/tmp/storm-app-load-" + tag + "-" + sys.pid().str() + ".json" }
+
+// A demo scene with one entity moved and one added, so a reload can be
+// told from the original by a number and a count, not only by the name.
+fn moved_demo() -> play.Scene {
+    mut scene := play.demo()
+    scene.entities[1].position = core.vec3(-1.0, 0.4, 3.0)
+    mut extra := scene.entities[4].clone()
+    extra.name = "Extra crate".clone()
+    extra.position = core.vec3(2.0, 1.0, 2.0)
+    scene.entities.push(move extra)
+    scene
+}
+
+@test fn a_scene_flag_reads_the_file_and_names_the_game_after_it() {
+    path := scene_path("read")
+    mut level := play.demo()
+    level.name = "Loaded from disk"
+    assert(play.save(&level, path.clone()).is_ok())
+    argv: []string = ["--scene", path.clone()]
+    match app.load(&argv) {
+        .Ok(g) => {
+            mut game := g
+            // The scene came from the file, not from `demo`: the name is
+            // the file's, and every entity in the file is in the session.
+            assert(game.session.scene.name == "Loaded from disk")
+            assert(game.session.scene.entities.len == level.entities.len)
+            assert(game.labels()[0] == "Loaded from disk")
+            assert(game.session.tick == 0 && game.session.player >= 0)
+            // Without --watch nothing is watched: no path, and the first
+            // poll is "nothing changed" rather than a read of "".
+            assert(game.watcher.path.len == 0)
+            assert(game.reload(1.0) == .Ok(false))
+        },
+        .Err(message) => { _ := sys.eprint("load refused a saved scene: " + message); assert(false) },
+    }
+    assert(sys.remove_file(path.clone()).ok)
+}
+
+@test fn without_a_scene_flag_the_demo_level_is_played() {
+    argv: []string = []
+    match app.load(&argv) {
+        .Ok(game) => {
+            assert(game.session.scene.name == play.demo().name)
+            assert(game.session.scene.entities.len == play.demo().entities.len)
+            assert(game.watcher.path.len == 0)
+            assert(game.labels().len == 1 + play.demo().entities.len)
+        },
+        .Err(message) => { _ := sys.eprint("demo refused: " + message); assert(false) },
+    }
+}
+
+// --watch: the watcher is armed with the path and the text that was just
+// accepted, so the first poll sees no change; a rewrite swaps the scene and
+// the view together; a rewrite to the same text, or a poll before the
+// throttle, changes nothing; a broken rewrite is refused by name and the
+// game that was running keeps running.
+@test fn watching_a_scene_reloads_it_when_the_file_changes_and_only_then() {
+    path := scene_path("watch")
+    original := play.demo()
+    assert(play.save(&original, path.clone()).is_ok())
+    argv: []string = ["--scene", path.clone(), "--watch"]
+    mut game := match app.load(&argv) {
+        .Ok(g) => g,
+        .Err(message) => { _ := sys.eprint("--watch refused a saved scene: " + message); assert(false); return },
+    }
+    assert(game.watcher.path == path)
+    assert(game.session.scene.name == original.name)
+    // The view was built from the file's scene: one node per entity, the
+    // Runner (entity 1) at its scene position.
+    assert(game.view.nodes.len == original.entities.len)
+    assert(game.view.graph.len() == original.entities.len)
+    runner_before := game.view.graph.local(game.view.nodes[1]).position
+    assert((runner_before.z - original.entities[1].position.z).abs() < 0.0001)
+    // Run a little, so a reload is seen to reset the tick and a non-reload
+    // is seen to keep it.
+    for _ in 0..7 { play.step(&mut game.session, play.Input { x: 1.0, z: 0.0, jump: false }) }
+    assert(game.session.tick == 7)
+    // Before the throttle: no read, no change, tick intact.
+    assert(game.reload(0.25) == .Ok(false))
+    assert(game.session.tick == 7)
+    // The throttle has passed but the file is the same text: no change.
+    assert(game.reload(1.0) == .Ok(false))
+    assert(game.session.tick == 7)
+    assert(!watch.failed(&game.watcher))
+    // Rewrite the file with a moved entity and a new name: reloaded.
+    mut second := moved_demo()
+    second.name = "After the edit"
+    assert(play.save(&second, path.clone()).is_ok())
+    assert(game.reload(2.0) == .Ok(true))
+    assert(game.session.scene.name == "After the edit")
+    assert(game.session.tick == 0)
+    assert((game.session.scene.entities[1].position.z - 3.0).abs() < 0.0001)
+    // The view was rebuilt with the session: one node per entity of the
+    // *new* scene (six now, five before), and the Runner node stands where
+    // the file moved it -- a view kept from the old session would still show
+    // five nodes and the Runner at its old place.
+    assert(game.view.nodes.len == second.entities.len)
+    assert(game.view.nodes.len == original.entities.len + 1)
+    assert(game.view.graph.len() == second.entities.len)
+    runner_after := game.view.graph.local(game.view.nodes[1]).position
+    assert((runner_after.z - 3.0).abs() < 0.0001)
+    assert((runner_after.z - runner_before.z).abs() > 1.0)
+    assert(game.view.graph.name(game.view.nodes[5]) == "Extra crate")
+    assert(game.labels()[0] == "After the edit")
+    assert(game.labels().len == 1 + second.entities.len)
+    assert(!watch.failed(&game.watcher))
+    // Saving the same scene again is the same text: accepted, no reload.
+    assert(play.save(&second, path.clone()).is_ok())
+    assert(game.reload(3.0) == .Ok(false))
+    assert(game.session.scene.name == "After the edit")
+    // A broken file is refused by name and the running game is untouched.
+    assert(sys.write_text(path.clone(), "{").ok)
+    match game.reload(4.0) {
+        .Err(message) => assert(text.contains(message, "cannot reload scene") && text.contains(message, path.clone())),
+        .Ok(_) => assert(false),
+    }
+    assert(game.session.scene.name == "After the edit")
+    assert(watch.failed(&game.watcher))
+    // Repaired: the failure clears and the new scene is loaded.
+    repaired := play.empty("Repaired")
+    assert(play.save(&repaired, path.clone()).is_ok())
+    assert(game.reload(5.0) == .Ok(true))
+    assert(game.session.scene.name == "Repaired")
+    assert(!watch.failed(&game.watcher))
+    assert(sys.remove_file(path.clone()).ok)
+}
+
+// A restart is `play.start` on the scene the game already holds: tick 0,
+// the player back where the scene puts it, the scene's name and entity
+// count unchanged -- and a watcher that was armed stays armed, so a restart
+// during a playtest does not silently stop the live edit.
+@test fn a_restart_returns_to_the_first_tick_and_keeps_the_watcher() {
+    path := scene_path("restart")
+    assert(play.save(&play.demo(), path.clone()).is_ok())
+    argv: []string = ["--scene", path.clone(), "--watch"]
+    mut game := match app.load(&argv) {
+        .Ok(g) => g,
+        .Err(message) => { _ := sys.eprint("restart fixture refused: " + message); assert(false); return },
+    }
+    start := play.position(&game.session, game.session.player)
+    for _ in 0..20 { play.step(&mut game.session, play.Input { x: 1.0, z: 0.0, jump: true }) }
+    assert(game.session.tick == 20)
+    moved := play.position(&game.session, game.session.player)
+    assert((moved.x - start.x).abs() > 0.01)
+    game.restart()
+    assert(game.session.tick == 0)
+    again := play.position(&game.session, game.session.player)
+    assert((again.x - start.x).abs() < 0.0001 && (again.z - start.z).abs() < 0.0001)
+    assert(game.session.scene.name == play.demo().name)
+    assert(game.watcher.path == path)
+    assert(sys.remove_file(path.clone()).ok)
+}
+
+fn frame(width: i32, height: i32) -> gfx.Frame {
+    gfx.Frame { closed: false, width: width, height: height, scale: 1.0, time: 0.0, resized: false, input: gfx.Input::empty() }
+}
+
+// `update` is the host's one call per frame: it steps the simulation by the
+// tick the transport hands it, maps the session onto the view, and writes
+// the shadow's light frustum around what the framing shows. A `--eye` that
+// the user placed is returned untouched; otherwise the camera is the
+// framing's, so a level that outgrows the view is followed, not cropped.
+@test fn update_steps_by_the_tick_keeps_a_custom_eye_and_lights_what_the_framing_shows() {
+    argv: []string = []
+    mut game := match app.load(&argv) {
+        .Ok(g) => g,
+        .Err(message) => { _ := sys.eprint("update fixture refused: " + message); assert(false); return },
+    }
+    // A sun straight up: `shadow_view` then looks down the y axis, and
+    // the direction word's w is centre.y + radius * 1.6 -- not 0.
+    mut sky := gfx.sky_params([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+        core.identity().m, [0.0, 0.0, 0.0, 0.0])
+    before := game.session.tick
+    // No tick: nothing moves, whatever dt says.
+    f := frame(1280, 800)
+    baseline := input.Camera::new(core.vec3(0.0, 4.0, 10.8))
+    _ := game.update(&f, 0.5, .None, false, false, baseline, false, &mut sky)
+    assert(game.session.tick == before)
+    // One step is one tick; an advance of two ticks' worth is two.
+    _ := game.update(&f, 0.5, .Step, false, false, baseline, false, &mut sky)
+    assert(game.session.tick == before + 1)
+    _ := game.update(&f, 0.5, .Advance(play.TICK_SECONDS * 2.0), false, false, baseline, false, &mut sky)
+    assert(game.session.tick == before + 3)
+    // The view follows the session: the player's node is where the body is.
+    player := game.view.nodes[game.session.player]
+    shown := game.view.graph.local(player).position
+    actual := play.position(&game.session, game.session.player)
+    assert((shown.x - actual.x).abs() < 0.0001 && (shown.y - actual.y).abs() < 0.0001)
+    // A custom eye is the user's: handed back as it came.
+    mut eye := input.Camera::new(core.vec3(7.0, 3.0, 6.0))
+    eye.yaw = 0.75
+    eye.pitch = -0.3
+    mut sky_eye := sky
+    returned := game.update(&f, 0.5, .None, false, false, eye, true, &mut sky_eye)
+    assert(returned.position.x == 7.0 && returned.position.y == 3.0 && returned.position.z == 6.0)
+    assert(returned.yaw == 0.75 && returned.pitch == -0.3)
+    // Without one, the camera is the framing's own at the frame's aspect.
+    area := view.framing(&game.view, &game.session, false)
+    wanted := view.camera(&area, 1280.0 / 800.0)
+    mut sky_auto := sky
+    automatic := game.update(&f, 0.5, .None, false, false, baseline, false, &mut sky_auto)
+    assert((automatic.position.x - wanted.position.x).abs() < 0.0001)
+    assert((automatic.position.z - wanted.position.z).abs() < 0.0001)
+    assert((automatic.yaw - wanted.yaw).abs() < 0.0001 && (automatic.pitch - wanted.pitch).abs() < 0.0001)
+    // The shadow frustum is written around the framing: the light's
+    // view-projection is the one `shadow_view` builds for this sun, centre
+    // and radius (the framing's extent plus the 4-unit skin), and the
+    // direction word carries the sun and the eye's distance along it. A sky
+    // left at identity was overwritten: its light_vp is no longer the
+    // identity it was built with.
+    sun := core.vec3(sky.sun[0], sky.sun[1], sky.sun[2])
+    radius := 4.0 + core.length(area.extent)
+    expected := runtime.shadow_view(sun, area.center, radius).m
+    assert(sky_auto.light_vp[0] != 1.0 || sky_auto.light_vp[5] != 1.0)
+    for i in 0..16 { assert((sky_auto.light_vp[i] - expected[i]).abs() < 0.0001) }
+    assert(sky_auto.light_dir_c[0] == sun.x && sky_auto.light_dir_c[1] == sun.y && sky_auto.light_dir_c[2] == sun.z)
+    assert((sky_auto.light_dir_c[3] - (core.dot(area.center, sun) + radius * 1.6)).abs() < 0.0001)
+    assert(sky_auto.light_dir_c[3] > radius * 1.5)
+}
