@@ -1,0 +1,395 @@
+import ..physics
+import ..math as math
+import ..math.quat as quat
+import std.math as _
+
+pub struct Hit {
+    fraction: f32,
+    normal: math.Vec3,
+    point: math.Vec3,
+    started_overlapping: bool,
+}
+
+struct Entry { time: f64, outward: math.Vec3, inside: bool }
+struct Box { center: math.Vec3, half: [f32; 3], axes: [math.Vec3; 3] }
+struct Interval {
+    enter: f64,
+    leave: f64,
+    entry_normal: math.Vec3,
+    leave_normal: math.Vec3,
+    entry_speed: f64,
+    leave_speed: f64,
+    initial_normal: math.Vec3,
+    initial_depth: f64,
+    tangent_normal: Option<math.Vec3>,
+}
+
+fn x_axis() -> math.Vec3 { math.vec3(1.0, 0.0, 0.0) }
+
+fn finite(v: math.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn along(p: math.Vec3, motion: math.Vec3, time: f64) -> math.Vec3 {
+    math.vec3(f32(f64(p.x) + f64(motion.x) * time), f32(f64(p.y) + f64(motion.y) * time), f32(f64(p.z) + f64(motion.z) * time))
+}
+
+fn box(body: &physics.Body, orientation: quat.Quat) -> Box {
+    Box { center: body.position, half: [body.half_extents.x, body.half_extents.y, body.half_extents.z], axes: quat.basis(orientation) }
+}
+
+fn local(b: &Box, delta: math.Vec3) -> math.Vec3 {
+    math.vec3(math.dot(delta, b.axes[0]), math.dot(delta, b.axes[1]), math.dot(delta, b.axes[2]))
+}
+
+fn world(b: &Box, v: math.Vec3) -> math.Vec3 {
+    math.add(math.scale(b.axes[0], v.x), math.add(math.scale(b.axes[1], v.y), math.scale(b.axes[2], v.z)))
+}
+
+fn clamp(value: f64, low: f64, high: f64) -> f64 {
+    if value < low { return low }
+    if value > high { return high }
+    value
+}
+
+fn wide(v: math.Vec3) -> [f64; 3] { [f64(v.x), f64(v.y), f64(v.z)] }
+
+// Solve |p + v*t| <= r. Use the distance at closest approach to keep far starts well conditioned.
+fn round_entry(p: &[f64; 3], v: &[f64; 3], r: f64, span: f64) -> Option<f64> {
+    mut start_squared: f64 = 0.0
+    mut speed_squared: f64 = 0.0
+    mut dot: f64 = 0.0
+    for i in 0..3 {
+        start_squared += p[i] * p[i]
+        speed_squared += v[i] * v[i]
+        dot += p[i] * v[i]
+    }
+    if start_squared <= r * r { return .Some(0.0) }
+    if speed_squared == 0.0 || dot >= 0.0 { return .None }
+    closest := -dot / speed_squared
+    mut distance_squared: f64 = 0.0
+    for i in 0..3 {
+        residual := p[i] + closest * v[i]
+        distance_squared += residual * residual
+    }
+    margin := r * r - distance_squared
+    if margin < -r * r * 0.000000000000002 { return .None }
+    travel := (clamp(margin, 0.0, r * r) / speed_squared).sqrt()
+    root := (start_squared - r * r) / (speed_squared * (closest + travel))
+    if root > span + (root + span) * 0.000000000000002 { return .None }
+    .Some(clamp(root, 0.0, span))
+}
+
+fn sphere_entry(start: math.Vec3, motion: math.Vec3, radius: f64) -> Option<Entry> {
+    p := wide(start)
+    v := wide(motion)
+    match round_entry(&p, &v, radius, 1.0) {
+        .None => .None,
+        .Some(time) => {
+            point := along(start, motion, time)
+            outward := if math.dot(point, point) > 0.0 { math.normalize(point) } else { x_axis() }
+            inside := time == 0.0 && p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < radius * radius
+            .Some(Entry { time: time, outward: outward, inside: inside })
+        },
+    }
+}
+
+fn closest(b: &Box, p: math.Vec3) -> math.Vec3 {
+    math.vec3(
+        f32(clamp(f64(p.x), -f64(b.half[0]), f64(b.half[0]))),
+        f32(clamp(f64(p.y), -f64(b.half[1]), f64(b.half[1]))),
+        f32(clamp(f64(p.z), -f64(b.half[2]), f64(b.half[2]))),
+    )
+}
+
+fn nearest_face(b: &Box, p: math.Vec3) -> math.Vec3 {
+    v: [f32; 3] = [p.x, p.y, p.z]
+    mut axis := 0
+    for i in 1..3 {
+        if b.half[i] - v[i].abs() < b.half[axis] - v[axis].abs() { axis = i }
+    }
+    mut n: [f32; 3] = [0.0; 3]
+    n[axis] = if v[axis] < 0.0 { -1.0 } else { 1.0 }
+    math.vec3(n[0], n[1], n[2])
+}
+
+fn insert_cut(cuts: &mut [f64; 8], count: i32, value: f64) {
+    mut i := count
+    while i > 0 && cuts[i - 1] > value {
+        cuts[i] = cuts[i - 1]
+        i -= 1
+    }
+    cuts[i] = value
+}
+
+// Squared distance to a box is quadratic between crossings of its face
+// planes. Solve these pieces in order to include the curved corners and edges.
+fn rounded_entry(b: &Box, start: math.Vec3, motion: math.Vec3, radius: f64) -> Option<Entry> {
+    p := wide(start)
+    v := wide(motion)
+    mut cuts: [f64; 8] = [0.0; 8]
+    mut count := 2
+    cuts[1] = 1.0
+    for i in 0..3 {
+        if v[i] == 0.0 { continue }
+        for side in [-1.0, 1.0] {
+            time := (f64(side) * f64(b.half[i]) - p[i]) / v[i]
+            if time > 0.0 && time < 1.0 {
+                insert_cut(&mut cuts, count, time)
+                count += 1
+            }
+        }
+    }
+
+    for j in 0..count - 1 {
+        lo := cuts[j]
+        hi := cuts[j + 1]
+        if lo == hi { continue }
+        mid := lo + (hi - lo) * 0.5
+        mut offset: [f64; 3] = [0.0; 3]
+        mut velocity: [f64; 3] = [0.0; 3]
+        for i in 0..3 {
+            h := f64(b.half[i])
+            probe := p[i] + v[i] * mid
+            if probe < -h || probe > h {
+                face := if probe < 0.0 { -h } else { h }
+                offset[i] = (p[i] - face) + v[i] * lo
+                velocity[i] = v[i]
+            }
+        }
+        match round_entry(&offset, &velocity, radius, hi - lo) {
+            .None => {},
+            .Some(root) => {
+                time := lo + root
+                at := along(start, motion, time)
+                delta := math.sub(at, closest(b, at))
+                outward := if math.dot(delta, delta) > 0.0 { math.normalize(delta) } else { nearest_face(b, at) }
+                inside := time == 0.0 && offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2] < radius * radius
+                return .Some(Entry { time: time, outward: outward, inside: inside })
+            },
+        }
+    }
+    .None
+}
+
+fn interval() -> Interval {
+    Interval {
+        enter: 0.0, leave: 1.0, entry_normal: x_axis(), leave_normal: x_axis(), entry_speed: 0.0, leave_speed: 0.0,
+        initial_normal: x_axis(), initial_depth: 1.0e300, tangent_normal: .None
+    }
+}
+
+fn constrain(bounds: &mut Interval, p: f64, v: f64, radius: f64, axis: math.Vec3) -> bool {
+    depth := radius - p.abs()
+    normal := if p < 0.0 { math.scale(axis, -1.0) } else { axis }
+    if depth < bounds.initial_depth {
+        bounds.initial_depth = depth
+        bounds.initial_normal = normal
+    }
+    if v == 0.0 {
+        if depth == 0.0 { bounds.tangent_normal = .Some(normal) }
+        return depth >= 0.0
+    }
+
+    start := if v > 0.0 { (-radius - p) / v } else { (radius - p) / v }
+    end := if v > 0.0 { (radius - p) / v } else { (-radius - p) / v }
+    if start > bounds.enter || (start == bounds.enter && bounds.entry_speed == 0.0) {
+        bounds.enter = start
+        bounds.entry_normal = if v > 0.0 { math.scale(axis, -1.0) } else { axis }
+        bounds.entry_speed = v.abs()
+    }
+    if end <= bounds.leave {
+        bounds.leave = end
+        bounds.leave_normal = if v < 0.0 { math.scale(axis, -1.0) } else { axis }
+        bounds.leave_speed = v.abs()
+    }
+    bounds.enter <= bounds.leave
+}
+
+fn entry(bounds: &Interval) -> Entry {
+    started := bounds.enter == 0.0
+    mut outward := if started { bounds.initial_normal } else { bounds.entry_normal }
+    if bounds.tangent_normal.is_some() {
+        outward = bounds.tangent_normal.unwrap()
+    } else if bounds.enter == bounds.leave && bounds.entry_speed > 0.0 && bounds.leave_speed > 0.0 {
+        // At an isolated edge touch the entry and exit normals span a
+        // supporting normal perpendicular to the full relative motion.
+        speed := bounds.entry_speed + bounds.leave_speed
+        tangent := math.add(math.scale(bounds.entry_normal, f32(bounds.leave_speed / speed)),
+            math.scale(bounds.leave_normal, f32(bounds.entry_speed / speed)))
+        if math.dot(tangent, tangent) > 0.0 { outward = math.normalize(tangent) }
+    }
+    Entry { time: bounds.enter, outward: outward, inside: started && bounds.initial_depth > 0.0 }
+}
+
+fn radius_on(b: &Box, axis: math.Vec3) -> f64 {
+    mut radius: f64 = 0.0
+    for i in 0..3 { radius += f64(math.dot(b.axes[i], axis).abs()) * f64(b.half[i]) }
+    radius
+}
+
+fn box_axis(bounds: &mut Interval, a: &Box, b: &Box, delta: math.Vec3, movement: math.Vec3, axis: math.Vec3) -> bool {
+    constrain(&mut bounds, f64(math.dot(delta, axis)), f64(math.dot(movement, axis)), radius_on(a, axis) + radius_on(b, axis), axis)
+}
+
+fn box_interval(b: &Box, p: math.Vec3, motion: math.Vec3, margin: f64) -> Option<Interval> {
+    mut bounds := interval()
+    for i in 0..3 {
+        axis := b.axes[i]
+        offset := f64(math.dot(p, axis))
+        speed := f64(math.dot(motion, axis))
+        if !constrain(&mut bounds, offset, speed, f64(b.half[i]) + margin, axis) { return .None }
+    }
+    .Some(bounds)
+}
+
+struct Feature { center: math.Vec3, u: math.Vec3, v: math.Vec3, dimension: i32 }
+
+fn face_feature(b: &Box, normal: math.Vec3) -> Feature {
+    zero := math.vec3(0.0, 0.0, 0.0)
+    mut feature := Feature { center: b.center, u: zero, v: zero, dimension: 0 }
+    for i in 0..3 {
+        axis := b.axes[i]
+        extent := math.scale(axis, b.half[i])
+        projected := math.dot(axis, normal)
+        if projected.abs() <= 0.0000001 {
+            if feature.dimension == 0 { feature.u = extent } else { feature.v = extent }
+            feature.dimension += 1
+        } else {
+            feature.center = math.add(feature.center, math.scale(extent, if projected < 0.0 { -1.0 } else { 1.0 }))
+        }
+    }
+    feature
+}
+
+struct Witness { sum: math.Vec3, count: i32 }
+
+fn clip_feature(witness: &mut Witness, f: &Feature, b: &Box) {
+    corners: [math.Vec3; 4] = [
+        math.sub(math.sub(f.center, f.u), f.v), math.sub(math.add(f.center, f.u), f.v),
+        math.add(math.add(f.center, f.u), f.v), math.add(math.sub(f.center, f.u), f.v),
+    ]
+    // Allow roundoff from advancing box centres and transforming the endpoints.
+    margin := 0.000001 * (1.0 + f64(b.half[0]) + f64(b.half[1]) + f64(b.half[2]))
+    for i in 0..4 {
+        start := corners[i]
+        motion := math.sub(corners[(i + 1) % 4], start)
+        match box_interval(b, math.sub(start, b.center), motion, margin) {
+            .None => {},
+            .Some(bounds) => {
+                witness.sum = math.add(witness.sum, along(start, motion, (bounds.enter + bounds.leave) * 0.5))
+                witness.count += 1
+            },
+        }
+    }
+}
+
+fn box_point(a: &Box, b: &Box, normal: math.Vec3, inside: bool) -> math.Vec3 {
+    support_a := face_feature(a, normal)
+    support_b := face_feature(b, math.scale(normal, -1.0))
+    if inside { return math.scale(math.add(support_a.center, support_b.center), 0.5) }
+    if support_a.dimension == 0 { return support_a.center }
+    if support_b.dimension == 0 { return support_b.center }
+    mut witness := Witness { sum: math.vec3(0.0, 0.0, 0.0), count: 0 }
+    clip_feature(&mut witness, &support_a, b)
+    clip_feature(&mut witness, &support_b, a)
+    if witness.count == 0 { return math.scale(math.add(support_a.center, support_b.center), 0.5) }
+    math.scale(witness.sum, 1.0 / f32(witness.count))
+}
+
+fn boxes(mut move a: Box, motion_a: math.Vec3, mut move b: Box, motion_b: math.Vec3) -> Option<Hit> {
+    delta := math.sub(b.center, a.center)
+    movement := math.sub(motion_b, motion_a)
+    mut bounds := interval()
+    for i in 0..3 {
+        if !box_axis(&mut bounds, &a, &b, delta, movement, a.axes[i]) ||
+        !box_axis(&mut bounds, &a, &b, delta, movement, b.axes[i]) { return .None }
+        for j in 0..3 {
+            crossed := math.cross(a.axes[i], b.axes[j])
+            if math.dot(crossed, crossed) == 0.0 { continue }
+            if !box_axis(&mut bounds, &a, &b, delta, movement, math.normalize(crossed)) { return .None }
+        }
+    }
+    hit := entry(&bounds)
+    a.center = along(a.center, motion_a, hit.time)
+    b.center = along(b.center, motion_b, hit.time)
+    .Some(Hit { fraction: f32(hit.time), normal: hit.outward, point: box_point(&a, &b, hit.outward, hit.inside), started_overlapping: hit.inside })
+}
+
+fn spheres(a: &physics.Body, motion_a: math.Vec3, b: &physics.Body, motion_b: math.Vec3) -> Option<Hit> {
+    delta := math.sub(b.position, a.position)
+    movement := math.sub(motion_b, motion_a)
+    match sphere_entry(delta, movement, f64(a.half_extents.x) + f64(b.half_extents.x)) {
+        .None => .None,
+        .Some(hit) => {
+            center := along(a.position, motion_a, hit.time)
+            point := math.add(center, math.scale(hit.outward, a.half_extents.x))
+            .Some(Hit { fraction: f32(hit.time), normal: hit.outward, point: point, started_overlapping: hit.inside })
+        },
+    }
+}
+
+fn sphere_box(ball: &physics.Body, motion_ball: math.Vec3, b: &Box, motion_box: math.Vec3) -> Option<Hit> {
+    start := local(b, math.sub(ball.position, b.center))
+    motion := local(b, math.sub(motion_ball, motion_box))
+    match rounded_entry(b, start, motion, f64(ball.half_extents.x)) {
+        .None => .None,
+        .Some(hit) => {
+            center := along(b.center, motion_box, hit.time)
+            at := along(start, motion, hit.time)
+            mut local_point := closest(b, at)
+            offset := math.sub(at, local_point)
+            if math.dot(offset, offset) == 0.0 && hit.inside {
+                if hit.outward.x != 0.0 { local_point.x = b.half[0] * hit.outward.x }
+                if hit.outward.y != 0.0 { local_point.y = b.half[1] * hit.outward.y }
+                if hit.outward.z != 0.0 { local_point.z = b.half[2] * hit.outward.z }
+            }
+            point := math.add(center, world(b, local_point))
+            normal := math.scale(math.normalize(world(b, hit.outward)), -1.0)
+            .Some(Hit { fraction: f32(hit.time), normal: normal, point: point, started_overlapping: hit.inside })
+        },
+    }
+}
+
+// Translational cast over [0, 1]. Orientations stay fixed over the interval.
+// The normal points from A into B, including for an initial overlap.
+pub fn cast_oriented(a: &physics.Body, orientation_a: quat.Quat, motion_a: math.Vec3,
+    b: &physics.Body, orientation_b: quat.Quat, motion_b: math.Vec3) -> Option<Hit> {
+    if !finite(a.position) || !finite(b.position) || !finite(motion_a) || !finite(motion_b) { return .None }
+    if a.shape == .Sphere {
+        if b.shape == .Sphere { return spheres(a, motion_a, b, motion_b) }
+        return sphere_box(a, motion_a, &box(b, orientation_b), motion_b)
+    }
+    if b.shape == .Sphere {
+        return match sphere_box(b, motion_b, &box(a, orientation_a), motion_a) {
+            .None => .None,
+            .Some(hit) => .Some(Hit { fraction: hit.fraction, normal: math.scale(hit.normal, -1.0), point: hit.point, started_overlapping: hit.started_overlapping }),
+        }
+    }
+    boxes(box(a, orientation_a), motion_a, box(b, orientation_b), motion_b)
+}
+
+pub fn cast(a: &physics.Body, motion_a: math.Vec3, b: &physics.Body, motion_b: math.Vec3) -> Option<Hit> {
+    cast_oriented(a, quat.identity(), motion_a, b, quat.identity(), motion_b)
+}
+
+// A finite ray from origin to origin + motion. The normal points out of the body.
+pub fn ray_oriented(origin: math.Vec3, motion: math.Vec3, body: &physics.Body, orientation: quat.Quat) -> Option<Hit> {
+    if !finite(origin) || !finite(motion) || !finite(body.position) { return .None }
+    relative := math.sub(origin, body.position)
+    maybe := if body.shape == .Sphere {
+        sphere_entry(relative, motion, f64(body.half_extents.x))
+    } else {
+        target := box(body, orientation)
+        match box_interval(&target, relative, motion, 0.0) {
+            .None => .None,
+            .Some(bounds) => .Some(entry(&bounds)),
+        }
+    }
+    match maybe {
+        .None => .None,
+        .Some(hit) => .Some(Hit { fraction: f32(hit.time), normal: hit.outward, point: along(origin, motion, hit.time), started_overlapping: hit.inside }),
+    }
+}
+
+pub fn ray(origin: math.Vec3, motion: math.Vec3, body: &physics.Body) -> Option<Hit> {
+    ray_oriented(origin, motion, body, quat.identity())
+}
