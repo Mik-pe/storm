@@ -10,8 +10,10 @@ import std.math as _
 
 const CONTACT_MARGIN: f32 = 0.002
 const SLEEP_SECONDS: f32 = 0.5
-const SLEEP_LINEAR_SQUARED: f32 = 0.0025
-const SLEEP_ANGULAR_SQUARED: f32 = 0.0064
+const SLEEP_SHAPE_FRACTION: f32 = 0.1
+const HALF_TURN_SQUARED: f32 = 3.14159265 * 3.14159265
+const SLEEP_DRIFT_FRACTION: f32 = 0.98
+const SLEEP_DRIFT_RESOLUTION: f32 = 0.01
 const MAX_BODY_IMPACTS: i32 = 16
 
 @derive(Eq)
@@ -20,6 +22,12 @@ pub struct Stats { candidates: i32, contacts: i32, awake: i32, sleeping: i32 }
 pub struct RayHit { body: BodyId, fraction: f32, point: core.Vec3, normal: core.Vec3, started_overlapping: bool }
 
 enum Continuous { Automatic, Enabled, Disabled }
+
+struct SleepTest {
+    anchor_position: core.Vec3, anchor_orientation: quat.Quat, radius: f32, tolerance: f32,
+    last_position: core.Vec3, last_orientation: quat.Quat,
+    axis_travel: core.Vec3, angular_travel: f32,
+}
 
 struct Slot {
     generation: i64, occupied: bool, active: i32, quiet: f32, continuous: Continuous,
@@ -37,6 +45,8 @@ pub opaque struct World {
     gravity: core.Vec3,
     bodies: []dynamics.Body,
     slots: []Slot,
+    // Pose history is indexed by slot and kept separate from broad-phase data.
+    sleep_tests: []SleepTest,
     free: []i32,
     awake: []i32,
     count: i32,
@@ -316,15 +326,25 @@ fn spawn_body(world: &mut World, move mut body: dynamics.Body) -> BodyId {
         if index < world.slots.len { world.free.push(index) }
         return BodyId { index: -1, generation: 0 }
     }
+    half := body.linear.half_extents
+    test := SleepTest {
+        anchor_position: body.linear.position, anchor_orientation: body.orientation,
+        radius: angular.radius(&body.linear),
+        tolerance: min(CONTACT_MARGIN, SLEEP_SHAPE_FRACTION * min(half.x, min(half.y, half.z))),
+        last_position: body.linear.position, last_orientation: body.orientation,
+        axis_travel: zero(), angular_travel: 0.0
+    }
     slot := Slot {
         generation: generation, occupied: true, active: -1, quiet: 0.0, continuous: .Automatic,
         bounds: bounds, links: [], proxies: [], proxy_dirty: false, swept: false, queried: 0, visited: 0, impact_frame: -1, impact_count: 0, held_frame: -1
     }
     if index == world.slots.len {
         world.slots.push(move slot)
+        world.sleep_tests.push(test)
         world.bodies.push(move body)
     } else {
         world.slots[index] = move slot
+        world.sleep_tests[index] = test
         world.bodies[index] = move body
     }
     world.count += 1
@@ -461,8 +481,97 @@ fn earliest(world: &mut World, dt: f32) -> f32 {
     fraction
 }
 
+fn orientation_chord(q: quat.Quat, anchor: quat.Quat) -> f32 {
+    sign: f32 = if quat.dot(q, anchor) < 0.0 { -1.0 } else { 1.0 }
+    x := q.x - sign * anchor.x
+    y := q.y - sign * anchor.y
+    z := q.z - sign * anchor.z
+    w := q.w - sign * anchor.w
+    (x * x + y * y + z * z + w * w).sqrt()
+}
+
+fn within_sleep_test(test: &SleepTest, body: &dynamics.Body) -> bool {
+    translation := core.sub(body.linear.position, test.anchor_position)
+    distance_squared := core.dot(translation, translation)
+    if !(distance_squared <= test.tolerance * test.tolerance) { return false }
+    if test.angular_travel == 0.0 { return true }
+    // Twice the quaternion chord bounds the surface displacement per unit of radius.
+    rotation := 2.0 * test.radius * orientation_chord(body.orientation, test.anchor_orientation)
+    distance_squared.sqrt() + rotation <= test.tolerance
+}
+
+fn sample_sleep_pose(test: &mut SleepTest, body: &dynamics.Body) -> bool {
+    p := body.linear.position
+    q := body.orientation
+    last := test.last_orientation
+    translated := !same(p, test.last_position)
+    rotated := !body.rotation_locked && !(q.x == last.x && q.y == last.y && q.z == last.z && q.w == last.w)
+    if !translated && !rotated { return true }
+    if translated {
+        delta := core.sub(p, test.last_position)
+        test.axis_travel = core.add(test.axis_travel, core.vec3(delta.x.abs(), delta.y.abs(), delta.z.abs()))
+        test.last_position = p
+    }
+    if rotated {
+        test.angular_travel += orientation_chord(q, last)
+        test.last_orientation = q
+    }
+    within_sleep_test(&test, body)
+}
+
+fn drifting(offset: f32, travel: f32, resolution: f32) -> bool {
+    offset.abs() > resolution && offset.abs() >= SLEEP_DRIFT_FRACTION * travel
+}
+
+fn drifting_pose(test: &SleepTest, body: &dynamics.Body) -> bool {
+    // Reserve the first hundredth of the envelope for numerical corrections.
+    resolution := test.tolerance * SLEEP_DRIFT_RESOLUTION
+    offset := core.sub(body.linear.position, test.anchor_position)
+    if drifting(offset.x, test.axis_travel.x, resolution) || drifting(offset.y, test.axis_travel.y, resolution) ||
+    drifting(offset.z, test.axis_travel.z, resolution) { return true }
+    if test.angular_travel == 0.0 { return false }
+    radius_scale := 2.0 * test.radius
+    drifting(radius_scale * orientation_chord(body.orientation, test.anchor_orientation), radius_scale * test.angular_travel, resolution)
+}
+
 fn integrate_poses(world: &mut World, dt: f32) {
-    for i in 0..world.awake.len { dynamics.integrate_pose(&mut world.bodies[world.awake[i]], dt) }
+    weightless := same(world.gravity, zero())
+    for k in 0..world.awake.len {
+        index := world.awake[k]
+        body := &mut world.bodies[index]
+        if !world.sleep_enabled || world.slots[index].held_frame == world.frame {
+            dynamics.integrate_pose(&mut body, dt)
+            continue
+        }
+        if weightless {
+            // An unconstrained body keeps any imposed translation or spin.
+            if same(body.linear.velocity, zero()) && same(body.angular_velocity, zero()) { world.slots[index].quiet += dt }
+            else { world.slots[index].quiet = 0.0 }
+            dynamics.integrate_pose(&mut body, dt)
+            continue
+        }
+        angular_squared := core.dot(body.angular_velocity, body.angular_velocity)
+        // The orientation endpoints alone cannot reveal a full turn.
+        if !body.linear.grounded || !(angular_squared * dt * dt < HALF_TURN_SQUARED) {
+            world.slots[index].quiet = 0.0
+            dynamics.integrate_pose(&mut body, dt)
+            continue
+        }
+        test := &mut world.sleep_tests[index]
+        // The contact solver may have corrected the previous sample before this integration.
+        if world.slots[index].quiet == 0.0 || !sample_sleep_pose(&mut test, &body) {
+            world.slots[index].quiet = 0.0
+            test.anchor_position = body.linear.position
+            test.anchor_orientation = body.orientation
+            test.last_position = body.linear.position
+            test.last_orientation = body.orientation
+            test.axis_travel = zero()
+            test.angular_travel = 0.0
+        }
+        dynamics.integrate_pose(&mut body, dt)
+        if sample_sleep_pose(&mut test, &body) { world.slots[index].quiet += dt }
+        else { world.slots[index].quiet = 0.0 }
+    }
 }
 
 fn hold(world: &mut World, index: i32) {
@@ -638,8 +747,22 @@ fn order_constraints(a: &Constraint, b: &Constraint) -> Ordering {
     .Greater
 }
 
-fn settle(world: &mut World, dt: f32) {
-    weightless := core.dot(world.gravity, world.gravity) == 0.0
+fn unresisted_motion(world: &World, index: i32) -> bool {
+    b := &world.bodies[index]
+    // On frictionless support, sliding and spin about gravity do not dissipate.
+    // Preserve those velocities even when the pose increment rounds away.
+    if same(core.cross(b.linear.velocity, world.gravity), zero()) && core.dot(b.angular_velocity, world.gravity) == 0.0 { return false }
+    if b.linear.friction <= 0.0 { return true }
+    for edge in world.slots[index].links {
+        other := neighbor(&world.links[edge], index)
+        if world.bodies[other].linear.friction > 0.0 { return false }
+    }
+    true
+}
+
+fn settle(world: &mut World) {
+    weightless := same(world.gravity, zero())
+    mut has_quiet := false
     for k in 0..world.awake.len {
         i := world.awake[k]
         mut n := 0
@@ -647,19 +770,14 @@ fn settle(world: &mut World, dt: f32) {
             link := world.slots[i].links[n]
             if world.links[link].seen != world.frame { unlink(&mut world, link) } else { n += 1 }
         }
-        if !world.sleep_enabled || world.slots[i].held_frame == world.frame { continue }
-        b := &world.bodies[i]
-        v := b.linear.velocity
-        angular := b.angular_velocity
-        if (weightless || b.linear.grounded) && core.dot(v, v) <= SLEEP_LINEAR_SQUARED &&
-        core.dot(angular, angular) <= SLEEP_ANGULAR_SQUARED {
-            world.slots[i].quiet += dt
-        } else {
+        if !world.sleep_enabled || world.slots[i].quiet < SLEEP_SECONDS { continue }
+        if !weightless && (drifting_pose(&world.sleep_tests[i], &world.bodies[i]) || unresisted_motion(&world, i)) {
             world.slots[i].quiet = 0.0
         }
+        else { has_quiet = true }
     }
 
-    if !world.sleep_enabled { return }
+    if !world.sleep_enabled || !has_quiet { return }
     world.sleep_queue.clear()
     for k in 0..world.awake.len {
         seed := world.awake[k]
@@ -695,7 +813,7 @@ fn settle(world: &mut World, dt: f32) {
 impl World {
     pub fn new(gravity: core.Vec3) -> Self {
         Self {
-            gravity: if finite(gravity) { gravity } else { zero() }, bodies: [], slots: [], free: [], awake: [],
+            gravity: if finite(gravity) { gravity } else { zero() }, bodies: [], slots: [], sleep_tests: [], free: [], awake: [],
             count: 0, dynamic: 0, sleep_enabled: true, tree: broadphase.Tree::new(), solver: dynamics.Solver::new(), impact_solver: dynamics.Solver::new(),
             links: [], free_links: [], hits: [], constraints: [], impacts: [], held: [], search: [], sleep_queue: [], frame: 0
         }
@@ -799,7 +917,7 @@ impl World {
 
     pub fn set_velocity(&mut self, id: BodyId, velocity: core.Vec3) -> bool {
         if !self.contains(id) || !finite(velocity) || !dynamic_body(self, id.index) { return false }
-        if same(self.bodies[id.index].linear.velocity, velocity) { return true }
+        if same(self.bodies[id.index].linear.velocity, velocity) && same(velocity, zero()) { return true }
         wake_island(&mut self, id.index)
         self.bodies[id.index].linear.velocity = velocity
         true
@@ -807,7 +925,7 @@ impl World {
 
     pub fn set_angular_velocity(&mut self, id: BodyId, velocity: core.Vec3) -> bool {
         if !self.contains(id) || !core.dot(velocity, velocity).is_finite() || !dynamic_body(self, id.index) || self.bodies[id.index].rotation_locked { return false }
-        if same(self.bodies[id.index].angular_velocity, velocity) { return true }
+        if same(self.bodies[id.index].angular_velocity, velocity) && same(velocity, zero()) { return true }
         wake_island(&mut self, id.index)
         self.bodies[id.index].angular_velocity = velocity
         true
@@ -914,7 +1032,7 @@ impl World {
         if continuous_motion(self, dt) { integrate_swept(&mut self, dt) }
         else { integrate_poses(&mut self, dt) }
         update_bounds(&mut self)
-        settle(&mut self, dt)
+        settle(&mut self)
         Stats { candidates: candidates, contacts: self.constraints.len, awake: self.awake.len, sleeping: self.dynamic - self.awake.len }
     }
 }
