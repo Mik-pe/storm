@@ -523,20 +523,58 @@ impl Graph {
     pub fn destroy(&mut self, entity: ecs.Entity) -> bool {
         if !self.allocator.is_alive(entity) { return false }
         self.tree_revision = self.tree_revision + 1
-        // Detach children so they become roots rather than dangling links.
+        // Children become roots where they stood: their local transform was
+        // relative to the parent, so the world it produced is written into
+        // the local — the parent's own world (its chain of locals, not the
+        // cached worlds, which may predate the last set_*) times the child's.
+        // Unity, Godot (keep_global) and Blender all keep the world on an
+        // unparent: the user removes the group, not its children. The product
+        // decomposes exactly for a TRS parent with uniform scale; a
+        // non-uniform scale under rotation shears, and the child keeps the
+        // renormalised frame and the column lengths (core.decompose).
+        parent_world := self.chain_matrix(entity)
         mut detached: []ecs.Entity = []
         for i in 0..self.parents.len() {
             if self.parents.values()[i].entity.index == entity.index {
                 detached.push(self.parents.entities()[i])
             }
         }
-        for child in detached { _ := self.parents.remove(child) }
+        for child in detached {
+            _ := self.parents.remove(child)
+            if !self.locals.contains(child) { continue }
+            local := self.locals.get(child).clone()
+            kept := core.decompose(&core.multiply(parent_world, matrix_for(&local)))
+            _ := self.locals.insert(child, LocalTransform {
+                position: kept.position,
+                rotation_x: kept.rotation.x, rotation_y: kept.rotation.y, rotation_z: kept.rotation.z,
+                visible: local.visible, sightline_occluder: local.sightline_occluder,
+                scale: kept.scale })
+        }
         _ := self.names.remove(entity)
         _ := self.remove_shape(entity)
         _ := self.materials.remove(entity)
         _ := self.worlds.remove(entity)
         _ := self.locals.remove(entity)
         self.allocator.destroy(entity)
+    }
+
+    // The world a node's locals produce, bottom-up from its root — the same
+    // product propagate caches, computed here so a detach can bake it before
+    // any propagate has run. A cycle cannot exist (create_child refuses a
+    // self-parent and the chain only walks up), so the walk ends at a root.
+    fn chain_matrix(&self, entity: ecs.Entity) -> core.Mat4 {
+        // Walk up, each node's local going in front of the product so the
+        // root ends up leftmost: W = L(root) · … · L(parent) · L(entity).
+        mut out := core.identity()
+        mut node := entity
+        while self.locals.contains(node) {
+            // `=` assigns the outer `out`; a `:=` here would declare a new
+            // local per iteration (W1001 calls it "unused" — dogfood 127).
+            out = core.multiply(matrix_for(self.locals.get(node)), out)
+            if !self.parents.contains(node) { return out }
+            node = self.parents.get(node).entity
+        }
+        out
     }
 
     // The cached hierarchy puts every parent before its children. Recompute

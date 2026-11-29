@@ -53,6 +53,52 @@ import core
     assert(graph.world(child).matrix.m[12] == 5.0)
 }
 
+// "Remove the group, not its children": a detached child keeps the world it
+// had. Before 2026-11-29 its local — relative to the parent — was left as it
+// was, so a moved, scaled root took every child to the origin in file size
+// (QA: Fox moved (0.3, 1, 0) × 0.0564 → Fox at the origin, 155 units long,
+// the camera inside it). Measured here with the parent moved and scaled:
+// the child's local (1, 1, 0) × parent (5, 0, 0) × 2 is (7, 2, 0), scale 2.
+@test fn destroying_a_parent_keeps_its_children_where_they_stood() {
+    mut graph := scene.Graph::new()
+    root := graph.create_root(core.vec3(5.0, 0.0, 0.0))
+    graph.set_scale(root, core.vec3(2.0, 2.0, 2.0))
+    child := graph.create_child(root, core.vec3(1.0, 1.0, 0.0))
+    // Before any propagate: the world is computed from the locals, not the cache.
+    assert(graph.destroy(root))
+    assert(graph.parent_of(child).is_none())
+    graph.propagate()
+    m := graph.world(child).matrix
+    assert(m.m[12] == 7.0)
+    assert(m.m[13] == 2.0)
+    assert(m.m[0] == 2.0 && m.m[5] == 2.0 && m.m[10] == 2.0)
+}
+
+// A rotated parent, three levels deep: the grandchild's baked local is the
+// product of two parents' locals, decomposed exactly (uniform scale keeps
+// the columns orthogonal), and a sibling that was never under the group is
+// untouched.
+@test fn detaching_from_a_rotated_grandparent_bakes_the_whole_chain() {
+    mut graph := scene.Graph::new()
+    top := graph.create_root(core.vec3(1.0, 0.0, 0.0))
+    graph.set_angles(top, 0.0, 1.5707963, 0.0)
+    group := graph.create_child(top, core.vec3(0.0, 0.0, 2.0))
+    leaf := graph.create_child(group, core.vec3(0.0, 1.0, 0.0))
+    outsider := graph.create_root(core.vec3(9.0, 9.0, 9.0))
+    graph.propagate()
+    before := graph.world(leaf).matrix.clone()
+    // Measured (probe, 2026-11-29): the 90° yaw takes the group's (0, 0, 2)
+    // to +x, so the group stands at (3, 0, 0) and the leaf at (3, 1, 0).
+    assert(before.m[12] == 3.0 && before.m[13] == 1.0 && before.m[14] < 0.0001)
+    assert(graph.destroy(group))
+    graph.propagate()
+    after := graph.world(leaf).matrix
+    for i in 0..16 { assert((before.m[i] - after.m[i]).abs() < 0.0001) }
+    assert(graph.world(outsider).matrix.m[12] == 9.0)
+    // The baked local carries the rotation too: the leaf's local yaw is the top's.
+    assert((graph.local(leaf).rotation_y - 1.5707963).abs() < 0.0001)
+}
+
 @test fn names_shapes_and_materials_are_components() {
     mut g := scene.Graph::new()
     cube := g.create_root(core.vec3(0.0, 1.0, 0.0))
@@ -368,4 +414,59 @@ import .animation as _
     assert((v.nx).abs() < 0.00001 && (v.ny).abs() < 0.00001 && (v.nz - 1.0).abs() < 0.00001)
     assert(v.tw == -1.0)
     assert((v.y - 1.0).abs() < 0.00001 && v.x.abs() < 0.00001)
+}
+
+// The limit of a TRS bake, pinned honestly: a child rotated *between* the
+// axes under a non-uniform parent scale is sheared (S·R does not commute),
+// and no translation-rotation-scale can carry a shear. Axis-aligned
+// rotations (0°, 90°) are exact; at 45° under scale (2, 1, 1) the bake is
+// the closest TRS (roll 43.7°, scale 1.581 = the RMS of 1 and 2) and the
+// world columns are off by up to 0.435 per element (31 % of 1.414), position
+// exact. Measured in a probe and then by this test's own `left` (2026-11-29):
+// before (1.414, 0.707) / (-1.414, 0.707), after (1.142, 1.093) /
+// (-1.093, 1.142); the four element gaps are 0.272, 0.386, 0.321, 0.435 --
+// the first draft of this comment quoted the smallest as "up to".
+@test fn detaching_under_non_uniform_scale_is_exact_on_the_axes_and_best_trs_between() {
+    mut g := scene.Graph::new()
+    origin := core.vec3(0.0, 0.0, 0.0)
+    root := g.create_root(origin)
+    group := g.create_child(root, core.vec3(1.0, 0.0, 0.0))
+    g.set_scale(group, core.vec3(2.0, 1.0, 1.0))
+    leaf := g.create_child(group, core.vec3(1.0, 0.0, 0.0))
+    g.set_angles(leaf, 0.0, 0.0, 1.5707963)
+    g.propagate()
+    quarter := g.world(leaf).matrix.clone()
+    detached := g.destroy(group)
+    assert(detached)
+    g.propagate()
+    after := g.world(leaf).matrix
+    // Axis-aligned: every element round-trips.
+    for i in 0..16 {
+        assert((quarter.m[i] - after.m[i]).abs() < 0.00001)
+    }
+    // Between the axes: the bake is the closest TRS, not the shear.
+    mut h := scene.Graph::new()
+    root2 := h.create_root(origin)
+    group2 := h.create_child(root2, core.vec3(1.0, 0.0, 0.0))
+    h.set_scale(group2, core.vec3(2.0, 1.0, 1.0))
+    leaf2 := h.create_child(group2, core.vec3(1.0, 0.0, 0.0))
+    h.set_angles(leaf2, 0.0, 0.0, 0.7853982)
+    h.propagate()
+    sheared := h.world(leaf2).matrix.clone()
+    assert((sheared.m[0] - 1.4142135).abs() < 0.00001 && (sheared.m[1] - 0.70710677).abs() < 0.00001)
+    detached2 := h.destroy(group2)
+    assert(detached2)
+    h.propagate()
+    baked := h.world(leaf2).matrix
+    // Position survives a shear exactly; the frame does not.
+    assert(baked.m[12] == 3.0 && baked.m[13] == 0.0 && baked.m[14] == 0.0)
+    mut worst: f32 = 0.0
+    for i in 0..12 {
+        d := (sheared.m[i] - baked.m[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    assert(worst < 0.44)
+    assert(worst > 0.43)
 }
