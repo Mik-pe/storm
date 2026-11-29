@@ -1,0 +1,180 @@
+capability filesystem
+
+import ..src.scene.codec as codec
+import ..src.scene.file as file
+import ..src.scene
+import ..src.math as core
+import gfx
+import std.fs as fs
+import std.path as path
+import std.text as text
+import sys
+
+const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
+
+@test fn scene_document_round_trips_hierarchy_and_render_components() {
+    mut graph := scene.Graph::new()
+    root := graph.create_root(core.vec3(2.0, 1.0, 0.0))
+    owner := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    geometry := [0.0; 36]
+    mut vertices: []f32 = []
+    for v in geometry { vertices.push(v) }
+    vertices[0] = f32.from_bits(-2147483648)
+    vertices[12] = 4.125
+    assert(graph.set_mesh(owner, move vertices))
+    assert(graph.set_name(owner, "Mesh owner"))
+    child := graph.create_child(root, core.vec3(1.0, 0.0, 0.0))
+    assert(graph.set_name(child, "Glas \"Å\"\n"))
+    assert(graph.share_mesh(child, owner))
+    graph.set_scale(child, core.vec3(-2.0, 3.0, 1.5))
+    graph.set_angles(child, 0.2, 0.3, 0.4)
+    graph.set_visible(child, false)
+    graph.set_sightline_occluder(root, true)
+    mut material := scene.emissive_material(0.2, 0.4, 0.5, 0.6, 0.7, 0.8, 2.0)
+    material = scene.emissive_mapped(move material, [2.0, 3.0, 4.0, 5.0])
+    material = scene.occlusion_strength(move material, 0.6)
+    material = scene.normal_scaled(move material, 0.7)
+    assert(graph.set_material(child, move material))
+    mut refs := scene.TextureRefs::empty()
+    refs.normal = .Some(scene.TextureRef {
+        path: "models/Props.glb", image: .Some(4),
+        sampler: gfx.Sampler { mag: .Nearest, min: .Linear, mips: .None, wrap: .MirroredRepeat }
+    })
+    assert(graph.set_texture_refs(child, move refs))
+    eye := graph.create_child(root, core.vec3(0.0, 1.0, 0.0))
+    assert(graph.set_name(eye, "Camera"))
+    assert(graph.set_camera(eye, scene.Camera { fov: 1.1, near_clip: 0.15, far_clip: 300.0 }))
+    free_camera := graph.create_root(core.vec3(0.0, 0.0, 5.0))
+    assert(graph.set_name(free_camera, "Secondary camera"))
+    assert(graph.set_camera(free_camera, scene.Camera { fov: 0.7, near_clip: 0.1, far_clip: 550.0 }))
+    sphere := graph.create_root(core.vec3(0.0, 0.0, -1.0))
+    assert(graph.set_shape(sphere, .Sphere))
+    assert(graph.bind_skin(child, [root], [core.Influence { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }], [0, 0, 0]))
+    sky := scene.Lighting {
+        sun: [0.0, 0.8, 0.6, 3.5], sun_color: [1.0, 0.91, 0.76, 1.0], diffuse_fill: 0.5,
+        zenith: [0.4, 0.5, 0.6, 1.0], horizon: [0.64, 0.56, 0.43, 0.7]
+    }
+    original := codec.Document { graph: move graph, sky: .Some(sky), camera: .Some(eye) }
+    encoded := codec.encode(&original).unwrap()
+    loaded := codec.decode(encoded).unwrap()
+    assert(codec.encode(&loaded).unwrap() == encoded)
+    assert(loaded.graph.len() == 6)
+    assert(loaded.sky.unwrap().sun[3] == 3.5)
+    camera := loaded.camera.unwrap()
+    assert(loaded.graph.name(camera) == "Camera")
+    assert(loaded.graph.camera(camera).unwrap().near_clip == 0.15)
+    assert(loaded.graph.camera(loaded.graph.find("Secondary camera").unwrap()).unwrap().far_clip == 550.0)
+    assert(loaded.graph.world(camera).matrix.m[12] == 2.0)
+    assert(loaded.graph.world(camera).matrix.m[13] == 2.0)
+    mesh := loaded.graph.find("Glas \"Å\"\n").unwrap()
+    assert(loaded.graph.mesh_owner(mesh).index == loaded.graph.find("Mesh owner").unwrap().index)
+    assert(loaded.graph.mesh_vertices(mesh)[0].to_bits() == -2147483648)
+    assert(loaded.graph.mesh_vertices(mesh)[12] == 4.125)
+    assert(loaded.graph.has_skin(mesh))
+    assert(loaded.graph.skin(mesh).palette.len == 1)
+    assert(loaded.graph.skin(mesh).palette[0].index == loaded.graph.parent_of(mesh).unwrap().index)
+    assert(!loaded.graph.world(mesh).visible)
+    assert(loaded.graph.world(mesh).sightline_occluder)
+    assert(loaded.graph.local(mesh).rotation_z == 0.4)
+    assert(loaded.graph.local(mesh).scale.x == -2.0)
+    assert(loaded.graph.material_at(mesh).normal_scale == 0.7)
+    assert(loaded.graph.material_at(mesh).textures.normal.id == 0)
+    normal := loaded.graph.texture_sources().get(mesh).normal.clone().unwrap()
+    assert(normal.path == "models/Props.glb" && normal.image.unwrap() == 4 && normal.sampler.wrap == gfx.Wrap.MirroredRepeat)
+}
+
+@test fn scene_document_rejects_invalid_schema_and_references() {
+    assert(codec.decode(HEADER + "[]").is_err())
+    assert(codec.decode("{\"format\":\"storm.scene\",\"version\":2,\"nodes\":[]}").is_err())
+    assert(codec.decode("{\"version\":1,\"nodes\":[]}").is_err())
+    assert(codec.decode(HEADER + "{}}").is_err())
+    assert(codec.decode(HEADER + "[{\"name\":\"a\",\"name\":\"b\"}]}").is_err())
+    for node in [
+        "{\"future\":0}",
+        "{\"position\":[0,0]}",
+        "{\"position\":[1e100,0,0]}",
+        "{\"visible\":1}",
+        "{\"name\":false}",
+        "{\"parent\":0}",
+        "{\"parent\":1}",
+        "{\"shape\":\"cylinder\"}",
+        "{\"shape\":\"cube\",\"mesh\":{}}",
+        "{\"shape\":\"mesh\",\"mesh\":{\"vertices\":\"a=\"}}",
+        "{\"shape\":\"mesh\",\"mesh\":{\"vertices\":\"AAAA\"}}",
+        "{\"shape\":\"mesh\",\"mesh\":{\"vertices\":\"\",\"source\":0}}",
+        "{\"shape\":\"mesh\",\"mesh\":{\"source\":0}}",
+        "{\"camera\":{\"fov\":3.2}}",
+        "{\"camera\":{\"near_clip\":6,\"far_clip\":4}}",
+        "{\"material\":{\"textures\":{\"base\":{\"path\":\"\"}}}}",
+        "{\"material\":{\"textures\":{\"base\":{\"path\":\"wall.png\",\"image\":-1}}}}",
+        "{\"material\":{\"textures\":{\"base\":{\"path\":\"wall.png\",\"sampler\":{\"wrap\":\"invalid\"}}}}}",
+        "{\"skin\":{\"palette\":[],\"influences\":[],\"indices\":[]}}",
+    ] { assert(codec.decode(HEADER + "[" + node + "]}").is_err()) }
+    assert(codec.decode(HEADER + "[{}],\"camera\":0}").is_err())
+    assert(codec.decode(HEADER + "[{\"shape\":\"mesh\",\"mesh\":{\"source\":1}},{\"shape\":\"cube\"}]}").is_err())
+    assert(codec.decode(HEADER + "[{\"shape\":\"mesh\",\"mesh\":{\"source\":1}},{\"shape\":\"mesh\",\"mesh\":{\"source\":0}}]}").is_err())
+}
+
+@test fn scene_file_rebases_external_assets_when_saving_to_another_directory() {
+    root := fs.temp_dir("storm-document-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    original := path.join(root.value, "original.scene")
+    original_data := HEADER + "[{\"shape\":\"cube\",\"material\":{\"textures\":{\"base\":{\"path\":\"textures/stone.png\"}}}}]}"
+    assert(fs.write_private_text_atomic(original, original_data).is_ok())
+    loaded := file.load(original).unwrap()
+    nodes := loaded.graph.nodes()
+    absolute := loaded.graph.texture_sources().get(nodes[0]).base.clone().unwrap()
+    assert(absolute.path == path.join(root.value, "textures/stone.png"))
+    destination := path.join(root.value, "scenes/rebased.scene")
+    assert(sys.mkdir(path.dirname(destination)).ok)
+    assert(file.save(&loaded, destination).is_ok())
+    written := file.read_source(destination).unwrap()
+    assert(text.contains(written, "../textures/stone.png"))
+    reopened := file.load(destination).unwrap()
+    new_nodes := reopened.graph.nodes()
+    assert(reopened.graph.texture_sources().get(new_nodes[0]).base.clone().unwrap().path == absolute.path)
+}
+
+@test fn refusing_unserializable_resources_preserves_saved_file() {
+    dir := fs.temp_dir("storm-document-")
+    assert(dir.ok)
+    defer { _ := fs.remove_all(dir.value) }
+    filename := path.join(dir.value, "scene.json")
+    source := HEADER + "[]}"
+    assert(fs.write_private_text_atomic(filename, source).is_ok())
+    mut graph := scene.Graph::new()
+    node := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    assert(graph.set_material(node, scene.textured(scene.material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8), gfx.Texture { id: 12 })))
+    sky: Option<scene.Lighting> = .None
+    error := file.save_graph(&graph, &sky, .None, filename).unwrap_err()
+    assert(text.contains(error, "no persistent source"))
+    assert(sys.read_text(filename).value == source)
+}
+
+@test fn scene_document_refuses_non_finite_mesh_values_and_deleted_camera() {
+    mut graph := scene.Graph::new()
+    node := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    mut values: []f32 = []
+    for _ in 0..36 { values.push(0.0) }
+    values[0] = f32.from_bits(0x7f800000)
+    assert(graph.set_mesh(node, move values))
+    mut saved := codec.Document { graph: move graph, sky: .None, camera: .None }
+    assert(codec.encode(&saved).is_err())
+    assert(saved.graph.set_camera(node, scene.Camera { fov: 0.9, near_clip: 0.1, far_clip: 100.0 }))
+    saved.camera = .Some(node)
+    assert(saved.graph.destroy(node))
+    assert(codec.encode(&saved).is_err())
+}
+
+@test fn replacing_a_material_drops_its_old_asset_sources() {
+    mut graph := scene.Graph::new()
+    node := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    surface := scene.material(0.5, 0.5, 0.5, 1.0, 0.0, 1.0)
+    assert(graph.set_material(node, surface.clone()))
+    mut refs := scene.TextureRefs::empty()
+    refs.base = .Some(scene.TextureRef { path: "albedo.png", image: .None, sampler: gfx.sampler() })
+    assert(graph.set_texture_refs(node, move refs))
+    assert(graph.set_material(node, move surface))
+    assert(graph.texture_sources().len() == 0)
+}

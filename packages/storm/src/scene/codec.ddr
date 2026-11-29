@@ -1,0 +1,577 @@
+import ..scene
+import ..math as core
+import ..ecs
+import gfx
+import std.base64 as base64
+import std.json as json
+import std.path as path
+import std.text as text
+import std.wire as wire
+
+const FORMAT: string = "storm.scene"
+const VERSION: i64 = 1
+pub const MAX_BYTES: i32 = 16777216
+const MAX_VERTICES: i32 = MAX_BYTES / 4 * 3 / i32(gfx.VERTEX_BYTES)
+
+pub struct Document {
+    graph: scene.Graph,
+    sky: Option<scene.Lighting>,
+    camera: Option<ecs.Entity>,
+}
+
+fn fields(doc: &json.Doc, node: i32, allowed: []string) -> Result<(), string> {
+    if doc.kind(node) != .Object { return .Err("expected an object") }
+    if doc.count(node) > allowed.len { return .Err("unexpected or repeated field") }
+    mut seen: []string = []
+    for i in 0..doc.count(node) {
+        key := doc.key_at(node, i).unwrap_or_default()
+        mut known := false
+        for expected in allowed { if key == expected { known = true; break } }
+        if !known { return .Err("unknown field '" + key + "'") }
+        for previous in seen { if previous == key { return .Err("duplicate field '" + key + "'") } }
+        seen.push(move key)
+    }
+    .Ok
+}
+
+fn scalar(doc: &json.Doc, node: i32, label: string) -> Result<f32, string> {
+    value := f32(doc.as_f64(node).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+    if !value.is_finite() { return .Err(label + " requires a finite number") }
+    .Ok(value)
+}
+
+fn number(doc: &json.Doc, node: i32, key: string, fallback: f32) -> Result<f32, string> {
+    field := doc.field(node, key)
+    if field < 0 { return .Ok(fallback) }
+    scalar(doc, field, key)
+}
+
+fn flag(doc: &json.Doc, node: i32, key: string, fallback: bool) -> Result<bool, string> {
+    field := doc.field(node, key)
+    if field < 0 { return .Ok(fallback) }
+    match doc.as_bool(field) { .Some(value) => .Ok(value), .None => .Err(key + " requires a boolean") }
+}
+
+fn vector(doc: &json.Doc, node: i32, key: string, fallback: core.Vec3) -> Result<core.Vec3, string> {
+    field := doc.field(node, key)
+    if field < 0 { return .Ok(fallback) }
+    if doc.kind(field) != .Array || doc.count(field) != 3 { return .Err(key + " requires a three-number array") }
+    .Ok(core.vec3(scalar(doc, doc.at(field, 0), key)?, scalar(doc, doc.at(field, 1), key)?, scalar(doc, doc.at(field, 2), key)?))
+}
+
+fn four(doc: &json.Doc, node: i32, key: string, fallback: [f32; 4]) -> Result < [f32; 4], string > {
+    field := doc.field(node, key)
+    if field < 0 { return .Ok(fallback.clone()) }
+    if doc.kind(field) != .Array || doc.count(field) != 4 { return .Err(key + " requires a four-number array") }
+    mut result: [f32; 4] = [0.0; 4]
+    for i in 0..4 { result[i] = scalar(doc, doc.at(field, i), key)? }
+    .Ok(result)
+}
+
+fn index(doc: &json.Doc, node: i32, limit: i32, key: string) -> Result<i32, string> {
+    value := doc.as_i64(node).unwrap_or(-1)
+    if value < 0 || value >= i64(limit) { return .Err(key + " refers to an invalid index") }
+    .Ok(i32(value))
+}
+
+fn filter(doc: &json.Doc, node: i32, key: string) -> Result<gfx.Filter, string> {
+    if doc.field(node, key) < 0 { return .Ok(.Linear) }
+    match doc.get_str(node, key).unwrap_or_default() {
+        "nearest" => .Ok(.Nearest),
+        "linear" => .Ok(.Linear),
+        _ => .Err(key + " requires nearest or linear"),
+    }
+}
+
+fn sampler(doc: &json.Doc, node: i32) -> Result<gfx.Sampler, string> {
+    if node < 0 { return .Ok(gfx.sampler()) }
+    fields(doc, node, ["mag", "min", "mips", "wrap"])?
+    mips := match doc.get_str(node, "mips").unwrap_or(if doc.field(node, "mips") < 0 { "linear" } else { "" }) {
+        "none" => gfx.MipFilter.None,
+        "nearest" => gfx.MipFilter.Nearest,
+        "linear" => gfx.MipFilter.Linear,
+        _ => { return .Err("invalid mip filter") },
+    }
+    wrap := match doc.get_str(node, "wrap").unwrap_or(if doc.field(node, "wrap") < 0 { "repeat" } else { "" }) {
+        "repeat" => gfx.Wrap.Repeat,
+        "mirror" => gfx.Wrap.MirroredRepeat,
+        "clamp" => gfx.Wrap.ClampToEdge,
+        _ => { return .Err("invalid texture wrap") },
+    }
+    .Ok(gfx.Sampler { mag: filter(doc, node, "mag")?, min: filter(doc, node, "min")?, mips: mips, wrap: wrap })
+}
+
+pub fn valid_path(value: string) -> bool {
+    if value.len == 0 { return false }
+    for char in value.bytes() { if char == 0 { return false } }
+    true
+}
+
+fn texture(doc: &json.Doc, node: i32, key: string) -> Result<Option<scene.TextureRef>, string> {
+    field := doc.field(node, key)
+    if field < 0 { return .Ok(.None) }
+    fields(doc, field, ["path", "image", "sampler"])?
+    name := doc.get_str(field, "path").unwrap_or_default()
+    if !valid_path(name) { return .Err(key + " requires a nonempty texture path without NUL") }
+    image := doc.field(field, "image")
+    subresource := if image < 0 { .None } else { .Some(index(doc, image, 2147483647, "image")?) }
+    .Ok(.Some(scene.TextureRef { path: move name, image: subresource, sampler: sampler(doc, doc.field(field, "sampler"))? }))
+}
+
+fn read_material(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: i32) -> Result<(), string> {
+    fields(doc, node, ["base", "metallic", "roughness", "emissive", "emissive_factor", "occlusion", "normal_scale", "textures"])?
+    base := four(doc, node, "base", [0.5, 0.5, 0.5, 1.0])?
+    material := scene.Material {
+        base: core.rgba(base[0], base[1], base[2], base[3]),
+        metallic: number(doc, node, "metallic", 0.0)?,
+        roughness: number(doc, node, "roughness", 0.8)?,
+        emissive: number(doc, node, "emissive", 0.0)?,
+        emissive_factor: four(doc, node, "emissive_factor", [0.0, 0.0, 0.0, 1.0])?,
+        occlusion: number(doc, node, "occlusion", 1.0)?,
+        normal_scale: number(doc, node, "normal_scale", 1.0)?,
+        textures: gfx.no_textures(),
+    }
+    _ := graph.set_material(entity, move material)
+    textures := doc.field(node, "textures")
+    if textures >= 0 {
+        fields(doc, textures, ["base", "metallic_roughness", "normal", "occlusion", "emissive"])?
+        refs := scene.TextureRefs {
+            base: texture(doc, textures, "base")?,
+            metallic_roughness: texture(doc, textures, "metallic_roughness")?,
+            normal: texture(doc, textures, "normal")?,
+            occlusion: texture(doc, textures, "occlusion")?,
+            emissive: texture(doc, textures, "emissive")?,
+        }
+        _ := graph.set_texture_refs(entity, move refs)
+    }
+    .Ok
+}
+
+fn read_sky(doc: &json.Doc, node: i32) -> Result<scene.Lighting, string> {
+    fields(doc, node, ["sun", "sun_color", "diffuse_fill", "zenith", "horizon"])?
+    .Ok(scene.Lighting {
+        sun: four(doc, node, "sun", [0.0, 1.0, 0.0, 0.0])?,
+        sun_color: four(doc, node, "sun_color", [1.0; 4])?,
+        diffuse_fill: number(doc, node, "diffuse_fill", 0.0)?,
+        zenith: four(doc, node, "zenith", [0.0; 4])?,
+        horizon: four(doc, node, "horizon", [0.0; 4])?,
+    })
+}
+
+fn read_vertices(doc: &json.Doc, node: i32) -> Result<[]f32, string> {
+    encoded := match doc.as_str(node) {
+        .Some(value) => value,
+        .None => { return .Err("mesh vertices require a base64 string") },
+    }
+    raw := base64.decode(encoded)
+    if !raw.ok { return .Err("invalid mesh base64: " + raw.error) }
+    if raw.value.len % (i32(gfx.VERTEX_BYTES) * 3) != 0 { return .Err("mesh vertices must contain complete triangles") }
+    mut vertices: []f32 = []
+    vertices.reserve(raw.value.len / 4)
+    mut reader := wire.Reader::new()
+    for _ in 0..raw.value.len / 4 {
+        value := reader.read_f32(&raw.value)
+        if !value.is_finite() { return .Err("mesh contains a non-finite vertex value") }
+        vertices.push(value)
+    }
+    .Ok(vertices)
+}
+
+fn read_node(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: i32) -> Result<i32, string> {
+    rotation := vector(doc, node, "rotation", core.vec3(0.0, 0.0, 0.0))?
+    graph.set_angles(entity, rotation.x, rotation.y, rotation.z)
+    graph.set_scale(entity, vector(doc, node, "scale", core.vec3(1.0, 1.0, 1.0))?)
+    graph.set_visible(entity, flag(doc, node, "visible", true)?)
+    graph.set_sightline_occluder(entity, flag(doc, node, "sightline_occluder", false)?)
+    if doc.field(node, "name") >= 0 {
+        match doc.get_str(node, "name") {
+            .Some(name) => { _ := graph.set_name(entity, move name) },
+            .None => { return .Err("name requires a string") },
+        }
+    }
+    lens := doc.field(node, "camera")
+    if lens >= 0 {
+        fields(doc, lens, ["fov", "near_clip", "far_clip"])?
+        projection := scene.Camera {
+            fov: number(doc, lens, "fov", 0.9)?, near_clip: number(doc, lens, "near_clip", 0.1)?,
+            far_clip: number(doc, lens, "far_clip", 500.0)?
+        }
+        if !graph.set_camera(entity, move projection) { return .Err("invalid perspective camera") }
+    }
+    material := doc.field(node, "material")
+    if material >= 0 { read_material(&mut graph, entity, doc, material)? }
+    shape := doc.field(node, "shape")
+    mesh := doc.field(node, "mesh")
+    if shape < 0 {
+        if mesh >= 0 { return .Err("mesh data requires shape 'mesh'") }
+        return .Ok(-1)
+    }
+    match doc.as_str(shape).unwrap_or_default() {
+        "mesh" => {
+            fields(doc, mesh, ["vertices", "source"])?
+            vertices := doc.field(mesh, "vertices")
+            source := doc.field(mesh, "source")
+            if vertices >= 0 && source < 0 { _ := graph.set_mesh(entity, read_vertices(doc, vertices)?); return .Ok(-1) }
+            if vertices < 0 && source >= 0 { return index(doc, source, 2147483647, "mesh source") }
+            return .Err("mesh requires exactly one of vertices or source")
+        },
+        "cube" => { _ := graph.set_shape(entity, .Cube) },
+        "plane" => { _ := graph.set_shape(entity, .Plane) },
+        "sphere" => { _ := graph.set_shape(entity, .Sphere) },
+        _ => { return .Err("unknown shape") },
+    }
+    if mesh >= 0 { return .Err("mesh data requires shape 'mesh'") }
+    .Ok(-1)
+}
+
+fn read_skin(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: i32, entities: &[]ecs.Entity) -> Result<(), string> {
+    fields(doc, node, ["palette", "influences", "indices"])?
+    palette := doc.field(node, "palette")
+    weights := doc.field(node, "influences")
+    indices := doc.field(node, "indices")
+    if doc.kind(palette) != .Array || doc.kind(weights) != .Array || doc.kind(indices) != .Array { return .Err("invalid skin arrays") }
+    mut joints: []ecs.Entity = []
+    mut influences: []core.Influence = []
+    mut geometry: []i32 = []
+    for entry in doc.children(palette) { joints.push(entities[index(doc, entry, entities.len, "skin joint")?]) }
+    for entry in doc.children(weights) {
+        fields(doc, entry, ["joints", "weights"])?
+        slots := doc.field(entry, "joints")
+        if doc.kind(slots) != .Array || doc.count(slots) != 4 || doc.field(entry, "weights") < 0 {
+            return .Err("skin influence requires four joints and weights")
+        }
+        mut ids: [i32; 4] = [0; 4]
+        for i in 0..4 { ids[i] = index(doc, doc.at(slots, i), joints.len, "joint slot")? }
+        influences.push(core.Influence { joints: ids, weights: four(doc, entry, "weights", [0.0; 4])? })
+    }
+    for entry in doc.children(indices) { geometry.push(index(doc, entry, influences.len, "skin vertex")?) }
+    if !graph.bind_skin(entity, move joints, move influences, move geometry) { return .Err("skin does not match mesh geometry or has invalid weights") }
+    .Ok
+}
+
+pub fn decode(source: string) -> Result<Document, string> {
+    if source.len >= MAX_BYTES { return .Err("scene exceeds 16 MiB") }
+    doc := match json.Doc::parse(source) {
+        .Ok(parsed) => parsed,
+        .Err(error) => { return .Err(error.str()) },
+    }
+    root := doc.root
+    fields(&doc, root, ["format", "version", "nodes", "sky", "camera"])?
+    if doc.get_str(root, "format").unwrap_or_default() != FORMAT { return .Err("expected format '" + FORMAT + "'") }
+    if doc.get_i64(root, "version").unwrap_or(0) != VERSION { return .Err("unsupported Storm scene version") }
+    nodes := doc.field(root, "nodes")
+    if doc.kind(nodes) != .Array { return .Err("nodes must be an array") }
+    mut graph := scene.Graph::new()
+    mut entities: []ecs.Entity = []
+    mut mesh_sources: []i32 = []
+    mut skins: []i32 = []
+    mut node_children := doc.children(nodes)
+    while true {
+        node := match node_children.next() { .Some(value) => value, .None => { break } }
+        fields(&doc, node, ["parent", "name", "position", "rotation", "scale", "visible", "sightline_occluder", "shape", "mesh", "material", "camera", "skin"])?
+        position := vector(&doc, node, "position", core.vec3(0.0, 0.0, 0.0))?
+        parent := doc.field(node, "parent")
+        entity := if parent < 0 { graph.create_root(position) }
+        else { graph.create_child(entities[index(&doc, parent, entities.len, "parent (must precede child)")?], position) }
+        result := read_node(&mut graph, entity, &doc, node)
+        source_id := match result {
+            .Ok(id) => id,
+            .Err(error) => { return .Err("nodes[" + entities.len.str() + "]: " + error) },
+        }
+        entities.push(entity)
+        mesh_sources.push(source_id)
+        skins.push(doc.field(node, "skin"))
+    }
+    for i in 0..entities.len {
+        owner := mesh_sources[i]
+        if owner < 0 { continue }
+        if owner >= entities.len || mesh_sources[owner] >= 0 || !graph.share_mesh(entities[i], entities[owner]) {
+            return .Err("nodes[" + i.str() + "]: mesh source must reference a mesh owner")
+        }
+    }
+    for i in 0..entities.len {
+        if skins[i] >= 0 { read_skin(&mut graph, entities[i], &doc, skins[i], &entities)? }
+    }
+    sky_node := doc.field(root, "sky")
+    sky: Option<scene.Lighting> = if sky_node < 0 { .None } else {
+        lighting := read_sky(&doc, sky_node)?
+        .Some(lighting)
+    }
+    active := doc.field(root, "camera")
+    camera: Option<ecs.Entity> = if active < 0 { .None } else {
+        id := index(&doc, active, entities.len, "camera")?
+        .Some(entities[id])
+    }
+    match camera {
+        .Some(entity) => { if graph.camera(entity).is_none() { return .Err("active camera refers to a node without a camera") } },
+        .None => {},
+    }
+    graph.propagate()
+    .Ok(Document { graph: move graph, sky: sky, camera: camera })
+}
+
+fn write_number(w: &mut json.Writer, key: string, value: f32) {
+    w.key(key)
+    w.decimal(f64(value))
+}
+
+fn write_four(w: &mut json.Writer, key: string, values: &[f32; 4]) {
+    w.key(key)
+    w.array()
+    for i in 0..4 { w.decimal(f64(values[i])) }
+    w.end()
+}
+
+fn write_vector(w: &mut json.Writer, key: string, value: core.Vec3) {
+    w.key(key)
+    w.array()
+    w.decimal(f64(value.x))
+    w.decimal(f64(value.y))
+    w.decimal(f64(value.z))
+    w.end()
+}
+
+struct SavePaths { cwd: string, directory: string }
+
+fn relative_to(directory: string, filename: string) -> string {
+    from := text.split(directory, "/")
+    target := text.split(filename, "/")
+    mut shared := 0
+    while shared < from.len && shared < target.len && from[shared] == target[shared] { shared += 1 }
+    if shared == 0 { return filename.clone() }
+    mut name := ""
+    for i in shared..from.len { if from[i].len > 0 { name += "../" } }
+    for i in shared..target.len {
+        if i > shared { name += "/" }
+        name += target[i]
+    }
+    if name.len > 0 { name } else { "." }
+}
+
+fn write_texture(w: &mut json.Writer, key: string, source: &Option<scene.TextureRef>, handle: gfx.Texture,
+    paths: &SavePaths) -> Result<(), string> {
+    ref := match source {
+        .Some(value) => value,
+        .None => {
+            if handle.id != 0 { return .Err(key + " texture has no persistent source") }
+            return .Ok
+        },
+    }
+    if !valid_path(ref.path) { return .Err(key + " has an invalid texture path") }
+    name := if paths.directory.len == 0 { ref.path.clone() }
+    else { relative_to(paths.directory, path.normalize(path.join(paths.cwd, ref.path))) }
+    w.key(key)
+    w.object()
+    w.key("path")
+    w.string(name)
+    match ref.image {
+        .Some(i) => {
+            if i < 0 || i == 2147483647 { return .Err(key + " has an invalid image index") }
+            w.key("image")
+            w.integer(i64(i))
+        },
+        .None => {},
+    }
+    w.key("sampler")
+    w.object()
+    w.key("mag")
+    w.string(if ref.sampler.mag == .Nearest { "nearest" } else { "linear" })
+    w.key("min")
+    w.string(if ref.sampler.min == .Nearest { "nearest" } else { "linear" })
+    w.key("mips")
+    w.string(match ref.sampler.mips { .None => "none", .Nearest => "nearest", .Linear => "linear" })
+    w.key("wrap")
+    w.string(match ref.sampler.wrap { .Repeat => "repeat", .MirroredRepeat => "mirror", .ClampToEdge => "clamp" })
+    w.end()
+    w.end()
+    .Ok
+}
+
+fn write_material(w: &mut json.Writer, surface: &scene.Material, refs: &scene.TextureRefs, paths: &SavePaths) -> Result<(), string> {
+    w.key("material")
+    w.object()
+    base: [f32; 4] = [surface.base.r, surface.base.g, surface.base.b, surface.base.a]
+    write_four(&mut w, "base", &base)
+    write_number(&mut w, "metallic", surface.metallic)
+    write_number(&mut w, "roughness", surface.roughness)
+    write_number(&mut w, "emissive", surface.emissive)
+    write_four(&mut w, "emissive_factor", &surface.emissive_factor)
+    write_number(&mut w, "occlusion", surface.occlusion)
+    write_number(&mut w, "normal_scale", surface.normal_scale)
+    if refs.present() || surface.textures.base.id != 0 || surface.textures.metallic_roughness.id != 0 ||
+    surface.textures.normal.id != 0 || surface.textures.occlusion.id != 0 || surface.textures.emissive.id != 0 {
+        w.key("textures")
+        w.object()
+        write_texture(&mut w, "base", &refs.base, surface.textures.base, paths)?
+        write_texture(&mut w, "metallic_roughness", &refs.metallic_roughness, surface.textures.metallic_roughness, paths)?
+        write_texture(&mut w, "normal", &refs.normal, surface.textures.normal, paths)?
+        write_texture(&mut w, "occlusion", &refs.occlusion, surface.textures.occlusion, paths)?
+        write_texture(&mut w, "emissive", &refs.emissive, surface.textures.emissive, paths)?
+        w.end()
+    }
+    w.end()
+    .Ok
+}
+
+fn write_sky(w: &mut json.Writer, sky: &scene.Lighting) {
+    w.key("sky")
+    w.object()
+    write_four(&mut w, "sun", &sky.sun)
+    write_four(&mut w, "sun_color", &sky.sun_color)
+    write_number(&mut w, "diffuse_fill", sky.diffuse_fill)
+    write_four(&mut w, "zenith", &sky.zenith)
+    write_four(&mut w, "horizon", &sky.horizon)
+    w.end()
+}
+
+fn entity_id(graph: &scene.Graph, ids: &[]i32, entity: ecs.Entity) -> Result<i64, string> {
+    row := graph.locals().dense_index(entity)
+    if row < 0 { return .Err("scene references a deleted node") }
+    .Ok(i64(ids[row]))
+}
+
+fn write_geometry(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids: &[]i32, shape: scene.Shape) -> Result<(), string> {
+    w.key("shape")
+    w.string(match shape { .Cube => "cube", .Plane => "plane", .Sphere => "sphere", .Mesh => "mesh" })
+    if shape != .Mesh { return .Ok }
+    w.key("mesh")
+    w.object()
+    owner := graph.mesh_owner(entity)
+    if owner.index != entity.index {
+        w.key("source")
+        w.integer(entity_id(graph, ids, owner)?)
+    } else {
+        vertices := graph.mesh_vertices(entity)
+        if vertices.len % (gfx.VERTEX_FLOATS * 3) != 0 { return .Err("mesh vertices must contain complete triangles") }
+        if vertices.len / gfx.VERTEX_FLOATS > MAX_VERTICES { return .Err("scene exceeds 16 MiB") }
+        mut bytes: []u8 = []
+        bytes.reserve(vertices.len * 4)
+        for i in 0..vertices.len {
+            value := vertices[i]
+            if !value.is_finite() { return .Err("mesh contains a non-finite vertex value") }
+            wire.put_f32(&mut bytes, value)
+        }
+        w.key("vertices")
+        w.string(base64.encode(&bytes))
+    }
+    w.end()
+    .Ok
+}
+
+fn write_skin(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids: &[]i32) -> Result<(), string> {
+    skin := graph.skin(entity)
+    w.key("skin")
+    w.object()
+    w.key("palette")
+    w.array()
+    for joint in skin.palette { w.integer(entity_id(graph, ids, joint)?) }
+    w.end()
+    w.key("influences")
+    w.array()
+    mut indices: []i32 = []
+    for _ in 0..skin.next.len { indices.push(0) }
+    for i in 0..skin.influences.len {
+        influence := &skin.influences[i]
+        w.object()
+        w.key("joints")
+        w.array()
+        for j in 0..4 { w.integer(i64(influence.joints[j])) }
+        w.end()
+        write_four(&mut w, "weights", &influence.weights)
+        w.end()
+        mut slot := skin.first[i]
+        while slot >= 0 { indices[slot] = i; slot = skin.next[slot] }
+    }
+    w.end()
+    w.key("indices")
+    w.array()
+    for entry in indices { w.integer(i64(entry)) }
+    w.end()
+    w.end()
+    .Ok
+}
+
+fn write_node(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids: &[]i32, paths: &SavePaths) -> Result<(), string> {
+    w.object()
+    match graph.parent_of(entity) {
+        .Some(parent) => { w.key("parent"); w.integer(entity_id(graph, ids, parent)?) },
+        .None => {},
+    }
+    if graph.names().contains(entity) {
+        w.key("name")
+        w.string(graph.names().get(entity).value)
+    }
+    local := graph.local(entity)
+    write_vector(&mut w, "position", local.position)
+    write_vector(&mut w, "rotation", core.vec3(local.rotation_x, local.rotation_y, local.rotation_z))
+    write_vector(&mut w, "scale", local.scale)
+    w.key("visible")
+    w.boolean(local.visible)
+    w.key("sightline_occluder")
+    w.boolean(local.sightline_occluder)
+    match graph.camera(entity) {
+        .Some(camera) => {
+            w.key("camera")
+            w.object()
+            write_number(&mut w, "fov", camera.fov)
+            write_number(&mut w, "near_clip", camera.near_clip)
+            write_number(&mut w, "far_clip", camera.far_clip)
+            w.end()
+        },
+        .None => {},
+    }
+    match graph.shape(entity) {
+        .Some(shape) => { write_geometry(&mut w, graph, entity, ids, shape)? },
+        .None => {},
+    }
+    if graph.has_skin(entity) { write_skin(&mut w, graph, entity, ids)? }
+    if graph.has_material(entity) {
+        refs := graph.texture_sources()
+        if refs.contains(entity) { write_material(&mut w, graph.material_at(entity), refs.get(entity), paths)? }
+        else { write_material(&mut w, graph.material_at(entity), &scene.TextureRefs::empty(), paths)? }
+    }
+    w.end()
+    .Ok
+}
+
+fn encode_graph(graph: &scene.Graph, sky: &Option<scene.Lighting>, camera: Option<ecs.Entity>, paths: &SavePaths) -> Result<string, string> {
+    mut w := json.Writer::new()
+    rows := graph.hierarchy()
+    mut ids: []i32 = []
+    for _ in 0..rows.len { ids.push(0) }
+    for i in 0..rows.len { ids[graph.locals().dense_index(rows[i].entity)] = i }
+    w.object()
+    w.key("format")
+    w.string(FORMAT)
+    w.key("version")
+    w.integer(VERSION)
+    match sky {
+        .Some(value) => write_sky(&mut w, &value),
+        .None => {},
+    }
+    match camera {
+        .Some(entity) => {
+            if graph.camera(entity).is_none() { return .Err("active camera refers to a node without a camera") }
+            w.key("camera")
+            w.integer(entity_id(graph, &ids, entity)?)
+        },
+        .None => {},
+    }
+    w.key("nodes")
+    w.array()
+    for row in rows { write_node(&mut w, graph, row.entity, &ids, paths)? }
+    w.end()
+    w.end()
+    match w.finish() {
+        .Ok(source) => { if source.len >= MAX_BYTES - 1 { .Err("scene exceeds 16 MiB") } else { .Ok(source) } },
+        .Err(error) => .Err(error.str()),
+    }
+}
+
+pub fn encode(document: &Document) -> Result<string, string> {
+    encode_graph(&document.graph, &document.sky, document.camera, &SavePaths { cwd: "", directory: "" })
+}
+
+pub fn encode_relative(graph: &scene.Graph, sky: &Option<scene.Lighting>, camera: Option<ecs.Entity>, cwd: string, directory: string) -> Result<string, string> {
+    encode_graph(graph, sky, camera, &SavePaths { cwd: cwd.clone(), directory: directory.clone() })
+}

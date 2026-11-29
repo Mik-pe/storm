@@ -1,0 +1,349 @@
+// Sparse local-transform tracks. Key times are seconds; rotation tracks use the
+// graph's pitch, yaw and roll in radians and can author explicit full turns.
+import ..scene
+import ..math as core
+import ..math.quat as quat
+import ..ecs
+import std.math as math
+
+pub enum Ease { Step, Linear, Smooth, EaseIn, EaseOut, Spline }
+pub enum Playback { Clamp, Loop }
+pub struct Key { time: f32, value: core.Vec3, ease: Ease }
+pub struct Pose { position: core.Vec3, rotation: core.Vec3, scale: core.Vec3 }
+struct Track { keys: []Key, tangents: [][f64; 3] }
+pub opaque struct Clip { duration: f32, position: Track, rotation: Track, scale: Track }
+
+pub fn identity() -> Pose {
+    Pose { position: core.vec3(0.0, 0.0, 0.0), rotation: core.vec3(0.0, 0.0, 0.0), scale: core.vec3(1.0, 1.0, 1.0) }
+}
+
+pub fn key(time: f32, x: f32, y: f32, z: f32, ease: Ease) -> Key {
+    Key { time: time, value: core.vec3(x, y, z), ease: ease }
+}
+
+fn validate(keys: &[]Key, duration: f32, channel: string) -> Result<(), string> {
+    mut last: f32 = -1.0
+    for k in keys {
+        if !k.time.is_finite() || k.time < 0.0 || k.time > duration || k.time <= last {
+            return .Err(channel + " key times must increase within the clip duration")
+        }
+        if !k.value.x.is_finite() || !k.value.y.is_finite() || !k.value.z.is_finite() {
+            return .Err(channel + " contains a non-finite key value")
+        }
+        last = k.time
+    }
+    .Ok
+}
+
+// Matching the smaller neighboring velocity keeps every component monotone.
+// Holds and extrema have zero velocity. Interior poses can pass through a key.
+fn slope(a: f32, b: f32, c: f32, left: f64, right: f64) -> f64 {
+    incoming := (f64(b) - f64(a)) / left
+    outgoing := (f64(c) - f64(b)) / right
+    if incoming * outgoing <= 0.0 { return 0.0 }
+    if incoming.abs() < outgoing.abs() { incoming } else { outgoing }
+}
+
+fn make_track(move keys: []Key, duration: f32) -> Track {
+    mut tangents: [][f64; 3] = []
+    mut curved := false
+    for k in keys { if k.ease == .Spline { curved = true; break } }
+    n := keys.len
+    if curved && n > 1 {
+        first := keys[0].value
+        last := keys[n - 1].value
+        joined := keys[0].time == 0.0 && keys[n - 1].time == duration
+        tangents.reserve(n)
+        for i in 0..n {
+            seam := joined && (i == 0 || i == n - 1)
+            before := if seam { n - 2 } else { (i + n - 1) % n }
+            after := if seam { 1 } else { (i + 1) % n }
+            outgoing := if seam { keys[0].ease } else { keys[i].ease }
+            mut t: [f64; 3] = [0.0; 3]
+            if keys[before].ease == .Spline && outgoing == .Spline {
+                mut left := f64(keys[i].time) - f64(keys[before].time)
+                mut right := f64(keys[after].time) - f64(keys[i].time)
+                if left <= 0.0 { left += f64(duration) }
+                if right <= 0.0 { right += f64(duration) }
+                a := keys[before].value
+                b := keys[i].value
+                c := keys[after].value
+                if !seam || first.x == last.x { t[0] = slope(a.x, b.x, c.x, left, right) }
+                if !seam || first.y == last.y { t[1] = slope(a.y, b.y, c.y, left, right) }
+                if !seam || first.z == last.z { t[2] = slope(a.z, b.z, c.z, left, right) }
+            }
+            tangents.push(move t)
+        }
+    }
+    Track { keys: move keys, tangents: move tangents }
+}
+
+pub fn clip(duration: f32, move position: []Key, move rotation: []Key, move scale: []Key) -> Result<Clip, string> {
+    if !duration.is_finite() || duration <= 0.0 { return .Err("clip duration must be finite and positive") }
+    validate(&position, duration, "position")?
+    validate(&rotation, duration, "rotation")?
+    validate(&scale, duration, "scale")?
+    .Ok(Clip { duration: duration, position: make_track(move position, duration), rotation: make_track(move rotation, duration), scale: make_track(move scale, duration) })
+}
+
+fn weight(t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    t
+}
+
+fn lerp(a: core.Vec3, b: core.Vec3, t: f32) -> core.Vec3 {
+    core.add(core.scale(a, 1.0 - t), core.scale(b, t))
+}
+
+fn segment(curve: &Track, left: i32, right: i32, offset: f64, span: f64, playback: Playback) -> core.Vec3 {
+    a := &curve.keys[left]
+    b := &curve.keys[right]
+    t := weight(f32(offset / span))
+    k := match a.ease {
+        .Step => f32(0.0), .Linear => t, .Smooth => t * t * (3.0 - 2.0 * t),
+        .EaseIn => t * t, .EaseOut => t * (2.0 - t),
+        .Spline => {
+            u := f64(t)
+            blend := u * u * (3.0 - 2.0 * u)
+            m := if playback == .Clamp && left == 0 { 0.0 } else { span * u * (1.0 - u) * (1.0 - u) }
+            n := if playback == .Clamp && right == curve.keys.len - 1 { 0.0 } else { -span * u * u * (1.0 - u) }
+            va := &curve.tangents[left]
+            vb := &curve.tangents[right]
+            return core.vec3(f32((1.0 - blend) * f64(a.value.x) + blend * f64(b.value.x) + m * va[0] + n * vb[0]),
+                f32((1.0 - blend) * f64(a.value.y) + blend * f64(b.value.y) + m * va[1] + n * vb[1]),
+                f32((1.0 - blend) * f64(a.value.z) + blend * f64(b.value.z) + m * va[2] + n * vb[2]))
+        },
+    }
+    lerp(a.value, b.value, k)
+}
+
+fn track(curve: &Track, time: f64, duration: f64, playback: Playback, base: core.Vec3) -> core.Vec3 {
+    keys := &curve.keys
+    if keys.len == 0 { return base }
+    first := &keys[0]
+    if keys.len == 1 { return first.value }
+    last := &keys[keys.len - 1]
+    if time < f64(first.time) {
+        if playback == .Clamp { return first.value }
+        return segment(curve, keys.len - 1, 0, time + duration - f64(last.time), duration - f64(last.time) + f64(first.time), playback)
+    }
+    if time >= f64(last.time) {
+        if playback == .Clamp || time == f64(last.time) { return last.value }
+        return segment(curve, keys.len - 1, 0, time - f64(last.time), duration - f64(last.time) + f64(first.time), playback)
+    }
+    mut left := 0
+    mut right := keys.len - 1
+    while right - left > 1 {
+        mid := left + (right - left) / 2
+        if time < f64(keys[mid].time) { right = mid } else { left = mid }
+    }
+    segment(curve, left, right, time - f64(keys[left].time), f64(keys[right].time) - f64(keys[left].time), playback)
+}
+
+fn wrapped(time: f64, period: f64) -> f64 {
+    if time >= 0.0 && time < period { return time }
+    mut left := time.abs()
+    if left < period * 67108864.0 {
+        left -= (left / period).floor() * period
+    } else {
+        // With many elapsed cycles the product above can round to time itself.
+        // Subtract exact power-of-two multiples; at most 277 for f32 inputs.
+        mut span := period
+        while span <= left * 0.5 { span *= 2.0 }
+        while span >= period {
+            if left >= span { left -= span }
+            span *= 0.5
+        }
+    }
+    if time < 0.0 && left > 0.0 { return period - left }
+    left
+}
+
+// Each key's easing shapes its outgoing segment. A sparse loop interpolates
+// across the seam; explicit keys at zero and duration can also author a cut.
+// A non-finite playhead samples time zero.
+pub fn sample(c: &Clip, time: f32, playback: Playback, base: Pose) -> Pose {
+    duration := f64(c.duration)
+    mut t := if time.is_finite() { f64(time) } else { f64(0.0) }
+    if playback == .Loop { t = wrapped(t, duration) }
+    Pose {
+        position: track(&c.position, t, duration, playback, base.position),
+        rotation: track(&c.rotation, t, duration, playback, base.rotation),
+        scale: track(&c.scale, t, duration, playback, base.scale),
+    }
+}
+
+fn angle_mix(a: f32, b: f32, t: f32) -> f32 {
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    delta := f64(b) - f64(a)
+    tau := 6.283185307179586
+    mut near := delta
+    if delta >= tau * 0.5 || delta < -tau * 0.5 {
+        near = wrapped(delta, tau)
+        if near >= tau * 0.5 { near -= tau }
+    }
+    f32(f64(a) + near * f64(t))
+}
+
+// Cross-fade local poses independently per channel. Blends take the short
+// arc for each Euler angle; authored rotations within a clip stay unwrapped.
+pub fn mix(a: Pose, b: Pose, position_weight: f32, rotation_weight: f32, scale_weight: f32) -> Pose {
+    r := weight(rotation_weight)
+    Pose {
+        position: lerp(a.position, b.position, weight(position_weight)),
+        rotation: core.vec3(angle_mix(a.rotation.x, b.rotation.x, r), angle_mix(a.rotation.y, b.rotation.y, r),
+            angle_mix(a.rotation.z, b.rotation.z, r)),
+        scale: lerp(a.scale, b.scale, weight(scale_weight)),
+    }
+}
+
+pub fn apply(g: &mut scene.Graph, node: ecs.Entity, p: &Pose) {
+    g.set_position(node, p.position)
+    g.set_angles(node, p.rotation.x, p.rotation.y, p.rotation.z)
+    g.set_scale(node, p.scale)
+}
+
+// One node's rotation as an imported file wrote it: unit quaternion keys,
+// slerped between, posed through the graph's Euler angles. The track is
+// addressed by the node's name (the graph finds it), like a skin binding.
+// Keys are absolute local rotations (glTF §3.7.3: a channel replaces the
+// property), so a track with no key at a time poses the node's rest value
+// only if the caller leaves it alone — sample_spin returns what the track
+// says, nothing else.
+pub struct Spin { target: string, times: []f32, keys: [][f32; 4] }
+
+// Every key must be a unit quaternion the graph can carry, and every segment
+// must stay away from gimbal lock along its whole arc — a pair of
+// representable keys can still slerp through 90° (quat.arc_pitch_extreme).
+// A refusal names the node, the key or segment, and the angle.
+pub fn spin(move target: string, move times: []f32, move keys: [][f32; 4]) -> Result<Spin, string> {
+    if times.len == 0 || times.len != keys.len { return .Err(target + ": rotation track needs as many times as keys, and at least one") }
+    mut previous: f32 = -1.0
+    for k in 0..times.len {
+        t := times[k]
+        if !t.is_finite() || t < 0.0 { return .Err(target + ": rotation key " + k.str() + " time is not finite and non-negative") }
+        if k > 0 && t <= previous { return .Err(target + ": rotation key times must increase") }
+        previous = t
+        q := keys[k]
+        norm := q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if !(norm > 0.5 && norm < 1.5) { return .Err(target + ": rotation key " + k.str() + " is not a unit quaternion") }
+        e := quat.to_euler(quat.make(q[0], q[1], q[2], q[3]))
+        if !quat.pitch_is_representable(e.x) {
+            return .Err(target + ": rotation key " + k.str() + " is " + deg(f64(e.x)) + "° in pitch, which (pitch, yaw, roll) cannot carry")
+        }
+    }
+    for k in 0..times.len - 1 {
+        a := keys[k]
+        b := keys[k + 1]
+        extreme := quat.arc_pitch_extreme(quat.make(a[0], a[1], a[2], a[3]), quat.make(b[0], b[1], b[2], b[3]))
+        if extreme >= quat.PITCH_SIN_LIMIT {
+            return .Err(target + ": rotation segment " + k.str() + " passes " + deg(math.atan2(f64(extreme), (1.0 - f64(extreme) * f64(extreme)).sqrt())) + "° in pitch, which (pitch, yaw, roll) cannot carry")
+        }
+    }
+    .Ok(Spin { target: move target, times: move times, keys: move keys })
+}
+
+fn deg(radians: f64) -> string { i32((radians * 180.0 / math.PI).round()).str() }
+
+// The track's local rotation at `time` in the graph's (pitch, yaw, roll),
+// with the clip's `duration` for the seam: a looping track interpolates from
+// its last key to its first across duration − last + first, exactly as a
+// Clip's own tracks do, so an imported track and an authored one loop in step.
+// One binary search, one slerp, one decomposition per frame; the refusal ran
+// once at load, so nothing here can fail.
+pub fn sample_spin(s: &Spin, time: f64, playback: Playback, duration: f64) -> core.Vec3 {
+    n := s.times.len
+    if n == 1 { return quat.to_euler(quat_key(s, 0)) }
+    first := f64(s.times[0])
+    last := f64(s.times[n - 1])
+    mut t := if time.is_finite() { time } else { 0.0 }
+    seam := duration - last + first
+    if t < first {
+        if playback == .Clamp { return quat.to_euler(quat_key(s, 0)) }
+        return quat.to_euler(quat.slerp(quat_key(s, n - 1), quat_key(s, 0), f32((t + seam - first) / seam)))
+    }
+    if t >= last {
+        if playback == .Clamp || t == last { return quat.to_euler(quat_key(s, n - 1)) }
+        return quat.to_euler(quat.slerp(quat_key(s, n - 1), quat_key(s, 0), f32((t - last) / seam)))
+    }
+    mut left := 0
+    mut right := n - 1
+    while right - left > 1 {
+        mid := left + (right - left) / 2
+        if t < f64(s.times[mid]) { right = mid } else { left = mid }
+    }
+    a := f64(s.times[left])
+    b := f64(s.times[right])
+    u := if b > a { (t - a) / (b - a) } else { 0.0 }
+    quat.to_euler(quat.slerp(quat_key(s, left), quat_key(s, right), f32(u)))
+}
+
+fn quat_key(s: &Spin, k: i32) -> quat.Quat {
+    q := s.keys[k]
+    quat.make(q[0], q[1], q[2], q[3])
+}
+
+// A spin whose target has been found in a graph, once. The name did its work
+// at load: from here the track holds the entity, so posing is a write and
+// nothing can go looking for a node per frame -- and a destroyed node is
+// refused at pose time instead of being skipped in silence.
+pub struct BoundSpin { node: ecs.Entity, spin: Spin }
+
+// Resolve `spin`'s target by name. A name the graph does not carry is an
+// error with the name: an imported file that animates a node the scene
+// never built is wrong, not empty animation.
+pub fn bind(move spin: Spin, g: &scene.Graph) -> Result<BoundSpin, string> {
+    match g.find(spin.target.clone()) {
+        .Some(node) => .Ok(BoundSpin { node: node, spin: move spin }),
+        .None => .Err(spin.target + ": no node by that name to pose"),
+    }
+}
+
+impl BoundSpin {
+    pub fn target(&self) -> ecs.Entity { self.node }
+
+    // Write the track's local rotation at `time` onto the node. The entity
+    // is checked alive first: a stale handle into set_angles would be a
+    // silent no-op there (it guards with `contains`), and a track posing a
+    // node that was destroyed should say so.
+    pub fn pose(&self, g: &mut scene.Graph, time: f64, playback: Playback, duration: f64) -> bool {
+        if !g.is_alive(self.node) { return false }
+        e := sample_spin(&self.spin, time, playback, duration)
+        g.set_angles(self.node, e.x, e.y, e.z)
+        true
+    }
+}
+
+pub enum Bend { Positive, Negative }
+pub struct TwoBone { upper_pitch: f32, lower_pitch: f32, reach: f32 }
+
+// Solve in the local YZ plane. Both pitches are absolute angles from downward
+// (-Y) about +X. Positive bend makes lower_pitch greater than upper_pitch.
+pub fn solve_two_bone(upper_length: f32, lower_length: f32, dy: f32, dz: f32, bend: Bend) -> TwoBone {
+    if !upper_length.is_finite() || !lower_length.is_finite() || upper_length < 0.0 || lower_length < 0.0 ||
+    !dy.is_finite() || !dz.is_finite() || (upper_length == 0.0 && lower_length == 0.0) {
+        return TwoBone { upper_pitch: 0.0, lower_pitch: 0.0, reach: 0.0 }
+    }
+    upper := f64(upper_length)
+    lower := f64(lower_length)
+    distance := (f64(dy) * f64(dy) + f64(dz) * f64(dz)).sqrt()
+    reach := math.clamp(distance, (upper - lower).abs(), upper + lower)
+    side: f64 = if bend == .Positive { 1.0 } else { -1.0 }
+    if reach == 0.0 {
+        // Equal links fold back onto one another. The target has no direction.
+        quarter := f32(side * math.PI * 0.5)
+        return TwoBone { upper_pitch: -quarter, lower_pitch: quarter, reach: 0.0 }
+    }
+    aim := if distance == 0.0 { f64(0.0) } else { math.atan2(-f64(dz), -f64(dy)) }
+    // Project the knee onto the root-to-target line. The offset from that
+    // line is the shared height of the two right triangles at the knee.
+    along := math.clamp(((upper - lower) * (upper + lower) + reach * reach) / (2.0 * reach), -upper, upper)
+    height := ((upper - along) * (upper + along)).sqrt()
+    TwoBone {
+        upper_pitch: f32(aim - side * math.atan2(height, along)),
+        lower_pitch: f32(aim + side * math.atan2(height, reach - along)),
+        reach: f32(reach),
+    }
+}

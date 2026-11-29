@@ -1,0 +1,805 @@
+// Storm scene: hierarchy, names, shapes and materials on top of the ECS.
+//
+// A node is an entity with a LocalTransform, optionally a Parent, and whatever
+// else it is made of: a Shape (which primitive to draw), a Material, a Name
+// for the editor. `propagate` walks roots in depth-first order and writes
+// WorldTransform. `drawables` collects every entity that has a shape and a
+// world transform into the list the renderer consumes, so the frame is built
+// from what the scene contains rather than from a hand-written list.
+//
+//   mut world := scene.Graph::new()
+//   ground := world.create_root(core.vec3(0.0, 0.0, 0.0))
+//   _ := world.set_shape(ground, .Plane)
+//   _ := world.set_material(ground, scene.material(0.2, 0.21, 0.24, 1.0, 0.05, 0.85))
+//   _ := world.set_name(ground, "Ground")
+//   world.propagate()
+//   list := world.drawables(core.vec3(0.0, 2.2, 9.5))
+import .math as core
+import .ecs
+import .scene.skinning
+import gfx
+import std.array as array
+import std.math as _
+
+pub struct LocalTransform {
+    position: core.Vec3,
+    rotation_x: f32,
+    rotation_y: f32,
+    rotation_z: f32,
+    visible: bool,
+    sightline_occluder: bool,
+    scale: core.Vec3,
+}
+
+pub struct Parent { entity: ecs.Entity }
+
+pub struct WorldTransform { matrix: core.Mat4, visible: bool, sightline_occluder: bool }
+
+pub struct Name { value: string }
+
+pub struct Camera { fov: f32, near_clip: f32, far_clip: f32 }
+
+pub struct Lighting {
+    sun: [f32; 4],
+    sun_color: [f32; 4],
+    diffuse_fill: f32,
+    zenith: [f32; 4],
+    horizon: [f32; 4],
+}
+
+pub struct TextureRef { path: string, image: Option<i32>, sampler: gfx.Sampler }
+
+pub struct TextureRefs {
+    base: Option<TextureRef>,
+    metallic_roughness: Option<TextureRef>,
+    normal: Option<TextureRef>,
+    occlusion: Option<TextureRef>,
+    emissive: Option<TextureRef>,
+}
+
+impl TextureRefs {
+    pub fn empty() -> Self {
+        Self { base: .None, metallic_roughness: .None, normal: .None, occlusion: .None, emissive: .None }
+    }
+    pub fn present(&self) -> bool {
+        self.base.is_some() || self.metallic_roughness.is_some() || self.normal.is_some() ||
+            self.occlusion.is_some() || self.emissive.is_some()
+    }
+}
+
+pub enum Shape { Cube = 0, Plane = 1, Mesh = 2, Sphere = 3 }
+
+// A geometry owner stores interleaved position, normal and UV data. Instances
+// carry the shape only. Graph.vertices resolves an instance and Drawable.mesh_index
+// points directly to its geometry in a frame snapshot.
+pub struct Mesh {
+    shape: Shape,
+    vertices: []f32,
+}
+
+pub enum MaterialField { BaseR = 0, BaseG = 1, BaseB = 2, BaseA = 3, Metallic = 4, Roughness = 5, Emissive = 6 }
+
+pub enum TransformField { X = 0, Y = 1, Z = 2, Rotation = 3, ScaleX = 4, ScaleY = 5, ScaleZ = 6 }
+
+// A PBR surface as the mesh shader takes it. Transparent surfaces are drawn
+// in the blended pass, back to front; everything else relies on depth.
+// `textures` are the surface's maps as the contract names them, each one
+// `gfx.no_texture()` or the handle of an uploaded texture: a handle is a
+// plain value, and the one who uploaded it owns it.
+pub struct Material {
+    base: core.Color,
+    metallic: f32,
+    roughness: f32,
+    emissive: f32,
+    // glTF's emissive term: rgb scales the emissive map's texel, w is its
+    // strength (1.0). Zero adds nothing, which is every hand-made surface.
+    emissive_factor: [f32; 4],
+    // occlusionTexture.strength (glTF 2.0 3.9.3): how much the occlusion
+    // map darkens the indirect light. 1.0 is the spec's default and every
+    // hand-made surface; a map that is white is unoccluded whatever it is.
+    occlusion: f32,
+    // normalTexture.scale (glTF 2.0 3.9.3): how much the normal map's
+    // slope tilts the normal. 1.0 is the spec's default and every
+    // hand-made surface; 0 is the map ignored (the flat normal).
+    normal_scale: f32,
+    textures: gfx.Textures,
+}
+
+pub fn material(r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32) -> Material {
+    Material { base: core.rgba(r, g, b, a), metallic: metallic, roughness: roughness, emissive: 0.0, emissive_factor: [0.0, 0.0, 0.0, 1.0], occlusion: 1.0, normal_scale: 1.0, textures: gfx.no_textures() }
+}
+
+// The same surface with a base colour image. The image replaces nothing
+// else: metallic, roughness and emissive stay, and `base` becomes the tint
+// the shader multiplies onto the texel (glTF's baseColorFactor).
+pub fn textured(move surface: Material, texture: gfx.Texture) -> Material {
+    mut m := move surface
+    m.textures.base = texture
+    m
+}
+
+// The same surface with all its maps at once: what a glTF material hands
+// over. `base` is the first one's slot, so `textured` and this agree on
+// where the base colour lives.
+pub fn mapped(move surface: Material, move textures: gfx.Textures) -> Material {
+    mut m := move surface
+    m.textures = move textures
+    m
+}
+
+// The same surface with an emissive term: what the shader adds on its own,
+// for orbs, lamps and anything that should glow rather than reflect.
+pub fn emissive_material(r: f32, g: f32, b: f32, a: f32, metallic: f32, roughness: f32, emissive: f32) -> Material {
+    Material { base: core.rgba(r, g, b, a), metallic: metallic, roughness: roughness, emissive: emissive, emissive_factor: [0.0, 0.0, 0.0, 1.0], occlusion: 1.0, normal_scale: 1.0, textures: gfx.no_textures() }
+}
+
+// A surface with glTF's emissive factor: rgb scales the emissive map's texel
+// and w is KHR_materials_emissive_strength (1.0 when the file has neither).
+// The map is `mapped`'s to give; a surface without one is off whatever the
+// factor says, since the white fallback times zero adds nothing.
+pub fn emissive_mapped(move surface: Material, move factor: [f32; 4]) -> Material {
+    mut m := move surface
+    m.emissive_factor = factor
+    m
+}
+
+// The same surface with glTF's occlusionTexture.strength: how much its
+// occlusion map darkens the indirect light. The map is `mapped`'s to give.
+pub fn occlusion_strength(move surface: Material, strength: f32) -> Material {
+    mut m := move surface
+    m.occlusion = strength
+    m
+}
+
+// The same surface with glTF's normalTexture.scale: how much its normal
+// map tilts the normal. The map is `mapped`'s to give. 0 is the map
+// ignored; a surface without one is unchanged whatever this is.
+pub fn normal_scaled(move surface: Material, scale: f32) -> Material {
+    mut m := move surface
+    m.normal_scale = scale
+    m
+}
+
+pub struct Drawable {
+    entity: ecs.Entity,
+    model: core.Mat4,
+    material: Material,
+    sightline_occluder: bool,
+    shape: Shape,
+    mesh_index: i32,
+    // Squared distance from the eye to the model origin, for sorting glass.
+    depth: f32,
+}
+
+pub struct TreeRow { entity: ecs.Entity, depth: i32 }
+
+struct DetachedChild { entity: ecs.Entity, local: LocalTransform }
+
+pub opaque struct DetachedNode {
+    entity: ecs.Entity,
+    local: LocalTransform,
+    parent: Option<Parent>,
+    children: []DetachedChild,
+    name: Option<Name>,
+    material: Option<Material>,
+    camera: Option<Camera>,
+    textures: Option<TextureRefs>,
+    mesh: Option<Mesh>,
+    mesh_source: Option<ecs.Entity>,
+    skin: Option<skinning.Skin>,
+}
+
+pub struct Graph {
+    allocator: ecs.EntityAllocator,
+    locals: ecs.Pool<LocalTransform>,
+    parents: ecs.Pool<Parent>,
+    worlds: ecs.Pool<WorldTransform>,
+    names: ecs.Pool<Name>,
+    meshes: ecs.Pool<Mesh>,
+    instances: ecs.Pool<ecs.Entity>,
+    skins: ecs.Pool<skinning.Skin>,
+    mesh_revision: i64,
+    tree_revision: i64,
+    world_order_revision: i64,
+    world_order: []TreeRow,
+    materials: ecs.Pool<Material>,
+    cameras: ecs.Pool<Camera>,
+    texture_refs: ecs.Pool<TextureRefs>,
+}
+
+pub fn matrix_for(local: &LocalTransform) -> core.Mat4 {
+    c := local.rotation_y.cos()
+    s := local.rotation_y.sin()
+    if local.rotation_x != 0.0 || local.rotation_z != 0.0 {
+        // Yaw, then pitch about local X and roll about local Z.
+        cx := local.rotation_x.cos()
+        sx := local.rotation_x.sin()
+        cz := local.rotation_z.cos()
+        sz := local.rotation_z.sin()
+        return core.Mat4 { m: [
+            (c * cz + s * sx * sz) * local.scale.x, cx * sz * local.scale.x, (-s * cz + c * sx * sz) * local.scale.x, 0.0,
+            (-c * sz + s * sx * cz) * local.scale.y, cx * cz * local.scale.y, (s * sz + c * sx * cz) * local.scale.y, 0.0,
+            s * cx * local.scale.z, -sx * local.scale.z, c * cx * local.scale.z, 0.0,
+            local.position.x, local.position.y, local.position.z, 1.0] }
+    }
+    core.Mat4 {
+        m: [c * local.scale.x, 0.0, -s * local.scale.x, 0.0,
+            0.0, local.scale.y, 0.0, 0.0,
+            s * local.scale.z, 0.0, c * local.scale.z, 0.0,
+            local.position.x, local.position.y, local.position.z, 1.0]
+    }
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self {
+            allocator: ecs.EntityAllocator::new(),
+            locals: ecs.Pool<LocalTransform>::new(),
+            parents: ecs.Pool<Parent>::new(),
+            worlds: ecs.Pool<WorldTransform>::new(),
+            names: ecs.Pool<Name>::new(),
+            meshes: ecs.Pool<Mesh>::new(),
+            instances: ecs.Pool<ecs.Entity>::new(),
+            skins: ecs.Pool<skinning.Skin>::new(),
+            mesh_revision: 0,
+            tree_revision: 0,
+            world_order_revision: -1, world_order: [],
+            materials: ecs.Pool<Material>::new(),
+            cameras: ecs.Pool<Camera>::new(),
+            texture_refs: ecs.Pool<TextureRefs>::new(),
+        }
+    }
+
+    pub fn len(&self) -> i32 { self.locals.len() }
+
+    pub fn create_root(&mut self, position: core.Vec3) -> ecs.Entity {
+        self.tree_revision = self.tree_revision + 1
+        entity := self.allocator.create()
+        _ := self.locals.insert(entity, LocalTransform { position: position, rotation_x: 0.0, rotation_y: 0.0, rotation_z: 0.0, visible: true, sightline_occluder: false, scale: core.vec3(1.0, 1.0, 1.0) })
+        entity
+    }
+
+    pub fn create_child(&mut self, parent: ecs.Entity, position: core.Vec3) -> ecs.Entity {
+        entity := self.create_root(position)
+        if self.is_alive(parent) && parent.index != entity.index {
+            _ := self.parents.insert(entity, Parent { entity: parent })
+        }
+        entity
+    }
+
+    pub fn set_position(&mut self, entity: ecs.Entity, position: core.Vec3) {
+        if self.locals.contains(entity) { self.locals.get_mut(entity).position = position }
+    }
+
+    pub fn set_rotation(&mut self, entity: ecs.Entity, radians: f32) {
+        if self.locals.contains(entity) { self.locals.get_mut(entity).rotation_y = radians }
+    }
+
+    pub fn set_angles(&mut self, entity: ecs.Entity, pitch: f32, yaw: f32, roll: f32) {
+        if self.locals.contains(entity) {
+            local := self.locals.get_mut(entity)
+            local.rotation_x = pitch
+            local.rotation_y = yaw
+            local.rotation_z = roll
+        }
+    }
+
+    pub fn set_visible(&mut self, entity: ecs.Entity, visible: bool) {
+        if self.locals.contains(entity) { self.locals.get_mut(entity).visible = visible }
+    }
+
+    // Children inherit the opt-in so a whole prop can share the same view effect.
+    pub fn set_sightline_occluder(&mut self, entity: ecs.Entity, enabled: bool) {
+        if self.locals.contains(entity) { self.locals.get_mut(entity).sightline_occluder = enabled }
+    }
+
+    pub fn set_scale(&mut self, entity: ecs.Entity, scale: core.Vec3) {
+        if self.locals.contains(entity) { self.locals.get_mut(entity).scale = scale }
+    }
+
+    pub fn set_name(&mut self, entity: ecs.Entity, move name: string) -> bool {
+        if !self.is_alive(entity) { return false }
+        self.tree_revision = self.tree_revision + 1
+        if self.names.contains(entity) {
+            self.names.get_mut(entity).value = name
+            return true
+        }
+        self.names.insert(entity, Name { value: name }) >= 0
+    }
+
+    pub fn name(&self, entity: ecs.Entity) -> string {
+        if !self.names.contains(entity) { return "" }
+        self.names.get(entity).value.clone()
+    }
+
+    // Instances point straight to the owner, even when copied from another instance.
+    pub fn mesh_owner(&self, entity: ecs.Entity) -> ecs.Entity {
+        if self.instances.contains(entity) { return self.instances.get(entity).clone() }
+        entity
+    }
+
+    fn mesh_instance(&self, entity: ecs.Entity) -> Option<ecs.Entity> {
+        for i in 0..self.instances.len() {
+            instance := self.instances.at(i)
+            if instance.index == entity.index && instance.generation == entity.generation {
+                return .Some(self.instances.entities()[i])
+            }
+        }
+        .None
+    }
+
+    fn matches_mesh(&self, source: ecs.Entity, mesh: &Mesh) -> bool {
+        if !self.meshes.contains(source) || self.meshes.get(source).shape != mesh.shape { return false }
+        other := &self.meshes.get(self.mesh_owner(source)).vertices
+        if mesh.vertices.len != other.len { return false }
+        for i in 0..other.len { if mesh.vertices[i] != other[i] { return false } }
+        true
+    }
+
+    // Hand geometry to a surviving instance before changing or destroying its owner.
+    fn detach_mesh(&mut self, entity: ecs.Entity) {
+        _ := self.skins.remove(entity)
+        if self.instances.remove(entity).is_some() { return }
+        next := match self.mesh_instance(entity) { .Some(instance) => instance, .None => { return } }
+        vertices := replace(&mut self.meshes.get_mut(entity).vertices, [])
+        self.meshes.get_mut(next).vertices = vertices
+        _ := self.instances.remove(next)
+        for i in 0..self.instances.len() {
+            if self.instances.at(i).index == entity.index {
+                self.instances.at_mut(i).index = next.index
+                self.instances.at_mut(i).generation = next.generation
+            }
+        }
+    }
+
+    // Share immutable geometry. Materials and transforms remain per entity.
+    pub fn share_mesh(&mut self, dest: ecs.Entity, source: ecs.Entity) -> bool {
+        if !self.is_alive(dest) || !self.meshes.contains(source) || self.meshes.get(source).shape != .Mesh { return false }
+        owner := self.mesh_owner(source)
+        if self.mesh_owner(dest).index == owner.index { return true }
+        self.detach_mesh(dest)
+        _ := self.meshes.insert(dest, Mesh { shape: .Mesh, vertices: [] })
+        _ := self.instances.insert(dest, owner)
+        self.mesh_revision += 1
+        true
+    }
+
+    pub fn set_shape(&mut self, entity: ecs.Entity, shape: Shape) -> bool {
+        if !self.is_alive(entity) { return false }
+        if self.meshes.contains(entity) && self.meshes.get(entity).shape == shape { return true }
+        self.detach_mesh(entity)
+        self.mesh_revision += 1
+        if self.meshes.contains(entity) {
+            self.meshes.get_mut(entity).shape = shape
+            return true
+        }
+        self.meshes.insert(entity, Mesh { shape: shape, vertices: [] }) >= 0
+    }
+
+    // Attach loaded geometry; the node becomes Shape.Mesh.
+    pub fn set_mesh(&mut self, entity: ecs.Entity, move vertices: []f32) -> bool {
+        if !self.is_alive(entity) { return false }
+        self.detach_mesh(entity)
+        self.mesh_revision += 1
+        _ := self.meshes.insert(entity, Mesh { shape: .Mesh, vertices: vertices })
+        true
+    }
+
+    pub fn geometry_revision(&self) -> i64 { self.mesh_revision }
+    pub fn bind_skin(&mut self, entity: ecs.Entity, move palette: []ecs.Entity, move weights: []core.Influence,
+        move indices: []i32) -> bool {
+        if !self.meshes.contains(entity) || self.meshes.get(entity).shape != .Mesh { return false }
+        if self.meshes.get(self.mesh_owner(entity)).vertices.len != indices.len * gfx.VERTEX_FLOATS { return false }
+        for joint in palette { if !self.is_alive(joint) { return false } }
+        skin := match skinning.binding(move palette, move weights, &indices) { .Some(s) => s, .None => { return false } }
+        _ := self.skins.insert(entity, move skin)
+        self.mesh_revision += 1
+        true
+    }
+
+    pub fn static_meshes(&self) -> &[]Mesh from self { self.meshes.values() }
+
+    pub fn mesh_snapshot(&self) -> []Mesh {
+        mut meshes := self.static_meshes().clone()
+        self.pose_meshes(&mut meshes)
+        meshes
+    }
+
+    pub fn pose_meshes(&self, meshes: &mut []Mesh) {
+        self.write_poses(&mut meshes, self.meshes.len())
+    }
+
+    pub fn skin_streams(&self, meshes: &mut []Mesh) {
+        self.write_poses(&mut meshes, 0)
+    }
+
+    fn write_poses(&self, meshes: &mut []Mesh, offset: i32) {
+        count := offset + self.skins.len()
+        if meshes.len > count { meshes.truncate(count) }
+        while meshes.len < count { meshes.push(Mesh { shape: .Mesh, vertices: [] }) }
+        for i in 0..self.skins.len() {
+            entity := self.skins.entities()[i]
+            skin := self.skins.at(i)
+            mut palette: []core.Mat4 = []
+            for joint in skin.palette {
+                palette.push(if self.worlds.contains(joint) { self.world(joint).matrix.clone() } else { core.identity() })
+            }
+            rest := &self.meshes.get(self.mesh_owner(entity)).vertices
+            stream := &mut meshes[offset + i].vertices
+            array.resize(&mut stream, rest.len, 0.0)
+            skinning.deform(skin, &palette, rest, &mut stream)
+        }
+    }
+
+    pub fn vertices(&self, entity: ecs.Entity) -> []f32 {
+        if !self.meshes.contains(entity) { return [] }
+        self.mesh_vertices(entity).clone()
+    }
+
+    pub fn mesh_vertices(&self, entity: ecs.Entity) -> &[]f32 from self {
+        &self.meshes.get(self.mesh_owner(entity)).vertices
+    }
+
+    pub fn has_skin(&self, entity: ecs.Entity) -> bool { self.skins.contains(entity) }
+    pub fn skin(&self, entity: ecs.Entity) -> &skinning.Skin from self { self.skins.get(entity) }
+
+    pub fn shape(&self, entity: ecs.Entity) -> Option<Shape> {
+        if !self.meshes.contains(entity) { return .None }
+        .Some(self.meshes.get(entity).shape)
+    }
+
+    // A node without a shape is not drawn; this is how the scene hides things.
+    pub fn remove_shape(&mut self, entity: ecs.Entity) -> bool {
+        if !self.meshes.contains(entity) { return false }
+        self.detach_mesh(entity)
+        match self.meshes.remove(entity) {
+            .None => false,
+            .Some(_) => { self.mesh_revision += 1; true },
+        }
+    }
+
+    pub fn set_material(&mut self, entity: ecs.Entity, move value: Material) -> bool {
+        if !self.is_alive(entity) { return false }
+        // Pool.insert replaces an existing row whole, so every field of the
+        // material arrives; a per-field copy here once left a new one behind.
+        _ := self.texture_refs.remove(entity)
+        self.materials.insert(entity, move value) >= 0
+    }
+
+    pub fn material_at(&self, entity: ecs.Entity) -> &Material from self { self.materials.get(entity) }
+    pub fn has_material(&self, entity: ecs.Entity) -> bool { self.materials.contains(entity) }
+
+    pub fn set_texture_refs(&mut self, entity: ecs.Entity, move refs: TextureRefs) -> bool {
+        if !self.materials.contains(entity) { return false }
+        if refs.present() { _ := self.texture_refs.insert(entity, move refs) }
+        else { _ := self.texture_refs.remove(entity) }
+        true
+    }
+
+    pub fn texture_sources(&self) -> &ecs.Pool<TextureRefs> from self { &self.texture_refs }
+
+    pub fn set_textures(&mut self, entity: ecs.Entity, move textures: gfx.Textures) -> bool {
+        if !self.materials.contains(entity) { return false }
+        self.materials.get_mut(entity).textures = move textures
+        true
+    }
+
+    pub fn set_camera(&mut self, entity: ecs.Entity, move camera: Camera) -> bool {
+        if !self.is_alive(entity) || !(camera.fov > 0.0 && camera.fov < 3.14159265 &&
+            camera.near_clip > 0.0 && camera.far_clip.is_finite() && camera.far_clip > camera.near_clip) {
+            return false
+        }
+        self.cameras.insert(entity, move camera) >= 0
+    }
+
+    pub fn camera(&self, entity: ecs.Entity) -> Option<Camera> {
+        if !self.cameras.contains(entity) { return .None }
+        .Some(self.cameras.get(entity).clone())
+    }
+
+    // The editor edits one number at a time through these: an Option cannot
+    // carry a &mut in Dunder (E3099), and a field id is what a slider has anyway.
+    pub fn material_value(&self, entity: ecs.Entity, field: MaterialField) -> f32 {
+        if !self.materials.contains(entity) { return 0.0 }
+        m := self.material_at(entity)
+        match field {
+            .BaseR => m.base.r,
+            .BaseG => m.base.g,
+            .BaseB => m.base.b,
+            .BaseA => m.base.a,
+            .Metallic => m.metallic,
+            .Roughness => m.roughness,
+            .Emissive => m.emissive,
+        }
+    }
+
+    pub fn set_material_value(&mut self, entity: ecs.Entity, field: MaterialField, value: f32) -> bool {
+        if !self.materials.contains(entity) { return false }
+        m := self.materials.get_mut(entity)
+        if field == MaterialField.BaseR { m.base.r = value }
+        if field == MaterialField.BaseG { m.base.g = value }
+        if field == MaterialField.BaseB { m.base.b = value }
+        if field == MaterialField.BaseA { m.base.a = value }
+        if field == MaterialField.Metallic { m.metallic = value }
+        if field == MaterialField.Roughness { m.roughness = value }
+        if field == MaterialField.Emissive { m.emissive = value }
+        true
+    }
+
+    pub fn transform_value(&self, entity: ecs.Entity, field: TransformField) -> f32 {
+        if !self.locals.contains(entity) { return 0.0 }
+        t := self.locals.get(entity)
+        match field {
+            .X => t.position.x,
+            .Y => t.position.y,
+            .Z => t.position.z,
+            .Rotation => t.rotation_y,
+            .ScaleX => t.scale.x,
+            .ScaleY => t.scale.y,
+            .ScaleZ => t.scale.z,
+        }
+    }
+
+    pub fn set_transform_value(&mut self, entity: ecs.Entity, field: TransformField, value: f32) -> bool {
+        if !self.locals.contains(entity) { return false }
+        t := self.locals.get_mut(entity)
+        if field == TransformField.X { t.position.x = value }
+        if field == TransformField.Y { t.position.y = value }
+        if field == TransformField.Z { t.position.z = value }
+        if field == TransformField.Rotation { t.rotation_y = value }
+        if field == TransformField.ScaleX { t.scale.x = value }
+        if field == TransformField.ScaleY { t.scale.y = value }
+        if field == TransformField.ScaleZ { t.scale.z = value }
+        true
+    }
+
+    pub fn local(&self, entity: ecs.Entity) -> &LocalTransform from self { self.locals.get(entity) }
+    pub fn world(&self, entity: ecs.Entity) -> &WorldTransform from self { self.worlds.get(entity) }
+    pub fn parent_of(&self, entity: ecs.Entity) -> Option<ecs.Entity> {
+        if !self.parents.contains(entity) { return .None }
+        .Some(self.parents.get(entity).entity)
+    }
+
+    // The first node carrying `name`, or none. A lookup by name is a scan of
+    // the named rows, so it belongs at load time (an imported track binding
+    // its target once), never per frame: bind with animation.bind.
+    pub fn find(&self, name: string) -> Option<ecs.Entity> {
+        for i in 0..self.names.len() {
+            if self.names.at(i).value == name { return .Some(self.names.entities()[i]) }
+        }
+        .None
+    }
+
+    pub fn hierarchy_revision(&self) -> i64 { self.tree_revision }
+
+    // Dense indices build the adjacency list in one pass. The explicit stack
+    // keeps deep trees iterable and puts each subtree next to its parent.
+    pub fn hierarchy(&self) -> []TreeRow {
+        mut children: []i32 = []
+        mut siblings: []i32 = []
+        mut pending: []i32 = []
+        mut depths: []i32 = []
+        count := self.locals.len()
+        for _ in 0..count { children.push(-1); siblings.push(-1); depths.push(0) }
+        for i in 0..count {
+            entity := self.locals.entities()[i]
+            if self.parents.contains(entity) {
+                parent := self.locals.dense_index(self.parents.get(entity).entity)
+                siblings[i] = children[parent]
+                children[parent] = i
+            }
+            root := count - 1 - i
+            if !self.parents.contains(self.locals.entities()[root]) { pending.push(root) }
+        }
+        mut rows: []TreeRow = []
+        while pending.len > 0 {
+            i := pending.pop()
+            rows.push(TreeRow { entity: self.locals.entities()[i], depth: depths[i] })
+            mut child := children[i]
+            while child >= 0 {
+                depths[child] = depths[i] + 1
+                pending.push(child)
+                child = siblings[child]
+            }
+        }
+        rows
+    }
+
+    // Entities in creation order that have a local transform: the scene tree.
+    pub fn nodes(&self) -> []ecs.Entity {
+        self.locals.entities().clone()
+    }
+
+    // The pools, for queries from outside: a system joins what it needs
+    // (`ecs.join2(graph.names(), graph.locals())`) instead of filtering
+    // `nodes()` by hand. Borrowed for the call; clone rows out, as ever.
+    pub fn locals(&self) -> &ecs.Pool < LocalTransform > from self { &self.locals }
+    pub fn names(&self) -> &ecs.Pool < Name > from self { &self.names }
+
+    pub fn is_alive(&self, entity: ecs.Entity) -> bool { self.locals.contains(entity) }
+
+    fn unparent_children(&mut self, entity: ecs.Entity) -> []DetachedChild {
+        // Children become roots where they stood: their local transform was
+        // relative to the parent, so the world it produced is written into
+        // the local — the parent's own world (its chain of locals, not the
+        // cached worlds, which may predate the last set_*) times the child's.
+        // Unity, Godot (keep_global) and Blender all keep the world on an
+        // unparent: the user removes the group, not its children. The product
+        // decomposes exactly for a TRS parent with uniform scale; a
+        // non-uniform scale under rotation shears, and the child keeps the
+        // renormalised frame and the column lengths (core.decompose).
+        parent_world := self.chain_matrix(entity)
+        mut detached: []DetachedChild = []
+        for i in 0..self.parents.len() {
+            parent := self.parents.at(i).entity
+            if parent.index == entity.index && parent.generation == entity.generation {
+                child := self.parents.entities()[i]
+                detached.push(DetachedChild { entity: child, local: self.locals.get(child).clone() })
+            }
+        }
+        for child in &detached {
+            _ := self.parents.remove(child.entity)
+            local := &child.local
+            kept := core.decompose(&core.multiply(parent_world, matrix_for(&local)))
+            _ := self.locals.insert(child.entity, LocalTransform {
+                position: kept.position,
+                rotation_x: kept.rotation.x, rotation_y: kept.rotation.y, rotation_z: kept.rotation.z,
+                visible: local.visible, sightline_occluder: local.sightline_occluder,
+                scale: kept.scale })
+        }
+        detached
+    }
+
+    // History owns the removed components and reserves their entity until the
+    // node is restored or the history entry is discarded.
+    pub fn take_node(&mut self, entity: ecs.Entity) -> Option<DetachedNode> {
+        if !self.is_alive(entity) { return .None }
+        children := self.unparent_children(entity)
+        owner := self.mesh_owner(entity)
+        mesh_source := if owner.index == entity.index { self.mesh_instance(entity) } else { .Some(owner) }
+        skin := self.skins.remove(entity)
+        mut mesh: Option<Mesh> = .None
+        if self.meshes.contains(entity) {
+            vertices := if mesh_source.is_some() { self.meshes.get(owner).vertices.clone() } else { [] }
+            self.detach_mesh(entity)
+            mut removed := self.meshes.remove(entity).unwrap()
+            if mesh_source.is_some() { removed.vertices = move vertices }
+            mesh = .Some(move removed)
+            self.mesh_revision += 1
+        }
+        _ := self.worlds.remove(entity)
+        self.tree_revision = self.tree_revision + 1
+        .Some(DetachedNode {
+            entity: entity, local: self.locals.remove(entity).unwrap(),
+            parent: self.parents.remove(entity), children: move children,
+            name: self.names.remove(entity), material: self.materials.remove(entity),
+            camera: self.cameras.remove(entity), textures: self.texture_refs.remove(entity),
+            mesh: move mesh, mesh_source: mesh_source, skin: move skin,
+        })
+    }
+
+    pub fn restore_node(&mut self, move node: DetachedNode) -> ecs.Entity {
+        entity := node.entity
+        assert(self.allocator.is_alive(entity) && !self.is_alive(entity))
+        _ := self.locals.insert(entity, node.local)
+        match node.parent {
+            .Some(parent) => { if self.is_alive(parent.entity) { _ := self.parents.insert(entity, parent) } },
+            .None => {},
+        }
+        for child in &node.children {
+            if self.is_alive(child.entity) && !self.parents.contains(child.entity) {
+                _ := self.parents.insert(child.entity, Parent { entity: entity })
+                _ := self.locals.insert(child.entity, child.local.clone())
+            }
+        }
+        match move node.name { .Some(value) => { _ := self.names.insert(entity, move value) }, .None => {} }
+        match move node.material { .Some(value) => { _ := self.materials.insert(entity, move value) }, .None => {} }
+        match move node.camera { .Some(value) => { _ := self.cameras.insert(entity, move value) }, .None => {} }
+        match move node.textures { .Some(value) => { _ := self.texture_refs.insert(entity, move value) }, .None => {} }
+        match move node.mesh {
+            .Some(value) => {
+                source := node.mesh_source.unwrap_or(entity)
+                if !self.matches_mesh(source, &value) || !self.share_mesh(entity, source) {
+                    _ := self.meshes.insert(entity, move value)
+                    self.mesh_revision += 1
+                }
+            },
+            .None => {},
+        }
+        match move node.skin { .Some(value) => { _ := self.skins.insert(entity, move value) }, .None => {} }
+        self.tree_revision = self.tree_revision + 1
+        entity
+    }
+
+    pub fn discard_node(&mut self, move node: DetachedNode) {
+        assert(!self.is_alive(node.entity))
+        discarded := self.allocator.destroy(node.entity)
+        assert(discarded)
+    }
+
+    pub fn destroy(&mut self, entity: ecs.Entity) -> bool {
+        if !self.is_alive(entity) { return false }
+        self.tree_revision = self.tree_revision + 1
+        _ := self.unparent_children(entity)
+        _ := self.parents.remove(entity)
+        _ := self.names.remove(entity)
+        _ := self.remove_shape(entity)
+        _ := self.materials.remove(entity)
+        _ := self.cameras.remove(entity)
+        _ := self.texture_refs.remove(entity)
+        _ := self.worlds.remove(entity)
+        _ := self.locals.remove(entity)
+        self.allocator.destroy(entity)
+    }
+
+    // The world a node's locals produce, bottom-up from its root — the same
+    // product propagate caches, computed here so a detach can bake it before
+    // any propagate has run. A cycle cannot exist (create_child refuses a
+    // self-parent and the chain only walks up), so the walk ends at a root.
+    fn chain_matrix(&self, entity: ecs.Entity) -> core.Mat4 {
+        // Walk up, each node's local going in front of the product so the
+        // root ends up leftmost: W = L(root) · … · L(parent) · L(entity).
+        mut out := core.identity()
+        mut node := entity
+        while self.locals.contains(node) {
+            // `=` assigns the outer `out`; a `:=` here would declare a new
+            // local per iteration (W1001 calls it "unused" — dogfood 127).
+            out = core.multiply(matrix_for(self.locals.get(node)), out)
+            if !self.parents.contains(node) { return out }
+            node = self.parents.get(node).entity
+        }
+        out
+    }
+
+    // The cached hierarchy puts every parent before its children. Recompute
+    // matrices in that order, including nodes below any depth.
+    pub fn propagate(&mut self) {
+        if self.world_order_revision != self.tree_revision {
+            self.world_order = self.hierarchy()
+            self.world_order_revision = self.tree_revision
+        }
+        for i in 0..self.world_order.len {
+            entity := self.world_order[i].entity
+            local := self.locals.get(entity)
+            mut matrix := matrix_for(local)
+            mut visible := local.visible
+            mut occluder := local.sightline_occluder
+            if self.parents.contains(entity) {
+                parent := self.parents.get(entity).entity
+                basis := self.worlds.get(parent)
+                matrix = core.multiply(basis.matrix, matrix)
+                visible = visible && basis.visible
+                occluder = occluder || basis.sightline_occluder
+            }
+            _ := self.worlds.insert(entity, WorldTransform { matrix: matrix, visible: visible, sightline_occluder: occluder })
+        }
+    }
+
+    // Everything drawable, in creation order, with its distance to the eye.
+    // Call after propagate(). Entities with a shape but no material get a
+    // neutral grey so the scene never silently drops a node.
+    pub fn drawables(&self, eye: core.Vec3) -> []Drawable {
+        mut out: []Drawable = []
+        // A shape and a world matrix make a drawable; a material is optional.
+        for row in ecs.join2(&self.meshes, &self.worlds) {
+            if !self.worlds.at(row.b).visible { continue }
+            model := self.worlds.at(row.b).matrix.clone()
+            dx := model.m[12] - eye.x
+            dy := model.m[13] - eye.y
+            dz := model.m[14] - eye.z
+            mi := self.materials.dense_index(row.entity)
+            mat := if mi >= 0 { self.materials.at(mi).clone() } else { material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8) }
+            out.push(Drawable {
+                entity: row.entity,
+                model: if self.skins.contains(row.entity) { core.identity() } else { model },
+                material: mat,
+                sightline_occluder: self.worlds.at(row.b).sightline_occluder,
+                shape: self.meshes.at(row.a).shape,
+                mesh_index: if self.skins.contains(row.entity) { self.meshes.len() + self.skins.dense_index(row.entity) }
+                else if self.instances.contains(row.entity) { self.meshes.dense_index(self.instances.get(row.entity).clone()) } else { row.a },
+                depth: dx * dx + dy * dy + dz * dz,
+            })
+        }
+        out
+    }
+}

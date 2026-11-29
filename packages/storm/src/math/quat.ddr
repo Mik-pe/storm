@@ -1,0 +1,259 @@
+// Quaternions: Storm's rotation algebra for anything that interpolates
+// orientation — imported glTF animation tracks in particular. The graph's
+// LocalTransform stays Euler (pitch, yaw, roll in Ry·Rx·Rz order, the order
+// scene.matrix_for builds); a quaternion is the form a track keeps its keys
+// in and slerps with, and to_euler writes the pose back per frame.
+import std.math as math
+import ..math as core
+
+pub struct Quat { x: f32, y: f32, z: f32, w: f32 }
+
+pub fn identity() -> Quat { Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+pub fn make(x: f32, y: f32, z: f32, w: f32) -> Quat { Quat { x: x, y: y, z: z, w: w } }
+
+// A zero quaternion has no direction; it normalizes to the identity so a
+// track built from an all-zero key cannot produce NaNs downstream.
+pub fn normalize(q: Quat) -> Quat {
+    l := dot(q, q).sqrt()
+    if l == 0.0 { return identity() }
+    Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l }
+}
+
+// Rounding can push a sin or a cosine one ulp past [-1, 1]; a clamped value
+// keeps atan2 and the square root finite.
+fn unit_clamp(v: f32) -> f32 {
+    if v > 1.0 { return 1.0 }
+    if v < -1.0 { return -1.0 }
+    v
+}
+
+pub fn dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+// Hamilton product: (a * b) applied to a vector rotates by b first, then a.
+pub fn multiply(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+// Right-handed rotation of `angle` radians about `axis`, which need not be
+// unit length (a zero axis is the identity).
+pub fn from_axis(axis: core.Vec3, angle: f32) -> Quat {
+    l := core.length(axis)
+    if l == 0.0 { return identity() }
+    h := angle * 0.5
+    s := h.sin() / l
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: h.cos() }
+}
+
+// The graph's rotation: Ry(yaw) · Rx(pitch) · Rz(roll), the order
+// scene.matrix_for builds. Same inputs, same orientation, so a quaternion
+// track and an Euler track pose a node identically.
+pub fn from_euler(pitch: f32, yaw: f32, roll: f32) -> Quat {
+    hp := pitch * 0.5
+    hy := yaw * 0.5
+    hr := roll * 0.5
+    sp := hp.sin()
+    cp := hp.cos()
+    sy := hy.sin()
+    cy := hy.cos()
+    sr := hr.sin()
+    cr := hr.cos()
+    Quat {
+        x: sp * cy * cr + cp * sy * sr,
+        y: cp * sy * cr - sp * cy * sr,
+        z: cp * cy * sr - sp * sy * cr,
+        w: cp * cy * cr + sp * sy * sr,
+    }
+}
+
+// Decompose into the graph's (pitch, yaw, roll): the inverse of from_euler
+// (to_euler(from_euler(p, y, r)) is (p, y, r) within an f32 ulp). At
+// |pitch| = 90° yaw and roll are one degree of freedom (gimbal lock) and
+// the caller must refuse the key — see pitch_is_representable.
+pub fn to_euler(q: Quat) -> core.Vec3 {
+    n := normalize(q)
+    x := n.x
+    y := n.y
+    z := n.z
+    w := n.w
+    // scene.matrix_for writes, for (pitch, yaw, roll) = (p, y, r):
+    //   m[9] = -sin p        m[8] = sin y · cos p     m[10] = cos y · cos p
+    //   m[1] = cos p · sin r                         m[5]  = cos p · cos r
+    // The same rotation as a unit quaternion gives those elements as
+    //   2(yz - xw)  2(xz + yw)  1 - 2(x² + y²)  2(xy + zw)  1 - 2(x² + z²),
+    // so each angle is read from the pair matrix_for would have written it to.
+    sin_pitch := unit_clamp(2.0 * (x * w - y * z))
+    // asin without std.math's missing acos: asin(s) = atan2(s, sqrt(1 - s^2)).
+    sp := f64(sin_pitch)
+    pitch := math.atan2(sp, (1.0 - sp * sp).sqrt())
+    yaw := math.atan2(f64(2.0 * (x * z + y * w)), f64(1.0 - 2.0 * (x * x + y * y)))
+    roll := math.atan2(f64(2.0 * (x * y + z * w)), f64(1.0 - 2.0 * (x * x + z * z)))
+    core.vec3(f32(pitch), f32(yaw), f32(roll))
+}
+
+// The rotation of a matrix whose upper-left 3×3 is orthonormal (anything
+// matrix_for builds once its columns are divided by their lengths), as a
+// unit quaternion — Shepperd's method: the largest of w, x, y, z is computed
+// from the trace or a diagonal, never from a small difference of large
+// terms, and the other three follow from sums. The graph's matrix is
+// column-major (m[c*4 + r]), so row r of column c is m[c*4 + r].
+pub fn from_matrix(m: &core.Mat4) -> Quat {
+    // R[r][c] = m[c*4 + r]: R[2][1] − R[1][2] = 4xw, R[0][2] − R[2][0] = 4yw,
+    // R[1][0] − R[0][1] = 4zw (the same elements to_euler reads), and
+    // R[0][1] + R[1][0] = 4xy, R[0][2] + R[2][0] = 4xz, R[1][2] + R[2][1] = 4yz.
+    trace := m.m[0] + m.m[5] + m.m[10]
+    if trace > 0.0 {
+        s := (trace + 1.0).sqrt() * 2.0
+        return normalize(Quat {
+            x: (m.m[6] - m.m[9]) / s,
+            y: (m.m[8] - m.m[2]) / s,
+            z: (m.m[1] - m.m[4]) / s,
+            w: 0.25 * s,
+        })
+    }
+    if m.m[0] > m.m[5] && m.m[0] > m.m[10] {
+        s := (1.0 + m.m[0] - m.m[5] - m.m[10]).sqrt() * 2.0
+        return normalize(Quat {
+            x: 0.25 * s,
+            y: (m.m[4] + m.m[1]) / s,
+            z: (m.m[8] + m.m[2]) / s,
+            w: (m.m[6] - m.m[9]) / s,
+        })
+    }
+    if m.m[5] > m.m[10] {
+        s := (1.0 + m.m[5] - m.m[0] - m.m[10]).sqrt() * 2.0
+        return normalize(Quat {
+            x: (m.m[4] + m.m[1]) / s,
+            y: 0.25 * s,
+            z: (m.m[9] + m.m[6]) / s,
+            w: (m.m[8] - m.m[2]) / s,
+        })
+    }
+    s := (1.0 + m.m[10] - m.m[0] - m.m[5]).sqrt() * 2.0
+    normalize(Quat {
+        x: (m.m[8] + m.m[2]) / s,
+        y: (m.m[9] + m.m[6]) / s,
+        z: 0.25 * s,
+        w: (m.m[1] - m.m[4]) / s,
+    })
+}
+
+// Gimbal lock: within a hair of |pitch| = 90° the decomposition is no longer
+// a function of the orientation (yaw and roll merge), so a key there cannot
+// be carried by (pitch, yaw, roll) and is refused by name.
+pub fn pitch_is_representable(pitch: f32) -> bool { pitch.abs() < 1.5690510 }
+
+// The sine to_euler reads as pitch: 2(xw − yz) of the unit quaternion. A key
+// is representable iff this stays below sin(89.9°) = 0.99999843 — the same
+// bound pitch_is_representable states in radians.
+pub const PITCH_SIN_LIMIT: f32 = 0.99999843
+
+// Along the arc q(u) = cos u · a + sin u · c the product of two components
+// p(u)·q(u) is ½(p_a q_a + p_c q_c) + ½(p_a q_a − p_c q_c) cos 2u
+// + ½(p_a q_c + p_c q_a) sin 2u — a sinusoid in 2u, returned as (K0, K1, K2).
+fn bilinear(a: f32, b: f32, c: f32, d: f32) -> [f64; 3] {
+    [(f64(a) * f64(b) + f64(c) * f64(d)) * 0.5, (f64(a) * f64(b) - f64(c) * f64(d)) * 0.5, (f64(a) * f64(d) + f64(c) * f64(b)) * 0.5]
+}
+
+// The largest |sin(pitch)| the slerp arc from a to b reaches, endpoints
+// included — the arc's own extreme, in closed form, so a track can refuse a
+// segment at load time instead of checking every frame it will ever play.
+// A per-key refusal does not hold on its own: measured, 91 of 99 999 random
+// pairs of representable keys have an arc that passes through gimbal lock
+// (both ends below 69°, the middle at 90.0°). Along the arc q(u) = cos u · a
+// + sin u · c with c = (b − cos θ · a) / sin θ and u ∈ [0, θ], every component
+// is a sinusoid in u, so x·w − y·z is a sinusoid in 2u:
+//   sin_pitch(u) = K0 + K1 · cos 2u + K2 · sin 2u = K0 + R · cos(2u − φ),
+// whose extremes sit at 2u = φ + kπ. Measured against a 1024-sample sweep on
+// 99 997 random arcs: no underestimate, largest overestimate 1.1e-6 (the
+// sweep's own resolution). Near-parallel inputs (cos θ > 0.9995) take the
+// endpoint maximum: the normalized lerp the sampler uses there departs from
+// the slerp arc by under 1e-6 rad, and the arc's interior rises above its
+// endpoints by at most 1.04e-4 in sin_pitch — both measured, and both under
+// the 0.1° the limit leaves. Returns a value in [0, 1].
+pub fn arc_pitch_extreme(a: Quat, b: Quat) -> f32 {
+    na := normalize(a)
+    nb := normalize(b)
+    mut end := nb
+    mut d := dot(na, nb)
+    if d < 0.0 {
+        end = Quat { x: -nb.x, y: -nb.y, z: -nb.z, w: -nb.w }
+        d = -d
+    }
+    c := unit_clamp(d)
+    if c > 0.9995 {
+        sa := (2.0 * (na.x * na.w - na.y * na.z)).abs()
+        sb := (2.0 * (end.x * end.w - end.y * end.z)).abs()
+        return if sa > sb { sa } else { sb }
+    }
+    theta := math.atan2((1.0 - f64(c) * f64(c)).sqrt(), f64(c))
+    s := f32(theta.sin())
+    // c ⟂ a, |c| = 1: q(u) = cos u · a + sin u · c reproduces the arc exactly.
+    cv := Quat { x: (end.x - c * na.x) / s, y: (end.y - c * na.y) / s, z: (end.z - c * na.z) / s, w: (end.w - c * na.w) / s }
+    xw := bilinear(na.x, na.w, cv.x, cv.w)
+    yz := bilinear(na.y, na.z, cv.y, cv.z)
+    k0 := 2.0 * (xw[0] - yz[0])
+    k1 := 2.0 * (xw[1] - yz[1])
+    k2 := 2.0 * (xw[2] - yz[2])
+    r := (k1 * k1 + k2 * k2).sqrt()
+    phi := math.atan2(k2, k1)
+    // The endpoints are candidates too; the interior may only be higher.
+    mut best: f64 = f64((2.0 * (na.x * na.w - na.y * na.z)).abs())
+    eb := f64((2.0 * (end.x * end.w - end.y * end.z)).abs())
+    if eb > best { best = eb }
+    // 2u = phi + k·pi, u in (0, theta): k from ceil(−phi/pi) while 2u < 2·theta.
+    pi := 3.141592653589793
+    first := ((0.0 - phi) / pi).ceil()
+    mut k := first
+    while (phi + k * pi) * 0.5 < theta {
+        u := (phi + k * pi) * 0.5
+        v := (k0 + r * (2.0 * u - phi).cos()).abs()
+        if v > best { best = v }
+        k = k + 1.0
+    }
+    f32(best)
+}
+
+// Shortest-arc spherical interpolation between two unit quaternions, taking
+// the shorter of the two arcs (q and -q are the same rotation). Near-parallel
+// inputs fall back to a normalized lerp, which is what slerp approaches.
+pub fn slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    na := normalize(a)
+    nb := normalize(b)
+    mut d := dot(na, nb)
+    mut end := nb
+    if d < 0.0 {
+        end = Quat { x: -nb.x, y: -nb.y, z: -nb.z, w: -nb.w }
+        d = -d
+    }
+    if d > 0.9995 {
+        return normalize(Quat {
+            x: na.x + t * (end.x - na.x), y: na.y + t * (end.y - na.y),
+            z: na.z + t * (end.z - na.z), w: na.w + t * (end.w - na.w)
+        })
+    }
+    c := f64(unit_clamp(d))
+    theta := math.atan2((1.0 - c * c).sqrt(), c)
+    s := theta.sin()
+    u := f64(t)
+    wa := ((1.0 - u) * theta).sin() / s
+    wb := (u * theta).sin() / s
+    normalize(Quat {
+        x: f32(wa) * na.x + f32(wb) * end.x, y: f32(wa) * na.y + f32(wb) * end.y,
+        z: f32(wa) * na.z + f32(wb) * end.z, w: f32(wa) * na.w + f32(wb) * end.w
+    })
+}
+
+// Rotate a vector by a unit quaternion (v' = v + 2w(u×v) + 2u×(u×v)).
+pub fn rotate(q: Quat, v: core.Vec3) -> core.Vec3 {
+    n := normalize(q)
+    u := core.vec3(n.x, n.y, n.z)
+    uv := core.cross(u, v)
+    uuv := core.cross(u, uv)
+    core.vec3(v.x + 2.0 * (n.w * uv.x + uuv.x), v.y + 2.0 * (n.w * uv.y + uuv.y), v.z + 2.0 * (n.w * uv.z + uuv.z))
+}
