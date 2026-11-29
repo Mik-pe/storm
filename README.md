@@ -19,9 +19,9 @@ Storm startar i **Studio**, där du kan arbeta med scenträdet, ljuset och mater
 
 ## Förutsättningar
 
-- `dunder` 0.13.1 eller senare; senast verifierad med 0.13.1. `layout.ddr` använder
-  ett fält som är en fast array av en annan `@c_layout`-post (`VkImageBlit` med
-  `[Offset3D; 2]`), en konstruktion som är mätt på 0.12.0 men inte på 0.11.3.
+- `dunder` 1.0.0 eller senare; senast verifierad med 1.0.0. `layout.ddr` använder
+  ett fält som är en fast array av en annan `@repr(C)`-post (`VkImageBlit` med
+  `[Offset3D; 2]`).
 - Git i `PATH` och nätåtkomst vid första bygget. Dunder hämtar de låsta revisionerna av `dunder-skrift` och dess zlib-beroende automatiskt.
 - **Linux:** `vulkan-icd-loader` + en ICD (`vulkan-intel`, `vulkan-radeon`, …)
   och `sdl2` för fönstret. `glslangValidator` behövs bara när GLSL-shaders
