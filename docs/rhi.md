@@ -144,10 +144,13 @@ aktiveras med `MTL_DEBUG_LAYER=1` på macOS och
 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` på Linux.
 
 På `aa137dd` körde även ett separat spel med samma Git-låsning på
-båda plattformarna. Minikartans fem och det egna shaderprogrammets
-tre hela skärmbilder var byteidentiska mellan enheterna. För den andra
-kameran skilde högst ett steg per kanal av 255 mellan de två
-fristående kamerabilderna. Provet körde även kameran i `app.run_on`.
+båda plattformarna. Åtta av tolv hela skärmbilder var byteidentiska
+mellan enheterna, däribland minikartans fem bilder. Spelets egen shader
+kördes i det direkta huvudpasset, med efterbehandling och i ett eget
+rendermål. I det efterbehandlade passet gav en terrängpixel RGB
+(64, 128, 194) på Metal och (64, 128, 193) på Vulkan. För den andra
+kamerans två fristående bilder var största skillnaden ett steg per
+kanal av 255. Provet körde även kameran i `app.run_on`.
 
 ### Uppmätta kostnader
 
