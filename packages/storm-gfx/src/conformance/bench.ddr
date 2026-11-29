@@ -1,0 +1,98 @@
+// Compare the CPU-visible costs of recording and replacing assets.
+import ..gfx
+
+const DRAWS: i32 = 256
+const SHARED_MATERIALS: i32 = 16
+const LOAD_BATCH: i32 = 32
+const SAMPLES: i32 = 21
+
+struct Geometry {
+    vertices: []f32,
+    matrix: [f32; 16],
+    color: [f32; 4],
+    params: [f32; 4],
+    emissive: [f32; 4],
+    view: gfx.MeshView,
+}
+
+fn prepared() -> Geometry {
+    mut vertices: []f32 = []
+    gfx.cube(&mut vertices, 0.4)
+    Geometry {
+        vertices: move vertices,
+        matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0],
+        color: [0.2, 0.4, 0.6, 1.0], params: [0.0, 0.7, 0.0, 0.0],
+        emissive: [0.1, 0.1, 0.1, 1.0], view: gfx.mesh_view([0.0, 0.0, -2.0])
+    }
+}
+
+fn upload<B: gfx.Device>(window: &mut B, count: i32) -> Result<[]gfx.Texture, string> {
+    mut textures: []gfx.Texture = []
+    sampler := gfx.sampler()
+    for i in 0..count {
+        pixels: []u8 = [u8(40 + i * 3), 80, 120, 255]
+        textures.push(window.upload_texture(move pixels, 1, 1, .Srgb, &sampler)?)
+    }
+    .Ok(textures)
+}
+
+fn record<B: gfx.Device>(window: &mut B, cube: &Geometry, materials: &[]gfx.Texture, count: i32) -> Result<(), string> {
+    window.set_sky(&gfx.no_sky())?
+    window.begin_pass()?
+    mut material := gfx.MeshMaterial::new(cube.color.clone())
+    material.roughness = cube.params[1]
+    material.emission = gfx.Emission { color: [cube.emissive[0], cube.emissive[1], cube.emissive[2]], strength: cube.emissive[3] }
+    mut draw := gfx.MeshDraw::new(cube.matrix.clone(), cube.matrix.clone(), material, cube.view.clone())
+    for i in 0..count {
+        draw.material.textures.emissive = materials[i % materials.len]
+        window.draw_mesh(&cube.vertices, &draw)?
+    }
+    .Ok
+}
+
+fn samples<B: gfx.Device>(window: &mut B, clock: fn() -> i64) -> Result<string, string> {
+    if window.features().environment { window.build_environment(&gfx.no_sky())? }
+    mut output := window.device_name() + "\n"
+    cube := prepared()
+    variants := upload(&mut window, SHARED_MATERIALS)?
+    bytes := u64(cube.vertices.len * 4 * DRAWS)
+    for sample in 0..SAMPLES + 3 {
+        start := clock()
+        window.begin_with_vertices(bytes)?
+        acquired := clock()
+        record(&mut window, &cube, &variants, DRAWS)?
+        recorded := clock()
+        _ := window.end()?
+        submitted := clock()
+        if sample >= 3 {
+            output = output + "frame_ns," + (acquired - start).str() + "," + (recorded - acquired).str() + "," + (submitted - recorded).str() + "\n"
+        }
+    }
+    for _ in 0..9 {
+        started := clock()
+        batch := upload(&mut window, LOAD_BATCH)?
+        uploaded := clock()
+        window.begin_with_vertices(bytes)?
+        record(&mut window, &cube, &batch, DRAWS)?
+        _ := window.end()?
+        releasing := clock()
+        for handle in &batch { window.free_texture(handle) }
+        released := clock()
+        window.begin()?
+        drained := clock()
+        window.begin_pass()?
+        _ := window.end()?
+        output = output + "assets_ns," + (uploaded - started).str() + "," + (released - releasing).str() + "," + (drained - released).str() + "\n"
+    }
+    for handle in &variants { window.free_texture(handle) }
+    .Ok(output)
+}
+
+// Frame rows are begin, recording and submit. Asset rows are upload, free
+// and next begin. All values are nanoseconds from the host's monotonic clock.
+pub fn preview<B: gfx.Device>(open: fn(string, i32, i32) -> Result<B, string>, clock: fn() -> i64) -> Result<string, string> {
+    mut window := open("RHI recording benchmark", 64, 64)?
+    outcome := samples(&mut window, clock)
+    window.close()
+    outcome
+}

@@ -1,0 +1,551 @@
+import .gfx
+import .shaders
+
+const EDGE: i32 = 64
+
+fn require(ok: bool, what: string) -> Result<(), string> {
+    if ok { .Ok } else { .Err(what.clone()) }
+}
+
+fn light() -> gfx.Sky {
+    mut sky := gfx.no_sky()
+    sky.sun = [0.0, 0.0, -1.0, 3.0]
+    sky.sun_color = [1.0; 4]
+    sky.zenith = [0.4, 0.4, 0.4, 1.0]
+    sky.horizon = [0.4, 0.4, 0.4, 1.0]
+    sky
+}
+
+fn geometry() -> []f32 {
+    mut vertices: []f32 = []
+    gfx.cube(&mut vertices, 0.4)
+    vertices
+}
+
+fn acquire<B: gfx.Device>(device: &mut B, byte_count: u64, scale: f32, sky: &gfx.Sky) -> Result<(), string> {
+    size := gfx.FrameSize { width: EDGE, height: EDGE, scale: scale }
+    request := gfx.FrameRequest { mesh_bytes: byte_count, size: .Some(size) }
+    match device.start_frame(&request)? {
+        .Ready => {},
+        .Unavailable => { return .Err("the conformance target is unavailable") },
+    }
+    device.set_sky(sky)
+}
+
+fn start<B: gfx.Device>(device: &mut B, byte_count: u64, scale: f32, filtered: bool, sky: &gfx.Sky) -> Result<(), string> {
+    acquire(&mut device, byte_count, scale, sky)?
+    device.begin_scene(filtered)
+}
+
+fn mesh(x: f32, material: gfx.MeshMaterial) -> gfx.MeshDraw {
+    mvp: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, x, 0.0, 0.5, 1.0]
+    model: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, 0.0, 1.0]
+    gfx.MeshDraw::new(mvp, model, material, gfx.mesh_view([0.0, 0.0, -2.0]))
+}
+
+fn textured(x: f32, handle: gfx.Texture) -> gfx.MeshDraw {
+    mut material := gfx.MeshMaterial::new([1.0; 4])
+    material.textures.base = handle
+    mesh(x, material)
+}
+
+fn upload<B: gfx.Device>(device: &mut B, red: u8, green: u8, blue: u8) -> Result<gfx.Texture, string> {
+    pixels: []u8 = [red, green, blue, 255]
+    device.create_texture(&gfx.TextureDesc::rgba8(1, 1, .Srgb), move pixels)
+}
+
+fn quad(out: &mut []f32, x: f32, y: f32, span: f32, image: bool) {
+    for corner in [0, 1, 2, 0, 2, 3] {
+        u: f32 = if corner == 1 || corner == 2 { 1.0 } else { 0.0 }
+        v: f32 = if corner >= 2 { 1.0 } else { 0.0 }
+        gfx.push_ui_vertex(&mut out, &gfx.UiVertex {
+            x: x + span * u, y: y + span * v, u: if image { u } else { -1.0 }, v: v,
+            r: if image { 1.0 } else { 0.0 }, g: if image { 1.0 } else { 0.0 }, b: 1.0, a: 1.0,
+        })
+    }
+}
+
+fn channel(image: &gfx.Readback, x: i32, y: i32, component: i32) -> i32 {
+    i32(image.rgba[(y * image.width + x) * 4 + component])
+}
+
+fn dominates(image: &gfx.Readback, x: i32, y: i32, component: i32) -> bool {
+    value := channel(image, x, y, component)
+    value >= 60 && value - channel(image, x, y, (component + 1) % 3) >= 55 &&
+    value - channel(image, x, y, (component + 2) % 3) >= 55
+}
+
+fn preview_image<B: gfx.Device>(device: &mut B) -> Result<gfx.Readback, string> {
+    _ := device.end()?
+    pixels := device.read_capture()?
+    require(pixels.valid(), "capture returned invalid RGBA dimensions")?
+    .Ok(pixels)
+}
+
+fn capture_lit<B: gfx.Device>(device: &mut B, vertices: &[]f32, sky: &gfx.Sky, reject_rebuild: bool) -> Result < [i32; 3], string > {
+    device.capture_next()?
+    start(&mut device, u64(vertices.len) * 4, f32(1.0), false, sky)?
+    if reject_rebuild {
+        require(device.build_environment(&gfx.no_sky()).is_err(), "environment rebuild succeeded during a frame")?
+    }
+    draw := mesh(0.0, gfx.MeshMaterial::new([0.3, 0.3, 0.3, 1.0]))
+    identity: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    device.sky(&identity)?
+    device.draw_mesh(vertices, &draw)?
+    image := preview_image(&mut device)?
+    x := image.width / 2
+    y := image.height / 2
+    .Ok([channel(&image, x, y, 0), channel(&image, x, y, 1), channel(&image, x, y, 2)])
+}
+
+fn dark(rgb: &[i32; 3]) -> bool { rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0 }
+
+// Run before building any optional lighting resources on the device.
+pub fn lighting<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    vertices := geometry()
+    neutral := gfx.no_sky()
+    off := capture_lit(&mut device, &vertices, &neutral, false)?
+    require(dark(&off), "default environment was not neutral")?
+    direct := capture_lit(&mut device, &vertices, &light(), false)?
+    require(direct[0] > 80 && direct[1] > 80 && direct[2] > 80, "direct light required an environment probe")?
+    if !device.features().environment { return .Ok }
+
+    mut sky := gfx.no_sky()
+    sky.zenith = [0.7, 0.03, 0.02, 1.0]
+    sky.horizon = sky.zenith.clone()
+    device.build_environment(&sky)?
+    red := capture_lit(&mut device, &vertices, &neutral, false)?
+    require(red[0] > red[2] + 45, "the built red environment was not bound")?
+    held := capture_lit(&mut device, &vertices, &neutral, true)?
+    require(red[0] == held[0] && red[1] == held[1] && red[2] == held[2], "a refused rebuild changed the recorded lighting")?
+    sky.zenith = [0.02, 0.03, 0.7, 1.0]
+    sky.horizon = sky.zenith.clone()
+    device.build_environment(&sky)?
+    blue := capture_lit(&mut device, &vertices, &neutral, false)?
+    require(blue[2] > blue[0] + 45, "the blue environment did not replace the red one")
+}
+
+// Run before any successful capture on a resizable offscreen device.
+// A cancelled capture must leave the stream reusable by the next frame.
+pub fn recover<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    if device.features().environment { device.build_environment(&light())? }
+    vertices := geometry()
+    byte_count := u64(vertices.len) * 4
+    device.capture_next()?
+    filtered := device.features().post_process
+    start(&mut device, byte_count, f32(1.0), filtered, &light())?
+    draw := mesh(0.0, gfx.MeshMaterial::new([0.02, 0.04, 0.8, 1.0]))
+    device.draw_mesh(&vertices, &draw)?
+    if filtered {
+        bad := gfx.PostProcess { antialias: true, strength: 2.0 }
+        require(device.post_process(&bad).is_err(), "an invalid post process was accepted")?
+    } else {
+        require(device.begin_scene(false).is_err(), "a second scene began inside an open pass")?
+    }
+    device.cancel_frame()?
+    require(device.read_capture().is_err(), "an abandoned frame produced a capture")?
+
+    device.capture_next()?
+    start(&mut device, byte_count, f32(2.0), false, &light())?
+    device.draw_mesh(&vertices, &draw)?
+    pixels := preview_image(&mut device)?
+    require(pixels.width == EDGE * 2 && pixels.height == EDGE * 2, "recovery lost the requested pixel extent")?
+    require(dominates(&pixels, EDGE, EDGE, 2), "default material did not shade a blue face after recovery")
+}
+
+// The new device must reject the previous device's handle even if its
+// texture table has populated the same local slot.
+fn reject_foreign<B: gfx.Device>(device: &mut B, foreign: gfx.Texture) -> Result<(), string> {
+    vertices := geometry()
+    reopened := capture_lit(&mut device, &vertices, &gfx.no_sky(), false)?
+    require(dark(&reopened), "lighting survived device destruction")?
+    if device.features().environment { device.build_environment(&light())? }
+    first := upload(&mut device, 255, 0, 0)?
+    second := upload(&mut device, 0, 0, 255)?
+    device.capture_next()?
+    start(&mut device, u64(vertices.len) * 4, f32(1.0), false, &light())?
+    foreign_draw := textured(0.0, foreign)
+    require(device.draw_mesh(&vertices, &foreign_draw).is_err(), "a texture from the closed device bound in the new mesh pass")?
+    mut ui: []f32 = []
+    quad(&mut ui, 0.0, 0.0, 12.0, true)
+    batches: []gfx.UiBatch = [gfx.UiBatch { source: .Image(foreign), first: 0, count: 6 }]
+    screen: [f32; 2] = [f32(EDGE); 2]
+    require(device.draw_ui(&ui, &batches, screen).is_err(), "a texture from the closed device bound in the new UI pass")?
+    own := textured(0.0, second)
+    device.draw_mesh(&vertices, &own)?
+    pixels := preview_image(&mut device)?
+    require(dominates(&pixels, EDGE / 2, EDGE / 2, 2), "the local texture stopped drawing after foreign-handle rejection")?
+    require(dominates(&pixels, 5, 5, 0), "rejecting a foreign UI texture changed the target")?
+    reject_replacement(&mut device, foreign)?
+    device.free_texture(first)
+    device.free_texture(second)
+    .Ok
+}
+
+fn reject_replacement<B: gfx.Device>(device: &mut B, handle: gfx.Texture) -> Result<(), string> {
+    mut owner := handle
+    desc := gfx.TextureDesc::rgba8(1, 1, .Srgb)
+    pixels: []u8 = [255, 0, 255, 255]
+    require(device.replace_texture(&mut owner, &desc, move pixels).is_err() && owner.id == handle.id,
+        "replacing a stale or foreign handle changed its owner")
+}
+
+fn check_textures<B: gfx.Device>(device: &mut B) -> Result<gfx.Texture, string> {
+    vertices := geometry()
+    byte_count := u64(vertices.len) * 4
+    desc := gfx.TextureDesc::rgba8(1, 1, .Srgb)
+    mut replacement := gfx.no_texture()
+    green: []u8 = [0, 255, 0, 255]
+    device.replace_texture(&mut replacement, &desc, move green)?
+    original := replacement
+    survivor := upload(&mut device, 255, 255, 0)?
+    device.capture_next()?
+    start(&mut device, byte_count * 2, f32(1.0), false, &light())?
+    recorded := textured(-0.5, original)
+    device.draw_mesh(&vertices, &recorded)?
+    screen: [f32; 2] = [f32(EDGE); 2]
+    mut recorded_ui: []f32 = []
+    quad(&mut recorded_ui, 0.0, 16.0, 12.0, true)
+    recorded_batches: []gfx.UiBatch = [gfx.UiBatch { source: .Image(original), first: 0, count: 6 }]
+    device.draw_ui(&recorded_ui, &recorded_batches, screen)?
+    incomplete: []u8 = [0, 0, 255]
+    require(device.replace_texture(&mut replacement, &desc, move incomplete).is_err() && replacement.id == original.id,
+        "a failed image replacement changed the texture owner")?
+    retained := textured(-0.5, replacement)
+    device.draw_mesh(&vertices, &retained)?
+    blue_pixels: []u8 = [0, 0, 255, 255]
+    device.replace_texture(&mut replacement, &desc, move blue_pixels)?
+    stale_draw := textured(0.5, original)
+    require(device.draw_mesh(&vertices, &stale_draw).is_err(), "mesh accepted a handle freed while recording")?
+
+    mut ui: []f32 = []
+    quad(&mut ui, 0.0, 0.0, 12.0, false)
+    quad(&mut ui, 16.0, 0.0, 12.0, true)
+    mut rejected_ui: []f32 = []
+    quad(&mut rejected_ui, 40.0, 0.0, 12.0, false)
+    quad(&mut rejected_ui, 16.0, 0.0, 12.0, true)
+    wrong: []gfx.UiBatch = [gfx.UiBatch { source: .Atlas, first: 0, count: 6 },
+        gfx.UiBatch { source: .Image(original), first: 6, count: 6 }]
+    require(device.draw_ui(&rejected_ui, &wrong, screen).is_err(), "UI accepted a handle freed while recording")?
+    correct: []gfx.UiBatch = [gfx.UiBatch { source: .Atlas, first: 0, count: 6 },
+        gfx.UiBatch { source: .Image(survivor), first: 6, count: 6 }]
+    device.draw_ui(&ui, &correct, screen)?
+    pixels := preview_image(&mut device)?
+    require(dominates(&pixels, EDGE / 4, EDGE / 2, 1), "free during recording lost a previously recorded green mesh")?
+    require(dominates(&pixels, 46, 5, 0), "a rejected UI batch still drew to the target")?
+    require(dominates(&pixels, EDGE * 3 / 4, EDGE / 2, 0), "a rejected texture draw still changed the target")?
+    require(dominates(&pixels, 5, 5, 2), "a solid UI quad without an atlas upload did not draw blue")?
+    require(dominates(&pixels, 5, 21, 1), "free during recording lost a previously recorded green UI image")?
+    require(channel(&pixels, 21, 5, 0) >= 200 && channel(&pixels, 21, 5, 1) >= 200 && channel(&pixels, 21, 5, 2) <= 25,
+        "the ordered UI image batch did not draw yellow")?
+
+    device.capture_next()?
+    start(&mut device, byte_count, f32(1.0), false, &light())?
+    require(device.draw_mesh(&vertices, &recorded).is_err(), "an old texture draw was accepted after another upload")?
+    blue := textured(0.0, replacement)
+    device.draw_mesh(&vertices, &blue)?
+    after := preview_image(&mut device)?
+    require(dominates(&after, EDGE / 2, EDGE / 2, 2), "the replacement texture did not shade blue")?
+    reject_replacement(&mut device, original)?
+    device.free_texture(replacement)
+    .Ok(survivor)
+}
+
+fn material_mips<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    mut desc := gfx.TextureDesc::rgba8(256, 16, .Srgb)
+    desc.sampler.mag = .Nearest
+    desc.sampler.min = .Nearest
+    mut stripes: []u8 = []
+    for i in 0..(256 * 16) {
+        value := if i % 2 == 0 { u8(0) } else { u8(255) }
+        stripes.push(value)
+        stripes.push(value)
+        stripes.push(value)
+        stripes.push(255)
+    }
+    filtered := device.create_texture(&desc, stripes.clone())?
+    desc.sampler.mips = .None
+    raw := device.create_texture(&desc, move stripes)?
+    reference := upload(&mut device, 188, 188, 188)?
+    vertices := geometry()
+    mut levels: []i32 = []
+    for texture in [reference, filtered, raw] {
+        mut material := gfx.MeshMaterial::new([1.0; 4])
+        material.textures.base = texture
+        material.glow = 1.0
+        device.capture_next()?
+        start(&mut device, u64(vertices.len) * 4, f32(1.0), false, &gfx.no_sky())?
+        device.draw_mesh(&vertices, &mesh(0.0, material))?
+        frame := preview_image(&mut device)?
+        levels.push(channel(&frame, EDGE / 2, EDGE / 2, 0))
+    }
+    device.free_texture(filtered)
+    device.free_texture(raw)
+    device.free_texture(reference)
+    require(levels[0] > 60 && (levels[1] - levels[0]).abs() <= 2 &&
+        (levels[2] - levels[0]).abs() >= 12, "minified stripes did not match a linear-light average only with mips")
+}
+
+fn upload_reversed<B: gfx.Device>(device: &mut B, expanded: &[]f32) -> Result<gfx.GeometryHandle, string> {
+    mut vertices: []f32 = []
+    mut indices: []u32 = []
+    count := expanded.len / gfx.VERTEX_FLOATS
+    for i in 0..count {
+        reversed := count - 1 - i
+        gfx.push_vertex(&mut vertices, gfx.vertex_at(expanded, reversed * gfx.VERTEX_FLOATS))
+        indices.push(u32(reversed))
+    }
+    malformed: []u32 = [0, 1, u32(count)]
+    bad := gfx.geometry_view(&vertices, &malformed)
+    require(device.upload_geometry(&bad).is_err(), "an indexed mesh accepted an out-of-bounds vertex")?
+    view := gfx.geometry_view(&vertices, &indices)
+    device.upload_geometry(&view)
+}
+
+fn same_rgba(a: &gfx.Readback, b: &gfx.Readback) -> bool {
+    if a.width != b.width || a.height != b.height || a.rgba.len != b.rgba.len { return false }
+    for i in 0..a.rgba.len { if a.rgba[i] != b.rgba[i] { return false } }
+    true
+}
+
+// The indexed stream reverses storage order; only an actual indexed draw
+// follows the same vertex order as the expanded reference.
+pub fn retained_geometry<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    if !device.supports_geometry() { return .Ok }
+    expanded := geometry()
+    retained := upload_reversed(&mut device, &expanded)?
+    require(device.geometry_live(retained), "a newly uploaded geometry handle was not live")?
+
+    draw := mesh(0.0, gfx.MeshMaterial::new([0.02, 0.75, 0.04, 1.0]))
+    device.capture_next()?
+    acquire(&mut device, 0, f32(1.0), &light())?
+    if device.features().shadows {
+        device.shadow_begin()?
+        device.shadow_geometry(retained, &draw.model)?
+        device.shadow_end()?
+    }
+    device.begin_scene(false)?
+    device.draw_geometry(retained, &draw)?
+    device.free_geometry(retained)
+    require(!device.geometry_live(retained) && device.draw_geometry(retained, &draw).is_err(),
+        "a freed geometry handle could still record draws")?
+    indexed := preview_image(&mut device)?
+    require(dominates(&indexed, EDGE / 2, EDGE / 2, 1), "the retained indexed mesh did not shade green")?
+
+    device.capture_next()?
+    start(&mut device, u64(expanded.len) * 4, f32(1.0), false, &light())?
+    device.draw_mesh(&expanded, &draw)?
+    streamed := preview_image(&mut device)?
+    require(same_rgba(&indexed, &streamed), "retained indexed and expanded geometry produced different pixels")
+}
+
+fn image_batch<B: gfx.Device>(device: &mut B, image: gfx.Texture) -> Result<(), string> {
+    mut vertices: []f32 = []
+    quad(&mut vertices, 16.0, 20.0, 12.0, true)
+    batches: []gfx.UiBatch = [gfx.UiBatch { source: .Image(image), first: 0, count: 6 }]
+    screen: [f32; 2] = [f32(EDGE); 2]
+    device.draw_ui(&vertices, &batches, screen)
+}
+
+fn mid_gray(image: &gfx.Readback, x: i32, y: i32) -> bool {
+    for i in 0..3 {
+        value := channel(image, x, y, i)
+        if value < 122 || value > 134 { return false }
+    }
+    true
+}
+
+// The target has independent color/depth and is read through the display
+// pass of the same frame. Exercise hazard checks with a cached view.
+pub fn render_targets<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    if !device.supports_targets() { return .Ok }
+    target := device.create_target(gfx.RenderTargetDesc { width: 24, height: 20 })?
+    require(device.target_texture(target).is_err(), "an uninitialized target exposed a sampled view")?
+    vertices := geometry()
+    clear: [f32; 4] = [0.5, 0.5, 0.5, 1.0]
+    acquire(&mut device, 0, f32(1.0), &light())?
+    device.begin_target(target, clear.clone())?
+    device.end_target()?
+    require(device.target_texture(target).is_ok(), "a finished write was not sampleable in its own frame")?
+    device.cancel_frame()?
+    require(device.target_texture(target).is_err(), "cancelling a first target write left an uninitialized image readable")?
+
+    device.capture_next()?
+    acquire(&mut device, u64(vertices.len) * 8, f32(1.0), &light())?
+    device.begin_target(target, clear.clone())?
+    require(device.target_texture(target).is_err(), "the active target exposed a feedback view")?
+    require(device.release_target(target).is_err(), "an open target could be released")?
+    mut near_mesh := mesh(0.0, gfx.MeshMaterial::new([0.02, 0.75, 0.04, 1.0]))
+    near_mesh.mvp[14] = 0.3
+    device.draw_mesh(&vertices, &near_mesh)?
+    mut far_mesh := mesh(0.0, gfx.MeshMaterial::new([0.02, 0.04, 0.75, 1.0]))
+    far_mesh.mvp[14] = 0.7
+    device.draw_mesh(&vertices, &far_mesh)?
+    device.end_target()?
+    image := device.target_texture(target)?
+    device.free_texture(image)
+    require(device.target_texture(target).is_ok(), "free_texture invalidated a view owned by a target")?
+    require(device.begin_target(target, clear.clone()).is_err(), "a target began twice in the same frame")?
+    device.begin_scene(false)?
+    image_batch(&mut device, image)?
+    first := preview_image(&mut device)?
+    require(dominates(&first, 22, 26, 1), "target depth did not preserve the nearer green mesh")?
+    require(mid_gray(&first, 17, 21), "the target clear color landed in the wrong display encoding")?
+
+    acquire(&mut device, 0, f32(1.0), &light())?
+    device.begin_target(target, clear.clone())?
+    device.end_target()?
+    device.cancel_frame()?
+    device.capture_next()?
+    start(&mut device, 0, f32(1.0), false, &light())?
+    image_batch(&mut device, image)?
+    preserved := preview_image(&mut device)?
+    require(same_rgba(&first, &preserved), "cancelled target writing changed the last committed image")?
+
+    other := device.create_target(gfx.RenderTargetDesc { width: 27, height: 19 })?
+    device.capture_next()?
+    acquire(&mut device, u64(vertices.len) * 8, f32(1.0), &light())?
+    device.begin_target(other, clear.clone())?
+    cached := textured(0.0, image)
+    device.draw_mesh(&vertices, &cached)?
+    device.end_target()?
+    device.begin_target(target, clear)?
+    require(device.draw_mesh(&vertices, &cached).is_err(), "a cached material sampled the target being drawn")?
+    device.end_target()?
+    device.begin_scene(false)?
+    image_batch(&mut device, image)?
+    second := preview_image(&mut device)?
+    require(mid_gray(&second, 22, 26), "a rejected feedback draw changed the target")?
+    device.release_target(other)?
+
+    malformed := gfx.RenderTargetDesc { width: 0, height: 20 }
+    require(device.resize_target(target, malformed).is_err() && device.target_texture(target).is_ok(),
+        "a failed resize invalidated the previous target")?
+    next := device.resize_target(target, gfx.RenderTargetDesc { width: 36, height: 22 })?
+    require(device.target_texture(target).is_err() && device.target_texture(next).is_err(), "a resized target kept an old sampled view")?
+    device.release_target(next)
+}
+
+pub fn waves() -> Result<shaders.Bundle, string> {
+    packed: []u8 = @embed_bytes("tests/shaders/waves.stormshader")
+    shaders.decode(&packed)
+}
+
+fn wave_quad() -> []f32 {
+    mut vertices: []f32 = []
+    for corner in [0, 1, 2, 0, 2, 3] {
+        u: f32 = if corner == 1 || corner == 2 { 1.0 } else { 0.0 }
+        v: f32 = if corner >= 2 { 1.0 } else { 0.0 }
+        gfx.push_vertex(&mut vertices, gfx.vertex(1.5 * u - 0.75, 1.5 * v - 0.75, 0.5, 0.0, 0.0, -1.0, u, v))
+    }
+    vertices
+}
+
+// Verify both translated stages, linear output and resource lifetime with
+// the same portable asset on every native backend.
+pub fn programmable<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    if !device.supports_pipelines() { return .Ok }
+    bundle := waves()?
+    desc := gfx.PipelineDesc { depth: .Off, cull: .None, surface: .Opaque }
+    pipeline := device.create_pipeline(&desc, &bundle)?
+    vertices := wave_quad()
+    bytes := u64(vertices.len) * 4
+    mut draw := gfx.PipelineDraw {
+        pipeline: pipeline, texture: gfx.no_texture(),
+        parameters: [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+    device.capture_next()?
+    start(&mut device, bytes, f32(1.0), false, &gfx.no_sky())?
+    device.draw_pipeline(&vertices, &draw)?
+    device.free_pipeline(pipeline)
+    require(device.draw_pipeline(&vertices, &draw).is_err(), "a revoked pipeline could still record a draw")?
+    pixels := preview_image(&mut device)?
+    require(dominates(&pixels, 32, 32, 0) && dominates(&pixels, 9, 32, 2),
+        "the authored shader lost its endpoints when the recorded pipeline was freed")?
+    red := channel(&pixels, 20, 32, 0)
+    blue := channel(&pixels, 20, 32, 2)
+    require(red >= 166 && red <= 208 && blue >= 166 && blue <= 208 && channel(&pixels, 20, 32, 1) <= 10,
+        "the authored shader's linear mixture did not encode once for display")?
+
+    replacement := device.create_pipeline(&desc, &bundle)?
+    require(replacement.id != pipeline.id, "a replacement pipeline reissued its expired handle")?
+    tint := upload(&mut device, 255, 255, 128)?
+    draw.pipeline = replacement
+    draw.texture = tint
+    draw.parameters[2] = 0.25
+    draw.parameters[7] = 0.5
+    device.capture_next()?
+    start(&mut device, bytes, f32(1.0), false, &gfx.no_sky())?
+    device.draw_pipeline(&vertices, &draw)?
+    shifted := preview_image(&mut device)?
+    require(dominates(&shifted, 9, 32, 0), "the authored vertex stage ignored its horizontal offset")?
+    tinted := channel(&shifted, 40, 32, 2)
+    require(dominates(&shifted, 40, 32, 2) && tinted >= 116 && tinted <= 140,
+        "the authored fragment stage ignored its phase or texture")?
+    if device.supports_targets() && device.supports_geometry() {
+        pipeline_target(&mut device, &vertices, &draw, &shifted)?
+    }
+    device.free_texture(tint)
+    device.free_pipeline(replacement)
+    .Ok
+}
+
+fn pipeline_target<B: gfx.Device>(device: &mut B, vertices: &[]f32, draw: &gfx.PipelineDraw, direct: &gfx.Readback) -> Result<(), string> {
+    resident := upload_reversed(&mut device, vertices)?
+    target := device.create_target(gfx.RenderTargetDesc { width: EDGE, height: EDGE })?
+    device.capture_next()?
+    acquire(&mut device, 0, f32(1.0), &gfx.no_sky())?
+    clear: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    device.begin_target(target, clear)?
+    device.draw_pipeline_geometry(resident, draw)?
+    device.free_geometry(resident)
+    device.end_target()?
+    sampled := device.target_texture(target)?
+    device.begin_scene(false)?
+    mut ui: []f32 = []
+    quad(&mut ui, 0.0, 0.0, f32(EDGE), true)
+    batches: []gfx.UiBatch = [gfx.UiBatch { source: .Image(sampled), first: 0, count: 6 }]
+    screen: [f32; 2] = [f32(EDGE); 2]
+    device.draw_ui(&ui, &batches, screen)?
+    pictured := preview_image(&mut device)?
+    device.release_target(target)?
+    require(pictured.width == direct.width && pictured.height == direct.height, "program target changed the viewport extent")?
+    for i in 0..pictured.rgba.len {
+        if (i32(pictured.rgba[i]) - i32(direct.rgba[i])).abs() > 2 {
+            return .Err("program target and direct mesh used different display conversions")
+        }
+    }
+    .Ok
+}
+
+fn first_device<B: gfx.Device>(device: &mut B) -> Result<gfx.Texture, string> {
+    features := device.features()
+    require(features.shadows && features.environment && features.post_process, "the native preview is missing a standard pass")?
+    require(device.supports_geometry(), "the native preview does not support resident geometry")?
+    require(device.supports_targets(), "the native preview does not support render targets")?
+    require(device.supports_pipelines(), "the native preview does not support programmable pipelines")?
+    material_mips(&mut device)?
+    lighting(&mut device)?
+    if device.features().environment { device.build_environment(&light())? }
+    foreign := check_textures(&mut device)?
+    retained_geometry(&mut device)?
+    render_targets(&mut device)?
+    programmable(&mut device)?
+    .Ok(foreign)
+}
+
+// Conformance for a full-featured, independently reopenable preview device.
+pub fn preview<B: gfx.Device>(open: fn(string, i32, i32) -> Result<B, string>) -> Result<(), string> {
+    mut device := open("RHI conformance", EDGE, EDGE)?
+    first := first_device(&mut device)
+    device.close()
+    foreign := first?
+    mut next := open("RHI cancellation and ownership", EDGE, EDGE)?
+    recovery := recover(&mut next)
+    next.close()
+    recovery?
+    mut reopened := open("RHI conformance reopened", EDGE, EDGE)?
+    result := reject_foreign(&mut reopened, foreign)
+    reopened.close()
+    result
+}

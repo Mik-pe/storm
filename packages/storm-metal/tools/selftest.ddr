@@ -23,9 +23,12 @@
 capability unsafe, filesystem, stdio
 
 import gfx
+import gfx.conformance
+import gfx.shaders
 import std.bytes as bytes
 import std.dl as dl
 import std.sys as sys
+import std.text as text
 import ..src.appkit as appkit
 import ..src.metal as metal
 import ..src.objc as objc
@@ -826,6 +829,169 @@ fn preview_checks(failures: &mut i32) {
     }
 }
 
+fn program_quad(z: f32) -> []f32 {
+    mut vertices: []f32 = []
+    gfx.push_quad(&mut vertices, gfx.vertex(-1.0, -1.0, z, 0.0, 0.0, -1.0, 0.0, 0.0),
+        gfx.vertex(-1.0, 1.0, z, 0.0, 0.0, -1.0, 0.0, 1.0),
+        gfx.vertex(1.0, 1.0, z, 0.0, 0.0, -1.0, 1.0, 1.0),
+        gfx.vertex(1.0, -1.0, z, 0.0, 0.0, -1.0, 1.0, 0.0))
+    vertices
+}
+
+fn program_pixel(frame: &gfx.Readback, x: i32, y: i32) -> [i32; 3] {
+    offset := (y * frame.width + x) * 4
+    [i32(frame.rgba[offset]), i32(frame.rgba[offset + 1]), i32(frame.rgba[offset + 2])]
+}
+
+fn program_probe(failures: &mut i32, renderer: &mut metal.Renderer, foreign: &mut metal.Renderer) -> Result<(), string> {
+    bundle := conformance.waves()?
+    write := gfx.PipelineDesc { depth: .Write, cull: .None, surface: .Opaque }
+    read := gfx.PipelineDesc { depth: .Read, cull: .None, surface: .Blended }
+    wrong_binding := shaders.Bundle {
+        vertex: bundle.vertex.clone(),
+        fragment: shaders.Stage { words: [], source: text.replace(bundle.fragment.source, "texture(0)", "texture(1)") },
+    }
+    expect(&mut failures, "custom shader creation rejects an unavailable texture binding",
+        renderer.create_pipeline(&write, &wrong_binding).is_err())
+    wrong_stage := shaders.Bundle {
+        vertex: shaders.Stage { words: [], source: "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 storm_vertex() { return float4(1); }" },
+        fragment: bundle.fragment.clone(),
+    }
+    expect(&mut failures, "custom shader creation rejects the wrong type of entry point",
+        renderer.create_pipeline(&write, &wrong_stage).is_err())
+    pipeline := renderer.create_pipeline(&write, &bundle)?
+    transparent := renderer.create_pipeline(&read, &bundle)?
+    foreign_pipeline := foreign.create_pipeline(&write, &bundle)?
+    nearest := gfx.Sampler { mag: .Nearest, min: .Nearest, mips: .None, wrap: .ClampToEdge }
+    colored := renderer.upload_texture([255, 255, 64, 255], 1, 1, .Srgb, &nearest)?
+    translucent := renderer.upload_texture([255, 255, 255, 128], 1, 1, .Srgb, &nearest)?
+    foreign_texture := foreign.upload_texture([255, 255, 255, 255], 1, 1, .Srgb, &nearest)?
+    mut draw := gfx.PipelineDraw {
+        pipeline: pipeline, texture: colored,
+        parameters: [0.5, 0.8, -0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    near := program_quad(0.25)
+    far := program_quad(0.75)
+    order: []u32 = [0, 1, 2, 3, 4, 5]
+    geometry := gfx.geometry_view(&far, &order)
+    retained := renderer.upload_geometry(&geometry)?
+    refused(&mut failures, "custom draws require an open scene", renderer.draw_pipeline(&near, &draw))
+    renderer.capture_next()?
+    renderer.begin()?
+    renderer.begin_pass()?
+    draw.pipeline = foreign_pipeline
+    refused(&mut failures, "custom draws reject a foreign pipeline", renderer.draw_pipeline(&near, &draw))
+    draw.pipeline = pipeline
+    draw.texture = foreign_texture
+    refused(&mut failures, "custom draws reject a foreign texture", renderer.draw_pipeline(&near, &draw))
+    draw.texture = colored
+    broken: [f32; gfx.VERTEX_FLOATS] = [0.0; gfx.VERTEX_FLOATS]
+    refused(&mut failures, "custom draws reject a partial triangle", renderer.draw_pipeline(&broken, &draw))
+    renderer.draw_pipeline(&near, &draw)?
+    renderer.free_pipeline(pipeline)
+    renderer.free_texture(colored)
+    replacement := renderer.create_pipeline(&write, &bundle)?
+    expect(&mut failures, "reusing a custom program slot issues a fresh handle", replacement.id != pipeline.id)
+    refused(&mut failures, "freeing a custom program revokes its handle immediately", renderer.draw_pipeline(&near, &draw))
+    draw.pipeline = replacement
+    refused(&mut failures, "freeing a sampled texture revokes its handle immediately", renderer.draw_pipeline(&near, &draw))
+    draw.pipeline = transparent
+    draw.texture = translucent
+    draw.parameters = [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    renderer.draw_pipeline(&far, &draw)?
+    // The built-in mesh binds a depth texture at the custom shader's color slot.
+    // It must restore that state after a programmable draw on the same encoder.
+    camera := gfx.mesh_view([0.0, 0.0, 2.0])
+    stock := glowing_draw(plane_facing(true), [1.0, 1.0, 1.0, 1.0], camera)
+    renderer.draw_mesh(&far, &stock)?
+    draw.parameters[0] = 0.1
+    draw.parameters[2] = -0.75
+    renderer.draw_pipeline(&far, &draw)?
+    renderer.draw_geometry(retained, &stock)?
+    renderer.free_geometry(retained)
+    _ := renderer.end()?
+    captured := renderer.read_capture()?
+    crest := program_pixel(&captured, 1, 32)
+    trough := program_pixel(&captured, 24, 32)
+    blended := program_pixel(&captured, 80, 32)
+    expect(&mut failures, "two custom stages move the mesh and shade visible sampled waves across it",
+        crest[0] < 10 && crest[1] < 100 && crest[2] > 54 && crest[2] < 72 && is_green(trough))
+    expect(&mut failures, "custom depth and alpha preserve the nearer draw and blend over the clear color",
+        blended[0] > 115 && blended[0] < 140 && blended[1] < 10 && blended[2] > 115 && blended[2] < 140)
+    program_target_probe(&mut failures, &mut renderer, replacement, &near, &far)?
+    program_filtered_probe(&mut failures, &mut renderer, replacement, &near)
+}
+
+fn program_filtered_probe(failures: &mut i32, renderer: &mut metal.Renderer,
+    pipeline: gfx.Pipeline, vertices: &[]f32) -> Result<(), string> {
+    draw := gfx.PipelineDraw {
+        pipeline: pipeline, texture: gfx.no_texture(),
+        parameters: [0.5, 0.5, 0.25, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    renderer.capture_next()?
+    renderer.begin()?
+    renderer.shadow_begin()?
+    refused(&mut failures, "custom scene draws are rejected in the shadow pass", renderer.draw_pipeline(vertices, &draw))
+    renderer.shadow_end()?
+    renderer.begin_scene(true)?
+    renderer.draw_pipeline(vertices, &draw)?
+    renderer.post_process(&gfx.PostProcess { antialias: true, strength: 0.0 })?
+    refused(&mut failures, "custom scene draws are rejected after post processing", renderer.draw_pipeline(vertices, &draw))
+    _ := renderer.end()?
+    captured := renderer.read_capture()?
+    scene := program_pixel(&captured, 55, 32)
+    expect(&mut failures, "custom scene color survives the normal post-processing path",
+        scene[0] < 2 && scene[1] >= 135 && scene[1] <= 139 && scene[2] < 2)
+    .Ok
+}
+
+fn program_target_probe(failures: &mut i32, renderer: &mut metal.Renderer, pipeline: gfx.Pipeline,
+    near: &[]f32, far: &[]f32) -> Result<(), string> {
+    target := renderer.create_target(gfx.RenderTargetDesc { width: 40, height: 32 })?
+    order: []u32 = [0, 1, 2, 3, 4, 5]
+    view := gfx.geometry_view(near, &order)
+    geometry := renderer.upload_geometry(&view)?
+    renderer.capture_next()?
+    renderer.begin()?
+    renderer.begin_target(target, [0.06, 0.12, 0.8, 1.0])?
+    mut draw := gfx.PipelineDraw {
+        pipeline: pipeline, texture: gfx.Texture { id: target.id },
+        parameters: [0.5, 0.5, -0.25, -0.25, 0.0, 0.25, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    refused(&mut failures, "custom draws reject feedback from the current render target", renderer.draw_pipeline(near, &draw))
+    draw.texture = gfx.no_texture()
+    renderer.draw_pipeline_geometry(geometry, &draw)?
+    renderer.free_geometry(geometry)
+    refused(&mut failures, "freeing retained geometry revokes its custom draw handle", renderer.draw_pipeline_geometry(geometry, &draw))
+    renderer.end_target()?
+    source := renderer.target_texture(target)?
+    renderer.begin_pass()?
+    draw.texture = source
+    draw.parameters = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    renderer.draw_pipeline(far, &draw)?
+    _ := renderer.end()?
+    captured := renderer.read_capture()?
+    paint := program_pixel(&captured, 25, 20)
+    clear := program_pixel(&captured, 85, 55)
+    expect(&mut failures, "a custom program writes a non-window target and samples its encoded color in the same frame",
+        paint[0] < 2 && paint[1] >= 135 && paint[1] <= 139 && paint[2] < 2 &&
+        clear[0] == 15 && clear[1] == 31 && clear[2] == 204)
+    renderer.release_target(target)?
+    .Ok
+}
+
+fn program_checks(failures: &mut i32) -> Result<(), string> {
+    mut renderer := metal.open_preview("Programmable graphics", 96, 64)?
+    mut foreign := match metal.open_preview("Separate graphics device", 16, 16) {
+        .Ok(device) => device,
+        .Err(reason) => { renderer.close(); return .Err(reason) },
+    }
+    tested := program_probe(&mut failures, &mut renderer, &mut foreign)
+    foreign.close()
+    renderer.close()
+    tested
+}
+
 unsafe fn external_layer_checks(failures: &mut i32) {
     runtime := objc.load()
     if runtime.is_err() {
@@ -877,6 +1043,8 @@ fn main() -> i32 {
     started := sys.now_ms()
     mut failures: i32 = 0
     preview_checks(&mut failures)
+    programs := program_checks(&mut failures)
+    worked(&mut failures, "custom pipeline capture completes", programs)
     overlay_checks(&mut failures)
     unsafe { external_layer_checks(&mut failures) }
     input_checks(&mut failures)
