@@ -122,8 +122,39 @@ positionen exakt, kolonnerna fel med 0,272/0,386/0,321/0,435 per element.
 Det är en strukturell gräns i `LocalTransform` (Euler + skala, ingen skevhet),
 inte i `decompose`; en motor som vill bära den behöver ett shear-led i den
 lokala transformen (`local.shear: Vec3` eller en 3×3-matris per nod) — ett
-designval, inte en fix. Kvar: editorns `editor_delete` på en grupp ska QA:s i
-den levande sessionen med en capture efteråt.
+designval, inte en fix. `editor_delete` på en grupp är QA:ad i den levande
+sessionen (2026-11-29, headless `--editor-session` med `Fox.glb`): `Fox`
+(roterad 0,0012 rad av turntable) lossades och `fox1` blev rot på
+`Ry(0,0012)·(0, 0,487, 0,606)` med skalan 0,0564 bevarad; `Turntable`
+(yaw 0,0024) bakades in i alla fem barn — mässingstorusen (0,42, 2,1, −0,54) →
+(0,4187, 2,1, −0,541), rotation −0,36 = egen + 0,0024 — och captures före/efter
+visar scenen hel (18 objekt, alla rötter). Ett föråldrat id vägras med namn.
+
+**Landat 2026-11-29 (uppgift 6, QA i appen): en spelare som går av världen
+startar om playtesten i stället för att falla för evigt.** Mätt över MCP
+(`storm_step` i −z): före ändringen y = −2270 efter 22 s, hastighet −211 m/s,
+`won` false, och kameran (`play_view.follow` i y) följde med i tomrummet —
+fyra captures vid tick 120 och 720 identiska, HUD "Reach the goal" för evigt,
+tills R trycktes. Nu härleder `play.floor(&scene)` världens golv ur scenens
+egna statiska kroppar (lägsta undersida − `FALL_MARGIN` = 3 m; inget statiskt
+eller ingen tyngdkraft nedåt → `.None`, ingen kant), och `play.step` gör om
+`s = start(&s.scene)` med `restarts += 1` när spelarens undersida går under
+det — samma handling som R och `storm_reset`, på den enda plats alla tre
+konsumenter delar (fönstret, MCP, testen). `won` är spelets slut: inget efter
+målet är ett fall. `Session.restarts` är en fråga (`play.restarts`),
+`state_json` bär den, och `controls.status` skriver "Fell — restarted" i en
+sekund efteråt (målet outrankar notisen). Pinnat i storm-play
+(`a_fall_off_the_world_restarts_the_playtest_and_a_won_game_is_never_a_fall`:
+omstarten vid tick 79, en andra räknas, en vunnen promenad på 600 ticks i −z
+är inte ett fall) och storm-runtime (`status`, sex grenar); båda grenarna
+röda bevisade isolerat med `if false &&` på omstarten (6 gröna, 1 röd) och
+utan `&& !s.won` (samma). `tests/transport.ddr` gick 120 ticks i −x och
+ramlande omstarten vid 72 (spelaren lämnar plattformen vid 22); 20 ticks nu,
+med mätet i kommentaren. Bevis i binären: MCP 79 + 1 tick → `restarts 1`,
+spelaren på (−2,7, 0,4, 0), grounded; 120 till → `restarts 2`, tick 40;
+`storm_preview` visar "● Fell — restarted", "Tick 0", allt på startplattformen.
+`--play --capture` byte-identisk mot gårdagens (AE 0). Byggtid 962 ms.
+Dunder-fynd 129 (`dunder test` visar aldrig assertionens text).
 
 **Landat 2026-11-29 (uppgift 4): tre feltexter i `storm-vulkan` som ljög om vad som föll, och tre kopior av staging-bufferen.** Mätt med en genomsökning efter `return .<Variant>` utan `device.fail(`: 25 träffar i `storm-vulkan/src` på `9ddea9e`, varav 6 sväljde en VkResult eller en händelse och 19 var äkta vägranar utan kod (SDL, presentation, tomma mått). De sex: `ibl.setup` returnerade `.Environment` ("föll") när miljökartorna *redan stod*, och `build_environment` skrev `could not build the environment maps at environment maps` — mätt med en prob mot `open_preview`: `Ok`, `Err(…)`; nu `Ok`, `Ok`, `Ok` (bygger om som Metal, `destroy` först, och `destroy` skriver hela posten till `nothing()` så `iblPass != 0` håller som "är det byggt?"). `ibl.create_cube`/`stage_lut` returnerade en nollbild och kastade koden; båda är `-> i32` med handtagen genom ut-parametrar. `ui.setup` skrev om `create_atlas`/`create_pipeline`:s steg till `.Ui` med texten `ui: no atlas` — vidarebefordrar nu steget. `ui.upload_atlas` är `Result<(), string>` som `ui.draw`: Storms egna vägranar (mått, pixellängd) med talen i texten, drivrutinens som `at … (VK_…)`; `describe` bor nu i `device.ddr` bredvid `fail`, den enda skrivaren av `lastResult`. Staging-bufferen (create → allocate → bind → map) stod i `texture.ddr`, `ibl.ddr` och `ui.ddr`, var och en läckande på sin egen felväg: en fabrik, `device.staging_buffer`, med en städning per väg och `record_atlas_copy` med en enda städväg. Bevis: tre captures (spel, Fox, DamagedHelmet) 0 pixlar mot basen, mätt mot `9ddea9e` (0.13.1, 9 013 ms, 1 719 funktioner) och igen efter rebase på `d00a16e` (Dunder 1.0.0, 697 ms, grind 29 rötter 4,5 s, 265/265 tester i 14 sviter). Fynd 128. Kvar av formen: `texture.ddr`:s `create_image` (allocate-fel lämnar `image`, bind-fel lämnar `image` + `memory`) och `depth.ddr`/`shadow.ddr`/`post.ddr` skapar sina bilder på samma sätt — nästa pass tar dem en i taget med AE = 0, eller en `device.image_2d(…)` i fabrikens stil.
 
