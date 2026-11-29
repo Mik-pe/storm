@@ -73,7 +73,9 @@ Ett spel som redan har en loop kan rita en propagerad graf direkt genom
 `storm.render.frame.Renderer::draw_scene`. `.Ready` lämnar bildrutan öppen
 för HUD och `end`. `.Skipped` betyder att ytan är tillfälligt otillgänglig.
 
-Spelet aktiverar sin HUD genom `wants_hud` och ritar den med `draw_hud`.
+Spelet väljer HUD med `hud` och ritar den med `draw_hud`. Välj
+`Hud.Graphics` för bilder och former eller `Hud.Text` för textatlas.
+Projekt som använder `wants_hud` får textatlas när de returnerar `true`.
 Spelet kan därför behålla tillståndet för vy, fokus och pekarfångst
 mellan bildrutorna. `ui.view.View<Action>` bygger
 vyn i logiska fönsterpunkter och lämnar typade händelser tillbaka.
@@ -99,6 +101,16 @@ displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.
 - Enhetens funktioner för skuggor, IBL och efterbehandling avgör vilka
   pass renderaren planerar. En enkel implementation kan ge grundritning
   utan dessa funktioner.
+- Efter `Ready` avslutar `end` en färdig färgbild. `cancel_frame` släpper
+  en påbörjad bildruta och låter anroparen börja nästa. Renderaren och
+  spelloopen gör det även när ett pass eller en HUD-ritning ger fel.
+- Texturer tillhör enheten som skapade dem. `replace_texture` publicerar
+  en ny bild efter lyckad uppladdning. Tidigare inspelade ritningar
+  behåller den gamla bilden tills GPU:n har läst den.
+- `MeshMaterial` beskriver ytan och `MeshDraw` anger transform och kamera.
+  `upload_geometry` lagrar vertexar och eventuella index på enheten.
+  Samma `GeometryHandle` kan användas i färg- och skuggpass över flera
+  bildrutor. `draw_mesh` tar en tillfällig vertexström.
 - Bildläsning returnerar tätt packade RGBA8-pixlar med början i övre
   vänstra hörnet. Filformatet bestäms av värden.
 - En nativevärd behåller fönstret och indata. Vulkan ansluts till en

@@ -1626,3 +1626,35 @@ fn main() {
 ```
 
 Även en variant där `act` returnerar `i32` direkt från `device.cancel_frame()` och `main` skriver det returnerade värdet passerar `check`. Den saknade metoden ger där ett odefinierat värde vid körning. Workaround är att kontrollera anropet mot en konkret typ och sedan använda ett metodnamn som deklarerats på traiten. Dunder bör stoppa sänkningen när metoduppslagningen på en instansierad typ misslyckas och testa både ett ignorerat och ett använt returvärde.
+
+**143. Lokal adressutläsning tolkas som att ett lån exponeras.** Dunder 1.0.0 på arm64-macOS ger `error[E4005]: scoped borrow reaches a raw address (cannot pass scoped or temporary borrow to function or closure that exposes its raw address)` vid `teardown(&mut state)`. Diagnosen pekar på `addr(&handle)` i `flush`.
+
+```dunder
+capability unsafe
+import std.ffi as ffi
+
+@repr(C)
+struct State { loader: ptr }
+
+unsafe fn flush(state: &mut State) {
+    handle := state.loader
+    _ := load_i64(addr(&handle))
+}
+
+unsafe fn teardown(state: &mut State) -> ptr {
+    flush(&mut state)
+    state.loader
+}
+
+fn main() -> i32 {
+    unsafe {
+        mut raw := State { loader: ptr(0) }
+        mut owner: u8 = 0
+        state := ffi.from_ptr_mut<State>(addr(&mut raw)).as_mut(&mut owner).unwrap()
+        _ := teardown(&mut state)
+    }
+    0
+}
+```
+
+Workaround är att läsa `state.loader` före `teardown` och låta funktionen returnera `()`. Den varianten går grönt med `dunder run`. Låneanalysen bör spåra vilken pekare som härleds från lånet. `flush` läser adressen till en lokal kopia inom anropet, medan `teardown` returnerar pekarvärdet som redan fanns i fältet.
