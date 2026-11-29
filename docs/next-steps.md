@@ -76,28 +76,19 @@ morfvikter avgränsas med faktiska filer.
 
 ## 5. Instancing
 
-Först bevaras geometriindex från glTF hela vägen till GPU:n.
-`gfx.Geometry` beskriver vertexströmmen och en eventuell lista med
-`u32`-index. `storm-vk` har de genererade kommandona för att binda
-indexbuffert och rita indexerat. Renderarens kontrakt för mesh- och
-skuggpasset ska ta `&Geometry` så att samma resurs går till båda passen.
+Båda backendarna kan behålla indexerad geometri på GPU:n och dela
+uppladdningen mellan färg- och skuggpasset. Studio förbereder statiska
+meshar efter glTF-import och när den öppnar en scenfil. Instanser delar
+ägarens geometri. Skinning kan fortfarande skicka den deformerade
+vertexströmmen för den aktuella bildrutan.
 
-1. Låt geometri bäras genom scenens meshtabell, renderarens
-   bildruteströmmar och uppladdningsbudget. `gfx.geometry_bytes`
-   räknar dit både vertex- och indexbyte.
-2. Låt båda backendarna välja ritsätt utifrån `Geometry`. Vid indexerad
-   ritning driver indexantalet kommandot. Kontrollera geometriindex
-   mot vertexantalet, håll indexoffseten justerad till fyra byte och
-   använd vanlig ritning när indexlistan är tom.
-3. Låt glTF-läsaren bredda källans index till `u32` och behålla
-   ordningen. Geometri med plana normaler eller andra attribut som
-   tillhör hörnen kan fortfarande behöva en expanderad ström. Jämför
-   en indexerad Helmet-bild med motsvarande expanderade bild
-   pixel för pixel. Mät även uppladdade byte per pass.
-4. Gruppera kompatibla ritposter efter mesh och material. Lägg
-   modellmatriser i en instansbuffert och rita en gång per grupp
-   i de ogenomskinliga passen. Utvärdera culling per grupp. Bevara
-   sortering av transparent geometri.
+1. Minska arbetet vid import genom att bära glTF-filens index hela vägen
+   från accessor till uppladdning när normaler och tangenter tillåter det.
+   Idag bygger importen en expanderad CPU-ström som kan indexeras på nytt
+   vid uppladdningen. Jämför minne, laddtid och bild för DamagedHelmet.
+2. Gruppera kompatibla ritningar efter mesh och material. Lägg
+   modellmatriser i en instansbuffert och rita en gång per grupp i
+   de ogenomskinliga passen. Bevara sorteringen av transparent geometri.
 
 Probe 2026-11-29 mätte **36 745** källvertexar och **151 770** efter
 expansion, en faktor **4,13**. DamagedHelmet gick från ungefär 0,7 MB

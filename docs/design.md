@@ -132,8 +132,12 @@ displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.
 Storms klippyta har y nedåt och z i intervallet `[0, 1]`. Metal avbildar
 klippytan i en gemensam viewport med negativ höjd. SDL-scancodes och
 AppKit-tangentkoder översätts till samma `gfx.Key`. Musknappar översätts
-till typade `gfx.Button` före kodning i bitfält. De inbyggda backendarna
-hanterar varsitt aktivt fönster per process.
+till typade `gfx.Button` före kodning i bitfält. Flera förhandsvisningar kan spela in och läsa bilder samtidigt.
+På Linux äger varje förhandsvisning och värdansluten yta sin Vulkan-enhet.
+Det inbyggda SDL-fönstret reserverar processens SDL-händelsekö.
+`vulkan.Window` är en flyttbar ägare som frigör enheten vid `close`
+eller när ägaren lämnar sitt scope.
+[Grafikprofil, resurslivslängd och bildprov](rhi.md)
 
 ### 2.3. Fysik
 
@@ -309,9 +313,10 @@ Kör dessutom `dunder test` i reporoten och i varje paket.
 
 Renderaren kan provas med en minnesenhet och en separat `FrameSource`.
 Metals `tools/selftest.ddr` läser pixlar och provar fönsterhändelser.
-Vulkans `tools/selftest-ui.ddr` provar UI-buffertens tillväxt
-fönsterlöst, eller en värdägd yta med `-- --surface` i en grafisk
-session. `dunder check --target x86_64-linux` typkontrollerar Vulkan
+Båda paketen har en `tools/selftest-rhi.ddr` som provar samma
+publika kontrakt med bildläsning. Vulkans `tools/selftest-ui.ddr`
+provar också samtidiga enheter, en värdägd yta med `-- --surface`
+och det inbyggda fönstret med `-- --window` i en grafisk session. `dunder check --target x86_64-linux` typkontrollerar Vulkan
 från en Mac. En pixeljämförelse kräver en körning på målplattformen.
 
 `tools/bench-frame.ddr` har mätfall för scenträdets propagering och

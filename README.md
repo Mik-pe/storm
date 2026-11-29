@@ -71,7 +71,7 @@ Ett spel väljer de moduler det använder ur `storm`. Det behöver också
 `storm-metal` och `storm-vulkan` ansluter de inbyggda fönstren.
 `storm-vk` innehåller Vulkans bindningar. `storm-studio` är arbetsytan
 och `storm-mcp` är MCP-protokollet. Dessa sju paket kan testas var
-för sig. [Paketgränserna](docs/design.md#1-paketgränser)
+för sig. [Paketgränserna](docs/design.md#1-paketgränser) · [Egna shaders, kameror och GPU-resurser](docs/rhi.md)
 
 Lägg till motorpaketet i spelets `dunder.toml` med en full Git-commit.
 Exemplet använder den verifierade paketversionen. Kör `dunder build`
@@ -79,7 +79,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "1562dbf42aea65f2a9992a360ecd733ff6ab5a85", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "aa137ddbb5d477f21cd7bcc2cc344baa74535ea6", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik
@@ -100,8 +100,9 @@ fn main() -> i32 {
 För ett spel med fönster implementerar du `storm.app.Project`.
 Spelet lämnar sin graf genom `graph` och sin kamera och belysning
 genom `output`. Det tar emot simuleringsindata i `fixed_update` vid
-60 Hz. För en egen HUD låter du `wants_hud` returnera `true` och ritar i
-`draw_hud`. `app.ProjectLifecycle` kopplar grafikinitiering, scenbyte
+60 Hz. Välj `app.Hud.Graphics` för en HUD med bilder och former eller
+`app.Hud.Text` för text. Rita innehållet i `draw_hud`.
+`app.ProjectLifecycle` kopplar grafikinitiering, egna ritsteg, scenbyte
 och städning till projektet. Anropa `app.run` i spelets `src/main.ddr`
 med vald öppningsfunktion, eller `app.run_on` med egen `Device` och
 `FrameSource`.
