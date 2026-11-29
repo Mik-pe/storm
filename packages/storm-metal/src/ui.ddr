@@ -1,7 +1,6 @@
-// The text atlas and the quads the editor draws: a one-byte coverage atlas
-// uploaded once, a pipeline for quads in points, and a double-buffered pair
-// of shared vertex buffers so the CPU records frame N into one slot while the
-// GPU finishes frame N - 1 in the other.
+// Display-space UI in points: a one-byte glyph atlas, RGBA images, and
+// shared vertex buffers. The CPU records into one slot while the GPU
+// finishes the previous frame in the other.
 
 capability unsafe
 
@@ -9,6 +8,7 @@ import .device as device
 import gfx
 import .objc as objc
 import .pass as pass
+import .texture
 
 pub const ATLAS_SIZE: i32 = 1024
 unsafe fn no_buffer() -> device.Buffer { device.Buffer { handle: ptr(0), contents: ptr(0), capacity: 0 } }
@@ -25,6 +25,7 @@ pub struct Atlas {
     texture: ptr,
     sampler: ptr,
     pipeline: device.Pipeline,
+    image_pipeline: device.Pipeline,
     streams: [Stream; 2],
     // Active slot and where the frame's UI vertices end; reset by begin_frame.
     slot: i32,
@@ -33,7 +34,7 @@ pub struct Atlas {
 
 pub unsafe fn empty() -> Atlas {
     Atlas {
-        texture: ptr(0), sampler: ptr(0), pipeline: device.no_pipeline(),
+        texture: ptr(0), sampler: ptr(0), pipeline: device.no_pipeline(), image_pipeline: device.no_pipeline(),
         streams: [empty_stream(), empty_stream()], slot: 0, cursor: 0,
     }
 }
@@ -56,6 +57,7 @@ unsafe fn fill(rt: &objc.Runtime, gpu: ptr, library: ptr, made: &mut Atlas) -> R
     made.sampler = device.sampler(rt, gpu, &smooth)?
     quads := device.Style { vertices: .Ui, blend: true }
     made.pipeline = device.pipeline(rt, gpu, library, "ui_vertex", "ui_fragment", .BGRA8Unorm, .Depth32Float, &quads)?
+    made.image_pipeline = device.pipeline(rt, gpu, library, "ui_vertex", "ui_image_fragment", .BGRA8Unorm, .Depth32Float, &quads)?
     .Ok
 }
 
@@ -69,10 +71,15 @@ pub unsafe fn upload(rt: &objc.Runtime, atlas: &Atlas, pixels: &[]u8, width: i32
     .Ok
 }
 
-// Append the frame's quads and draw them. `screen` is the window in points.
-pub unsafe fn draw(rt: &objc.Runtime, atlas: &mut Atlas, gpu: ptr, encoder: ptr, depth_state: ptr, vertices: &[]f32, screen: [f32; 2]) -> Result<(), string> {
-    if vertices.len == 0 { return .Ok }
-    if vertices.len % gfx.UI_FLOATS != 0 { return .Err("UI vertices must be [x, y, u, v, r, g, b, a] tuples") }
+unsafe fn atlas_source(rt: &objc.Runtime, atlas: &Atlas, encoder: ptr) {
+    pass.bind(rt, encoder, &atlas.pipeline)
+    pass.fragment_texture(rt, encoder, atlas.texture, 0)
+    pass.fragment_sampler(rt, encoder, atlas.sampler, 0)
+}
+
+// Append the validated stream once. Batch ranges are relative to the appended vertices.
+pub unsafe fn draw(rt: &objc.Runtime, atlas: &mut Atlas, gpu: ptr, encoder: ptr, depth_state: ptr,
+    textures: &[]texture.Texture, vertices: &[]f32, batches: &[]gfx.UiBatch, screen: [f32; 2]) -> Result<(), string> {
     slot := atlas.slot
     bytes := u64(vertices.len) * 4
     needed := atlas.cursor + bytes
@@ -92,14 +99,26 @@ pub unsafe fn draw(rt: &objc.Runtime, atlas: &mut Atlas, gpu: ptr, encoder: ptr,
     if !device.append(&atlas.streams[slot].buffer, &mut atlas.cursor, bytes, addr(&vertices[0])) {
         return .Err("the frame's UI needs more than the UI vertex buffer holds")
     }
-    pass.bind(rt, encoder, &atlas.pipeline)
     objc.tell_to(rt, encoder, rt.sel.set_depth_state, depth_state)
     pass.vertex_buffer(rt, encoder, atlas.streams[slot].buffer.handle, offset, 0)
     mut push := [screen[0], screen[1], 0.0, 0.0]
     pass.vertex_bytes(rt, encoder, addr(&push[0]), u64(gfx.UI_PUSH_BYTES), 1)
-    pass.fragment_texture(rt, encoder, atlas.texture, 0)
-    pass.fragment_sampler(rt, encoder, atlas.sampler, 0)
-    pass.triangles(rt, encoder, u64(vertices.len / gfx.UI_FLOATS))
+    if batches.len == 0 {
+        atlas_source(rt, &atlas, encoder)
+        pass.triangles(rt, encoder, u64(vertices.len / gfx.UI_FLOATS))
+        return .Ok
+    }
+    for batch in &batches {
+        match batch.source {
+            .Atlas => { atlas_source(rt, &atlas, encoder) },
+            .Image(image) => {
+                pass.bind(rt, encoder, &atlas.image_pipeline)
+                pass.fragment_texture(rt, encoder, texture.image_of(textures, image.id), 0)
+                pass.fragment_sampler(rt, encoder, texture.sampler_of(textures, image.id), 0)
+            },
+        }
+        pass.triangle_range(rt, encoder, u64(batch.first), u64(batch.count))
+    }
     .Ok
 }
 
@@ -115,10 +134,11 @@ pub unsafe fn begin_frame(rt: &objc.Runtime, atlas: &mut Atlas, slot: i32) {
 }
 
 pub unsafe fn destroy(rt: &objc.Runtime, atlas: &mut Atlas) {
-    for owned in [atlas.pipeline.state, atlas.sampler, atlas.texture] {
+    for owned in [atlas.image_pipeline.state, atlas.pipeline.state, atlas.sampler, atlas.texture] {
         if owned != ptr(0) { rt.release(owned) }
     }
     atlas.pipeline = device.no_pipeline()
+    atlas.image_pipeline = device.no_pipeline()
     atlas.sampler = ptr(0)
     atlas.texture = ptr(0)
     for i in 0..2 {

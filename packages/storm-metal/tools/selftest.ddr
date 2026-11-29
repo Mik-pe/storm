@@ -317,6 +317,110 @@ fn post_checks(failures: &mut i32, r: &mut metal.Renderer, sky: &gfx.Sky) -> Res
     .Ok
 }
 
+fn overlay_quad(out: &mut []f32, bounds: [f32; 4], uv: [f32; 4], tint: [f32; 4]) {
+    for corner in 0..6 {
+        right := corner == 1 || corner == 2 || corner == 4
+        low := corner == 2 || corner == 4 || corner == 5
+        gfx.push_ui_vertex(&mut out, &gfx.UiVertex {
+            x: if right { bounds[2] } else { bounds[0] }, y: if low { bounds[3] } else { bounds[1] },
+            u: if right { uv[2] } else { uv[0] }, v: if low { uv[3] } else { uv[1] },
+            r: tint[0], g: tint[1], b: tint[2], a: tint[3],
+        })
+    }
+}
+
+fn overlay_pixel(failures: &mut i32, image: &gfx.Readback, label: string, x: i32, y: i32, want: [i32; 3]) {
+    at := (y * image.width + x) * 4
+    got: [i32; 3] = [i32(image.rgba[at]), i32(image.rgba[at + 1]), i32(image.rgba[at + 2])]
+    expect(&mut failures, label + " (" + rgb(got) + ")", color_change(got, want) <= 3)
+}
+
+fn overlay_probe(failures: &mut i32, r: &mut metal.Renderer, filtered: bool) -> Result<(), string> {
+    screen: [f32; 2] = [96.0, 64.0]
+    mut nearest := gfx.sampler()
+    nearest.mag = .Nearest
+    nearest.min = .Nearest
+    srgb := r.upload_texture([128, 128, 128, 255, 255, 255, 255, 128, 0, 255, 0, 255, 0, 0, 255, 0], 2, 2, .Srgb, &nearest)?
+    linear := r.upload_texture([128, 128, 128, 255, 255, 255, 255, 255], 2, 1, .Linear, &nearest)?
+    r.ui_atlas([128], 1, 1)?
+    r.capture_next()?
+    r.begin()?
+    r.begin_scene(filtered)?
+    if filtered { r.post_process(&gfx.PostProcess { antialias: true, strength: 1.0 })? }
+
+    solid: [f32; 4] = [-1.0; 4]
+    white: [f32; 4] = [1.0; 4]
+    gray: [f32; 4] = [0.5, 0.5, 0.5, 1.0]
+    glyph: f32 = 0.5 / 1024.0
+    mut vertices: []f32 = []
+    overlay_quad(&mut vertices, [0.0, 0.0, 96.0, 64.0], solid, [0.0, 0.0, 0.0, 1.0])
+    overlay_quad(&mut vertices, [0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 1.0, 1.0], white)
+    overlay_quad(&mut vertices, [32.0, 0.0, 48.0, 16.0], solid, gray)
+    overlay_quad(&mut vertices, [0.0, 0.0, 8.0, 8.0], [glyph; 4], [0.0, 1.0, 0.0, 1.0])
+    overlay_quad(&mut vertices, [48.0, 0.0, 64.0, 16.0], [0.75, 0.5, 0.75, 0.5], gray)
+    overlay_quad(&mut vertices, [64.0, 0.0, 80.0, 16.0], [0.25, 0.5, 0.25, 0.5], white)
+    overlay_quad(&mut vertices, [80.0, 0.0, 112.0, 16.0], [-0.25, 0.25, -0.25, 0.25], white)
+    overlay_quad(&mut vertices, [32.0, 16.0, 48.0, 32.0], [0.75, 0.25, 0.75, 0.25], [0.0, 1.0, 0.0, 0.5])
+    overlay_quad(&mut vertices, [48.0, 16.0, 64.0, 32.0], [0.25, 0.25, 0.25, 0.25], gray)
+    batches: []gfx.UiBatch = [
+        gfx.UiBatch { source: .Atlas, first: 0, count: 6 },
+        gfx.UiBatch { source: .Image(srgb), first: 6, count: 6 },
+        gfx.UiBatch { source: .Atlas, first: 12, count: 12 },
+        gfx.UiBatch { source: .Image(linear), first: 24, count: 12 },
+        gfx.UiBatch { source: .Image(srgb), first: 36, count: 18 },
+    ]
+    r.draw_ui(&vertices, &batches, screen)?
+
+    // The command buffer owns already encoded resources. Replace the handle
+    // before submitting, then verify that a stale batch changes no pixels.
+    r.free_texture(srgb)
+    red := r.upload_texture([255, 0, 0, 255], 1, 1, .Srgb, &nearest)?
+    mut invalid: []f32 = []
+    overlay_quad(&mut invalid, [0.0, 40.0, 16.0, 56.0], [0.0; 4], white)
+    overlay_quad(&mut invalid, [16.0, 40.0, 32.0, 56.0], [0.0; 4], white)
+    refused(&mut failures, "a trailing stale image in an otherwise valid UI stream", r.draw_ui(&invalid, &[
+        gfx.UiBatch { source: .Image(red), first: 0, count: 6 },
+        gfx.UiBatch { source: .Image(srgb), first: 6, count: 6 },
+    ], screen))
+    mut appended: []f32 = []
+    overlay_quad(&mut appended, [32.0, 40.0, 48.0, 56.0], [0.0; 4], white)
+    r.draw_ui(&appended, &[gfx.UiBatch { source: .Image(red), first: 0, count: 6 }], screen)?
+    _ := r.end()?
+    r.free_texture(red)
+    r.free_texture(linear)
+
+    image := r.read_capture()?
+    if image.width != 96 || image.height != 64 || !image.valid() { return .Err("sampled UI capture has the wrong extent") }
+    overlay_pixel(&mut failures, &image, "glyph coverage blends over the earlier image", 4, 4, [64, 192, 64])
+    overlay_pixel(&mut failures, &image, "sRGB midgray survives sampling and replacement before submission", 12, 12, [128, 128, 128])
+    overlay_pixel(&mut failures, &image, "half-alpha image remains straight alpha", 24, 8, [128, 128, 128])
+    overlay_pixel(&mut failures, &image, "the image's lower-left texel stays in the lower-left", 8, 24, [0, 255, 0])
+    overlay_pixel(&mut failures, &image, "fully transparent image leaves the destination alone", 24, 24, [0, 0, 0])
+    overlay_pixel(&mut failures, &image, "solid display gray is unchanged", 40, 8, [128, 128, 128])
+    overlay_pixel(&mut failures, &image, "tinted white image matches the solid display gray", 56, 8, [128, 128, 128])
+    overlay_pixel(&mut failures, &image, "linear midgray gets the display transfer", 72, 8, [188, 188, 188])
+    overlay_pixel(&mut failures, &image, "negative image UV samples and the target clips the quad", 95, 8, [128, 128, 128])
+    overlay_pixel(&mut failures, &image, "the image and tint alpha multiply", 40, 24, [0, 64, 0])
+    overlay_pixel(&mut failures, &image, "sRGB image and tint multiply in linear RGB", 56, 24, [61, 61, 61])
+    overlay_pixel(&mut failures, &image, "an invalid batch leaves its earlier run unrecorded", 8, 48, [0, 0, 0])
+    overlay_pixel(&mut failures, &image, "a following call reads its own appended vertices", 40, 48, [255, 0, 0])
+    .Ok
+}
+
+fn overlay_checks(failures: &mut i32) {
+    match metal.open_preview("Sampled UI probe", 96, 64) {
+        .Err(reason) => expect(&mut failures, "open a sampled UI preview (" + reason + ")", false),
+        .Ok(renderer) => {
+            mut preview := move renderer
+            direct := overlay_probe(&mut failures, &mut preview, false)
+            worked(&mut failures, "mixed sampled UI on the main pass", move direct)
+            composed := overlay_probe(&mut failures, &mut preview, true)
+            worked(&mut failures, "mixed sampled UI after antialiasing and grading", move composed)
+            preview.close()
+        },
+    }
+}
+
 // ---- the input path, on a window of its own ----
 
 fn input_checks(failures: &mut i32) {
@@ -735,6 +839,7 @@ fn main() -> i32 {
     started := sys.now_ms()
     mut failures: i32 = 0
     preview_checks(&mut failures)
+    overlay_checks(&mut failures)
     unsafe { external_layer_checks(&mut failures) }
     input_checks(&mut failures)
     frame_checks(&mut failures)

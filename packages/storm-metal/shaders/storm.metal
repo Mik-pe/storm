@@ -444,17 +444,17 @@ float3 post_fxaa(texture2d<float> source, float2 uv, float2 px, float3 center, f
     return post_read(source, uv + normal * (aa * shift));
 }
 
-float3 post_linear(float3 rgb) {
+float3 srgb_to_linear(float3 rgb) {
     return select(pow((rgb + 0.055) / 1.055, float3(2.4)), rgb / 12.92, rgb <= 0.04045);
 }
-float3 post_display(float3 rgb) {
+float3 linear_to_srgb(float3 rgb) {
     return select(1.055 * pow(rgb, float3(1.0 / 2.4)) - 0.055, rgb * 12.92, rgb <= 0.0031308);
 }
 float3 post_highlight(float3 color) {
     // A soft knee on the already tone-mapped scene isolates sunlit paint.
     float weight = smoothstep(0.68, 0.94, post_luma(color));
     if (weight == 0.0) return float3(0.0);
-    return post_linear(color) * weight;
+    return srgb_to_linear(color) * weight;
 }
 
 float3 post_color(texture2d<float> source, float2 uv, float2 px, float aa, float strength) {
@@ -471,11 +471,11 @@ float3 post_color(texture2d<float> source, float2 uv, float2 px, float aa, float
     float3 glow = 0.16 * (post_highlight(n) + post_highlight(s) + post_highlight(w) + post_highlight(e));
     glow += 0.09 * (post_highlight(post_read(source, uv - d)) + post_highlight(post_read(source, uv + d))
                   + post_highlight(post_read(source, uv + float2(d.x, -d.y))) + post_highlight(post_read(source, uv + float2(-d.x, d.y))));
-    float3 linear = post_linear(color);
+    float3 linear = srgb_to_linear(color);
     float light = smoothstep(0.035, 0.72, post_luma(linear));
     float3 tint = mix(float3(-0.030, 0.005, 0.052), float3(0.085, 0.022, -0.045), light);
     float3 graded = linear + strength * (float3(1.0) - linear) * (linear * tint + 0.105 * glow);
-    return post_display(clamp(graded, 0.0, 1.0));
+    return linear_to_srgb(clamp(graded, 0.0, 1.0));
 }
 
 fragment float4 post_fragment(float4 position [[position]], texture2d<float> scene [[texture(0)]],
@@ -516,6 +516,14 @@ fragment float4 ui_fragment(UiOut in [[stage_in]], texture2d<float> atlas [[text
     // A rectangle marks itself with a negative u: no lookup, full coverage.
     float coverage = in.uv.x < 0.0 ? 1.0 : atlas.sample(atlas_sampler, in.uv).r;
     return float4(in.color.rgb, in.color.a * coverage);
+}
+
+fragment float4 ui_image_fragment(UiOut in [[stage_in]], texture2d<float> image [[texture(0)]], sampler image_sampler [[sampler(0)]]) {
+    // The view tint is display-sRGB and sampling returns linear RGB. The display
+    // attachment is unorm, so encode the linear product before straight-alpha blending.
+    float4 texel = image.sample(image_sampler, in.uv);
+    float3 color = texel.rgb * srgb_to_linear(saturate(in.color.rgb));
+    return float4(linear_to_srgb(color), texel.a * in.color.a);
 }
 
 // ---- environment: the sky rendered into a cube, then convolved ----
