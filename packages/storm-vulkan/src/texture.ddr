@@ -15,6 +15,7 @@
 capability unsafe
 
 import gfx
+import std.ffi as ffi
 import .device as device
 import vk.enums as enums
 import vk.layout as vkl
@@ -38,7 +39,7 @@ pub const FEATURE_LINEAR_FILTER: u32 = 32768
 // carries. A null image marks a free slot. `linear` says whether the image
 // was created UNORM (1) or sRGB (0), so one table holds a base colour and
 // its maps.
-@c_layout
+@repr(C)
 pub struct Slot {
     image: ptr,
     memory: ptr,
@@ -50,7 +51,7 @@ pub struct Slot {
 
 // The textures of a window. Slot 0 is the white fallback and is never
 // freed; a table zeroed with the renderer has every slot free.
-@c_layout
+@repr(C)
 pub struct Table {
     slots: [Slot; 64],
 }
@@ -63,7 +64,7 @@ pub struct Table {
 // texture of its own: white would be a normal pointing off the surface), and
 // whether this device can build the mip chain by blit (1) or not (0). All
 // zeroed with the renderer; setup fills it, destroy empties it.
-@c_layout
+@repr(C)
 pub struct Material {
     setLayout: ptr,
     // The frame's pools: the first holds `sets` draws, and one that runs out
@@ -84,12 +85,15 @@ pub struct Material {
 pub const INITIAL_SETS: u32 = 256
 pub const POOLS: u32 = 8
 
-@extern("c", "calloc")
-unsafe fn allocate(count: usize, bytes: usize) -> ptr
-@extern("c", "free")
-unsafe fn release(address: ptr)
-@extern("c", "memcpy")
-unsafe fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
+@link("c")
+extern "C" {
+    @link_name("calloc")
+    fn allocate(count: usize, bytes: usize) -> ptr
+    @link_name("free")
+    fn release(address: ptr)
+    @link_name("memcpy")
+    fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
+}
 
 // The two halves of a handle -- the slot it carries (-1 for the zero
 // handle) and its generation. The format is the contract, so the test that
@@ -420,7 +424,9 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     r.material.table = allocate(1, size_of(Table))
     if r.material.table == ptr(0) { return device.fail(&mut r, 0, .Texture) }
     default := gfx.sampler()
-    code = upload_slot(&r, ref_at(r.material.table), 0, [255, 255, 255, 255], 1, 1, .Srgb, &default)
+    mut tbl_owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
+    code = upload_slot(&r, table, 0, [255, 255, 255, 255], 1, 1, .Srgb, &default)
     if code != 0 { return device.fail(&mut r, code, .Texture) }
     // The flat normal is a texture outside the table: no handle names it, the
     // normal binding resolves to it, and destroy frees it with the table.
@@ -519,11 +525,13 @@ pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
     // handle names: the white fallback for a missing one, the flat normal
     // for a missing normal map.
     ids := [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
+    mut tbl_owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&tbl_owner).unwrap()
     for b in 0..BINDINGS {
-        if b == NORMAL_BINDING && !live(ref_at(r.material.table), ids[i32(b)]) {
+        if b == NORMAL_BINDING && !live(table, ids[i32(b)]) {
             bind_sampler(&r, set, u32(b), r.material.flat.sampler, r.material.flat.view)
         } else {
-            bind_sampler(&r, set, u32(b), sampler_of(ref_at(r.material.table), ids[i32(b)]), view_of(ref_at(r.material.table), ids[i32(b)]))
+            bind_sampler(&r, set, u32(b), sampler_of(table, ids[i32(b)]), view_of(table, ids[i32(b)]))
         }
     }
     set
@@ -541,26 +549,32 @@ pub unsafe fn upload(r: &mut state.Renderer, pixels: []u8, width: i32, height: i
     if width < 1 || height < 1 || width > 16384 || height > 16384 { return .Err("texture dimensions must be between 1 and 16384") }
     if i64(pixels.len) != i64(width) * i64(height) * i64(gfx.TEXTURE_BYTES_PER_PIXEL) { return .Err("texture pixels must be width x height x 4 bytes") }
     if r.material.table == ptr(0) { return .Err("textures are not available on this window") }
-    slot := first_free(ref_at(r.material.table))
+    mut tbl_owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
+    slot := first_free(&table)
     if slot == CAPACITY { return .Err("the texture table is full") }
-    mut code := upload_slot(&r, ref_at(r.material.table), slot, pixels, width, height, encoding, spec)
+    mut code := upload_slot(&r, &mut table, slot, pixels, width, height, encoding, spec)
     if code != 0 { return .Err("texture upload failed with " + enums.result_name(code)) }
-    .Ok(claim(ref_at(r.material.table), slot))
+    .Ok(claim(&mut table, slot))
 }
 
 // Free a texture. Unknown, zero and already freed handles are ignored: a
 // handle is a value, and a stale one must be harmless.
 pub unsafe fn free(r: &mut state.Renderer, id: i64) {
     if r.material.table == ptr(0) { return }
-    if !live(ref_at(r.material.table), id) { return }
+    mut tbl_owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
+    if !live(&table, id) { return }
     _ := r.api.QueueWaitIdle(r.queue)
-    free_slot(&r, ref_at(r.material.table), index_of(id))
+    free_slot(&r, &mut table, index_of(id))
 }
 
 pub unsafe fn destroy(r: &mut state.Renderer) {
     if r.material.table != ptr(0) {
+        mut tbl_owner: u8 = 0
+        table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
         for slot in 0..CAPACITY {
-            if occupied(ref_at(r.material.table), slot) { free_slot(&r, ref_at(r.material.table), slot) }
+            if occupied(&table, slot) { free_slot(&r, &mut table, slot) }
         }
         release(r.material.table)
         r.material.table = ptr(0)
