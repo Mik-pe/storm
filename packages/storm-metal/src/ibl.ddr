@@ -8,7 +8,7 @@
 //     lod = roughness * 5;
 //   * a diffuse irradiance cube, 16 x 16 faces, cosine-convolved from mip 0
 //     (irradiance_fragment);
-//   * a 64 x 64 BRDF lookup table (scale, bias) that storm-core computes.
+//   * a 64 x 64 BRDF lookup table (scale, bias) generated on the CPU.
 //
 // The same maps, the same maths and the same face bases as the Vulkan
 // backend's, so a surface is lit alike on both. Metal needs no views or
@@ -17,7 +17,7 @@
 
 capability unsafe
 
-import core
+import gfx.ibl as lighting
 import gfx
 import .device as device
 import .enums as enums
@@ -74,7 +74,7 @@ unsafe fn render(rt: &objc.Runtime, gpu: ptr, queue: ptr, library: ptr, sky: &gf
     made.brdf = device.texture(rt, gpu, .Type2D, .RG32Float, LUT_SIZE, LUT_SIZE, 1, .ShaderRead, .Shared)?
 
     // The BRDF LUT on the CPU: (scale, bias) pairs, row-major, two f32 a texel.
-    lut := core.brdf_lut(i32(LUT_SIZE), LUT_SAMPLES)
+    lut := lighting.brdf_lut(i32(LUT_SIZE), LUT_SAMPLES)
     device.upload(rt, made.brdf, LUT_SIZE, LUT_SIZE, LUT_SIZE * 8, addr(&lut[0]))
 
     // Three fullscreen pipelines over a cube face; none culls, none blends.
@@ -92,19 +92,19 @@ unsafe fn render(rt: &objc.Runtime, gpu: ptr, queue: ptr, library: ptr, sky: &gf
 
     // Mip 0 of every face: the sky, from the face's own basis.
     mut push: [f32; 24] = [0.0; 24]
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         sky_push(&mut push, face, sky)
         draw_face(rt, commands, &made.sky_pipeline, ptr(0), made.cube, 0, u64(face), CUBE_SIZE, &push, ptr(0), ptr(0))
     }
     // Mip i convolves mip i - 1: each level reads the one before it.
     for mip in 1..i32(CUBE_MIPS) {
-        for face in 0..6 {
+        for face in 0..lighting.CUBE_FACE_COUNT {
             convolve_push(&mut push, face, f32(mip) / f32(CUBE_MIPS - 1))
             draw_face(rt, commands, &made.prefilter_pipeline, ptr(0), made.cube, u64(mip), u64(face), CUBE_SIZE.shr(mip), &push, made.cube, made.sampler)
         }
     }
     // Irradiance: a cosine convolve of mip 0.
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         face_basis(&mut push, face)
         draw_face(rt, commands, &made.diffuse_pipeline, ptr(0), made.irradiance, 0, u64(face), IRRADIANCE_SIZE, &push, made.cube, made.sampler)
     }
@@ -139,14 +139,14 @@ unsafe fn draw_face(rt: &objc.Runtime, commands: ptr, pipeline: &device.Pipeline
 }
 
 // Push constants for the sky pass: right, up, forward, sun, zenith, horizon.
-// right, up, forward as the first three float4, taken from the tested view
-// matrix in storm-core: columns are s, up, -forward.
-unsafe fn face_basis(push: &mut [f32; 24], face: i32) {
-    view := core.cube_face_view(face)
+fn face_basis(push: &mut [f32; 24], face: i32) {
+    basis := lighting.cube_face_basis(face)
     for i in 0..24 { push[i] = 0.0 }
-    for i in 0..3 { push[i] = view.m[i] }
-    for i in 0..3 { push[4 + i] = view.m[4 + i] }
-    for i in 0..3 { push[8 + i] = -view.m[8 + i] }
+    for i in 0..3 {
+        push[i] = basis.right[i]
+        push[4 + i] = basis.up[i]
+        push[8 + i] = basis.forward[i]
+    }
 }
 
 unsafe fn sky_push(push: &mut [f32; 24], face: i32, sky: &gfx.Sky) {
@@ -160,7 +160,6 @@ unsafe fn sky_push(push: &mut [f32; 24], face: i32, sky: &gfx.Sky) {
 // pass has its sun.
 unsafe fn convolve_push(push: &mut [f32; 24], face: i32, roughness: f32) {
     face_basis(&mut push, face)
-    for i in 12..24 { push[i] = 0.0 }
     push[12] = roughness
 }
 

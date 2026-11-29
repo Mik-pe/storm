@@ -1,0 +1,81 @@
+import std.math as _
+
+pub const CUBE_FACE_COUNT: i32 = 6
+
+pub struct CubeFaceBasis {
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+}
+
+// Cube layers are +X, -X, +Y, -Y, +Z, -Z. The ray through a point (x, y)
+// in Storm's y-down clip space is forward + x * right - y * up.
+pub fn cube_face_basis(layer: i32) -> CubeFaceBasis {
+    faces: [CubeFaceBasis; CUBE_FACE_COUNT] = [
+        CubeFaceBasis { right: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], forward: [1.0, 0.0, 0.0] },
+        CubeFaceBasis { right: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0], forward: [-1.0, 0.0, 0.0] },
+        CubeFaceBasis { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], forward: [0.0, 1.0, 0.0] },
+        CubeFaceBasis { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], forward: [0.0, -1.0, 0.0] },
+        CubeFaceBasis { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], forward: [0.0, 0.0, 1.0] },
+        CubeFaceBasis { right: [-1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], forward: [0.0, 0.0, -1.0] },
+    ]
+    faces[layer].clone()
+}
+
+pub struct BrdfSample { scale: f32, bias: f32 }
+
+// GGX importance sampling integrates the Fresnel term over the hemisphere
+// so the shader can approximate the specular BRDF as F0 * scale + bias.
+pub fn brdf_lookup(ndv: f32, roughness: f32, samples: i32) -> BrdfSample {
+    a := roughness * roughness
+    a2 := a * a
+    view_x := (1.0 - ndv * ndv).sqrt()
+    mut scale: f32 = 0.0
+    mut bias: f32 = 0.0
+    for i in 0..samples {
+        // Hammersley sequence: radical inverse base 2 (van der Corput).
+        u1: f32 = f32(i + 1) / f32(samples + 1)
+        mut bits := i
+        mut reversed: i32 = 0
+        for _b in 0..31 {
+            reversed = reversed.shl(1).bit_or(bits.bit_and(1))
+            bits = bits.shr(1)
+        }
+        u2: f32 = (f32(reversed) + 0.5) / 2147483648.0
+        phi: f32 = 6.28318530718 * u2
+        cos_theta: f32 = ((1.0 - u1) / (1.0 + (a2 - 1.0) * u1)).sqrt()
+        sin_theta: f32 = (1.0 - cos_theta * cos_theta).sqrt()
+        half_x := sin_theta * phi.cos()
+        view_dot_half := view_x * half_x + ndv * cos_theta
+        ndl := (view_dot_half * 2.0) * cos_theta - ndv
+        if ndl <= 0.0 { continue }
+        // Smith G1 for GGX already carries the NoL / NoV factors, so the
+        // integrand is F * G1(NoV) * G1(NoL); NoL from the sample weight and
+        // the 1/(4 NoV NoL) of the BRDF cancel against G = G1 G1 / (4 NoV NoL).
+        gv := (ndv * 2.0) / (ndv + (a2 + (1.0 - a2) * ndv * ndv).sqrt())
+        gl := (ndl * 2.0) / (ndl + (a2 + (1.0 - a2) * ndl * ndl).sqrt())
+        visibility := gv * gl
+        fc := f32(1.0) - view_dot_half
+        fc2 := fc * fc
+        fresnel := fc2 * fc2 * fc
+        // Schlick: F = F0 + (1 - F0) * fc = F0 * (1 - fc) + fc.
+        scale = scale + (f32(1.0) - fresnel) * visibility
+        bias = bias + fresnel * visibility
+    }
+    BrdfSample { scale: scale / f32(samples), bias: bias / f32(samples) }
+}
+
+// Interleaved scale and bias, row-major with N·V on x and roughness on y.
+pub fn brdf_lut(size: i32, samples: i32) -> []f32 {
+    mut out: []f32 = []
+    for y in 0..size {
+        roughness := f32(y) / f32(size - 1)
+        for x in 0..size {
+            ndv := f32(x) / f32(size - 1)
+            entry := brdf_lookup(ndv, roughness, samples)
+            out.push(entry.scale)
+            out.push(entry.bias)
+        }
+    }
+    out
+}

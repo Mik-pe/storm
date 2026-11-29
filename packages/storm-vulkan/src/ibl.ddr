@@ -1,6 +1,6 @@
 capability unsafe
 
-import core
+import gfx.ibl as lighting
 import .device as device
 import vk.enums as enums
 import vk.layout as vk
@@ -69,7 +69,7 @@ unsafe fn nothing() -> Environment {
 //   * a diffuse irradiance cubemap, 16x16 faces, cosine-convolved from mip 0
 //     (irradiance.frag).
 //   * a 64x64 BRDF lookup table (scale, bias) generated on the CPU by
-//     storm-core's brdf_lut and uploaded through a staging buffer.
+//     storm-gfx and uploaded through a staging buffer.
 //
 // The three maps are bound on the mesh pipeline's descriptor set 0 as
 // bindings 2, 3 and 4; shadow.ddr owns that set and declares the bindings.
@@ -340,13 +340,13 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     for mip in 0..i32(ENV_MIPS) {
         code = make_view(&r, env.image, 3, enums.format(.R16G16B16A16_SFLOAT), u32(mip), 1, 0, 6, addr(&mut env_mip_views[mip]))
         if code != 0 { return device.fail(&mut r, code, .Environment) }
-        for face in 0..6 {
+        for face in 0..lighting.CUBE_FACE_COUNT {
             index := mip * 6 + face
             code = make_view(&r, env.image, 1, enums.format(.R16G16B16A16_SFLOAT), u32(mip), 1, u32(face), 1, addr(&mut env_face_views[index]))
             if code != 0 { return device.fail(&mut r, code, .Environment) }
         }
     }
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         code = make_view(&r, irradiance.image, 1, enums.format(.R16G16B16A16_SFLOAT), 0, 1, u32(face), 1, addr(&mut irradiance_face_views[face]))
         if code != 0 { return device.fail(&mut r, code, .Environment) }
     }
@@ -388,13 +388,13 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     // --- framebuffers ---
     for mip in 0..i32(ENV_MIPS) {
         size := ENV_SIZE.shr(mip)
-        for face in 0..6 {
+        for face in 0..lighting.CUBE_FACE_COUNT {
             index := mip * 6 + face
             code = create_framebuffer(&r, pass, env_face_views[index], size, addr(&mut env_framebuffers[index]))
             if code != 0 { return device.fail(&mut r, code, .Environment) }
         }
     }
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         code = create_framebuffer(&r, pass, irradiance_face_views[face], IRRADIANCE_SIZE, addr(&mut irradiance_framebuffers[face]))
         if code != 0 { return device.fail(&mut r, code, .Environment) }
     }
@@ -459,7 +459,7 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     if code != 0 { return device.fail(&mut r, code, .Environment) }
 
     // --- the BRDF LUT on the CPU ---
-    mut lut := core.brdf_lut(i32(LUT_SIZE), LUT_SAMPLES)
+    mut lut := lighting.brdf_lut(i32(LUT_SIZE), LUT_SAMPLES)
     mut lut_words: []u32 = []
     lut_words.reserve(lut.len)
     for i in 0..lut.len { lut_words.push(u32(lut[i].to_bits())) }
@@ -514,7 +514,7 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
 
     // Mip 0 of every face: the sky, from the face's own basis.
     mut push: [f32; 24] = [0.0; 24]
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         env_push(&mut push, face, sun, zenith, horizon)
         draw_face(&r, cmd, env_pipeline, pipeline_layout, pass, env_framebuffers[face], ptr(0), ENV_SIZE, &push)
     }
@@ -524,7 +524,7 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     // this adds the execution dependency).
     for mip in 1..i32(ENV_MIPS) {
         records.transition_image(&r, cmd, env.image, u32(mip - 1), 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
-        for face in 0..6 {
+        for face in 0..lighting.CUBE_FACE_COUNT {
             convolve_push(&mut push, face, f32(mip) / f32(ENV_MIPS - 1))
             index := mip * 6 + face
             draw_face(&r, cmd, prefilter_pipelines[mip], pipeline_layout, pass,
@@ -533,7 +533,7 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
     }
     // Irradiance: cosine convolve of mip 0, which is SHADER_READ_ONLY and
     // already ordered before this by the mip-1 barrier.
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         face_basis(&mut push, face)
         draw_face(&r, cmd, irradiance_pipeline, pipeline_layout, pass,
             irradiance_framebuffers[face], sets[0], IRRADIANCE_SIZE, &push)
@@ -559,14 +559,14 @@ pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], h
 }
 
 // Push constants for the env pass: right, up, forward, sun, zenith, horizon.
-// right, up, forward as the first three vec4 of the push block, taken from
-// the tested view matrix in storm-core: columns are s, up, -forward.
-unsafe fn face_basis(push: &mut [f32; 24], face: i32) {
-    view := core.cube_face_view(face)
+fn face_basis(push: &mut [f32; 24], face: i32) {
+    basis := lighting.cube_face_basis(face)
     for i in 0..24 { push[i] = 0.0 }
-    for i in 0..3 { push[i] = view.m[i] }
-    for i in 0..3 { push[4 + i] = view.m[4 + i] }
-    for i in 0..3 { push[8 + i] = -view.m[8 + i] }
+    for i in 0..3 {
+        push[i] = basis.right[i]
+        push[4 + i] = basis.up[i]
+        push[8 + i] = basis.forward[i]
+    }
 }
 
 unsafe fn env_push(push: &mut [f32; 24], face: i32, sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) {
@@ -582,7 +582,6 @@ unsafe fn env_push(push: &mut [f32; 24], face: i32, sun: &[f32; 4], zenith: &[f3
 // push block starts with the face basis too; the roughness follows it.
 unsafe fn convolve_push(push: &mut [f32; 24], face: i32, roughness: f32) {
     face_basis(&mut push, face)
-    for i in 12..24 { push[i] = 0.0 }
     push[12] = roughness
 }
 
@@ -596,14 +595,14 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
     r.api.DestroyDescriptorSetLayout(r.device, r.environment.iblSetLayout, ptr(0))
     r.api.DestroyRenderPass(r.device, r.environment.iblPass, ptr(0))
     for mip in 0..i32(ENV_MIPS) {
-        for face in 0..6 {
+        for face in 0..lighting.CUBE_FACE_COUNT {
             index := mip * 6 + face
             r.api.DestroyFramebuffer(r.device, r.environment.envFramebuffers[index], ptr(0))
             r.api.DestroyImageView(r.device, r.environment.envFaceViews[index], ptr(0))
         }
         r.api.DestroyImageView(r.device, r.environment.envMipViews[mip], ptr(0))
     }
-    for face in 0..6 {
+    for face in 0..lighting.CUBE_FACE_COUNT {
         r.api.DestroyFramebuffer(r.device, r.environment.irradianceFramebuffers[face], ptr(0))
         r.api.DestroyImageView(r.device, r.environment.irradianceFaceViews[face], ptr(0))
     }
