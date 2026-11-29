@@ -218,41 +218,85 @@ fn penetration(a: &Box, b: &Box, offset: core.Vec3, axis: core.Vec3) -> f32 {
     projection(a.half, &a.basis, axis) + projection(b.half, &b.basis, axis) - core.dot(offset, axis).abs()
 }
 
+fn below_scaled(value: f32, threshold: f32, length_squared: f32) -> bool {
+    if value < 0.0 && threshold >= 0.0 { return true }
+    if value >= 0.0 && threshold <= 0.0 { return false }
+    // Compare with the scaled threshold without normalizing the candidate.
+    left := f64(value) * f64(value)
+    right := f64(threshold) * f64(threshold) * f64(length_squared)
+    if value < 0.0 { left > right } else { left < right }
+}
+
 fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
     offset := core.sub(b.center, a.center)
+    mut t: [f32; 3] = [0.0; 3]
+    mut rotation: [f32; 9] = [0.0; 9]
+    mut absolute: [f32; 9] = [0.0; 9]
     mut best := SeparatingAxis { normal: zero(), depth: 3.402823e38, kind: .FaceA, axis_a: 0, axis_b: 0 }
     for i in 0..3 {
         axis := a.basis[i]
-        depth := penetration(a, b, offset, axis)
+        t[i] = core.dot(offset, axis)
+        row := i * 3
+        for j in 0..3 {
+            rotation[row + j] = core.dot(axis, b.basis[j])
+            absolute[row + j] = rotation[row + j].abs()
+        }
+        radius_b := absolute[row] * b.half.x + absolute[row + 1] * b.half.y + absolute[row + 2] * b.half.z
+        depth := projection(a.half, &a.basis, axis) + radius_b - t[i].abs()
         if depth < -gap { return .None }
         if depth < best.depth {
             best = SeparatingAxis {
-                normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
+                normal: core.scale(axis, sign(t[i])), depth: depth,
                 kind: .FaceA, axis_a: i, axis_b: 0
             }
         }
     }
     for j in 0..3 {
         axis := b.basis[j]
-        depth := penetration(a, b, offset, axis)
+        radius_a := absolute[j] * a.half.x + absolute[3 + j] * a.half.y + absolute[6 + j] * a.half.z
+        distance := core.dot(offset, axis)
+        depth := radius_a + projection(b.half, &b.basis, axis) - distance.abs()
         if depth < -gap { return .None }
         if depth < best.depth - 0.00005 {
             best = SeparatingAxis {
-                normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
+                normal: core.scale(axis, sign(distance)), depth: depth,
                 kind: .FaceB, axis_a: 0, axis_b: j
             }
         }
     }
+
+    // The cross axis has two components in either local frame. Screen
+    // with those components, then use the world projection for any axis
+    // that can separate or win, including comparisons near float roundoff.
+    scale := a.half.x + a.half.y + a.half.z + b.half.x + b.half.y + b.half.z +
+    offset.x.abs() + offset.y.abs() + offset.z.abs()
+    // The guard covers rounding in the quaternion basis, the relative
+    // projections and the conversion between the two axis lengths.
+    roundoff := scale * 0.000008
     for i in 0..3 {
+        first := (i + 1) % 3
+        second := (i + 2) % 3
         for j in 0..3 {
+            row_first := first * 3 + j
+            row_second := second * 3 + j
+            u := rotation[row_first]
+            v := rotation[row_second]
+            estimated_length := u * u + v * v
+            if estimated_length <= 0.000000000001 { continue }
+            column_first := (j + 1) % 3
+            column_second := (j + 2) % 3
+            radius_a := a.extent[first] * absolute[row_second] + a.extent[second] * absolute[row_first]
+            radius_b := b.extent[column_first] * absolute[i * 3 + column_second] + b.extent[column_second] * absolute[i * 3 + column_first]
+            estimated_distance := t[second] * u - t[first] * v
+            estimate := radius_a + radius_b - estimated_distance.abs()
+            bias: f32 = if best.kind == .Edge { 0.0 } else { 0.00005 + best.depth.abs() * 0.015 }
+            if !below_scaled(estimate - roundoff, max(best.depth - bias, -gap), estimated_length) { continue }
             cross := core.cross(a.basis[i], b.basis[j])
             length_squared := square(cross)
             if length_squared <= 0.0000000001 { continue }
             axis := core.scale(cross, 1.0 / length_squared.sqrt())
             depth := penetration(a, b, offset, axis)
             if depth < -gap { return .None }
-            // A nearly tied face has a better-conditioned contact patch.
-            bias: f32 = if best.kind == .Edge { 0.0 } else { 0.00005 + best.depth.abs() * 0.015 }
             if depth + bias < best.depth {
                 best = SeparatingAxis {
                     normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
@@ -298,31 +342,39 @@ fn edge_contact(a: &Box, b: &Box, hit: &SeparatingAxis) -> Manifold {
 
 struct Polygon { points: [core.Vec3; 8], count: i32 }
 
-fn clip_polygon(input: &Polygon, plane: core.Vec3, origin: core.Vec3, extent: f32) -> Polygon {
-    mut result := Polygon { points: [zero(); 8], count: 0 }
-    if input.count == 0 { return result }
-    mut previous := input.points[input.count - 1]
-    mut previous_distance := core.dot(core.sub(previous, origin), plane) - extent
-    for i in 0..input.count {
-        point := input.points[i]
-        distance := core.dot(core.sub(point, origin), plane) - extent
+fn clip_polygon(polygon: &mut Polygon, plane: core.Vec3, origin: core.Vec3, extent: f32) {
+    if polygon.count == 0 { return }
+    mut distances: [f32; 8] = [0.0; 8]
+    mut outside := 0
+    for i in 0..polygon.count {
+        distance := core.dot(core.sub(polygon.points[i], origin), plane) - extent
+        distances[i] = distance
+        if distance > 0.0 { outside += 1 }
+    }
+    if outside == 0 { return }
+    if outside == polygon.count { polygon.count = 0; return }
+
+    mut clipped: [core.Vec3; 8] = [zero(); 8]
+    mut count := 0
+    mut previous := polygon.points[polygon.count - 1]
+    mut previous_distance := distances[polygon.count - 1]
+    for i in 0..polygon.count {
+        point := polygon.points[i]
+        distance := distances[i]
         if (previous_distance < 0.0 && distance > 0.0) || (previous_distance > 0.0 && distance < 0.0) {
             percent := previous_distance / (previous_distance - distance)
-            result.points[result.count] = core.add(previous, core.scale(core.sub(point, previous), percent))
-            result.count += 1
+            clipped[count] = core.add(previous, core.scale(core.sub(point, previous), percent))
+            count += 1
         }
         if distance <= 0.0 {
-            result.points[result.count] = point
-            result.count += 1
+            clipped[count] = point
+            count += 1
         }
         previous = point
         previous_distance = distance
     }
-    result
-}
-
-fn patch_triangle(a: core.Vec3, b: core.Vec3, c: core.Vec3, normal: core.Vec3) -> f32 {
-    core.dot(core.cross(core.sub(b, a), core.sub(c, a)), normal)
+    polygon.points = clipped
+    polygon.count = count
 }
 
 fn reduce_contacts(points: &[ContactPoint; 8], count: i32, normal: core.Vec3) -> Manifold {
@@ -331,17 +383,23 @@ fn reduce_contacts(points: &[ContactPoint; 8], count: i32, normal: core.Vec3) ->
         for i in 0..count { manifold.points[i] = points[i] }
         return manifold
     }
-    // Keep the largest support polygon. A distance-greedy choice can drop
-    // an opposite corner of a symmetric clipped octagon, then switch to it
-    // on the next step and lose the corresponding cached load.
+    // The maximum-area quadrilateral is the sum of two triangles with
+    // the same anchor. Cache each of those signed areas once.
     mut area: f32 = -1.0
     for a in 0..count - 3 {
+        mut offsets: [core.Vec3; 8] = [zero(); 8]
+        for b in a + 1..count { offsets[b] = core.sub(points[b].position, points[a].position) }
+        mut triangles: [f32; 64] = [0.0; 64]
+        for b in a + 1..count - 1 {
+            for c in b + 1..count {
+                triangles[b * 8 + c] = core.dot(core.cross(offsets[b], offsets[c]), normal)
+            }
+        }
         for b in a + 1..count - 2 {
             for c in b + 1..count - 1 {
-                first := patch_triangle(points[a].position, points[b].position, points[c].position, normal)
+                first := triangles[b * 8 + c]
                 for d in c + 1..count {
-                    second := patch_triangle(points[a].position, points[c].position, points[d].position, normal)
-                    candidate := (first + second).abs()
+                    candidate := (first + triangles[c * 8 + d]).abs()
                     if candidate > area {
                         area = candidate
                         manifold.points = [points[a], points[b], points[c], points[d]]
@@ -372,10 +430,10 @@ fn face_contacts(reference: &Box, incident: &Box, face: i32, normal: core.Vec3, 
     polygon.points[1] = core.sub(core.add(anchor, a), b)
     polygon.points[2] = core.add(core.add(anchor, a), b)
     polygon.points[3] = core.add(core.sub(anchor, a), b)
-    polygon = clip_polygon(&polygon, reference.basis[u], origin, reference.extent[u])
-    polygon = clip_polygon(&polygon, core.scale(reference.basis[u], -1.0), origin, reference.extent[u])
-    polygon = clip_polygon(&polygon, reference.basis[v], origin, reference.extent[v])
-    polygon = clip_polygon(&polygon, core.scale(reference.basis[v], -1.0), origin, reference.extent[v])
+    clip_polygon(&mut polygon, reference.basis[u], origin, reference.extent[u])
+    clip_polygon(&mut polygon, core.scale(reference.basis[u], -1.0), origin, reference.extent[u])
+    clip_polygon(&mut polygon, reference.basis[v], origin, reference.extent[v])
+    clip_polygon(&mut polygon, core.scale(reference.basis[v], -1.0), origin, reference.extent[v])
     mut points: [ContactPoint; 8] = [ContactPoint { position: zero(), depth: 0.0 }; 8]
     mut count := 0
     for i in 0..polygon.count {
