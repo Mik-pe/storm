@@ -1,0 +1,197 @@
+import ..src.math as core
+import ..src.math.quat
+import ..src.physics
+import ..src.physics.dynamics as dynamics
+import std.math as _
+
+fn zero() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+fn close(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+@test fn off_center_impulse_uses_principal_moments_in_world_space() {
+    half := core.vec3(1.0, 2.0, 3.0)
+    mut box := dynamics.Body::new(physics.box_body(zero(), half, 2.0))
+    dynamics.impulse_at(&mut box, core.vec3(0.0, 2.0, 0.0), core.vec3(1.0, 0.0, 0.0))
+    assert(close(box.linear.velocity.y, 1.0, 0.00001))
+    assert(close(box.angular_velocity.z, 0.6, 0.00001))
+    dynamics.integrate_pose(&mut box, 0.5)
+    assert(close(quat.to_euler(box.orientation).z, 0.3, 0.00001))
+
+    mut turned := dynamics.Body::new(physics.box_body(zero(), half, 2.0))
+    turned.orientation = quat.from_euler(0.0, 1.57079633, 0.0)
+    dynamics.impulse_at(&mut turned, core.vec3(0.0, 0.0, 2.0), core.vec3(0.0, 1.0, 0.0))
+    assert(close(turned.angular_velocity.x, 0.6, 0.00001))
+    assert(close(turned.angular_velocity.z, 0.0, 0.00001))
+
+    mut ball := dynamics.Body::new(physics.sphere(zero(), 0.5, 2.0))
+    dynamics.impulse_at(&mut ball, core.vec3(0.0, 2.0, 0.0), core.vec3(0.5, 0.0, 0.0))
+    assert(close(ball.angular_velocity.z, 5.0, 0.00001))
+    ball.lock_rotation(true)
+    dynamics.impulse_at(&mut ball, core.vec3(0.0, 2.0, 0.0), core.vec3(0.5, 0.0, 0.0))
+    assert(ball.angular_velocity.z == 0.0 && ball.linear.velocity.y == 2.0)
+}
+
+@test fn a_locked_rotated_thin_box_uses_its_faces_inside_world_bounds() {
+    mut slab := dynamics.Body::new(physics.box_body(zero(), core.vec3(2.0, 0.25, 0.07), 0.0))
+    slab.orientation = quat.from_euler(0.0, 0.78539816, 0.0)
+    slab.lock_rotation(true)
+    mut ball := dynamics.Body::new(physics.sphere(core.vec3(1.0, 0.0, 1.0), 0.1, 1.0))
+    limits := dynamics.bounds(&slab)
+    assert(limits.hi.x > 1.0 && limits.hi.z > 1.0)
+    assert(dynamics.contact(&slab, &ball).is_none())
+    ball.linear.position = quat.rotate(slab.orientation, core.vec3(1.0, 0.0, 0.12))
+    first := dynamics.contact(&slab, &ball).unwrap()
+    reverse := dynamics.contact(&ball, &slab).unwrap()
+    z := quat.rotate(slab.orientation, core.vec3(0.0, 0.0, 1.0))
+    assert(first.count == 1 && reverse.count == 1)
+    assert(close(first.points[0].depth, 0.05, 0.00001))
+    assert(close(core.dot(first.normal, z), 1.0, 0.00001))
+    assert(close(core.dot(first.normal, reverse.normal), -1.0, 0.00001))
+    assert(core.length(core.sub(first.points[0].position, reverse.points[0].position)) < 0.00001)
+}
+
+@test fn cross_axes_distinguish_edge_separation_and_edge_contact() {
+    mut a := dynamics.Body::new(physics.box_body(zero(), core.vec3(1.4, 0.15, 0.23), 1.0))
+    mut b := dynamics.Body::new(physics.box_body(core.vec3(0.15, -0.4, -1.05), core.vec3(1.1, 0.2, 0.25), 1.0))
+    a.orientation = quat.from_euler(0.3, 0.5, -0.2)
+    b.orientation = quat.from_euler(-0.8, 1.1, 0.35)
+    assert(dynamics.contact(&a, &b).is_none())
+    normal := core.vec3(-0.3888247, -0.8697826, -0.3037984)
+    b.linear.position = core.sub(b.linear.position, core.scale(normal, 0.15))
+    hit := dynamics.contact(&a, &b).unwrap()
+    assert(hit.count == 1)
+    assert(close(hit.points[0].depth, 0.0249012, 0.00002))
+    assert(close(core.dot(hit.normal, normal), 1.0, 0.00001))
+    reverse := dynamics.contact(&b, &a).unwrap()
+    assert(core.length(core.sub(hit.points[0].position, reverse.points[0].position)) < 0.00001)
+}
+
+@test fn box_face_is_clipped_to_a_four_point_support_patch() {
+    a := dynamics.Body::new(physics.box_body(zero(), core.vec3(1.0, 0.5, 1.0), 1.0))
+    mut b := dynamics.Body::new(physics.box_body(core.vec3(0.0, 0.99, 0.0), core.vec3(1.0, 0.5, 1.0), 1.0))
+    b.orientation = quat.from_euler(0.0, 0.78539816, 0.0)
+    hit := dynamics.contact(&a, &b).unwrap()
+    assert(hit.count == 4 && close(hit.normal.y, 1.0, 0.00001))
+    for i in 0..4 {
+        assert(close(hit.points[i].depth, 0.01, 0.00001))
+        v := hit.points[i].position
+        assert(close(v.y, 0.495, 0.00001))
+        assert(v.x.abs() <= 1.001 && v.z.abs() <= 1.001)
+        for j in 0..i { assert(core.length(core.sub(v, hit.points[j].position)) > 0.5) }
+    }
+}
+
+fn solve_pair(solver: &mut dynamics.Solver, bodies: &mut []dynamics.Body, dt: f32, margin: f32) {
+    solver.begin(dt)
+    match dynamics.contact_with_margin(&bodies[0], &bodies[1], margin) {
+        .Some(hit) => { solver.add(bodies, 0, 1, &hit) },
+        .None => {},
+    }
+    solver.solve(&mut bodies)
+}
+
+@test fn restitution_preserves_pair_momentum_with_unequal_masses() {
+    mut a := dynamics.Body::new(physics.sphere(zero(), 0.5, 2.0))
+    mut b := dynamics.Body::new(physics.sphere(core.vec3(0.99, 0.0, 0.0), 0.5, 1.0))
+    a.linear.velocity.x = 4.0
+    b.linear.velocity.x = -2.0
+    a.linear.restitution = 0.5
+    mut bodies := [move a, move b]
+    mut solver := dynamics.Solver::new()
+    solve_pair(&mut solver, &mut bodies, 1.0 / 120.0, 0.0)
+    assert(close(bodies[0].linear.velocity.x, 1.0, 0.00001))
+    assert(close(bodies[1].linear.velocity.x, 4.0, 0.00001))
+    assert(close(bodies[0].angular_velocity.z, 0.0, 0.00001))
+}
+
+@test fn a_speculative_contact_allows_closing_at_the_available_gap() {
+    mut a := dynamics.Body::new(physics.box_body(zero(), core.vec3(0.5, 0.5, 0.5), 0.0))
+    mut b := dynamics.Body::new(physics.box_body(core.vec3(1.01, 0.0, 0.0), core.vec3(0.5, 0.5, 0.5), 1.0))
+    a.lock_rotation(true)
+    b.lock_rotation(true)
+    b.linear.velocity = core.vec3(-4.0, 2.0, 0.0)
+    b.linear.restitution = 1.0
+    assert(dynamics.contact(&a, &b).is_none())
+    gap := dynamics.contact_with_margin(&a, &b, 0.02).unwrap()
+    assert(gap.count == 1 && close(gap.points[0].depth, -0.01, 0.00001))
+    mut bodies := [move a, move b]
+    mut solver := dynamics.Solver::new()
+    solve_pair(&mut solver, &mut bodies, 0.01, 0.02)
+    assert(close(bodies[1].linear.velocity.x, -1.0, 0.0001))
+    assert(close(bodies[1].linear.velocity.y, 2.0, 0.00001))
+}
+
+@test fn friction_applies_contact_torque_until_a_sphere_rolls() {
+    mut floor := dynamics.Body::new(physics.box_body(core.vec3(0.0, -0.5, 0.0), core.vec3(5.0, 0.5, 5.0), 0.0))
+    mut ball := dynamics.Body::new(physics.sphere(core.vec3(0.0, 0.5, 0.0), 0.5, 1.0))
+    floor.linear.friction = 1.0
+    ball.linear.friction = 1.0
+    ball.linear.velocity = core.vec3(2.0, -4.0, 0.0)
+    mut bodies := [move floor, move ball]
+    mut solver := dynamics.Solver::new()
+    solve_pair(&mut solver, &mut bodies, 1.0 / 60.0, 0.0)
+    assert(close(bodies[1].linear.velocity.x, 10.0 / 7.0, 0.00001))
+    assert(close(bodies[1].angular_velocity.z, -20.0 / 7.0, 0.00001))
+    assert(close(bodies[1].linear.velocity.y, 0.0, 0.00001))
+}
+
+struct Stack { bodies: []dynamics.Body, penetration: f32 }
+
+fn box_stack(count: i32, half: core.Vec3, yaw: f32, dt: f32, ticks: i32) -> Stack {
+    mut bodies := [dynamics.Body::new(physics.box_body(core.vec3(0.0, -0.5, 0.0), core.vec3(5.0, 0.5, 5.0), 0.0))]
+    for i in 0..count {
+        mut tile := dynamics.Body::new(physics.box_body(core.vec3(0.0, half.y + 2.0 * f32(i) * half.y, 0.0), half, 1.0))
+        angle := if i % 2 == 0 { yaw } else { -yaw }
+        tile.orientation = quat.from_euler(0.0, angle, 0.0)
+        bodies.push(move tile)
+    }
+    mut solver := dynamics.Solver::new()
+    mut penetration: f32 = 0.0
+    for _ in 0..ticks {
+        solver.begin(dt)
+        for i in 1..bodies.len {
+            dynamics.integrate_velocity(&mut bodies[i], core.vec3(0.0, -9.81, 0.0), dt)
+        }
+        for a in 0..bodies.len {
+            for b in a + 1..bodies.len {
+                match dynamics.contact_with_margin(&bodies[a], &bodies[b], 0.002) {
+                    .Some(hit) => {
+                        solver.add(&bodies, a, b, &hit)
+                        for i in 0..hit.count { if hit.points[i].depth > penetration { penetration = hit.points[i].depth } }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        solver.solve(&mut bodies)
+        for i in 1..bodies.len { dynamics.integrate_pose(&mut bodies[i], dt) }
+    }
+    Stack { bodies: move bodies, penetration: penetration }
+}
+
+@test fn six_freely_rotating_boxes_keep_a_stable_deterministic_stack() {
+    half := core.vec3(0.45, 0.3, 0.45)
+    stack := box_stack(6, half, 0.05, 1.0 / 120.0, 900)
+    repeated := box_stack(6, half, 0.05, 1.0 / 120.0, 900)
+    assert(stack.penetration < 0.012 && stack.penetration == repeated.penetration)
+    for i in 1..stack.bodies.len {
+        body := &stack.bodies[i]
+        assert(close(body.linear.position.y, 0.3 + f32(i - 1) * 0.6, 0.03))
+        assert(body.linear.position.x.abs() < 0.015 && body.linear.position.z.abs() < 0.015)
+        assert(core.length(body.linear.velocity) < 0.025)
+        assert(core.length(body.angular_velocity) < 0.025)
+        assert(body.linear.position.y == repeated.bodies[i].linear.position.y)
+        assert(body.orientation.w == repeated.bodies[i].orientation.w)
+    }
+}
+
+@test fn eight_cubes_stay_stacked_for_ten_seconds_at_sixty_hertz() {
+    stack := box_stack(8, core.vec3(0.5, 0.5, 0.5), 0.12, 1.0 / 60.0, 600)
+    assert(stack.penetration < 0.004)
+    for i in 1..stack.bodies.len {
+        b := &stack.bodies[i]
+        assert(close(b.linear.position.y, f32(i) - 0.5, 0.015))
+        assert(b.linear.position.x.abs() < 0.005 && b.linear.position.z.abs() < 0.005)
+        assert(core.length(b.linear.velocity) < 0.025)
+        assert(core.length(b.angular_velocity) < 0.025)
+    }
+}

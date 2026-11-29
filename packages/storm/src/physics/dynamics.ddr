@@ -1,0 +1,795 @@
+import ..math as core
+import ..math.quat
+import ..physics
+import .contact_block as block
+import std.math as _
+import std.map as map
+
+pub struct Body {
+    linear: physics.Body,
+    orientation: quat.Quat,
+    angular_velocity: core.Vec3,
+    rotation_locked: bool,
+}
+
+impl Body {
+    pub fn new(move linear: physics.Body) -> Self {
+        Self { linear: move linear, orientation: quat.identity(), angular_velocity: zero(), rotation_locked: false }
+    }
+
+    pub fn lock_rotation(&mut self, locked: bool) {
+        self.rotation_locked = locked
+        if locked { self.angular_velocity = zero() }
+    }
+}
+
+pub struct Bounds { lo: core.Vec3, hi: core.Vec3 }
+pub struct ContactPoint { position: core.Vec3, depth: f32 }
+pub struct Manifold { normal: core.Vec3, points: [ContactPoint; 4], count: i32 }
+
+fn zero() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn clamp(a: f32, lo: f32, hi: f32) -> f32 { min(max(a, lo), hi) }
+fn sign(a: f32) -> f32 { if a < 0.0 { -1.0 } else { 1.0 } }
+fn square(v: core.Vec3) -> f32 { core.dot(v, v) }
+fn aligned(q: quat.Quat) -> bool { q.x == 0.0 && q.y == 0.0 && q.z == 0.0 }
+
+pub fn axes(body: &Body) -> [core.Vec3; 3] {
+    if aligned(body.orientation) {
+        return [core.vec3(1.0, 0.0, 0.0), core.vec3(0.0, 1.0, 0.0), core.vec3(0.0, 0.0, 1.0)]
+    }
+    quat.basis(body.orientation)
+}
+
+fn projection(half: core.Vec3, basis: &[core.Vec3; 3], axis: core.Vec3) -> f32 {
+    core.dot(axis, basis[0]).abs() * half.x + core.dot(axis, basis[1]).abs() * half.y +
+    core.dot(axis, basis[2]).abs() * half.z
+}
+
+pub fn bounds(body: &Body) -> Bounds {
+    h := body.linear.half_extents
+    p := body.linear.position
+    if body.linear.shape == .Sphere || aligned(body.orientation) { return Bounds { lo: core.sub(p, h), hi: core.add(p, h) } }
+    basis := axes(body)
+    extent := core.vec3(
+        h.x * basis[0].x.abs() + h.y * basis[1].x.abs() + h.z * basis[2].x.abs(),
+        h.x * basis[0].y.abs() + h.y * basis[1].y.abs() + h.z * basis[2].y.abs(),
+        h.x * basis[0].z.abs() + h.y * basis[1].z.abs() + h.z * basis[2].z.abs())
+    Bounds { lo: core.sub(p, extent), hi: core.add(p, extent) }
+}
+
+fn rotates(b: &Body) -> bool { b.linear.inverse_mass > 0.0 && !b.rotation_locked }
+
+fn inverse_diagonal(b: &Body) -> core.Vec3 {
+    if !rotates(b) { return zero() }
+    h := b.linear.half_extents
+    mass := b.linear.inverse_mass
+    if b.linear.shape == .Sphere {
+        diagonal := 2.5 * mass / (h.x * h.x)
+        return core.vec3(diagonal, diagonal, diagonal)
+    }
+    core.vec3(3.0 * mass / (h.y * h.y + h.z * h.z), 3.0 * mass / (h.z * h.z + h.x * h.x), 3.0 * mass / (h.x * h.x + h.y * h.y))
+}
+
+struct Tensor { diagonal: core.Vec3, upper: core.Vec3, active: bool }
+
+fn inverse_inertia(b: &Body, basis: &[core.Vec3; 3]) -> Tensor {
+    diagonal := inverse_diagonal(b)
+    if !rotates(b) { return Tensor { diagonal: diagonal, upper: zero(), active: false } }
+    if b.linear.shape == .Sphere || aligned(b.orientation) { return Tensor { diagonal: diagonal, upper: zero(), active: true } }
+    weighted := [core.scale(basis[0], diagonal.x), core.scale(basis[1], diagonal.y), core.scale(basis[2], diagonal.z)]
+    row_x := core.vec3(basis[0].x, basis[1].x, basis[2].x)
+    row_y := core.vec3(basis[0].y, basis[1].y, basis[2].y)
+    row_z := core.vec3(basis[0].z, basis[1].z, basis[2].z)
+    scaled_x := core.vec3(weighted[0].x, weighted[1].x, weighted[2].x)
+    scaled_y := core.vec3(weighted[0].y, weighted[1].y, weighted[2].y)
+    scaled_z := core.vec3(weighted[0].z, weighted[1].z, weighted[2].z)
+    Tensor {
+        diagonal: core.vec3(core.dot(row_x, scaled_x), core.dot(row_y, scaled_y), core.dot(row_z, scaled_z)),
+        upper: core.vec3(core.dot(row_x, scaled_y), core.dot(row_x, scaled_z), core.dot(row_y, scaled_z)), active: true
+    }
+}
+
+fn tensor_mul(m: &Tensor, v: core.Vec3) -> core.Vec3 {
+    core.vec3(m.diagonal.x * v.x + m.upper.x * v.y + m.upper.y * v.z,
+        m.upper.x * v.x + m.diagonal.y * v.y + m.upper.z * v.z,
+        m.upper.y * v.x + m.upper.z * v.y + m.diagonal.z * v.z)
+}
+
+pub fn impulse_at(b: &mut Body, kick: core.Vec3, world_point: core.Vec3) {
+    if b.linear.inverse_mass <= 0.0 { return }
+    physics.impulse(&mut b.linear, kick)
+    if !rotates(b) { return }
+    basis := axes(b)
+    inertia := inverse_inertia(b, &basis)
+    torque := core.cross(core.sub(world_point, b.linear.position), kick)
+    b.angular_velocity = core.add(b.angular_velocity, tensor_mul(&inertia, torque))
+}
+
+pub fn integrate_velocity(b: &mut Body, gravity: core.Vec3, dt: f32) {
+    if b.linear.inverse_mass <= 0.0 { return }
+    b.linear.velocity = core.add(b.linear.velocity, core.scale(gravity, dt))
+}
+
+pub fn advance_orientation(q: quat.Quat, omega: core.Vec3, dt: f32) -> quat.Quat {
+    speed := core.length(omega)
+    if speed == 0.0 { return q }
+    quat.normalize(quat.multiply(quat.from_axis(omega, speed * dt), q))
+}
+
+fn local_components(basis: &[core.Vec3; 3], v: core.Vec3) -> core.Vec3 {
+    core.vec3(core.dot(basis[0], v), core.dot(basis[1], v), core.dot(basis[2], v))
+}
+
+fn reconstruct(basis: &[core.Vec3; 3], local: core.Vec3) -> core.Vec3 {
+    core.add(core.scale(basis[0], local.x), core.add(core.scale(basis[1], local.y), core.scale(basis[2], local.z)))
+}
+
+pub fn integrate_pose(b: &mut Body, dt: f32) {
+    if b.linear.inverse_mass <= 0.0 { return }
+    b.linear.position = core.add(b.linear.position, core.scale(b.linear.velocity, dt))
+    if !rotates(b) || square(b.angular_velocity) == 0.0 { return }
+    next := advance_orientation(b.orientation, b.angular_velocity, dt)
+    if b.linear.shape == .Box {
+        // Carry angular momentum between principal frames during free rotation.
+        previous := axes(b)
+        local := local_components(&previous, b.angular_velocity)
+        inverse := inverse_diagonal(b)
+        momentum := reconstruct(&previous, core.vec3(local.x / inverse.x, local.y / inverse.y, local.z / inverse.z))
+        b.orientation = next
+        basis := axes(b)
+        b.angular_velocity = tensor_mul(&inverse_inertia(b, &basis), momentum)
+    } else { b.orientation = next }
+}
+
+fn one(normal: core.Vec3, position: core.Vec3, depth: f32) -> Manifold {
+    point := ContactPoint { position: position, depth: depth }
+    Manifold { normal: normal, points: [point; 4], count: 1 }
+}
+
+fn midpoint(a: core.Vec3, b: core.Vec3) -> core.Vec3 { core.add(a, core.scale(core.sub(b, a), 0.5)) }
+
+fn sphere_sphere(a: &Body, b: &Body, gap: f32) -> Option<Manifold> {
+    ra := a.linear.half_extents.x
+    rb := b.linear.half_extents.x
+    offset := core.sub(b.linear.position, a.linear.position)
+    squared := square(offset)
+    reach := ra + rb + gap
+    if squared > reach * reach { return .None }
+    distance := squared.sqrt()
+    n := if distance > 0.0 { core.scale(offset, 1.0 / distance) } else { core.vec3(1.0, 0.0, 0.0) }
+    depth := ra + rb - distance
+    .Some(one(n, core.add(a.linear.position, core.scale(n, ra - depth * 0.5)), depth))
+}
+
+fn box_sphere(a: &Body, b: &Body, gap: f32) -> Option<Manifold> {
+    basis := axes(a)
+    half := a.linear.half_extents
+    r := b.linear.half_extents.x
+    d := local_components(&basis, core.sub(b.linear.position, a.linear.position))
+    local := core.vec3(clamp(d.x, -half.x, half.x), clamp(d.y, -half.y, half.y), clamp(d.z, -half.z, half.z))
+    offset := core.sub(d, local)
+    squared := square(offset)
+    if squared > (r + gap) * (r + gap) { return .None }
+    if squared > 0.0 {
+        distance := squared.sqrt()
+        normal := reconstruct(&basis, core.scale(offset, 1.0 / distance))
+        depth := r - distance
+        return .Some(one(normal, core.sub(b.linear.position, core.scale(normal, r - depth * 0.5)), depth))
+    }
+    distances := [half.x - d.x.abs(), half.y - d.y.abs(), half.z - d.z.abs()]
+    components := [d.x, d.y, d.z]
+    mut axis := 0
+    if distances[1] < distances[axis] { axis = 1 }
+    if distances[2] < distances[axis] { axis = 2 }
+    normal := core.scale(basis[axis], sign(components[axis]))
+    depth := r + distances[axis]
+    .Some(one(normal, core.add(b.linear.position, core.scale(normal, depth * 0.5 - r)), depth))
+}
+
+fn locked_boxes(a: &Body, b: &Body, gap: f32) -> Option<Manifold> {
+    offset := core.sub(b.linear.position, a.linear.position)
+    extent := core.add(a.linear.half_extents, b.linear.half_extents)
+    dx := extent.x - offset.x.abs()
+    dy := extent.y - offset.y.abs()
+    dz := extent.z - offset.z.abs()
+    if dx < -gap || dy < -gap || dz < -gap { return .None }
+    aa := bounds(a)
+    bb := bounds(b)
+    center := core.vec3((max(aa.lo.x, bb.lo.x) + min(aa.hi.x, bb.hi.x)) * 0.5,
+        (max(aa.lo.y, bb.lo.y) + min(aa.hi.y, bb.hi.y)) * 0.5, (max(aa.lo.z, bb.lo.z) + min(aa.hi.z, bb.hi.z)) * 0.5)
+    if dx <= dy && dx <= dz { return .Some(one(core.vec3(sign(offset.x), 0.0, 0.0), center, dx)) }
+    if dy <= dz { return .Some(one(core.vec3(0.0, sign(offset.y), 0.0), center, dy)) }
+    .Some(one(core.vec3(0.0, 0.0, sign(offset.z)), center, dz))
+}
+
+struct Box { center: core.Vec3, half: core.Vec3, basis: [core.Vec3; 3], extent: [f32; 3] }
+
+fn oriented(b: &Body) -> Box {
+    h := b.linear.half_extents
+    Box { center: b.linear.position, half: h, basis: axes(b), extent: [h.x, h.y, h.z] }
+}
+
+enum AxisKind { FaceA, FaceB, Edge }
+struct SeparatingAxis { normal: core.Vec3, depth: f32, kind: AxisKind, axis_a: i32, axis_b: i32 }
+
+fn penetration(a: &Box, b: &Box, offset: core.Vec3, axis: core.Vec3) -> f32 {
+    projection(a.half, &a.basis, axis) + projection(b.half, &b.basis, axis) - core.dot(offset, axis).abs()
+}
+
+fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
+    offset := core.sub(b.center, a.center)
+    mut best := SeparatingAxis { normal: zero(), depth: 3.402823e38, kind: .FaceA, axis_a: 0, axis_b: 0 }
+    for i in 0..3 {
+        axis := a.basis[i]
+        depth := penetration(a, b, offset, axis)
+        if depth < -gap { return .None }
+        if depth < best.depth {
+            best = SeparatingAxis {
+                normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
+                kind: .FaceA, axis_a: i, axis_b: 0
+            }
+        }
+    }
+    for j in 0..3 {
+        axis := b.basis[j]
+        depth := penetration(a, b, offset, axis)
+        if depth < -gap { return .None }
+        if depth < best.depth - 0.00005 {
+            best = SeparatingAxis {
+                normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
+                kind: .FaceB, axis_a: 0, axis_b: j
+            }
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            cross := core.cross(a.basis[i], b.basis[j])
+            length_squared := square(cross)
+            if length_squared <= 0.0000000001 { continue }
+            axis := core.scale(cross, 1.0 / length_squared.sqrt())
+            depth := penetration(a, b, offset, axis)
+            if depth < -gap { return .None }
+            // A nearly tied face has a better-conditioned contact patch.
+            bias: f32 = if best.kind == .Edge { 0.0 } else { 0.00005 + best.depth.abs() * 0.015 }
+            if depth + bias < best.depth {
+                best = SeparatingAxis {
+                    normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
+                    kind: .Edge, axis_a: i, axis_b: j
+                }
+            }
+        }
+    }
+    .Some(best)
+}
+
+fn support(b: &Box, direction: core.Vec3) -> core.Vec3 {
+    mut point := b.center
+    for i in 0..3 { point = core.add(point, core.scale(b.basis[i], sign(core.dot(b.basis[i], direction)) * b.extent[i])) }
+    point
+}
+
+fn edge_center(b: &Box, direction: core.Vec3, axis: i32) -> core.Vec3 {
+    mut point := b.center
+    for i in 0..3 {
+        if i != axis { point = core.add(point, core.scale(b.basis[i], sign(core.dot(b.basis[i], direction)) * b.extent[i])) }
+    }
+    point
+}
+
+fn edge_contact(a: &Box, b: &Box, hit: &SeparatingAxis) -> Manifold {
+    p := edge_center(a, hit.normal, hit.axis_a)
+    q := edge_center(b, core.scale(hit.normal, -1.0), hit.axis_b)
+    u := a.basis[hit.axis_a]
+    v := b.basis[hit.axis_b]
+    hu := a.extent[hit.axis_a]
+    hv := b.extent[hit.axis_b]
+    delta := core.sub(p, q)
+    uv := core.dot(u, v)
+    du := core.dot(delta, u)
+    dv := core.dot(delta, v)
+    denom := 1.0 - uv * uv
+    mut s := if denom > 0.0000001 { clamp((uv * dv - du) / denom, -hu, hu) } else { 0.0 }
+    t := clamp(dv + uv * s, -hv, hv)
+    s = clamp(uv * t - du, -hu, hu)
+    one(hit.normal, midpoint(core.add(p, core.scale(u, s)), core.add(q, core.scale(v, t))), hit.depth)
+}
+
+struct Polygon { points: [core.Vec3; 8], count: i32 }
+
+fn clip_polygon(input: &Polygon, plane: core.Vec3, origin: core.Vec3, extent: f32) -> Polygon {
+    mut result := Polygon { points: [zero(); 8], count: 0 }
+    if input.count == 0 { return result }
+    mut previous := input.points[input.count - 1]
+    mut previous_distance := core.dot(core.sub(previous, origin), plane) - extent
+    for i in 0..input.count {
+        point := input.points[i]
+        distance := core.dot(core.sub(point, origin), plane) - extent
+        if (previous_distance < 0.0 && distance > 0.0) || (previous_distance > 0.0 && distance < 0.0) {
+            percent := previous_distance / (previous_distance - distance)
+            result.points[result.count] = core.add(previous, core.scale(core.sub(point, previous), percent))
+            result.count += 1
+        }
+        if distance <= 0.0 {
+            result.points[result.count] = point
+            result.count += 1
+        }
+        previous = point
+        previous_distance = distance
+    }
+    result
+}
+
+fn patch_triangle(a: core.Vec3, b: core.Vec3, c: core.Vec3, normal: core.Vec3) -> f32 {
+    core.dot(core.cross(core.sub(b, a), core.sub(c, a)), normal)
+}
+
+fn reduce_contacts(points: &[ContactPoint; 8], count: i32, normal: core.Vec3) -> Manifold {
+    mut manifold := Manifold { normal: normal, points: [points[0]; 4], count: if count < 4 { count } else { 4 } }
+    if count <= 4 {
+        for i in 0..count { manifold.points[i] = points[i] }
+        return manifold
+    }
+    // Keep the largest support polygon. A distance-greedy choice can drop
+    // an opposite corner of a symmetric clipped octagon, then switch to it
+    // on the next step and lose the corresponding cached load.
+    mut area: f32 = -1.0
+    for a in 0..count - 3 {
+        for b in a + 1..count - 2 {
+            for c in b + 1..count - 1 {
+                first := patch_triangle(points[a].position, points[b].position, points[c].position, normal)
+                for d in c + 1..count {
+                    second := patch_triangle(points[a].position, points[c].position, points[d].position, normal)
+                    candidate := (first + second).abs()
+                    if candidate > area {
+                        area = candidate
+                        manifold.points = [points[a], points[b], points[c], points[d]]
+                    }
+                }
+            }
+        }
+    }
+    manifold
+}
+
+fn face_contacts(reference: &Box, incident: &Box, face: i32, normal: core.Vec3, output: core.Vec3, gap: f32, depth: f32) -> Manifold {
+    u := (face + 1) % 3
+    v := (face + 2) % 3
+    origin := core.add(reference.center, core.scale(normal, reference.extent[face]))
+    mut incident_face := 0
+    for i in 1..3 {
+        if core.dot(incident.basis[i], normal).abs() > core.dot(incident.basis[incident_face], normal).abs() { incident_face = i }
+    }
+    incident_normal := incident.basis[incident_face]
+    anchor := core.sub(incident.center, core.scale(incident_normal, sign(core.dot(incident_normal, normal)) * incident.extent[incident_face]))
+    iu := (incident_face + 1) % 3
+    iv := (incident_face + 2) % 3
+    a := core.scale(incident.basis[iu], incident.extent[iu])
+    b := core.scale(incident.basis[iv], incident.extent[iv])
+    mut polygon := Polygon { points: [zero(); 8], count: 4 }
+    polygon.points[0] = core.sub(core.sub(anchor, a), b)
+    polygon.points[1] = core.sub(core.add(anchor, a), b)
+    polygon.points[2] = core.add(core.add(anchor, a), b)
+    polygon.points[3] = core.add(core.sub(anchor, a), b)
+    polygon = clip_polygon(&polygon, reference.basis[u], origin, reference.extent[u])
+    polygon = clip_polygon(&polygon, core.scale(reference.basis[u], -1.0), origin, reference.extent[u])
+    polygon = clip_polygon(&polygon, reference.basis[v], origin, reference.extent[v])
+    polygon = clip_polygon(&polygon, core.scale(reference.basis[v], -1.0), origin, reference.extent[v])
+    mut points: [ContactPoint; 8] = [ContactPoint { position: zero(), depth: 0.0 }; 8]
+    mut count := 0
+    for i in 0..polygon.count {
+        point := polygon.points[i]
+        distance := core.dot(core.sub(origin, point), normal)
+        if distance < -gap - 0.000002 { continue }
+        position := core.add(point, core.scale(normal, distance * 0.5))
+        mut distinct := true
+        for j in 0..count {
+            if square(core.sub(points[j].position, position)) <= 0.0000000001 { distinct = false; break }
+        }
+        if distinct {
+            points[count] = ContactPoint { position: position, depth: distance }
+            count += 1
+        }
+    }
+    if count == 0 {
+        position := midpoint(support(reference, normal), support(incident, core.scale(normal, -1.0)))
+        return one(output, position, depth)
+    }
+    reduce_contacts(&points, count, output)
+}
+
+pub fn contact_with_margin(a: &Body, b: &Body, margin: f32) -> Option<Manifold> {
+    gap := max(margin, 0.0)
+    if a.linear.shape == .Sphere {
+        if b.linear.shape == .Sphere { return sphere_sphere(a, b, gap) }
+        return match box_sphere(b, a, gap) {
+            .None => .None,
+            .Some(hit) => .Some(Manifold { normal: core.scale(hit.normal, -1.0), points: hit.points, count: hit.count }),
+        }
+    }
+    if b.linear.shape == .Sphere { return box_sphere(a, b, gap) }
+    if !rotates(a) && !rotates(b) && aligned(a.orientation) && aligned(b.orientation) { return locked_boxes(a, b, gap) }
+    oa := oriented(a)
+    ob := oriented(b)
+    hit := match choose_axis(&oa, &ob, gap) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    .Some(match hit.kind {
+        .FaceA => face_contacts(&oa, &ob, hit.axis_a, hit.normal, hit.normal, gap, hit.depth),
+        .FaceB => face_contacts(&ob, &oa, hit.axis_b, core.scale(hit.normal, -1.0), hit.normal, gap, hit.depth),
+        .Edge => edge_contact(&oa, &ob, &hit),
+    })
+}
+
+pub fn contact(a: &Body, b: &Body) -> Option<Manifold> { contact_with_margin(a, b, 0.0) }
+
+struct CachedPoint {
+    local_a: core.Vec3,
+    local_b: core.Vec3,
+    normal_impulse: f32,
+    friction_impulse: core.Vec3,
+}
+
+struct CachedPair { normal: core.Vec3, points: [CachedPoint; 4], count: i32 }
+struct Velocity { linear: core.Vec3, angular: core.Vec3 }
+
+struct ConstraintPoint {
+    arms: [core.Vec3; 2],
+    normal_arms: [core.Vec3; 2],
+    local_a: core.Vec3,
+    local_b: core.Vec3,
+    tangent_mass: core.Vec3,
+    target_speed: f32,
+    push_speed: f32,
+    normal_impulse: f32,
+    tangent_impulse: core.Vec2,
+    push_impulse: f32,
+    speculative: bool,
+}
+
+struct Constraint {
+    ids: [i32; 2],
+    normal: core.Vec3,
+    tangents: [core.Vec3; 2],
+    inverse_mass: [f32; 2],
+    inertia: [Tensor; 2],
+    friction: f32,
+    block: block.Block,
+    points: [ConstraintPoint; 4],
+    count: i32,
+}
+
+pub opaque struct Solver {
+    dt: f32,
+    previous_dt: f32,
+    constraints: []Constraint,
+    previous: map.Map<i64, CachedPair>,
+    corrections: []Velocity,
+}
+
+fn pair_id(a: i32, b: i32) -> i64 { i64(a).shl(32).bit_or(i64(b)) }
+
+fn tangents(n: core.Vec3) -> [core.Vec3; 2] {
+    basis := if n.x.abs() < 0.57735027 { core.vec3(1.0, 0.0, 0.0) }
+    else if n.y.abs() < 0.57735027 { core.vec3(0.0, 1.0, 0.0) }
+    else { core.vec3(0.0, 0.0, 1.0) }
+    cross := core.normalize(core.cross(n, basis))
+    [cross, core.cross(n, cross)]
+}
+
+fn angular_term(m: &Tensor, arm: core.Vec3, left: core.Vec3, right: core.Vec3) -> f32 {
+    if !m.active { return 0.0 }
+    core.dot(core.cross(arm, left), tensor_mul(m, core.cross(arm, right)))
+}
+
+fn effective_mass(c: &Constraint, arms: &[core.Vec3; 2], left: core.Vec3, right: core.Vec3) -> f32 {
+    (c.inverse_mass[0] + c.inverse_mass[1]) * core.dot(left, right) +
+    angular_term(&c.inertia[0], arms[0], left, right) + angular_term(&c.inertia[1], arms[1], left, right)
+}
+
+fn contact_velocity(b: &Body, arm: core.Vec3, inertia: &Tensor) -> core.Vec3 {
+    if !inertia.active { return b.linear.velocity }
+    core.add(b.linear.velocity, core.cross(b.angular_velocity, arm))
+}
+
+fn relative_velocity(c: &Constraint, arms: &[core.Vec3; 2], bodies: &[]Body) -> core.Vec3 {
+    core.sub(contact_velocity(&bodies[c.ids[1]], arms[1], &c.inertia[1]),
+        contact_velocity(&bodies[c.ids[0]], arms[0], &c.inertia[0]))
+}
+
+fn empty_point() -> ConstraintPoint {
+    ConstraintPoint {
+        arms: [zero(); 2], normal_arms: [zero(); 2], local_a: zero(), local_b: zero(),
+        tangent_mass: zero(), target_speed: 0.0, push_speed: 0.0, normal_impulse: 0.0,
+        tangent_impulse: core.vec2(0.0, 0.0), push_impulse: 0.0, speculative: false
+    }
+}
+
+fn make_point(c: &Constraint, bodies: &[]Body, basis_a: &[core.Vec3; 3], basis_b: &[core.Vec3; 3],
+    contact: &ContactPoint, dt: f32) -> ConstraintPoint {
+    a := &bodies[c.ids[0]]
+    b := &bodies[c.ids[1]]
+    arms: [core.Vec3; 2] = [core.sub(contact.position, a.linear.position), core.sub(contact.position, b.linear.position)]
+    translational_mass := 1.0 / (c.inverse_mass[0] + c.inverse_mass[1])
+    mut tangent_mass := core.vec3(translational_mass, 0.0, translational_mass)
+    if c.inertia[0].active || c.inertia[1].active {
+        u := c.tangents[0]
+        v := c.tangents[1]
+        uu := effective_mass(c, &arms, u, u)
+        vv := effective_mass(c, &arms, v, v)
+        uv := effective_mass(c, &arms, u, v)
+        determinant := uu * vv - uv * uv
+        tangent_mass = if determinant > 0.0 { core.vec3(vv / determinant, -uv / determinant, uu / determinant) } else { zero() }
+    }
+    speed := core.dot(relative_velocity(c, &arms, bodies), c.normal)
+    restitution := clamp(max(a.linear.restitution, b.linear.restitution), 0.0, 1.0)
+    speculative := contact.depth < -0.00005
+    target := if speculative { contact.depth / dt } else if speed < -0.6 { -restitution * speed } else { 0.0 }
+    push := min(max(contact.depth - 0.001, 0.0) * (0.25 / dt), 4.0)
+    ConstraintPoint {
+        arms: arms, normal_arms: [core.cross(arms[0], c.normal), core.cross(arms[1], c.normal)],
+        local_a: local_components(basis_a, arms[0]), local_b: local_components(basis_b, arms[1]),
+        tangent_mass: tangent_mass, target_speed: target, push_speed: push,
+        normal_impulse: 0.0, tangent_impulse: core.vec2(0.0, 0.0), push_impulse: 0.0, speculative: speculative
+    }
+}
+
+fn restore_impulses(c: &mut Constraint, old: &CachedPair, ratio: f32) {
+    if core.dot(c.normal, old.normal) < 0.95 { return }
+    mut used: [bool; 4] = [false; 4]
+    for i in 0..c.count {
+        p := &mut c.points[i]
+        if p.speculative { continue }
+        mut closest := -1
+        mut limit: f32 = 0.0018
+        for j in 0..old.count {
+            if used[j] { continue }
+            before := &old.points[j]
+            distance := square(core.sub(p.local_a, before.local_a)) + square(core.sub(p.local_b, before.local_b))
+            if distance < limit {
+                limit = distance
+                closest = j
+            }
+        }
+        if closest < 0 { continue }
+        used[closest] = true
+        before := &old.points[closest]
+        p.normal_impulse = ratio * before.normal_impulse
+        tangent := core.vec2(ratio * core.dot(before.friction_impulse, c.tangents[0]),
+            ratio * core.dot(before.friction_impulse, c.tangents[1]))
+        p.tangent_impulse = friction_cone(tangent, c.friction * p.normal_impulse)
+    }
+}
+
+fn friction_cone(tangent: core.Vec2, limit: f32) -> core.Vec2 {
+    squared := tangent.x * tangent.x + tangent.y * tangent.y
+    if squared <= limit * limit { return tangent }
+    ratio := limit / squared.sqrt()
+    core.vec2(tangent.x * ratio, tangent.y * ratio)
+}
+
+fn tangent_impulse(c: &Constraint, scalar: core.Vec2) -> core.Vec3 {
+    core.add(core.scale(c.tangents[0], scalar.x), core.scale(c.tangents[1], scalar.y))
+}
+
+fn apply(c: &Constraint, bodies: &mut []Body, arms: &[core.Vec3; 2], impulse: core.Vec3) {
+    for j in 0..2 {
+        if c.inverse_mass[j] <= 0.0 { continue }
+        b := &mut bodies[c.ids[j]]
+        kick := if j == 0 { core.scale(impulse, -1.0) } else { impulse }
+        b.linear.velocity = core.add(b.linear.velocity, core.scale(kick, c.inverse_mass[j]))
+        if c.inertia[j].active {
+            b.angular_velocity = core.add(b.angular_velocity, tensor_mul(&c.inertia[j], core.cross(arms[j], kick)))
+        }
+    }
+}
+
+fn warm_start(c: &Constraint, bodies: &mut []Body) {
+    for i in 0..c.count {
+        p := &c.points[i]
+        if p.normal_impulse == 0.0 { continue }
+        impulse := core.add(core.scale(c.normal, p.normal_impulse), tangent_impulse(c, p.tangent_impulse))
+        apply(c, &mut bodies, &p.arms, impulse)
+    }
+}
+
+fn normal_gram(c: &Constraint) -> block.Block {
+    mut values: [f64; 16] = [0.0; 16]
+    for i in 0..c.count {
+        for j in 0..i + 1 {
+            mut value := c.inverse_mass[0] + c.inverse_mass[1]
+            for body in 0..2 {
+                if !c.inertia[body].active { continue }
+                a := c.points[i].normal_arms[body]
+                b := c.points[j].normal_arms[body]
+                value += core.dot(a, tensor_mul(&c.inertia[body], b))
+            }
+            values[i * 4 + j] = f64(value)
+            values[j * 4 + i] = f64(value)
+        }
+    }
+    block.prepare(&values, c.count)
+}
+
+struct Push { linear: core.Vec3, angular: [core.Vec3; 2] }
+
+fn normal_push(c: &Constraint, old: &[f32; 4], next: &[f32; 4]) -> Push {
+    mut force: f32 = 0.0
+    mut torque: [core.Vec3; 2] = [zero(); 2]
+    for i in 0..c.count {
+        difference := next[i] - old[i]
+        force += difference
+        for body in 0..2 {
+            if c.inertia[body].active {
+                axis := c.points[i].normal_arms[body]
+                torque[body] = core.add(torque[body], core.scale(axis, difference))
+            }
+        }
+    }
+    Push { linear: core.scale(c.normal, force), angular: torque }
+}
+
+fn solve_velocities(c: &mut Constraint, bodies: &mut []Body) {
+    mut old: [f32; 4] = [0.0; 4]
+    mut wanted: [f32; 4] = [0.0; 4]
+    for i in 0..c.count {
+        p := &c.points[i]
+        old[i] = p.normal_impulse
+        wanted[i] = p.target_speed - core.dot(relative_velocity(c, &p.arms, bodies), c.normal)
+    }
+    next := block.impulses(&c.block, c.count, &old, &wanted)
+    push := normal_push(c, &old, &next)
+    for j in 0..2 {
+        if c.inverse_mass[j] <= 0.0 { continue }
+        body := &mut bodies[c.ids[j]]
+        direction: f32 = if j == 0 { -1.0 } else { 1.0 }
+        body.linear.velocity = core.add(body.linear.velocity, core.scale(push.linear, direction * c.inverse_mass[j]))
+        if c.inertia[j].active {
+            body.angular_velocity = core.add(body.angular_velocity, core.scale(tensor_mul(&c.inertia[j], push.angular[j]), direction))
+        }
+    }
+    for i in 0..c.count {
+        c.points[i].normal_impulse = next[i]
+        point := &c.points[i]
+        if point.speculative || c.friction == 0.0 { continue }
+        sliding := relative_velocity(c, &point.arms, bodies)
+        speed_u := core.dot(sliding, c.tangents[0])
+        speed_v := core.dot(sliding, c.tangents[1])
+        m := point.tangent_mass
+        wanted := core.vec2(point.tangent_impulse.x - m.x * speed_u - m.y * speed_v,
+            point.tangent_impulse.y - m.y * speed_u - m.z * speed_v)
+        limited := friction_cone(wanted, c.friction * next[i])
+        change := core.vec2(limited.x - point.tangent_impulse.x, limited.y - point.tangent_impulse.y)
+        if change.x != 0.0 || change.y != 0.0 { apply(c, &mut bodies, &point.arms, tangent_impulse(c, change)) }
+        c.points[i].tangent_impulse = limited
+    }
+}
+
+fn solve_positions(c: &mut Constraint, corrections: &mut []Velocity) {
+    mut old: [f32; 4] = [0.0; 4]
+    mut wanted: [f32; 4] = [0.0; 4]
+    for i in 0..c.count {
+        point := &c.points[i]
+        a := &corrections[c.ids[0]]
+        b := &corrections[c.ids[1]]
+        va := core.add(a.linear, core.cross(a.angular, point.arms[0]))
+        vb := core.add(b.linear, core.cross(b.angular, point.arms[1]))
+        old[i] = point.push_impulse
+        wanted[i] = point.push_speed - core.dot(core.sub(vb, va), c.normal)
+    }
+    next := block.impulses(&c.block, c.count, &old, &wanted)
+    push := normal_push(c, &old, &next)
+    for i in 0..c.count { c.points[i].push_impulse = next[i] }
+    for j in 0..2 {
+        if c.inverse_mass[j] <= 0.0 { continue }
+        target := &mut corrections[c.ids[j]]
+        direction: f32 = if j == 0 { -1.0 } else { 1.0 }
+        target.linear = core.add(target.linear, core.scale(push.linear, direction * c.inverse_mass[j]))
+        if c.inertia[j].active {
+            target.angular = core.add(target.angular, core.scale(tensor_mul(&c.inertia[j], push.angular[j]), direction))
+        }
+    }
+}
+
+fn remember(c: &Constraint) -> CachedPair {
+    mut remembered := CachedPair {
+        normal: c.normal,
+        points: [CachedPoint { local_a: zero(), local_b: zero(), normal_impulse: 0.0, friction_impulse: zero() }; 4], count: 0
+    }
+    for i in 0..c.count {
+        p := &c.points[i]
+        if p.speculative { continue }
+        remembered.points[remembered.count] = CachedPoint {
+            local_a: p.local_a, local_b: p.local_b,
+            normal_impulse: p.normal_impulse, friction_impulse: tangent_impulse(c, p.tangent_impulse)
+        }
+        remembered.count += 1
+    }
+    remembered
+}
+
+impl Solver {
+    pub fn new() -> Self {
+        Self { dt: 0.0, previous_dt: 0.0, constraints: [], previous: map.Map<i64, CachedPair>::new(), corrections: [] }
+    }
+
+    pub fn begin(&mut self, dt: f32) {
+        self.dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 }
+        self.constraints.clear()
+    }
+
+    pub fn clear_body(&mut self, body: i32) {
+        for key in self.previous.keys() {
+            if key.shr(32) == i64(body) || key.bit_and(4294967295) == i64(body) { _ := self.previous.remove(key) }
+        }
+    }
+
+    pub fn add(&mut self, bodies: &[]Body, a: i32, b: i32, manifold: &Manifold) {
+        if self.dt == 0.0 || a == b || a < 0 || a >= bodies.len || b < 0 || b >= bodies.len ||
+        manifold.count < 1 || manifold.count > 4 { return }
+        ba := &bodies[a]
+        bb := &bodies[b]
+        wa := ba.linear.inverse_mass
+        wb := bb.linear.inverse_mass
+        if wa + wb <= 0.0 { return }
+        basis_a := axes(ba)
+        basis_b := axes(bb)
+        mut c := Constraint {
+            ids: [a, b], normal: manifold.normal, tangents: tangents(manifold.normal),
+            inverse_mass: [wa, wb], inertia: [inverse_inertia(ba, &basis_a), inverse_inertia(bb, &basis_b)],
+            friction: (max(ba.linear.friction, 0.0) * max(bb.linear.friction, 0.0)).sqrt(),
+            block: block.Block { matrix: [0.0; 16], full_factor: [0.0; 16], regularization: 0.0 },
+            points: [empty_point(); 4], count: manifold.count
+        }
+        for i in 0..c.count {
+            c.points[i] = make_point(&c, bodies, &basis_a, &basis_b, &manifold.points[i], self.dt)
+        }
+        c.block = normal_gram(&c)
+        if self.previous_dt > 0.0 {
+            match self.previous.get_ref(pair_id(a, b)) {
+                .Some(old) => { restore_impulses(&mut c, old, min(self.dt / self.previous_dt, 2.0)) },
+                .None => {},
+            }
+        }
+        self.constraints.push(move c)
+    }
+
+    pub fn solve(&mut self, bodies: &mut []Body) {
+        self.previous.clear()
+        self.previous_dt = self.dt
+        if self.constraints.len == 0 { return }
+        mut has_penetration := false
+        for i in 0..self.constraints.len {
+            c := &self.constraints[i]
+            warm_start(c, &mut bodies)
+            for j in 0..c.count { if c.points[j].push_speed > 0.0 { has_penetration = true } }
+        }
+        for _ in 0..8 {
+            for i in 0..self.constraints.len { solve_velocities(&mut self.constraints[i], &mut bodies) }
+        }
+        if has_penetration {
+            self.corrections.clear()
+            self.corrections.reserve(bodies.len)
+            for _ in 0..bodies.len { self.corrections.push(Velocity { linear: zero(), angular: zero() }) }
+            for _ in 0..8 {
+                for i in 0..self.constraints.len { solve_positions(&mut self.constraints[i], &mut self.corrections) }
+            }
+            for i in 0..bodies.len {
+                correction := &self.corrections[i]
+                body := &mut bodies[i]
+                body.linear.position = core.add(body.linear.position, core.scale(correction.linear, self.dt))
+                if square(correction.angular) > 0.0 {
+                    body.orientation = advance_orientation(body.orientation, correction.angular, self.dt)
+                }
+            }
+        }
+        for i in 0..self.constraints.len {
+            c := &self.constraints[i]
+            previous := remember(c)
+            if previous.count > 0 { self.previous.put(pair_id(c.ids[0], c.ids[1]), move previous) }
+        }
+        self.constraints.clear()
+    }
+}
