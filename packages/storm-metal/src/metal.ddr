@@ -51,7 +51,7 @@ unsafe fn no_buffer() -> device.Buffer { device.Buffer { handle: ptr(0), content
 
 // Which pass is open, if any. A draw meant for one pass is refused in the
 // other instead of landing in it.
-pub enum Pass { None = 0, Shadow = 1, Main = 2, FilteredScene = 3, Composite = 4 }
+pub enum Pass { None = 0, Shadow = 1, Main = 2, FilteredScene = 3, Composite = 4, Target = 5 }
 
 pub struct Renderer {
     objc: objc.Runtime,
@@ -93,6 +93,8 @@ pub struct Renderer {
     frame_slot: i32,
     encoder: ptr,
     pass: Pass,
+    active_target: i32,
+    target_writes: []i32,
     // Per-pass encoder state cache to suppress redundant state changes.
     bound_pipeline: ptr,
     bound_cull: i32,
@@ -147,7 +149,7 @@ unsafe fn empty() -> Renderer {
         vertices: [no_buffer(), no_buffer()],
         pool: ptr(0), drawable: ptr(0), target: ptr(0), command_buffer: ptr(0),
         submitted: [ptr(0); IN_FLIGHT], frame_slot: 0, encoder: ptr(0),
-        pass: .None,
+        pass: .None, active_target: -1, target_writes: [],
         bound_pipeline: ptr(0), bound_cull: -1, bound_winding_set: false, bound_depth: ptr(0),
         sky: draw_data.pack_light(&gfx.no_sky()),
         bound_mat_tex: [ptr(0); 5], bound_mat_samp: [ptr(0); 5],
@@ -388,6 +390,7 @@ unsafe fn record_begin(r: &mut Renderer, vertex_bytes: u64) -> Result<gfx.FrameS
 // armed capture for the next drawable.
 unsafe fn release_recording(r: &mut Renderer) {
     if r.encoder != ptr(0) { _ := record_end_pass(&mut r) }
+    settle_target_writes(&mut r, false)
     if r.pool != ptr(0) { r.objc.poolPop(r.pool) }
     r.pool = ptr(0)
     r.drawable = ptr(0)
@@ -465,6 +468,7 @@ unsafe fn record_end_pass(r: &mut Renderer) -> Result<(), string> {
     pass.end(&r.objc, r.encoder)
     r.encoder = ptr(0)
     r.pass = .None
+    r.active_target = -1
     reset_pass_state(&mut r)
     .Ok
 }
@@ -472,6 +476,39 @@ unsafe fn record_end_pass(r: &mut Renderer) -> Result<(), string> {
 unsafe fn color_pass(r: &mut Renderer, target: ptr, which: Pass) -> Result<(), string> {
     descriptor := pass.descriptor(&r.objc, target, 0, 0, r.depth_buffer, false, clear())
     open_pass(&mut r, descriptor, r.width, r.height, r.depth_off, which)
+}
+
+unsafe fn record_target(r: &mut Renderer, handle: gfx.RenderTarget, color: [f32; 4]) -> Result<(), string> {
+    if r.command_buffer == ptr(0) || r.pass != .None { return .Err("begin target requires a frame before its scene pass") }
+    gfx.validate_target_clear(color)?
+    slot := texture.target_slot(&r.textures, handle.id)?
+    target := &r.textures[slot].target
+    if target.pending { return .Err("a render target can be written once per frame") }
+    width := target.width
+    height := target.height
+    clear := records.ClearColor { red: f64(color[0]), green: f64(color[1]), blue: f64(color[2]), alpha: f64(color[3]) }
+    descriptor := pass.descriptor(&r.objc, target.colour, 0, 0, target.depth, false, clear)
+    open_pass(&mut r, descriptor, width, height, r.depth_off, .Target)?
+    r.active_target = slot
+    bind_scene_light_and_env(&mut r)
+    .Ok
+}
+
+unsafe fn record_end_target(r: &mut Renderer) -> Result<(), string> {
+    if r.pass != .Target { return .Err("no render target pass is open") }
+    slot := r.active_target
+    record_end_pass(&mut r)?
+    r.textures[slot].target.pending = true
+    r.target_writes.push(slot)
+    .Ok
+}
+
+unsafe fn settle_target_writes(r: &mut Renderer, submitted: bool) {
+    for slot in &r.target_writes {
+        r.textures[slot].target.pending = false
+        if submitted { r.textures[slot].target.stored = true }
+    }
+    r.target_writes.clear()
 }
 
 unsafe fn record_scene(r: &mut Renderer, filtered: bool) -> Result<(), string> {
@@ -492,8 +529,8 @@ unsafe fn record_scene(r: &mut Renderer, filtered: bool) -> Result<(), string> {
     .Ok
 }
 
-unsafe fn require_main(r: &Renderer) -> Result<(), string> {
-    if r.pass != .Main && r.pass != .FilteredScene { return .Err("a scene draw was made outside the scene pass") }
+unsafe fn require_scene(r: &Renderer) -> Result<(), string> {
+    if r.pass != .Main && r.pass != .FilteredScene && r.pass != .Target { return .Err("a scene draw was made outside the scene pass") }
     .Ok
 }
 
@@ -518,7 +555,7 @@ unsafe fn use_pipeline(r: &mut Renderer, state: ptr, cull: enums.CullMode, depth
 }
 
 unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16]) -> Result<(), string> {
-    require_main(&r)?
+    require_scene(&r)?
     use_pipeline(&mut r, r.sky_pipeline.state, r.sky_pipeline.cull, r.depth_off)
     push := draw_data.pack_sky(inv_view_projection, &r.sky)
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.SKY_BYTES), 0)
@@ -566,10 +603,10 @@ unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
 }
 
 unsafe fn mesh_ready(r: &Renderer, draw: &gfx.MeshDraw) -> Result<(), string> {
-    require_main(r)?
+    require_scene(r)?
     textures := &draw.material.textures
     for id in [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id] {
-        if id != 0 && !texture.live(&r.textures, id) { return .Err("invalid or expired texture handle") }
+        if id != 0 && !texture.sampleable(&r.textures, id, r.active_target) { return .Err("the mesh texture is unavailable for sampling") }
     }
     .Ok
 }
@@ -626,7 +663,7 @@ unsafe fn record_ui(r: &mut Renderer, vertices: &[]f32, batches: &[]gfx.UiBatch,
         match batch.source {
             .Atlas => {},
             .Image(image) => {
-                if !texture.live(&r.textures, image.id) { return .Err("a UI image uses an expired or unknown texture") }
+                if !texture.sampleable(&r.textures, image.id, r.active_target) { return .Err("the UI texture is unavailable for sampling") }
             },
         }
     }
@@ -683,6 +720,7 @@ unsafe fn record_end(r: &mut Renderer) -> Result<i64, string> {
     }
     record_end_pass(&mut r)?
     outcome := finish(&mut r)
+    if outcome.is_ok() { settle_target_writes(&mut r, true) }
     cancel_recording(&mut r)
     r.frame_slot = (r.frame_slot + 1) % IN_FLIGHT
     outcome?
@@ -895,6 +933,47 @@ impl gfx.Device for Renderer {
 
     fn free_texture(&mut self, handle: gfx.Texture) {
         unsafe { texture.free(&self.objc, &mut self.textures, handle.id) }
+    }
+
+    fn supports_targets(&self) -> bool { true }
+
+    fn create_target(&mut self, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("create render targets outside a frame") }
+            gfx.validate_target_desc(desc)?
+            texture.replace_target(&self.objc, self.device, &mut self.textures, &desc, .None)
+        }
+    }
+
+    fn resize_target(&mut self, target: gfx.RenderTarget, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("resize render targets outside a frame") }
+            gfx.validate_target_desc(desc)?
+            texture.replace_target(&self.objc, self.device, &mut self.textures, &desc, .Some(target))
+        }
+    }
+
+    fn release_target(&mut self, target: gfx.RenderTarget) -> Result<(), string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("release render targets outside a frame") }
+            texture.release_target(&self.objc, &mut self.textures, target.id)
+        }
+    }
+
+    fn begin_target(&mut self, target: gfx.RenderTarget, color: [f32; 4]) -> Result<(), string> {
+        unsafe { record_target(&mut self, target, color) }
+    }
+
+    fn end_target(&mut self) -> Result<(), string> {
+        unsafe { record_end_target(&mut self) }
+    }
+
+    fn target_texture(&self, target: gfx.RenderTarget) -> Result<gfx.Texture, string> {
+        unsafe {
+            _ := texture.target_slot(&self.textures, target.id)?
+            if !texture.sampleable(&self.textures, target.id, self.active_target) { return .Err("the render target is unavailable for sampling") }
+            .Ok(gfx.Texture { id: target.id })
+        }
     }
 
     fn post_process(&mut self, settings: &gfx.PostProcess) -> Result<(), string> {

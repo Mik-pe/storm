@@ -36,6 +36,7 @@ import .sdl as sdl
 import .state as state
 import .surface as presentation
 import .texture as texture
+import .target as render_target
 import .records as records
 
 // A live renderer, by generation: the handle is a plain value the
@@ -268,6 +269,7 @@ unsafe fn discard_frame(r: &mut state.Renderer, retain_request: bool) -> Result<
     recording := state.pass(&r) != .Idle
     state.set_pass(&mut r, .Idle)
     r.shadowRecorded = 0
+    render_target.discard(&mut r)
     if !recording && r.imageAcquired == 0 { return .Ok }
     if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
 
@@ -462,17 +464,19 @@ unsafe fn open_main_pass(r: &mut state.Renderer, filtered: bool) -> BeginResult 
 }
 
 unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawResult {
-    if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "sky requires an open scene") }
+    pass := state.pass(&r)
+    if !state.scene_pass(pass) { return draw_error(r.frameIndex, "sky requires an open scene") }
     slot := r.current
     push := draw_data.pack_sky(inv_view_proj, &r.sky)
-    r.api.CmdBindPipeline(r.commands[slot], 0, r.skyPipeline)
+    selected := if pass == .Target { r.targets.sky } else { r.skyPipeline }
+    r.api.CmdBindPipeline(r.commands[slot], 0, selected)
     r.api.CmdPushConstants(r.commands[slot], r.skyPipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.SKY_BYTES, addr(&push))
     r.api.CmdDraw(r.commands[slot], 3, 1, 0, 0)
     DrawResult { ok: true, error: "", frames: r.frameIndex }
 }
 
 unsafe fn mesh_ready(r: &state.Renderer) -> Result<(), string> {
-    if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return .Err("mesh requires an open scene") }
+    if !state.scene_pass(state.pass(&r)) { return .Err("mesh requires an open scene") }
     .Ok
 }
 
@@ -480,16 +484,17 @@ unsafe fn mesh_material(r: &mut state.Renderer, draw: &gfx.MeshDraw) -> Result<(
     textures := &draw.material.textures
     material_set := texture.bind(&mut r, textures)
     if material_set == ptr(0) {
-        if !texture.valid_material(&r, textures) { return .Err("invalid or expired texture handle") }
+        if !texture.valid_material(&r, textures) { return .Err("invalid, expired or unavailable texture for this pass") }
         return .Err("the frame's material descriptor sets are used up")
     }
     slot := r.current
     push := draw_data.pack_mesh(draw, textures.normal.id != 0)
-    if draw.surface == .Blended {
-        r.api.CmdBindPipeline(r.commands[slot], 0, r.transparentPipeline)
+    selected := if state.pass(&r) == .Target {
+        if draw.surface == .Blended { r.targets.blended } else { r.targets.opaque }
     } else {
-        r.api.CmdBindPipeline(r.commands[slot], 0, r.pipeline)
+        if draw.surface == .Blended { r.transparentPipeline } else { r.pipeline }
     }
+    r.api.CmdBindPipeline(r.commands[slot], 0, selected)
     r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
     r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.MESH_BYTES, addr(&push))
     .Ok
@@ -565,6 +570,7 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
     r.imageAcquired = 0
     if r.shadowRecorded != 0 { r.shadow.shadowInitialized = 1 }
     r.shadowRecorded = 0
+    render_target.commit(&mut r)
     r.current = (slot + 1) % state.FRAME_COUNT
     if capture {
         waited := wait_slot(&mut r, slot)
@@ -656,6 +662,7 @@ impl gfx.FrameSource for Window {
 
 impl gfx.Device for Window {
     fn features(&self) -> gfx.Features { gfx.full_features() }
+    fn supports_targets(&self) -> bool { true }
 
     fn device_name(&self) -> string {
         unsafe {
@@ -760,6 +767,60 @@ impl gfx.Device for Window {
             mut r_owner: u8 = 0
             if !shadow.end(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()) { return .Err("shadow pass is not open") }
             .Ok
+        }
+    }
+
+    fn create_target(&mut self, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            texture.create_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), desc)
+        }
+    }
+
+    fn resize_target(&mut self, handle: gfx.RenderTarget, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            texture.resize_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, desc)
+        }
+    }
+
+    fn release_target(&mut self, handle: gfx.RenderTarget) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            texture.release_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+        }
+    }
+
+    fn target_texture(&self, handle: gfx.RenderTarget) -> Result<gfx.Texture, string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            owner: u8 = 0
+            texture.target_texture(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle)
+        }
+    }
+
+    fn begin_target(&mut self, handle: gfx.RenderTarget, clear: [f32; 4]) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            render_target.begin(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, clear)
+        }
+    }
+
+    fn end_target(&mut self) -> Result<(), string> {
+        unsafe {
+            address := renderer(self.clone())
+            if address == ptr(0) { return .Err("invalid or expired window handle") }
+            mut owner: u8 = 0
+            render_target.end(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap())
         }
     }
 

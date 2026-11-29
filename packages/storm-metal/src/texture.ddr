@@ -19,7 +19,16 @@ pub const CAPACITY: i32 = 64
 
 // One uploaded texture: the Metal texture object, its sampler state, and
 // its public identity. A null image marks a freed slot.
-pub struct Texture { image: ptr, sampler: ptr, id: i64 }
+pub struct Texture { image: ptr, sampler: ptr, id: i64, target: Target }
+
+pub struct Target { colour: ptr, depth: ptr, width: u64, height: u64, stored: bool, pending: bool }
+
+unsafe fn empty(id: i64) -> Texture {
+    Texture {
+        image: ptr(0), sampler: ptr(0), id: id,
+        target: Target { colour: ptr(0), depth: ptr(0), width: 0, height: 0, stored: false, pending: false },
+    }
+}
 
 // The flat normal, what a material without a normal map binds at that
 // index: (127, 127, 255) read linearly is the surface's own normal.
@@ -111,35 +120,99 @@ unsafe fn create(rt: &objc.Runtime, gpu: ptr, queue: ptr, pixels: &[]u8, width: 
             .Err(message) => { rt.release(made); rt.release(image); return .Err(message) },
         }
     }
-    .Ok(Texture { image: image, sampler: made, id: id })
+    mut texture := empty(id)
+    texture.image = image
+    texture.sampler = made
+    .Ok(texture)
 }
 
 pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, queue: ptr, textures: &mut []Texture, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> Result<i64, string> {
     gfx.validate_rgba8(width, height, pixels.len)?
+    slot := free_slot(&textures)?
+    id := identity(slot)?
+    uploaded := create(rt, gpu, queue, &pixels, width, height, encoding, spec, id)?
+    install(&mut textures, slot, move uploaded)
+    .Ok(id)
+}
+
+unsafe fn free_slot(textures: &[]Texture) -> Result<i32, string> {
     mut slot := 1
     while slot < textures.len && textures[slot].image != ptr(0) { slot = slot + 1 }
     if slot == CAPACITY { return .Err("the texture table is full") }
+    .Ok(slot)
+}
+
+fn install(textures: &mut []Texture, slot: i32, move made: Texture) {
+    if slot < textures.len { textures[slot] = move made }
+    else { textures.push(move made) }
+}
+
+pub unsafe fn target_slot(textures: &[]Texture, id: i64) -> Result<i32, string> {
+    if !live(textures, id) || textures[slot_of(id)].target.colour == ptr(0) { return .Err("invalid or expired render target") }
+    .Ok(slot_of(id))
+}
+
+pub unsafe fn sampleable(textures: &[]Texture, id: i64, active_target: i32) -> bool {
+    if !live(textures, id) { return false }
+    slot := slot_of(id)
+    target := &textures[slot].target
+    slot != active_target && (target.colour == ptr(0) || target.stored || target.pending)
+}
+
+unsafe fn allocate_target(rt: &objc.Runtime, gpu: ptr, made: &mut Texture) -> Result<(), string> {
+    width := made.target.width
+    height := made.target.height
+    made.target.colour = device.texture(rt, gpu, .Type2D, .BGRA8Unorm, width, height, 1, .RenderTargetAndSamplingView, .Private)?
+    // Scene shaders store display-encoded color; a sampled view decodes it.
+    view := rt.send1_u64
+    made.image = view(made.target.colour, rt.sel.new_texture_view, enums.pixel_format(.BGRA8Unorm_sRGB))
+    if made.image == ptr(0) { return .Err("the device could not make a sampled view of the render target") }
+    made.target.depth = device.texture(rt, gpu, .Type2D, .Depth32Float, width, height, 1, .RenderTarget, .Private)?
+    spec := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
+    made.sampler = device.sampler(rt, gpu, &spec)?
+    .Ok
+}
+
+pub unsafe fn replace_target(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, desc: &gfx.RenderTargetDesc,
+    previous: Option<gfx.RenderTarget>) -> Result<gfx.RenderTarget, string> {
+    slot := match previous {
+        .Some(target) => target_slot(&textures, target.id)?,
+        .None => free_slot(&textures)?,
+    }
     id := identity(slot)?
-    uploaded := create(rt, gpu, queue, &pixels, width, height, encoding, spec, id)?
-    if slot < textures.len { textures[slot] = uploaded }
-    else { textures.push(uploaded) }
-    .Ok(id)
+    mut made := empty(id)
+    made.target.width = u64(desc.width)
+    made.target.height = u64(desc.height)
+    outcome := allocate_target(rt, gpu, &mut made)
+    if outcome.is_err() {
+        release(rt, &mut made)
+        return .Err(outcome.unwrap_err())
+    }
+    if slot < textures.len { release(rt, &mut textures[slot]) }
+    install(&mut textures, slot, move made)
+    .Ok(gfx.RenderTarget { id: id })
+}
+
+pub unsafe fn release_target(rt: &objc.Runtime, textures: &mut []Texture, id: i64) -> Result<(), string> {
+    slot := target_slot(&textures, id)?
+    release(rt, &mut textures[slot])
+    .Ok
+}
+
+unsafe fn release(rt: &objc.Runtime, texture: &mut Texture) {
+    // The command buffer retains any object it has referenced.
+    for object in [texture.image, texture.sampler, texture.target.colour, texture.target.depth] {
+        if object != ptr(0) { rt.release(object) }
+    }
+    texture = empty(0)
 }
 
 pub unsafe fn free(rt: &objc.Runtime, textures: &mut []Texture, id: i64) {
     if !live(&textures, id) { return }
     slot := slot_of(id)
-    // The command buffer retains its encoded textures and samplers through execution.
-    rt.release(textures[slot].image)
-    rt.release(textures[slot].sampler)
-    textures[slot] = Texture { image: ptr(0), sampler: ptr(0), id: 0 }
+    if textures[slot].target.colour == ptr(0) { release(rt, &mut textures[slot]) }
 }
 
 pub unsafe fn destroy(rt: &objc.Runtime, textures: &mut []Texture) {
-    for i in 0..textures.len {
-        if textures[i].image != ptr(0) { rt.release(textures[i].image) }
-        if textures[i].sampler != ptr(0) { rt.release(textures[i].sampler) }
-        textures[i].image = ptr(0)
-        textures[i].sampler = ptr(0)
-    }
+    for i in 0..textures.len { release(rt, &mut textures[i]) }
 }

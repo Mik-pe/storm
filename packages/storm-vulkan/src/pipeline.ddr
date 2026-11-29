@@ -6,13 +6,16 @@ import vk.enums as enums
 import vk.layout as vk
 import .shader as shader
 import .state as state
+import .target
 import .records as records
 
-unsafe fn targets(r: &mut state.Renderer) -> state.SetupStep {
+enum ScenePass { Primary, Filtered, Composite }
+
+unsafe fn scene_pass(r: &state.Renderer, format: u32, kind: ScenePass, output: ptr) -> i32 {
     mut color: vk.AttachmentDescription = zeroed()
-    color.format = r.format
+    color.format = format
     color.samples = enums.samples(.Type1)
-    color.loadOp = enums.attachment_load_op(.Clear)
+    color.loadOp = enums.attachment_load_op(if kind == .Composite { .DontCare } else { .Clear })
     // STORE matters now: the post pass samples this image afterwards.
     color.storeOp = enums.attachment_store_op(.Store)
     color.stencilLoadOp = enums.attachment_load_op(.DontCare)
@@ -23,11 +26,11 @@ unsafe fn targets(r: &mut state.Renderer) -> state.SetupStep {
     mut depth: vk.AttachmentDescription = zeroed()
     depth.format = enums.format(.D32_SFLOAT)
     depth.samples = enums.samples(.Type1)
-    depth.loadOp = enums.attachment_load_op(.Clear)
-    depth.storeOp = enums.attachment_store_op(.DontCare)
+    depth.loadOp = enums.attachment_load_op(if kind == .Composite { .Load } else { .Clear })
+    depth.storeOp = enums.attachment_store_op(if kind == .Filtered { .Store } else { .DontCare })
     depth.stencilLoadOp = enums.attachment_load_op(.DontCare)
     depth.stencilStoreOp = enums.attachment_store_op(.DontCare)
-    depth.initialLayout = enums.image_layout(.Undefined) // cleared anyway
+    depth.initialLayout = enums.image_layout(if kind == .Composite { .DepthStencilAttachmentOptimal } else { .Undefined })
     depth.finalLayout = enums.image_layout(.DepthStencilAttachmentOptimal)
     mut attachments := vk.Attachments { color: color, depth: depth }
     mut color_ref: vk.AttachmentReference = zeroed()
@@ -67,17 +70,15 @@ unsafe fn targets(r: &mut state.Renderer) -> state.SetupStep {
     pass.pSubpasses = addr(&subpass)
     pass.dependencyCount = 2
     pass.pDependencies = addr(&dependencies)
-    mut code := r.api.CreateRenderPass(r.device, addr(&pass), ptr(0), addr(&mut r.renderPass))
+    r.api.CreateRenderPass(r.device, addr(&pass), ptr(0), output)
+}
+
+unsafe fn targets(r: &mut state.Renderer) -> state.SetupStep {
+    mut code := scene_pass(&r, r.format, .Primary, addr(&mut r.renderPass))
     if code != 0 { return device.fail(&mut r, code, .Pipeline) }
-    // The filtered scene keeps depth for its compatible composite/HUD pass.
-    attachments.depth.storeOp = enums.attachment_store_op(.Store)
-    code = r.api.CreateRenderPass(r.device, addr(&pass), ptr(0), addr(&mut r.scenePass))
+    code = scene_pass(&r, r.format, .Filtered, addr(&mut r.scenePass))
     if code != 0 { return device.fail(&mut r, code, .PostProcess) }
-    attachments.depth.loadOp = enums.attachment_load_op(.Load)
-    attachments.depth.initialLayout = enums.image_layout(.DepthStencilAttachmentOptimal)
-    attachments.depth.storeOp = enums.attachment_store_op(.DontCare)
-    attachments.color.loadOp = enums.attachment_load_op(.DontCare)
-    code = r.api.CreateRenderPass(r.device, addr(&pass), ptr(0), addr(&mut r.compositePass))
+    code = scene_pass(&r, r.format, .Composite, addr(&mut r.compositePass))
     if code != 0 { return device.fail(&mut r, code, .PostProcess) }
     .Ready
 }
@@ -124,22 +125,12 @@ unsafe fn mesh_pipeline(r: &mut state.Renderer) -> state.SetupStep {
     // Opaque geometry: closer fragments win and write their depth. The
     // transparent pipeline is the same pipeline with alpha blending and no
     // depth write: glass is sorted back to front and must not hide geometry.
-    mut opaque := Plan {
-        vertex: r.vertexShader, fragment: r.fragmentShader,
-        layout: r.pipelineLayout, pass: r.renderPass,
-        cull: .Back, depth: depth_write(), blend: .None,
-        vertices: .Mesh, viewport: .Frame, encoded: true,
-    }
+    opaque := mesh_plan(&r, r.renderPass, false, true)
     mut opaque_pipeline := ptr(0)
     code = build(&r, &opaque, addr(&mut opaque_pipeline))
     if code != 0 { return device.fail(&mut r, code, .Pipeline) }
     r.pipeline = opaque_pipeline
-    mut glass := Plan {
-        vertex: r.vertexShader, fragment: r.fragmentShader,
-        layout: r.pipelineLayout, pass: r.renderPass,
-        cull: .Back, depth: depth_test_only(), blend: .Some(records.alpha_over()),
-        vertices: .Mesh, viewport: .Frame, encoded: true,
-    }
+    glass := mesh_plan(&r, r.renderPass, true, true)
     mut glass_pipeline := ptr(0)
     code = build(&r, &glass, addr(&mut glass_pipeline))
     if code != 0 { return device.fail(&mut r, code, .Pipeline) }
@@ -176,17 +167,47 @@ unsafe fn sky_pipeline(r: &mut state.Renderer) -> state.SetupStep {
 
     // The sky is a fullscreen triangle drawn over everything: no depth test,
     // no depth write, nothing culled.
-    plan := Plan {
-        vertex: r.skyVertexShader, fragment: r.skyFragmentShader,
-        layout: r.skyPipelineLayout, pass: r.renderPass,
-        cull: .None, depth: depth_off(), blend: .None,
-        vertices: .None, viewport: .Frame, encoded: true,
-    }
+    plan := sky_plan(&r, r.renderPass, true)
     mut sky_pipeline := ptr(0)
     code = build(&r, &plan, addr(&mut sky_pipeline))
     if code != 0 { return device.fail(&mut r, code, .Pipeline) }
     r.skyPipeline = sky_pipeline
     .Ready
+}
+
+fn mesh_plan(r: &state.Renderer, pass: ptr, blended: bool, encoded: bool) -> Plan {
+    Plan { vertex: r.vertexShader, fragment: r.fragmentShader, layout: r.pipelineLayout, pass: pass,
+        cull: .Back, depth: if blended { depth_test_only() } else { depth_write() },
+        blend: if blended { .Some(records.alpha_over()) } else { .None },
+        vertices: .Mesh, viewport: .Frame, encoded: encoded }
+}
+
+fn sky_plan(r: &state.Renderer, pass: ptr, encoded: bool) -> Plan {
+    Plan { vertex: r.skyVertexShader, fragment: r.skyFragmentShader, layout: r.skyPipelineLayout, pass: pass,
+        cull: .None, depth: depth_off(), blend: .None, vertices: .None, viewport: .Frame, encoded: encoded }
+}
+
+unsafe fn destroy_target_pipelines(r: &state.Renderer, pipelines: &mut target.Pipelines) {
+    r.api.DestroyPipeline(r.device, pipelines.opaque, ptr(0))
+    r.api.DestroyPipeline(r.device, pipelines.blended, ptr(0))
+    r.api.DestroyPipeline(r.device, pipelines.sky, ptr(0))
+    r.api.DestroyRenderPass(r.device, pipelines.pass, ptr(0))
+    pipelines = zeroed()
+}
+
+pub unsafe fn ensure_target_pipelines(r: &mut state.Renderer) -> Result<(), string> {
+    if r.targets.pass != ptr(0) { return .Ok }
+    mut candidate: target.Pipelines = zeroed()
+    mut code := scene_pass(&r, enums.format(.R8G8B8A8_UNORM), .Primary, addr(&mut candidate.pass))
+    if code == 0 { code = build(&r, &mesh_plan(&r, candidate.pass, false, false), addr(&mut candidate.opaque)) }
+    if code == 0 { code = build(&r, &mesh_plan(&r, candidate.pass, true, false), addr(&mut candidate.blended)) }
+    if code == 0 { code = build(&r, &sky_plan(&r, candidate.pass, false), addr(&mut candidate.sky)) }
+    if code != 0 {
+        destroy_target_pipelines(&r, &mut candidate)
+        return .Err("could not create the render target pipelines (" + enums.result_name(code) + ")")
+    }
+    r.targets = candidate
+    .Ok
 }
 
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
@@ -218,6 +239,9 @@ pub unsafe fn destroy_framebuffers(r: &mut state.Renderer) {
 // DestroyPipeline for a handle it never built.
 pub unsafe fn destroy(r: &mut state.Renderer) {
     destroy_framebuffers(&mut r)
+    mut target_pipelines := r.targets
+    destroy_target_pipelines(&r, &mut target_pipelines)
+    r.targets = target_pipelines
     r.api.DestroyPipeline(r.device, r.pipeline, ptr(0))
     r.api.DestroyPipeline(r.device, r.skyPipeline, ptr(0))
     r.api.DestroyPipeline(r.device, r.transparentPipeline, ptr(0))

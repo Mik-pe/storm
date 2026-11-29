@@ -21,6 +21,8 @@ import vk.enums as enums
 import vk.layout as vkl
 import .records as records
 import .state as state
+import .target as render_target
+import .pipeline
 
 pub const CAPACITY: i32 = 64
 // The bindings of set 1, in the order the mesh shader declares them.
@@ -44,6 +46,7 @@ pub struct Slot {
     view: ptr,
     sampler: ptr,
     id: i64,
+    attachment: render_target.Attachment,
 }
 
 // The textures of a window. Slot 0 is the white fallback and is never
@@ -145,7 +148,7 @@ pub unsafe fn live(table: &Table, id: i64) -> bool {
 pub unsafe fn valid_handle(r: &state.Renderer, id: i64) -> bool {
     if r.material.table == ptr(0) { return false }
     owner: u8 = 0
-    live(ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap(), id)
+    id != 0 && sample_slot(r, ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap(), id) >= 0
 }
 
 pub unsafe fn claim(table: &mut Table, slot: i32) -> Result<i64, string> {
@@ -163,6 +166,25 @@ pub unsafe fn revoke(table: &mut Table, id: i64) -> bool {
 pub unsafe fn slot_of(table: &Table, id: i64) -> i32 {
     if id == 0 { return 0 }
     if live(table, id) { ids.index(id) } else { -1 }
+}
+
+unsafe fn sample_slot(r: &state.Renderer, table: &Table, id: i64) -> i32 {
+    slot := slot_of(table, id)
+    if slot <= 0 { return slot }
+    attachment := &table.slots[slot].attachment
+    if attachment.framebuffer != ptr(0) &&
+        (r.activeTarget == slot || (attachment.written == 0 && !render_target.pending(r.pendingTargets, slot))) {
+        return -1
+    }
+    slot
+}
+
+pub unsafe fn target_slot(r: &state.Renderer, handle: gfx.RenderTarget) -> i32 {
+    if r.material.table == ptr(0) { return -1 }
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    slot := slot_of(table, handle.id)
+    if slot > 0 && table.slots[slot].attachment.framebuffer != ptr(0) { slot } else { -1 }
 }
 
 // Allocate and begin a one-time command buffer from the renderer's pool.
@@ -326,6 +348,7 @@ unsafe fn upload_slot(r: &state.Renderer, place: &mut Slot, pixels: []u8, width:
 }
 
 unsafe fn destroy_slot(r: &state.Renderer, place: &mut Slot) {
+    render_target.destroy(r, &mut place.attachment)
     if place.sampler != ptr(0) { r.api.DestroySampler(r.device, place.sampler, ptr(0)) }
     if place.view != ptr(0) { r.api.DestroyImageView(r.device, place.view, ptr(0)) }
     if place.image != ptr(0) { r.api.DestroyImage(r.device, place.image, ptr(0)) }
@@ -419,8 +442,8 @@ fn material_ids(textures: &gfx.Textures) -> [i64; BINDINGS] {
     [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
 }
 
-unsafe fn live_material(table: &Table, handles: &[i64; BINDINGS]) -> bool {
-    for id in handles { if id != 0 && !live(table, id) { return false } }
+unsafe fn live_material(r: &state.Renderer, table: &Table, handles: &[i64; BINDINGS]) -> bool {
+    for id in handles { if id != 0 && sample_slot(r, table, id) < 0 { return false } }
     true
 }
 
@@ -428,7 +451,7 @@ pub unsafe fn valid_material(r: &state.Renderer, textures: &gfx.Textures) -> boo
     if r.material.table == ptr(0) { return false }
     owner: u8 = 0
     table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
-    live_material(table, &material_ids(textures))
+    live_material(r, table, &material_ids(textures))
 }
 
 unsafe fn take_set(r: &mut state.Renderer) -> ptr {
@@ -497,7 +520,7 @@ pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
     handles := material_ids(textures)
     mut table_owner: u8 = 0
     table := ffi.from_ptr<Table>(r.material.table).as_ref(&table_owner).unwrap()
-    if !live_material(table, &handles) { return ptr(0) }
+    if !live_material(&r, table, &handles) { return ptr(0) }
     if r.material.cache == ptr(0) {
         r.material.cache = allocate(1, size_of(Cache))
         if r.material.cache == ptr(0) { return ptr(0) }
@@ -546,11 +569,67 @@ pub unsafe fn upload(r: &mut state.Renderer, pixels: []u8, width: i32, height: i
     .Ok(id)
 }
 
+pub unsafe fn create_target(r: &mut state.Renderer, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+    if state.pass(&r) != .Idle { return .Err("render targets can only be created between frames") }
+    gfx.validate_target_desc(desc)?
+    if r.material.table == ptr(0) { return .Err("render targets are not available on this device") }
+    pipeline.ensure_target_pipelines(&mut r)?
+    mut owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
+    if idle_and_completed(&r) { collect_retired(&r, &mut table) }
+    slot := first_free(&table)
+    if slot == CAPACITY { return .Err("the shared image and render target table is full") }
+    id := claim(&mut table, slot)?
+    place := &mut table.slots[slot]
+    mut code := render_target.create(&r, &mut place, desc)
+    if code == 0 {
+        sampler := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
+        code = make_sampler(&r, &sampler, addr(&mut place.sampler))
+    }
+    if code != 0 {
+        destroy_slot(&r, &mut place)
+        return .Err("could not allocate the render target (" + enums.result_name(code) + ")")
+    }
+    .Ok(gfx.RenderTarget { id: id })
+}
+
+pub unsafe fn resize_target(r: &mut state.Renderer, handle: gfx.RenderTarget, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
+    if state.pass(&r) != .Idle { return .Err("render targets can only be resized between frames") }
+    slot := target_slot(&r, handle)
+    if slot < 0 { return .Err("invalid or expired render target") }
+    replacement := create_target(&mut r, desc)?
+    retire_target(&mut r, slot)
+    .Ok(replacement)
+}
+
+pub unsafe fn release_target(r: &mut state.Renderer, handle: gfx.RenderTarget) -> Result<(), string> {
+    if state.pass(&r) != .Idle { return .Err("render targets can only be released between frames") }
+    slot := target_slot(&r, handle)
+    if slot < 0 { return .Err("invalid or expired render target") }
+    retire_target(&mut r, slot)
+    .Ok
+}
+
+unsafe fn retire_target(r: &mut state.Renderer, slot: i32) {
+    mut owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
+    table.slots[slot].id = 0
+    if idle_and_completed(&r) { collect_retired(&r, &mut table) }
+}
+
+pub unsafe fn target_texture(r: &state.Renderer, handle: gfx.RenderTarget) -> Result<gfx.Texture, string> {
+    if target_slot(r, handle) < 0 { return .Err("invalid or expired render target") }
+    if !valid_handle(r, handle.id) { return .Err("the render target must finish its pass before it can be sampled") }
+    .Ok(gfx.Texture { id: handle.id })
+}
+
 // A revoked slot is unavailable for reuse until all recorded bindings are done.
 pub unsafe fn free(r: &mut state.Renderer, id: i64) {
     if r.material.table == ptr(0) { return }
     mut owner: u8 = 0
     table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
+    slot := slot_of(&table, id)
+    if slot > 0 && table.slots[slot].attachment.framebuffer != ptr(0) { return }
     if revoke(&mut table, id) && idle_and_completed(&r) { collect_retired(&r, &mut table) }
 }
 
