@@ -19,8 +19,10 @@ const CLOCK: time.MonotonicClock = .Raw
 const ACTIVE_SAMPLES: i32 = 31
 const SETTLED_TICK: i32 = 180
 const SETTLED_SAMPLES: i32 = 61
+const BACKGROUND_BODIES: i32 = 16384
+const GRAVITY: f32 = -9.81
 
-enum Setup { Sparse, Vertical, Floor, Pile }
+enum Setup { Sparse, Vertical, Floor, Pile, Mixed }
 
 struct Fixture { name: string, setup: Setup, count: i32, rigid: bool }
 
@@ -59,14 +61,20 @@ fn seed_body(fixture: &Fixture, index: i32) -> physics.Body {
                 0.4999 + 0.9998 * f32(index / 64), 1.125 * (f32((index / 8) % 8) - 3.5) + 0.02 * jitter(index, 19))
             physics.box_body(position, math.vec3(0.5, 0.5, 0.5), 1.0)
         },
+        .Mixed => physics.box_body(math.vec3(0.0, 0.498, 0.0), math.vec3(0.5, 0.5, 0.5), 1.0),
     }
 }
 
-fn floor_fixture(fixture: &Fixture) -> bool { fixture.setup == .Floor || fixture.setup == .Pile }
+fn floor_fixture(fixture: &Fixture) -> bool { fixture.setup == .Floor || fixture.setup == .Pile || fixture.setup == .Mixed }
 
 fn bodies_for(fixture: &Fixture) -> []physics.Body {
     mut bodies: []physics.Body = []
-    bodies.reserve(fixture.count + 1)
+    background := if fixture.setup == .Mixed { BACKGROUND_BODIES } else { 0 }
+    bodies.reserve(fixture.count + 1 + background)
+    for i in 0..background {
+        position := math.vec3(64.0 + 2.0 * f32(i % 32), 2.0 * f32(i / 1024), 2.0 * f32((i / 32) % 32))
+        bodies.push(physics.box_body(position, math.vec3(0.35, 0.35, 0.35), 0.0))
+    }
     if floor_fixture(fixture) {
         bodies.push(physics.box_body(math.vec3(0.0, -0.5, 0.0), math.vec3(20.0, 0.5, 20.0), 0.0))
     }
@@ -80,7 +88,7 @@ fn initial_yaw(index: i32) -> quat.Quat {
 }
 
 fn simulation(fixture: &Fixture, engine: Engine, sleeping: bool) -> Simulation {
-    gravity := math.vec3(0.0, if floor_fixture(fixture) { -9.81 } else { 0.0 }, 0.0)
+    gravity := math.vec3(0.0, if floor_fixture(fixture) { GRAVITY } else { 0.0 }, 0.0)
     bodies := bodies_for(fixture)
     match engine {
         .Legacy => .Legacy(Legacy { bodies: move bodies, gravity: gravity, dynamic: fixture.count }),
@@ -91,7 +99,7 @@ fn simulation(fixture: &Fixture, engine: Engine, sleeping: bool) -> Simulation {
             ids.reserve(bodies.len)
             for i in 0..bodies.len {
                 body := bodies[i]
-                id := if fixture.rigid && i > 0 { world.spawn_rigid(body, initial_yaw(i - 1)) } else { world.spawn(body) }
+                id := if fixture.rigid && body.inverse_mass > 0.0 { world.spawn_rigid(body, initial_yaw(i - 1)) } else { world.spawn(body) }
                 ids.push(id)
             }
             .World(Persistent { world: move world, ids: move ids })
@@ -121,6 +129,14 @@ fn states(sim: &Simulation) -> []physics.Body {
     }
 }
 
+fn island_body(state: &Simulation) -> physics.Body {
+    body := match state {
+        .Legacy(_) => Option < physics.Body > .None,
+        .World(persistent) => persistent.world.body(persistent.ids[persistent.ids.len - 1]),
+    }
+    body.unwrap()
+}
+
 fn elapsed(start: i64) -> i64 {
     end := CLOCK.now_ns()
     assert(start >= 0 && end >= start)
@@ -137,7 +153,7 @@ fn sample_summary(move samples: []i64) -> string {
     mut ordered := move samples
     array.sort(&mut ordered)
     " n=" + ordered.len.str() + " median_us=" + micros(percentile(&ordered, 50)) +
-        " p95_us=" + micros(percentile(&ordered, 95))
+    " p95_us=" + micros(percentile(&ordered, 95))
 }
 
 fn mix(hash: i64, value: f32) -> i64 {
@@ -173,8 +189,8 @@ fn checksum(fixture: &Fixture, bodies: &[]physics.Body) -> string {
     }
     assert(dynamic == fixture.count)
     " checksum=" + hash.str() + " grounded=" + grounded.str() + " still=" + still.str() +
-        " min_y=" + minimum_y.str() + " max_speed=" + maximum_speed.str() +
-        (if floor_fixture(fixture) { " max_height_error=" + height_error.str() } else { "" })
+    " min_y=" + minimum_y.str() + " max_speed=" + maximum_speed.str() +
+    (if floor_fixture(fixture) { " max_height_error=" + height_error.str() } else { "" })
 }
 
 fn maximum(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
@@ -253,10 +269,24 @@ fn measure(fixture: &Fixture, phase: string, state: &mut Simulation, count: i32)
     mut awake_first := 0
     mut awake_last := 0
     mut sleeping_last := 0
+    mut corrections := 0
+    mixed := fixture.setup == .Mixed
     for i in 0..count {
+        mut ballistic_y: f32 = 0.0
+        if mixed {
+            // Semi-implicit integration alone would end here. Velocity
+            // impulses cannot account for a position change in this tick.
+            body := island_body(state)
+            ballistic_y = body.position.y + (body.velocity.y + GRAVITY * DT) * DT
+        }
         started := CLOCK.now_ns()
         stats := advance(&mut state)
         sample := elapsed(started)
+        if mixed {
+            assert(stats.contacts == 1 && stats.awake == 1)
+            assert(island_body(state).position.y > ballistic_y + 0.00001)
+            corrections += 1
+        }
         samples.push(sample)
         contacts += i64(stats.contacts)
         candidates += i64(stats.candidates)
@@ -269,7 +299,8 @@ fn measure(fixture: &Fixture, phase: string, state: &mut Simulation, count: i32)
     print(fixture.name + " " + phase + sample_summary(move samples) + " candidates_sum=" + candidate_count +
         " contacts_sum=" + contacts.str() + " awake_first=" + awake_first.str() + " awake_last=" + awake_last.str() +
         " sleeping_last=" + sleeping_last.str() + checksum(fixture, &bodies))
-    if fixture.rigid { rigid_quality(fixture, phase, state, &bodies) }
+    if mixed { print(fixture.name + " " + phase + " position_corrections=" + corrections.str()) }
+    if fixture.rigid && fixture.setup == .Pile { rigid_quality(fixture, phase, state, &bodies) }
 }
 
 fn benchmark(fixture: &Fixture, engine: Engine, sleeping: bool) {
@@ -294,7 +325,7 @@ fn main() -> i32 {
     driver := if sys.arg_count() > 2 { sys.arg(2) } else { "world" }
     sleep_flag := if sys.arg_count() > 3 { sys.arg(3) } else { "" }
     if sys.arg_count() > 4 || (driver != "world" && driver != "legacy") || (sleep_flag != "" && sleep_flag != "--no-sleep") {
-        _ := sys.eprint("Usage: bench-physics [all|sparse-1024|sparse-4096|vertical-1024|vertical-4096|floor-1024|pile-384|rigid-pile-384] [world|legacy] [--no-sleep]")
+        _ := sys.eprint("Usage: bench-physics [all|sparse-1024|sparse-4096|vertical-1024|vertical-4096|floor-1024|pile-384|rigid-pile-384|mixed-16384] [world|legacy] [--no-sleep]")
         return 2
     }
     engine := if driver == "world" { Engine.World } else { Engine.Legacy }
@@ -305,7 +336,7 @@ fn main() -> i32 {
         clock_samples.push(elapsed(t0))
     }
     print("engine=" + driver + " clock=CLOCK_MONOTONIC_RAW resolution_ns=" + CLOCK.resolution_ns().str() + sample_summary(move clock_samples))
-    sleeping := sleep_flag == ""
+    sleeping := sleep_flag == "" && selected != "mixed-16384"
     sleep := if engine == .Legacy { "unsupported" } else if sleeping { "enabled" } else { "disabled" }
     print("dt=1/60 warmup=5 active_ticks=7..37 settled_ticks=181..241 sleep=" + sleep)
     fixtures := [Fixture { name: "sparse-1024", setup: .Sparse, count: 1024, rigid: false },
@@ -314,13 +345,15 @@ fn main() -> i32 {
         Fixture { name: "vertical-4096", setup: .Vertical, count: 4096, rigid: false },
         Fixture { name: "floor-1024", setup: .Floor, count: 1024, rigid: false },
         Fixture { name: "pile-384", setup: .Pile, count: 384, rigid: false },
-        Fixture { name: "rigid-pile-384", setup: .Pile, count: 384, rigid: true }]
+        Fixture { name: "rigid-pile-384", setup: .Pile, count: 384, rigid: true },
+        Fixture { name: "mixed-16384", setup: .Mixed, count: 1, rigid: true }]
     mut ran := false
     for fixture in &fixtures {
+        if fixture.setup == .Mixed && selected != fixture.name { continue }
         if selected == "all" || selected == fixture.name {
             if fixture.rigid && engine == .Legacy {
                 if selected == "all" { continue }
-                _ := sys.eprint("rigid-pile-384 requires the World engine")
+                _ := sys.eprint(fixture.name + " requires the World engine")
                 return 2
             }
             benchmark(fixture, engine, sleeping)

@@ -521,6 +521,7 @@ struct ConstraintPoint {
 
 struct Constraint {
     ids: [i32; 2],
+    position_ids: [i32; 2],
     normal: core.Vec3,
     tangents: [core.Vec3; 2],
     inverse_mass: [f32; 2],
@@ -533,6 +534,7 @@ struct Constraint {
 
 struct LinearConstraint {
     ids: [i32; 2],
+    position_ids: [i32; 2],
     inverse_mass: [f32; 2],
     normal: core.Vec3,
     friction: f32,
@@ -558,6 +560,8 @@ pub opaque struct Solver {
     previous: map.Map<i64, CachedPair>,
     has_penetration: bool,
     corrections: []Velocity,
+    correction_bodies: []i32,
+    correction_lookup: []i32,
 }
 
 fn pair_id(a: i32, b: i32) -> i64 { i64(a).shl(32).bit_or(i64(b)) }
@@ -848,7 +852,7 @@ fn solve_velocities(c: &mut Constraint, bodies: &mut []Body) -> bool {
 }
 
 fn solve_positions(c: &mut Constraint, corrections: &mut []Velocity) -> bool {
-    mut pair := PairVelocity { a: corrections[c.ids[0]], b: corrections[c.ids[1]] }
+    mut pair := PairVelocity { a: corrections[c.position_ids[0]], b: corrections[c.position_ids[1]] }
     linear := linear_speed(&pair, c.normal)
     mut old: [f32; 4] = [0.0; 4]
     mut wanted: [f32; 4] = [0.0; 4]
@@ -861,8 +865,8 @@ fn solve_positions(c: &mut Constraint, corrections: &mut []Velocity) -> bool {
     if next == old { return false }
     apply_normal(&c, &mut pair, &old, &next)
     for i in 0..c.count { c.points[i].push_impulse = next[i] }
-    corrections[c.ids[0]] = pair.a
-    corrections[c.ids[1]] = pair.b
+    corrections[c.position_ids[0]] = pair.a
+    corrections[c.position_ids[1]] = pair.b
     true
 }
 
@@ -932,17 +936,17 @@ fn solve_linear_velocity(c: &mut LinearConstraint, bodies: &mut []Body) -> bool 
 }
 
 fn solve_linear_position(c: &mut LinearConstraint, corrections: &mut []Velocity) -> bool {
-    relative := core.sub(corrections[c.ids[1]].linear, corrections[c.ids[0]].linear)
+    relative := core.sub(corrections[c.position_ids[1]].linear, corrections[c.position_ids[0]].linear)
     next := scalar_impulse(c.weight, c.push_impulse, c.push_speed - core.dot(relative, c.normal))
     if next == c.push_impulse { return false }
     impulse := core.scale(c.normal, next - c.push_impulse)
     c.push_impulse = next
     if c.inverse_mass[0] > 0.0 {
-        a := &mut corrections[c.ids[0]].linear
+        a := &mut corrections[c.position_ids[0]].linear
         a = core.sub(a, core.scale(impulse, c.inverse_mass[0]))
     }
     if c.inverse_mass[1] > 0.0 {
-        b := &mut corrections[c.ids[1]].linear
+        b := &mut corrections[c.position_ids[1]].linear
         b = core.add(b, core.scale(impulse, c.inverse_mass[1]))
     }
     true
@@ -958,7 +962,7 @@ fn linear_row(bodies: &[]Body, a: i32, b: i32, manifold: &Manifold, dt: f32, fri
     restitution := clamp(max(ba.restitution, bb.restitution), 0.0, 1.0)
     speculative := depth < -0.00005
     LinearConstraint {
-        ids: [a, b], inverse_mass: [ba.inverse_mass, bb.inverse_mass], normal: normal,
+        ids: [a, b], position_ids: [0, 0], inverse_mass: [ba.inverse_mass, bb.inverse_mass], normal: normal,
         friction: friction, weight: ba.inverse_mass + bb.inverse_mass,
         target_speed: if speculative { depth / dt } else if speed < -0.6 { -restitution * speed } else { 0.0 },
         push_speed: min(max(depth - 0.001, 0.0) * (0.25 / dt), 4.0),
@@ -972,7 +976,7 @@ impl Solver {
         Self {
             dt: 0.0, previous_dt: 0.0, rows: [], linear: [], constraints: [],
             previous_linear: map.Map<i64, CachedLinear>::new(), previous: map.Map<i64, CachedPair>::new(),
-            has_penetration: false, corrections: [],
+            has_penetration: false, corrections: [], correction_bodies: [], correction_lookup: [],
         }
     }
 
@@ -1026,7 +1030,7 @@ impl Solver {
         basis_b := axes(bb)
         inertia: [Tensor; 2] = [inverse_inertia(ba, &basis_a), inverse_inertia(bb, &basis_b)]
         mut c := Constraint {
-            ids: [a, b], normal: manifold.normal, tangents: tangents(manifold.normal),
+            ids: [a, b], position_ids: [0, 0], normal: manifold.normal, tangents: tangents(manifold.normal),
             inverse_mass: [wa, wb], rotating: [inertia[0].active, inertia[1].active],
             friction: friction,
             block: block.Block { matrix: [0.0; 16], lower: [0.0; 64], regularization: 0.0 },
@@ -1045,6 +1049,19 @@ impl Solver {
         }
         self.rows.push(.Angular(self.constraints.len))
         self.constraints.push(move c)
+    }
+
+    // Only contact participants need a split-impulse velocity. The inverse
+    // lookup stays allocated; the dense list proves membership for this step.
+    fn correction_index(&mut self, body: i32) -> i32 {
+        while self.correction_lookup.len <= body { self.correction_lookup.push(0) }
+        index := self.correction_lookup[body]
+        if index < self.correction_bodies.len && self.correction_bodies[index] == body { return index }
+        next := self.correction_bodies.len
+        self.correction_lookup[body] = next
+        self.correction_bodies.push(body)
+        self.corrections.push(Velocity { linear: zero(), angular: zero() })
+        next
     }
 
     pub fn solve(&mut self, bodies: &mut []Body) {
@@ -1077,8 +1094,17 @@ impl Solver {
         }
         if self.has_penetration {
             self.corrections.clear()
-            self.corrections.reserve(bodies.len)
-            for _ in 0..bodies.len { self.corrections.push(Velocity { linear: zero(), angular: zero() }) }
+            self.correction_bodies.clear()
+            for k in 0..self.rows.len {
+                row := self.rows[k]
+                ids := match row { .Linear(i) => self.linear[i].ids, .Angular(i) => self.constraints[i].ids }
+                a := self.correction_index(ids[0])
+                b := self.correction_index(ids[1])
+                match row {
+                    .Linear(i) => { self.linear[i].position_ids = [a, b] },
+                    .Angular(i) => { self.constraints[i].position_ids = [a, b] },
+                }
+            }
             for _ in 0..8 {
                 mut changed := false
                 for row in &self.rows {
@@ -1090,9 +1116,9 @@ impl Solver {
                 }
                 if !changed { break }
             }
-            for i in 0..bodies.len {
+            for i in 0..self.correction_bodies.len {
                 correction := &self.corrections[i]
-                body := &mut bodies[i]
+                body := &mut bodies[self.correction_bodies[i]]
                 body.linear.position = core.add(body.linear.position, core.scale(correction.linear, self.dt))
                 if square(correction.angular) > 0.0 {
                     body.orientation = advance_orientation(body.orientation, correction.angular, self.dt)
