@@ -64,6 +64,34 @@ Studio har ett sökbart scenträd, kantutjämnade kontroller och en lokal MCP-
 och CLI-session för redigering i samma graf. Spara och läsa tillbaka en
 författad Studio-scen och ångra redigeringskommandon återstår.
 
+**Delete på en grupp teleporterar barnen (QA 2026-11-29, mätt i headless-
+sessionen: `--studio --glb Fox.glb --editor-session S --editor-headless`,
+sedan `editor_delete` på `Fox moved` vid (0,3, 1,0, 0) med skala 0,0564).**
+`Graph::destroy` lossar barnen genom `parents.remove(child)` och lämnar
+deras `LocalTransform` orörd — men den lokala var *relativ föräldern*, så
+världen ändras: `fox1` (lokal identitet) stod vid (0,3, 1,0, 0) × 0,0564
+och står efteråt vid origo i filens storlek (155 enheter; syns inte i vyn,
+kameran är inuti den). Kontraktet "barn blir rötter" är rätt för en graf;
+valet *vilken transform* ett barn har som root är det som är fel. Unity,
+Godot (`reparent` med `keep_global`) och Blender bevarar alla världtransformen
+vid en unparent, för det är det användaren ser: "ta bort gruppen, inte
+barnen". De sju editor-verktygen är i övrigt QA:ade mot den levande
+sessionen (`tools/list`, inspect, search, select, edit med namn, position
+och material, create, delete, screenshot): alla gröna, valideringen vägrar
+med namn (`arguments.shape must be one of […]`, `Object no longer exists`).
+**Nästa steg, avgränsat:** `core.decompose(&Mat4) -> Trs` (position ur
+kolumn 3, skala ur de tre kolumnernas längder, rotation renormaliserad →
+Shepperd → `quat.to_euler`, redan bevisad mot filens 2 520 nycklar med
+2,98·10⁻⁷) och `destroy` skriver `P·L` dekomponerat i varje lossat barns
+lokala transform innan föräldern faller. En förälder med uniform skala ×
+ett TRS-barn ger exakt TRS; en förälder med icke-uniform skala under
+rotation ger skew, som `(pitch, yaw, roll, scale)` inte kan bära — där
+skrivs den renormaliserade rotationen och kolumnlängderna, med det mätta
+felet i testet. Testet är dagens `destroying_a_parent_detaches_children`
+med en *flyttad och skalad* root (5,0 × 2,0) och barnet på (1, 1, 0):
+efter `destroy` står barnets värld fortfarande på (7, 2, 0) och skalan
+är 2,0 — rött idag (`m[12]` = 1,0), grönt efter.
+
 ## Byggtid på Mikparchy
 
 Senaste mätning: **8 980 ms** på `a6e6954` (`tools/build-time.ddr`, 2026-11-29), Dunder **0.13.1**, Mikparchy: `compiler=` 7 888 ms, `module_load_lex_resolve` 811 ms, **1 710 funktioner**. Föregående mätning, **9 648 och 9 633 ms** på `8cc9859` (två `tools/build-time.ddr` + en `dunder build --timings`, 2026-11-27): `compiler=` 8 482 / 8 459 ms, `module_load_lex_resolve` 902 / 893 ms, **1 608 funktioner och 355 061 MIR-operationer** — de 102 funktionerna till är kvaternioner, `Spin` och MikkTSpace. Budgeten är 20 s. Trädet är detsamma som mätte 18,4–19,8 s under 0.12.0 (512 017 operationer, fynd 98): kompilatorn halverade tiden och tog bort 157 000 operationer — inget i Storm ändrades för det. **Alla siffror nedanför i det här avsnittet och i "Kvar i 3c" (18 557 → 18 776 ms, 94 % av budgeten) är 0.12.0-mätningar**: de är jämförbara med varandra, inte med ett 0.13.1-bygge, och det som är sant av dem är fortfarande det *relativa* (PNG kostade 1 100 ms och JPEG 220 ms när de nådde `main`; under 0.13.1 mätte fynd 98 PNG till 42 ms och JPEG till 27). En ny mätning skriver alltid kompilatorversionen vid talet.
