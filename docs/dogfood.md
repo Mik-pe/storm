@@ -1581,3 +1581,48 @@ fn main() -> i32 {
 ```
 
 `dunder check minimal.ddr` går grönt. `dunder run minimal.ddr` avslutas med 139. `for mesh in &rows(&meshes)` kraschar också. `borrowed := rows(&meshes)` före `for mesh in borrowed` går grönt, liksom indexerad läsning från det namngivna lånet. Dunder bör bevara det returnerade lånets livstid och undvika att flytta eller frigöra element som ägs av den lånade arrayen när källan till loopen är ett anrop.
+
+**141. Literalargument typas fel i ett generiskt trait-anrop.** Dunder 1.0.0 på arm64-macOS ger `error[E9001]: mir_verify(generic<30=24>): Call arg 1 type mismatch (instantiated at call site)` och samma diagnostik för argument 3.
+
+```dunder
+trait Sample {
+    fn take(&self, pixels: []u8, color: &[f32; 4], weight: f32) -> i32
+}
+struct Reader {}
+impl Sample for Reader {
+    fn take(&self, pixels: []u8, color: &[f32; 4], weight: f32) -> i32 {
+        pixels.len + i32(color[0] + weight)
+    }
+}
+fn generic<R: Sample>(reader: &R) -> i32 {
+    color: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+    reader.take([0, 255], &color, 1.0)
+}
+fn main() -> i32 { generic(&Reader {}) - 4 }
+```
+
+Samma anrop genom `reader: &Reader` ger utgång 0. Workaround för `R: Sample` är en lokal `pixels: []u8 = [0, 255]` och `f32(1.0)`. Dunder bör använda trait-signaturens förväntade argumenttyper när literaluttrycken sänks och testa att generiska och konkreta anrop ger samma värde.
+
+**142. Ett instansierat generiskt anrop till en obefintlig metod kompilerar.** Dunder 1.0.0 på arm64-macOS ger ingen diagnostik. `dunder check` är grön och `dunder run` skriver `preview` med utgång 0. Byts parametern mot `device: &mut Preview` får den felaktiga raden `error[E2003]: unknown method 'cancel_frame' on type 'Preview'`. I fynd 97 fångade instansieringen det obefintliga metodnamnet. Här missar även instansieringen det.
+
+```dunder
+capability stdio
+
+trait Drawing { fn name(&self) -> string }
+struct Preview {}
+impl Drawing for Preview {
+    fn name(&self) -> string { "preview" }
+}
+
+fn act<B: Drawing>(device: &mut B) {
+    _ := device.cancel_frame()
+    print(device.name())
+}
+
+fn main() {
+    mut device := Preview {}
+    act(&mut device)
+}
+```
+
+Även en variant där `act` returnerar `i32` direkt från `device.cancel_frame()` och `main` skriver det returnerade värdet passerar `check`. Den saknade metoden ger där ett odefinierat värde vid körning. Workaround är att kontrollera anropet mot en konkret typ och sedan använda ett metodnamn som deklarerats på traiten. Dunder bör stoppa sänkningen när metoduppslagningen på en instansierad typ misslyckas och testa både ett ignorerat och ett använt returvärde.
