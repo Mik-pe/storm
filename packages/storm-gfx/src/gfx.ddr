@@ -216,6 +216,59 @@ pub fn no_textures() -> Textures {
     Textures { base: no_texture(), metallic_roughness: no_texture(), normal: no_texture(), occlusion: no_texture(), emissive: no_texture() }
 }
 
+// Colored emission scales the emissive texture. The unmapped texture is white.
+pub struct Emission { color: [f32; 3], strength: f32 }
+
+pub struct MeshMaterial {
+    base: [f32; 4], // linear RGBA before sampling the base texture
+    metallic: f32, // scaled by the metallic-roughness texture's blue channel
+    roughness: f32, // scaled by the metallic-roughness texture's green channel
+    glow: f32, // adds emission in the surface's own base color
+    emission: Emission,
+    occlusion: f32, // strength of the occlusion texture's red channel on indirect light
+    normal_scale: f32, // scale of the normal texture's tangent-space slope
+    textures: Textures,
+}
+
+impl MeshMaterial {
+    pub fn new(base: [f32; 4]) -> Self {
+        Self {
+            base: base, metallic: 0.0, roughness: 1.0, glow: 0.0,
+            emission: Emission { color: [0.0; 3], strength: 1.0 },
+            occlusion: 1.0, normal_scale: 1.0, textures: no_textures(),
+        }
+    }
+}
+
+pub struct MeshDraw {
+    mvp: [f32; 16],
+    model: [f32; 16],
+    material: MeshMaterial,
+    view: MeshView,
+    shadows: bool,
+    surface: Surface,
+}
+
+impl MeshDraw {
+    pub fn new(mvp: [f32; 16], model: [f32; 16], material: MeshMaterial, view: MeshView) -> Self {
+        Self { mvp: mvp, model: model, material: material, view: view, shadows: false, surface: .Opaque }
+    }
+}
+
+// Adapter for implementations that still accept direct calls to Device.mesh.
+pub fn legacy_mesh_draw(mvp: &[f32; 16], model: &[f32; 16], base: &[f32; 4], params: &[f32; 4],
+    view: &MeshView, textures: &Textures, emissive: &[f32; 4], occlusion: f32,
+    normal_scale: f32, surface: Surface) -> MeshDraw {
+    MeshDraw {
+        mvp: mvp.clone(), model: model.clone(), view: view.clone(), shadows: params[3] > 0.5, surface: surface,
+        material: MeshMaterial {
+            base: base.clone(), metallic: params[0], roughness: params[1], glow: params[2],
+            emission: Emission { color: [emissive[0], emissive[1], emissive[2]], strength: emissive[3] },
+            occlusion: occlusion, normal_scale: normal_scale, textures: textures.clone(),
+        },
+    }
+}
+
 // An uploaded texture is 8-bit RGBA, `width` x `height`, rows top to bottom,
 // with no padding between rows: the decoded form of a PNG or a generated
 // pattern. A backend builds a mip chain when its device can filter between
@@ -262,7 +315,7 @@ pub fn sampler() -> Sampler {
 //   set_sky                         the frame's light, once per frame
 //   shadow_begin / shadow_mesh / shadow_end
 //   begin_scene(filtered)
-//   sky, mesh, post_process (when filtered), ui_draw
+//   sky, draw_mesh, post_process (when filtered), ui_draw
 //   end()                           submit and present or read back
 pub trait Device {
     fn features(&self) -> Features { basic_features() }
@@ -318,31 +371,23 @@ pub trait Device {
     // direction of every pixel, so the dome can be drawn without a scene.
     fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string>;
 
-    // Vertices are interleaved [x, y, z, nx, ny, nz, u, v, tx, ty, tz, tw] f32
-    // (48 bytes, VERTEX_FLOATS/VERTEX_BYTES; the last four are the tangent
-    // frame, w = sign of the bitangent); the
-    // helpers below are the only way Storm makes them. `textures.base`
-    // multiplies the base colour where the surface has uv, and the linear
-    // maps scale `params` as glTF says: metallic = params.x * mr.b,
-    // roughness = params.y * mr.g. NO_TEXTURE in a slot is that map's
-    // identity. `emissive` is glTF's emissive term: rgb scales the emissive
-    // map's texel and w is its strength, so a surface with no emissive map
-    // (white) and the zero factor adds nothing; `params.z` is the surface's
-    // own glow in its base colour, and the two are added. `occlusion` is
-    // occlusionTexture.strength (glTF 2.0 3.9.3, default 1): the occlusion
-    // map's R channel darkens the indirect light as
-    // 1 + strength * (occlusion - 1), so white (the fallback) is unoccluded
-    // whatever the strength, and 0 is the map ignored. Only the indirect
-    // terms are touched: the direct sun keeps its own shadow map.
-    // `normal_scale` is normalTexture.scale (glTF 2.0 3.9.3, default 1):
-    // the normal map's x and y, as the tangent frame's slope, are scaled by
-    // it before the normal is renormalised -- 0 is the flat normal, i.e.
-    // the map ignored, and a surface without one is unchanged whatever it
-    // is (the flat fallback's slope is already 0). The two are one number
-    // about the surface each, handed to the backend as they are: the
-    // contract says what is true, not how a backend lays it in memory.
+    // VERTEX_FLOATS describes the interleaved position, normal, UV and
+    // tangent stream. One draw borrows this stream and the named draw values.
+    fn draw_mesh(&mut self, vertices: &[]f32, draw: &MeshDraw) -> Result<(), string> {
+        material := &draw.material
+        params: [f32; 4] = [material.metallic, material.roughness, material.glow, if draw.shadows { 1.0 } else { 0.0 }]
+        emission := &material.emission
+        emissive: [f32; 4] = [emission.color[0], emission.color[1], emission.color[2], emission.strength]
+        self.mesh(vertices, &draw.mvp, &draw.model, &material.base, &params, &draw.view,
+            &material.textures, &emissive, material.occlusion, material.normal_scale, draw.surface)
+    }
+
+    // Legacy implementation hook. A device can implement draw_mesh directly.
     fn mesh(&mut self, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
-        params: &[f32; 4], camera: &MeshView, textures: &Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: Surface) -> Result<(), string>
+        params: &[f32; 4], camera: &MeshView, textures: &Textures, emissive: &[f32; 4],
+        occlusion: f32, normal_scale: f32, surface: Surface) -> Result<(), string> {
+        .Err("this device does not support legacy mesh drawing")
+    }
 
     // Finish the sampled scene and open its display target for native-resolution UI.
     fn post_process(&mut self, settings: &PostProcess) -> Result<(), string> { .Err("this device does not support post-processing") }

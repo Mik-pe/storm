@@ -14,6 +14,7 @@
 capability unsafe, filesystem, stdio
 
 import gfx
+import gfx.draw_data
 import gfx.readback
 import std.bytes as b
 import std.dl as dl
@@ -368,21 +369,14 @@ unsafe fn open_main_pass(r: &mut state.Renderer, filtered: bool) -> BeginResult 
 unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawResult {
     if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "sky requires an open scene") }
     slot := r.current
-    // Push constants: inv_view_proj(64) + sun(16) + zenith(16) + horizon(16),
-    // the last three the frame's (set_sky).
-    mut push: [f32; 28] = [0.0; 28]
-    for i in 0..16 { push[i] = inv_view_proj[i] }
-    for i in 0..4 { push[16 + i] = r.sky.sun[i] }
-    for i in 0..4 { push[20 + i] = r.sky.zenith[i] }
-    for i in 0..4 { push[24 + i] = r.sky.horizon[i] }
+    push := draw_data.pack_sky(inv_view_proj, &r.sky)
     r.api.CmdBindPipeline(r.commands[slot], 0, r.skyPipeline)
-    r.api.CmdPushConstants(r.commands[slot], r.skyPipelineLayout, enums.shader_stage(.VertexFragment), 0, 112, addr(&push[0]))
+    r.api.CmdPushConstants(r.commands[slot], r.skyPipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.SKY_BYTES, addr(&push))
     r.api.CmdDraw(r.commands[slot], 3, 1, 0, 0)
     DrawResult { ok: true, error: "", frames: r.frameIndex }
 }
 
-unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16],
-    base_color: &[f32; 4], params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, blended: bool) -> DrawResult {
+unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> DrawResult {
     if state.pass(&r) != .Direct && state.pass(&r) != .Filtered { return draw_error(r.frameIndex, "mesh requires an open scene") }
     if vertices.len % gfx.VERTEX_FLOATS != 0 { return draw_error(r.frameIndex, "vertices must be [x,y,z,nx,ny,nz,u,v]") }
     for i in 0..vertices.len {
@@ -398,27 +392,11 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], m
     }
     r.vertexCursor = offset + bytes
     slot := r.current
-    // The draw's own values, laid out by state.MESH_FLOATS. The sun and
-    // the sky are the frame's, in set 0's uniform (state.set_sky).
-    mut push: [f32; state.MESH_FLOATS] = [0.0; state.MESH_FLOATS]
-    for i in 0..16 { push[i] = mvp[i] }
-    for i in 0..16 { push[16 + i] = model[i] }
-    for i in 0..4 { push[32 + i] = base_color[i] }
-    for i in 0..4 { push[36 + i] = params[i] }
-    for i in 0..3 { push[40 + i] = camera.eye[i] }
-    for i in 0..4 { push[44 + i] = emissive[i] }
-    push[48] = occlusion
-    // A surface without a normal map has the geometry's normal exactly: the
-    // scale counts a map that is not there as nothing, so the flat fallback
-    // (127, 127, 255 decodes to a 0.3 degree tilt, 8 bits cannot hold 0.5)
-    // never reaches the result. The descriptor set asks the table the same.
-    mut scale := normal_scale
+    textures := &draw.material.textures
     mut tbl_owner: u8 = 0
-    if !texture.live(ffi.from_ptr<texture.Table>(r.material.table).as_ref(&tbl_owner).unwrap(), textures.normal.id) { scale = 0.0 }
-    push[49] = scale
-    for i in 0..3 { push[52 + i] = camera.to_focus[i] }
-    push[55] = camera.radius
-    if blended {
+    has_normal := texture.live(ffi.from_ptr<texture.Table>(r.material.table).as_ref(&tbl_owner).unwrap(), textures.normal.id)
+    push := draw_data.pack_mesh(draw, has_normal)
+    if draw.surface == .Blended {
         r.api.CmdBindPipeline(r.commands[slot], 0, r.transparentPipeline)
     } else {
         r.api.CmdBindPipeline(r.commands[slot], 0, r.pipeline)
@@ -428,7 +406,7 @@ unsafe fn mesh_pass(r: &mut state.Renderer, vertices: &[]f32, mvp: &[f32; 16], m
     if material_set == ptr(0) { return draw_error(r.frameIndex, "the frame's material descriptor sets are used up") }
     r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
     r.api.CmdBindVertexBuffers(r.commands[slot], 0, 1, addr(&r.vertex.handle), addr(&offset))
-    r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, state.MESH_PUSH_BYTES, addr(&push[0]))
+    r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.MESH_BYTES, addr(&push))
     r.api.CmdDraw(r.commands[slot], u32(vertices.len / gfx.VERTEX_FLOATS), 1, 0, 0)
     DrawResult { ok: true, error: "", frames: r.frameIndex }
 }
@@ -684,14 +662,19 @@ impl gfx.Device for Window {
         }
     }
 
-    fn mesh(&mut self, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
-        params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
+    fn draw_mesh(&mut self, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
         unsafe {
             address := renderer(self.clone())
             if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return drawn(mesh_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), &vertices, &mvp, &model, &base_color, &params, camera, textures, emissive, occlusion, normal_scale, surface == gfx.Surface.Blended))
+            return drawn(mesh_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), vertices, draw))
         }
+    }
+
+    fn mesh(&mut self, vertices: &[]f32, mvp: &[f32; 16], model: &[f32; 16], base_color: &[f32; 4],
+        params: &[f32; 4], camera: &gfx.MeshView, textures: &gfx.Textures, emissive: &[f32; 4], occlusion: f32, normal_scale: f32, surface: gfx.Surface) -> Result<(), string> {
+        draw := gfx.legacy_mesh_draw(mvp, model, base_color, params, camera, textures, emissive, occlusion, normal_scale, surface)
+        self.draw_mesh(vertices, &draw)
     }
 
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {

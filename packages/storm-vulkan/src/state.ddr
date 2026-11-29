@@ -1,6 +1,7 @@
 capability unsafe
 
 import gfx
+import gfx.draw_data
 import vk.api as vk
 import .depth as depth
 import .headless as headless
@@ -22,14 +23,6 @@ pub struct Buffer {
 }
 
 pub const FRAME_COUNT: i32 = 2
-// The mesh draw's push-constant block, in f32 words: mvp(16) model(16)
-// base_color(4) params(4) camera(4) emissive_factor(4) occlusion(4) sightline(4). One
-// number for the array that is written and the size the driver is given —
-// a second copy is a "remember to" pair, and a mismatch reads past the
-// array inside the driver (finding 25: the crash names no line).
-pub const MESH_FLOATS: i32 = 56
-
-pub const MESH_PUSH_BYTES: u32 = u32(MESH_FLOATS * 4)
 
 // Which setup step failed. It is the return value of every setup function,
 // so a step cannot exist without a name: `name` matches exhaustively and the
@@ -47,7 +40,7 @@ impl SetupStep {
             .Ready => "ready",
             .Window => "SDL window",
             .Instance => "instance/surface",
-            .PhysicalDevice => "physical device (mesh requires " + MESH_PUSH_BYTES.str() + " bytes of push constants)",
+            .PhysicalDevice => "physical device (mesh requires " + draw_data.MESH_BYTES.str() + " bytes of push constants)",
             .QueueFamily => "queue family",
             .Device => "logical device",
             .Format => "surface format",
@@ -89,25 +82,6 @@ pub fn set_capture(r: &mut Renderer, which: Capture) { r.captureOn = i32(which) 
 @repr(C)
 pub struct SampledTexture { sampler: ptr, layout: ptr, pool: ptr, set: ptr }
 
-// The frame's light as the renderer keeps it (set by `vulkan.set_sky`, once
-// per frame): the same words, in the same order, as set 0's `Light` uniform
-// (shadow.LIGHT_BYTES) — light_vp, light_dir_c, sun, sun_color with
-// diffuse_fill in w, zenith, horizon. A pass that does not bind set 0 (the
-// shadow pass, the sky pass) pushes its own few words from here. It is a C
-// record because `Renderer` is one; `gfx.Sky` is not, and the two say the
-// same thing in the same order.
-@repr(C)
-pub struct Sky {
-    light_vp: [f32; 16],
-    light_dir_c: [f32; 4],
-    sun: [f32; 4],
-    sun_color: [f32; 4],
-    zenith: [f32; 4],
-    horizon: [f32; 4],
-}
-
-pub const SKY_FLOATS: i32 = 36
-
 // libc memcpy, declared here because each module keeps its own bindings.
 @link("c")
 extern "C" {
@@ -115,21 +89,10 @@ extern "C" {
     fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
 }
 
-pub const SKY_BYTES: u64 = u64(SKY_FLOATS) * 4
-
-// The frame's light, once per frame: the renderer's record, then the uniform
-// set 0 binds — one copy, for the record is laid out as the shader's block.
-// Every draw of the frame reads it; none carries it.
 pub unsafe fn set_sky(r: &mut Renderer, sky: &gfx.Sky) -> Result<(), string> {
     if r.shadow.lightMapped == ptr(0) { return .Err("the light uniform is not mapped") }
-    for i in 0..16 { r.sky.light_vp[i] = sky.light_vp[i] }
-    for i in 0..4 { r.sky.light_dir_c[i] = sky.light_dir_c[i] }
-    for i in 0..4 { r.sky.sun[i] = sky.sun[i] }
-    for i in 0..3 { r.sky.sun_color[i] = sky.sun_color[i] }
-    r.sky.sun_color[3] = sky.diffuse_fill
-    for i in 0..4 { r.sky.zenith[i] = sky.zenith[i] }
-    for i in 0..4 { r.sky.horizon[i] = sky.horizon[i] }
-    _ := copy_bytes(r.shadow.lightMapped, addr(&r.sky), usize(SKY_BYTES))
+    r.sky = draw_data.pack_light(sky)
+    _ := copy_bytes(r.shadow.lightMapped, addr(&r.sky), usize(draw_data.LIGHT_BYTES))
     .Ok
 }
 
@@ -192,7 +155,7 @@ pub struct Renderer {
     environment: ibl.Environment,
     // The frame's light, written by `set_sky` once per frame and read by every
     // pass; the same words as set 0's uniform.
-    sky: Sky,
+    sky: draw_data.LightConstants,
 
     // Offscreen scene target and the post-process stage (post.ddr). The set
     // and its layout are bound by other modules, so they stay here; the rest
