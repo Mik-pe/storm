@@ -1,0 +1,65 @@
+capability unsafe
+
+import .enums as enums
+import .objc as objc
+
+pub const PARAMETER_BYTES: u64 = 64
+pub const PARAMETER_SLOT: u64 = 0
+pub const VERTEX_STREAM_SLOT: u64 = 1
+pub const IMAGE_SLOT: u64 = 0
+
+// Reject incompatible resources at creation, before the driver records a draw.
+pub unsafe fn validate(rt: &objc.Runtime, reflection: ptr) -> Result<(), string> {
+    if reflection == ptr(0) { return .Err("Metal did not report the custom shader bindings") }
+    responds: extern fn(ptr, ptr, ptr) -> u8 = ffi_fn(rt.msgSend)
+    vertex_bindings := objc.selector(rt, c"vertexBindings")
+    if responds(reflection, rt.sel.responds_to_selector, vertex_bindings) != 0 {
+        vertex := objc.send(rt, reflection, vertex_bindings)
+        fragment := objc.send(rt, reflection, objc.selector(rt, c"fragmentBindings"))
+        check_stage(rt, vertex, false, true)?
+        return check_stage(rt, fragment, true, true)
+    }
+    vertex := objc.send(rt, reflection, objc.selector(rt, c"vertexArguments"))
+    fragment := objc.send(rt, reflection, objc.selector(rt, c"fragmentArguments"))
+    check_stage(rt, vertex, false, false)?
+    check_stage(rt, fragment, true, false)
+}
+
+unsafe fn check_stage(rt: &objc.Runtime, bindings: ptr, fragment: bool, modern: bool) -> Result<(), string> {
+    count := objc.number(rt, bindings, objc.selector(rt, c"count"))
+    active := if modern { objc.selector(rt, c"isUsed") } else { objc.selector(rt, c"isActive") }
+    argument := objc.selector(rt, c"isArgument")
+    get := rt.send1_u64
+    mut i: u64 = 0
+    while i < count {
+        item := get(bindings, rt.sel.object_at, i)
+        // Modern reflection also includes the synthesized stage-in vertex stream.
+        if objc.flag(rt, item, active) && (!modern || objc.flag(rt, item, argument)) {
+            check_binding(rt, item, fragment)?
+        }
+        i = i + 1
+    }
+    .Ok
+}
+
+unsafe fn check_binding(rt: &objc.Runtime, binding: ptr, fragment: bool) -> Result<(), string> {
+    stage := if fragment { "fragment" } else { "vertex" }
+    kind := objc.number(rt, binding, objc.selector(rt, c"type"))
+    index := objc.number(rt, binding, objc.selector(rt, c"index"))
+    readonly := objc.number(rt, binding, objc.selector(rt, c"access")) == enums.binding_access(.ReadOnly)
+    if kind == enums.binding_type(.Buffer) {
+        size := objc.number(rt, binding, objc.selector(rt, c"bufferDataSize"))
+        if index == PARAMETER_SLOT && readonly && size > 0 && size <= PARAMETER_BYTES { return .Ok }
+        return .Err("the custom " + stage + " shader requires a buffer outside the 64-byte parameter block at slot 0")
+    }
+    if fragment && index == IMAGE_SLOT && kind == enums.binding_type(.Sampler) { return .Ok }
+    if fragment && index == IMAGE_SLOT && readonly && kind == enums.binding_type(.Texture) {
+        format := objc.number(rt, binding, objc.selector(rt, c"textureType"))
+        data := objc.number(rt, binding, objc.selector(rt, c"textureDataType"))
+        depth := objc.flag(rt, binding, objc.selector(rt, c"isDepthTexture"))
+        length := objc.number(rt, binding, objc.selector(rt, c"arrayLength"))
+        if format == enums.texture_type(.Type2D) && !depth && length == 1 &&
+            (data == enums.data_type(.Float) || data == enums.data_type(.Half)) { return .Ok }
+    }
+    .Err("the custom " + stage + " shader requires a resource outside the sampled 2D image and sampler at fragment slot 0")
+}

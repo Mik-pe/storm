@@ -20,6 +20,7 @@ capability unsafe, filesystem, stdio
 import gfx
 import gfx.draw_data
 import gfx.readback
+import gfx.shaders
 import std.bytes as bytes
 import std.dl as dl
 import std.sys as sys
@@ -31,6 +32,8 @@ import .enums as enums
 import .ibl as ibl
 import .objc as objc
 import .pass as pass
+import .program as program
+import .program_bindings as program_bindings
 import .texture as texture
 import .records as records
 import .shader as shader
@@ -79,6 +82,7 @@ pub struct Renderer {
     // Material textures: slot 0 is the white fallback (texture.ddr).
     textures: []texture.Texture,
     meshes: []geometry.Mesh,
+    programs: []program.Program,
     // The flat normal a missing normal map binds.
     flat: texture.Flat,
     atlas: ui.Atlas,
@@ -100,6 +104,7 @@ pub struct Renderer {
     bound_cull: i32,
     bound_winding_set: bool,
     bound_depth: ptr,
+    bound_scene_shadow: bool,
     // The frame's light (set_sky, once per frame), uploaded to the mesh
     // shaders when the scene pass opens — one upload per pass, not per draw.
     sky: draw_data.LightConstants,
@@ -143,7 +148,7 @@ unsafe fn empty() -> Renderer {
         depth_write: ptr(0), depth_test: ptr(0), depth_off: ptr(0),
         shadow_sampler: ptr(0), shadow_map: ptr(0), depth_buffer: ptr(0), scene_color: ptr(0),
         environment: ibl.empty(),
-        textures: [], meshes: [],
+        textures: [], meshes: [], programs: [],
         flat: texture.Flat { image: ptr(0), sampler: ptr(0) },
         atlas: ui.empty(),
         vertices: [no_buffer(), no_buffer()],
@@ -151,6 +156,7 @@ unsafe fn empty() -> Renderer {
         submitted: [ptr(0); IN_FLIGHT], frame_slot: 0, encoder: ptr(0),
         pass: .None, active_target: -1, target_writes: [],
         bound_pipeline: ptr(0), bound_cull: -1, bound_winding_set: false, bound_depth: ptr(0),
+        bound_scene_shadow: false,
         sky: draw_data.pack_light(&gfx.no_sky()),
         bound_mat_tex: [ptr(0); 5], bound_mat_samp: [ptr(0); 5],
         width: 0, height: 0, vertex_cursor: 0, frames: 0, capturing: 0, trace: 0,
@@ -206,7 +212,7 @@ unsafe fn prepare(r: &mut Renderer, title: string, width: i32, height: i32, targ
     }
     r.queue = objc.send(&r.objc, r.device, r.objc.sel.new_command_queue)
     if r.queue == ptr(0) { return .Err("the device could not make a command queue") }
-    r.library = library(r)?
+    r.library = device.shader_library(&r.objc, r.device, shader.SOURCE)?
     r.mesh_pipeline = mesh_pipeline(r, false)?
     r.glass_pipeline = mesh_pipeline(r, true)?
     on_screen := enums.PixelFormat.BGRA8Unorm // the layer's own format
@@ -225,19 +231,6 @@ unsafe fn prepare(r: &mut Renderer, title: string, width: i32, height: i32, targ
     r.atlas = ui.create(&r.objc, r.device, r.library)?
     r.environment = ibl.neutral(&r.objc, r.device, r.queue)?
     .Ok
-}
-
-// The shader library, compiled by the system from the source Storm carries
-// (shader.ddr, generated from shaders/storm.metal): the build needs no shader
-// compiler.
-unsafe fn library(r: &Renderer) -> Result<ptr, string> {
-    options := objc.make(&r.objc, r.objc.cls.mtl_compile_options)
-    compile: extern fn(ptr, ptr, ptr, ptr, ptr) -> ptr = ffi_fn(r.objc.msgSend)
-    mut error: ptr = ptr(0)
-    made := compile(r.device, r.objc.sel.new_library, objc.nsstring(&r.objc, shader.SOURCE), options, addr(&mut error))
-    r.objc.release(options)
-    if made == ptr(0) { return .Err("the shaders did not compile: " + device.reason(&r.objc, error)) }
-    .Ok(made)
 }
 
 // The mesh pipeline: culls back faces and tests depth. Glass is the same,
@@ -303,6 +296,7 @@ unsafe fn reset_pass_state(r: &mut Renderer) {
     r.bound_cull = -1
     r.bound_winding_set = false
     r.bound_depth = ptr(0)
+    r.bound_scene_shadow = false
     for i in 0..5 {
         r.bound_mat_tex[i] = ptr(0)
         r.bound_mat_samp[i] = ptr(0)
@@ -422,12 +416,12 @@ unsafe fn open_pass(r: &mut Renderer, descriptor: ptr, size_wide: u64, size_high
 // The mesh stream of one draw: checked, appended to the vertex buffer at
 // the frame's cursor, and bound for the vertex stage. False when it is not a
 // vertex list or the frame's vertex space has run out.
-unsafe fn append_vertices(r: &mut Renderer, vertices: &[]f32) -> bool {
+unsafe fn append_vertices(r: &mut Renderer, vertices: &[]f32, buffer_index: u64) -> bool {
     if vertices.len == 0 || vertices.len % gfx.VERTEX_FLOATS != 0 { return false }
     offset := r.vertex_cursor
     slot := r.frame_slot
     if !device.append(&r.vertices[slot], &mut r.vertex_cursor, u64(vertices.len) * 4, addr(&vertices[0])) { return false }
-    pass.vertex_buffer(&r.objc, r.encoder, r.vertices[slot].handle, offset, 0)
+    pass.vertex_buffer(&r.objc, r.encoder, r.vertices[slot].handle, offset, buffer_index)
     true
 }
 
@@ -448,7 +442,7 @@ unsafe fn shadow_model(r: &mut Renderer, model: &[f32; 16]) {
 
 unsafe fn record_shadow_mesh(r: &mut Renderer, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
     if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
-    if !append_vertices(&mut r, &vertices) { return .Err(NOT_A_MESH) }
+    if !append_vertices(&mut r, vertices, 0) { return .Err(NOT_A_MESH) }
     shadow_model(&mut r, model)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
     .Ok
@@ -458,7 +452,7 @@ unsafe fn record_shadow_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, m
     if r.pass != .Shadow { return .Err("a shadow mesh was drawn outside the shadow pass") }
     mesh := geometry.get(&r.meshes, handle)?
     shadow_model(&mut r, model)
-    geometry.record(&r.objc, r.encoder, &mesh)
+    geometry.record(&r.objc, r.encoder, &mesh, 0)
     .Ok
 }
 
@@ -569,12 +563,18 @@ unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16]) -> Resul
 // pass's encoder is new, so nothing it holds needs comparing against.
 unsafe fn bind_scene_light_and_env(r: &mut Renderer) {
     pass.fragment_bytes(&r.objc, r.encoder, addr(&r.sky), draw_data.LIGHT_BYTES, 2)
-    pass.fragment_texture(&r.objc, r.encoder, r.shadow_map, 0)
+    bind_scene_shadow(&mut r)
     pass.fragment_texture(&r.objc, r.encoder, r.environment.cube, 1)
     pass.fragment_texture(&r.objc, r.encoder, r.environment.irradiance, 2)
     pass.fragment_texture(&r.objc, r.encoder, r.environment.brdf, 3)
-    pass.fragment_sampler(&r.objc, r.encoder, r.shadow_sampler, 0)
     pass.fragment_sampler(&r.objc, r.encoder, r.environment.sampler, 1)
+}
+
+unsafe fn bind_scene_shadow(r: &mut Renderer) {
+    if r.bound_scene_shadow { return }
+    pass.fragment_texture(&r.objc, r.encoder, r.shadow_map, 0)
+    pass.fragment_sampler(&r.objc, r.encoder, r.shadow_sampler, 0)
+    r.bound_scene_shadow = true
 }
 
 unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
@@ -621,12 +621,13 @@ unsafe fn mesh_material(r: &mut Renderer, draw: &gfx.MeshDraw) {
     push := draw_data.pack_mesh(draw, textures.normal.id != 0)
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
     pass.fragment_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
+    bind_scene_shadow(&mut r)
     bind_material_textures(&mut r, textures)
 }
 
 unsafe fn record_mesh(r: &mut Renderer, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
     mesh_ready(&r, draw)?
-    if !append_vertices(&mut r, vertices) { return .Err(NOT_A_MESH) }
+    if !append_vertices(&mut r, vertices, 0) { return .Err(NOT_A_MESH) }
     mesh_material(&mut r, draw)
     pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
     .Ok
@@ -636,7 +637,48 @@ unsafe fn record_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, draw: &g
     mesh_ready(&r, draw)?
     mesh := geometry.get(&r.meshes, handle)?
     mesh_material(&mut r, draw)
-    geometry.record(&r.objc, r.encoder, &mesh)
+    geometry.record(&r.objc, r.encoder, &mesh, 0)
+    .Ok
+}
+
+unsafe fn check_program(r: &Renderer, draw: &gfx.PipelineDraw) -> Result<program.Program, string> {
+    require_scene(&r)?
+    id := draw.pipeline.id
+    if !program.live(&r.programs, id) { return .Err("invalid or expired pipeline handle") }
+    texture_id := draw.texture.id
+    if texture_id != 0 && !texture.sampleable(&r.textures, texture_id, r.active_target) {
+        return .Err("the custom draw texture is unavailable for sampling")
+    }
+    .Ok(r.programs[program.slot_of(id)].clone())
+}
+
+unsafe fn bind_program(r: &mut Renderer, selected: &program.Program, draw: &gfx.PipelineDraw) {
+    depth := match selected.depth { .Off => r.depth_off, .Read => r.depth_test, .Write => r.depth_write }
+    use_pipeline(&mut r, selected.pipeline.state, selected.pipeline.cull, depth)
+    texture_id := draw.texture.id
+    pass.vertex_bytes(&r.objc, r.encoder, addr(&draw.parameters[0]), program_bindings.PARAMETER_BYTES, program_bindings.PARAMETER_SLOT)
+    pass.fragment_bytes(&r.objc, r.encoder, addr(&draw.parameters[0]), program_bindings.PARAMETER_BYTES, program_bindings.PARAMETER_SLOT)
+    pass.fragment_texture(&r.objc, r.encoder, texture.image_of(&r.textures, texture_id), program_bindings.IMAGE_SLOT)
+    pass.fragment_sampler(&r.objc, r.encoder, texture.sampler_of(&r.textures, texture_id), program_bindings.IMAGE_SLOT)
+    r.bound_scene_shadow = false
+}
+
+unsafe fn record_program(r: &mut Renderer, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+    selected := check_program(&r, draw)?
+    if vertices.len == 0 || vertices.len % (3 * gfx.VERTEX_FLOATS) != 0 {
+        return .Err("a custom draw requires a complete triangle list")
+    }
+    if !append_vertices(&mut r, vertices, program_bindings.VERTEX_STREAM_SLOT) { return .Err(NOT_A_MESH) }
+    bind_program(&mut r, &selected, draw)
+    pass.triangles(&r.objc, r.encoder, u64(vertices.len / gfx.VERTEX_FLOATS))
+    .Ok
+}
+
+unsafe fn record_program_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, draw: &gfx.PipelineDraw) -> Result<(), string> {
+    selected := check_program(&r, draw)?
+    mesh := geometry.get(&r.meshes, handle)?
+    bind_program(&mut r, &selected, draw)
+    geometry.record(&r.objc, r.encoder, &mesh, program_bindings.VERTEX_STREAM_SLOT)
     .Ok
 }
 
@@ -736,6 +778,7 @@ unsafe fn destroy(r: &mut Renderer) {
     for i in 0..IN_FLIGHT { device.release_buffer(&r.objc, &mut r.vertices[i]) }
     geometry.destroy(&r.objc, &mut r.meshes)
     texture.destroy(&r.objc, &mut r.textures)
+    program.destroy(&r.objc, &mut r.programs)
     texture.destroy_flat(&r.objc, &mut r.flat)
     ui.destroy(&r.objc, &mut r.atlas)
     ibl.destroy(&r.objc, &mut r.environment)
@@ -974,6 +1017,24 @@ impl gfx.Device for Renderer {
             if !texture.sampleable(&self.textures, target.id, self.active_target) { return .Err("the render target is unavailable for sampling") }
             .Ok(gfx.Texture { id: target.id })
         }
+    }
+
+    fn supports_pipelines(&self) -> bool { true }
+
+    fn create_pipeline(&mut self, desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+        unsafe { program.install(&self.objc, self.device, &mut self.programs, desc, bundle) }
+    }
+
+    fn free_pipeline(&mut self, pipeline: gfx.Pipeline) {
+        unsafe { program.free(&self.objc, &mut self.programs, pipeline.id) }
+    }
+
+    fn draw_pipeline(&mut self, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        unsafe { record_program(&mut self, vertices, draw) }
+    }
+
+    fn draw_pipeline_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        unsafe { record_program_geometry(&mut self, handle, draw) }
     }
 
     fn post_process(&mut self, settings: &gfx.PostProcess) -> Result<(), string> {

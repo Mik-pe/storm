@@ -12,6 +12,7 @@ capability unsafe
 import gfx
 import .enums as enums
 import .objc as objc
+import .program_bindings as program_bindings
 import .records as records
 
 @link("c")
@@ -150,6 +151,17 @@ pub unsafe fn depth_state(rt: &objc.Runtime, device: ptr, compare: enums.Compare
 
 // ---- pipelines ----
 
+// The result is owned. The caller provides a pool for the source and NSError.
+pub unsafe fn shader_library(rt: &objc.Runtime, gpu: ptr, source: string) -> Result<ptr, string> {
+    options := objc.make(rt, rt.cls.mtl_compile_options)
+    compile: extern fn(ptr, ptr, ptr, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+    mut error: ptr = ptr(0)
+    made := compile(gpu, rt.sel.new_library, objc.nsstring(rt, source), options, addr(&mut error))
+    rt.release(options)
+    if made == ptr(0) { return .Err("the shaders did not compile: " + reason(rt, error)) }
+    .Ok(made)
+}
+
 // Which vertices a pipeline reads: none (a fullscreen triangle), the mesh
 // layout [x, y, z, nx, ny, nz], or the UI layout [x, y, u, v, r, g, b, a].
 pub enum Vertices { None = 0, Mesh = 1, Ui = 2 }
@@ -194,7 +206,7 @@ unsafe fn alpha_over(rt: &objc.Runtime, colour: ptr) {
 
 // Describe the vertex layout to the pipeline: attributes interleaved
 // in buffer 0.
-unsafe fn vertex_layout(rt: &objc.Runtime, descriptor: ptr, vertices: Vertices) {
+unsafe fn vertex_layout(rt: &objc.Runtime, descriptor: ptr, vertices: Vertices, buffer_index: u64) {
     layout := objc.make(rt, rt.cls.mtl_vertex_descriptor)
     attributes := objc.send(rt, layout, rt.sel.attributes)
     first := attachment(rt, attributes, 0)
@@ -211,18 +223,18 @@ unsafe fn vertex_layout(rt: &objc.Runtime, descriptor: ptr, vertices: Vertices) 
         uv := attachment(rt, attributes, 2)
         objc.tell_number(rt, uv, rt.sel.set_format, enums.vertex_format(.Float2))
         objc.tell_number(rt, uv, rt.sel.set_offset, u64(gfx.UV_OFFSET))
-        objc.tell_number(rt, uv, rt.sel.set_buffer_index, 0)
+        objc.tell_number(rt, uv, rt.sel.set_buffer_index, buffer_index)
         tangent := attachment(rt, attributes, 3)
         objc.tell_number(rt, tangent, rt.sel.set_format, enums.vertex_format(.Float4))
         objc.tell_number(rt, tangent, rt.sel.set_offset, u64(gfx.TANGENT_OFFSET))
-        objc.tell_number(rt, tangent, rt.sel.set_buffer_index, 0)
+        objc.tell_number(rt, tangent, rt.sel.set_buffer_index, buffer_index)
         objc.tell_number(rt, first, rt.sel.set_format, enums.vertex_format(.Float3))
         objc.tell_number(rt, second, rt.sel.set_format, enums.vertex_format(.Float3))
         objc.tell_number(rt, second, rt.sel.set_offset, u64(gfx.NORMAL_OFFSET))
     }
     objc.tell_number(rt, first, rt.sel.set_offset, 0)
-    for attribute in [first, second] { objc.tell_number(rt, attribute, rt.sel.set_buffer_index, 0) }
-    rows := attachment(rt, objc.send(rt, layout, rt.sel.layouts), 0)
+    for attribute in [first, second] { objc.tell_number(rt, attribute, rt.sel.set_buffer_index, buffer_index) }
+    rows := attachment(rt, objc.send(rt, layout, rt.sel.layouts), buffer_index)
     objc.tell_number(rt, rows, rt.sel.set_stride, stride)
     objc.tell_number(rt, rows, rt.sel.set_step_function, enums.vertex_step_function(.PerVertex))
     objc.tell_to(rt, descriptor, rt.sel.set_vertex_descriptor, layout)
@@ -236,34 +248,66 @@ unsafe fn vertex_layout(rt: &objc.Runtime, descriptor: ptr, vertices: Vertices) 
 pub unsafe fn pipeline(rt: &objc.Runtime, device: ptr, library: ptr, vertex: string, fragment: string,
     colour: enums.PixelFormat, depth: enums.PixelFormat, style: &Style) -> Result<Pipeline, string> {
     descriptor := objc.make(rt, rt.cls.mtl_render_pipeline_descriptor)
-    outcome := fill_pipeline(rt, device, library, vertex, fragment, colour, depth, style, descriptor)
-    rt.release(descriptor)
-    outcome
-}
-
-unsafe fn fill_pipeline(rt: &objc.Runtime, device: ptr, library: ptr, vertex: string, fragment: string,
-    colour: enums.PixelFormat, depth: enums.PixelFormat, style: &Style, descriptor: ptr) -> Result<Pipeline, string> {
-    vertex_function := objc.send_to(rt, library, rt.sel.new_function, objc.nsstring(rt, vertex))
-    if vertex_function == ptr(0) { return .Err("the shaders have no function " + vertex) }
-    objc.tell_to(rt, descriptor, rt.sel.set_vertex_function, vertex_function)
-    rt.release(vertex_function)
-    if fragment.len > 0 {
-        fragment_function := objc.send_to(rt, library, rt.sel.new_function, objc.nsstring(rt, fragment))
-        if fragment_function == ptr(0) { return .Err("the shaders have no function " + fragment) }
-        objc.tell_to(rt, descriptor, rt.sel.set_fragment_function, fragment_function)
-        rt.release(fragment_function)
-    }
-    colour_zero := attachment(rt, objc.send(rt, descriptor, rt.sel.color_attachments), 0)
-    objc.tell_number(rt, colour_zero, rt.sel.set_pixel_format, enums.pixel_format(colour))
-    objc.tell_number(rt, descriptor, rt.sel.set_depth_format, enums.pixel_format(depth))
-    if style.blend { alpha_over(rt, colour_zero) }
-    if style.vertices != .None { vertex_layout(rt, descriptor, style.vertices) }
+    defer { rt.release(descriptor) }
+    fill_functions(rt, descriptor, library, library, vertex, fragment)?
+    fill_attachments(rt, descriptor, colour, depth, style, 0)
     create: extern fn(ptr, ptr, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
     mut error: ptr = ptr(0)
     made := create(device, rt.sel.new_pipeline, descriptor, addr(&mut error))
     if made == ptr(0) { return .Err("the " + vertex + " pipeline was refused: " + reason(rt, error)) }
     cull := if style.vertices == .Mesh { enums.CullMode.Back } else { enums.CullMode.None }
     .Ok(Pipeline { state: made, cull: cull })
+}
+
+// Both direct scene and app-owned target passes use these attachment formats.
+pub unsafe fn programmable_pipeline(rt: &objc.Runtime, gpu: ptr, vertex: ptr, fragment: ptr,
+    blend: bool, cull: enums.CullMode) -> Result<Pipeline, string> {
+    descriptor := objc.make(rt, rt.cls.mtl_render_pipeline_descriptor)
+    defer { rt.release(descriptor) }
+    fill_functions(rt, descriptor, vertex, fragment, "storm_vertex", "storm_fragment")?
+    style := Style { vertices: .Mesh, blend: blend }
+    fill_attachments(rt, descriptor, .BGRA8Unorm, .Depth32Float, &style, program_bindings.VERTEX_STREAM_SLOT)
+
+    create: extern fn(ptr, ptr, ptr, u64, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+    selector := objc.selector(rt, c"newRenderPipelineStateWithDescriptor:options:reflection:error:")
+    mut reflection: ptr = ptr(0)
+    mut error: ptr = ptr(0)
+    made := create(gpu, selector, descriptor, enums.pipeline_option(.BindingAndBufferInfo), addr(&mut reflection), addr(&mut error))
+    if made == ptr(0) { return .Err("the custom shaders could not link: " + reason(rt, error)) }
+    match program_bindings.validate(rt, reflection) {
+        .Ok => .Ok(Pipeline { state: made, cull: cull }),
+        .Err(message) => { rt.release(made); .Err(message) },
+    }
+}
+
+unsafe fn fill_functions(rt: &objc.Runtime, descriptor: ptr, vertex_library: ptr, fragment_library: ptr,
+    vertex: string, fragment: string) -> Result<(), string> {
+    fill_function(rt, descriptor, vertex_library, vertex, .Vertex)?
+    if fragment.len > 0 {
+        fill_function(rt, descriptor, fragment_library, fragment, .Fragment)?
+    }
+    .Ok
+}
+
+unsafe fn fill_function(rt: &objc.Runtime, descriptor: ptr, library: ptr, name: string, stage: enums.FunctionType) -> Result<(), string> {
+    function := objc.send_to(rt, library, rt.sel.new_function, objc.nsstring(rt, name))
+    if function == ptr(0) { return .Err("the shaders have no function " + name) }
+    defer { rt.release(function) }
+    if objc.number(rt, function, objc.selector(rt, c"functionType")) != enums.function_type(stage) {
+        return .Err("the shader function " + name + " has the wrong stage")
+    }
+    selector := match stage { .Vertex => rt.sel.set_vertex_function, .Fragment => rt.sel.set_fragment_function }
+    objc.tell_to(rt, descriptor, selector, function)
+    .Ok
+}
+
+unsafe fn fill_attachments(rt: &objc.Runtime, descriptor: ptr, colour: enums.PixelFormat,
+    depth: enums.PixelFormat, style: &Style, buffer_index: u64) {
+    colour_zero := attachment(rt, objc.send(rt, descriptor, rt.sel.color_attachments), 0)
+    objc.tell_number(rt, colour_zero, rt.sel.set_pixel_format, enums.pixel_format(colour))
+    objc.tell_number(rt, descriptor, rt.sel.set_depth_format, enums.pixel_format(depth))
+    if style.blend { alpha_over(rt, colour_zero) }
+    if style.vertices != .None { vertex_layout(rt, descriptor, style.vertices, buffer_index) }
 }
 
 // Why Metal said no: the error's own description.

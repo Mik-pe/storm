@@ -1,0 +1,78 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import gfx.texture_ids as ids
+import sys
+import .device as device
+import .enums as enums
+import .objc as objc
+
+const CAPACITY: i32 = 64
+
+pub struct Program { id: i64, pipeline: device.Pipeline, depth: gfx.PipelineDepth }
+
+fn empty() -> Program {
+    unsafe { Program { id: 0, pipeline: device.no_pipeline(), depth: .Off } }
+}
+
+unsafe fn identity(slot: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("pipeline identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(slot, serial * 2 + 1))
+        }
+    }
+    .Err("pipeline identities are exhausted")
+}
+
+pub fn live(table: &[]Program, id: i64) -> bool {
+    slot := ids.index(id)
+    id > 0 && slot >= 0 && slot < table.len && table[slot].id == id
+}
+
+pub fn slot_of(id: i64) -> i32 { ids.index(id) }
+
+pub unsafe fn install(rt: &objc.Runtime, gpu: ptr, table: &mut []Program,
+    desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+    mut slot := 0
+    while slot < table.len && table[slot].id != 0 { slot = slot + 1 }
+    if slot == CAPACITY { return .Err("the pipeline table is full") }
+    id := identity(slot)?
+    cull: enums.CullMode = match desc.cull { .None => .None, .Front => .Front, .Back => .Back }
+    pool := rt.poolPush()
+    defer { rt.poolPop(pool) }
+    vertex := match device.shader_library(rt, gpu, bundle.vertex.source) {
+        .Ok(library) => library,
+        .Err(reason) => { return .Err("custom vertex shader: " + reason) },
+    }
+    defer { rt.release(vertex) }
+    fragment := match device.shader_library(rt, gpu, bundle.fragment.source) {
+        .Ok(library) => library,
+        .Err(reason) => { return .Err("custom fragment shader: " + reason) },
+    }
+    defer { rt.release(fragment) }
+    made := device.programmable_pipeline(rt, gpu, vertex, fragment, desc.surface == .Blended, cull)?
+    value := Program { id: id, pipeline: made, depth: desc.depth }
+    if slot == table.len { table.push(value) }
+    else { table[slot] = value }
+    .Ok(gfx.Pipeline { id: id })
+}
+
+pub unsafe fn free(rt: &objc.Runtime, table: &mut []Program, id: i64) {
+    if !live(&table, id) { return }
+    slot := slot_of(id)
+    // A reference held by a recording or submitted command buffer survives
+    // revoking the public handle or reusing this table slot.
+    rt.release(table[slot].pipeline.state)
+    table[slot] = empty()
+}
+
+pub unsafe fn destroy(rt: &objc.Runtime, table: &mut []Program) {
+    for i in 0..table.len {
+        if table[i].id != 0 { rt.release(table[i].pipeline.state) }
+    }
+    table.clear()
+}
