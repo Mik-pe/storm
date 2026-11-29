@@ -2,8 +2,8 @@
 capability stdio, filesystem
 
 import .args
-import .controls
 import core
+import core.clock
 import gfx
 import gfx.readback
 import input
@@ -17,12 +17,6 @@ import ui.widgets as widgets
 
 const GLYPHS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;!?/-+()[]%&*#@=<>_|~ –·•… åäö ÅÄÖ éÉ ²³"
 
-// Report why the backend refused, close it, and stop with a failure.
-fn stop<B: gfx.Device>(move window: B, message: string) -> Result<(), string> {
-    window.close()
-    .Err(message.clone())
-}
-
 pub fn shadow_view(sun: core.Vec3, center: core.Vec3, radius: f32) -> core.Mat4 {
     scene_renderer.shadow_view(sun, center, radius)
 }
@@ -30,77 +24,153 @@ pub fn shadow_view(sun: core.Vec3, center: core.Vec3, radius: f32) -> core.Mat4 
 pub enum GameLaunch { Game, Preview }
 pub enum Launch { Workspace, Game, Preview }
 
-// Projects own simulation, level files and HUD. The host owns the window,
-// rendering and GPU resources. The renderer takes geometry from the active graph.
+pub struct Output {
+    view: scene_renderer.View,
+    shadows: bool,
+    finish: gfx.PostProcess,
+    // The visible sky may be stylized independently of the lighting probe.
+    environment: Option<gfx.Sky>,
+}
+
+impl Output {
+    pub fn new(camera: &input.Camera, aspect: f32, move sky: gfx.Sky) -> Self {
+        eye := camera.position
+        view := scene_renderer.View { projection: camera.view_projection(aspect),
+            inverse_projection: input.inverse_view_projection(camera, aspect), mesh: gfx.mesh_view([eye.x, eye.y, eye.z]), sky: move sky }
+        Self { view: move view, shadows: false, finish: gfx.PostProcess { antialias: false, strength: 0.0 }, environment: .None }
+    }
+}
+
+@derive(Eq)
+pub enum Action { Idle, TogglePause, Step, Restart, Studio, Scene(string), Quit }
+
+pub struct Commands {
+    toggle_pause: bool, step: bool, restart: bool, workspace: bool, scene: Option<string>, quit: bool,
+}
+
+impl Commands {
+    pub fn from_action(move action: Action) -> Self {
+        mut commands := Self { toggle_pause: false, step: false, restart: false, workspace: false, scene: .None, quit: false }
+        match action {
+            .Idle => {},
+            .TogglePause => { commands.toggle_pause = true },
+            .Step => { commands.step = true },
+            .Restart => { commands.restart = true },
+            .Studio => { commands.workspace = true },
+            .Scene(id) => { commands.scene = .Some(id.clone()) },
+            .Quit => { commands.quit = true },
+        }
+        commands
+    }
+}
+
+pub struct HudFrame {
+    width: f32, height: f32, pointer: widgets.Pointer, navigation: ui_view.Navigation, entry: ui_view.Entry,
+    wheel: f32, paused: bool, exact: bool, can_edit: bool,
+}
+
+// Projects own the scene, its assets and the presentation of its simulation.
+// A successful scene switch replaces the entire active scene. On failure
+// the project keeps the previous scene active.
 pub trait Project {
     fn graph(&self) -> &scenegraph.Graph from self
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, tick: Tick, paused: bool, capturing: bool,
-        camera: input.Camera, custom_eye: bool, sky: &mut gfx.Sky) -> input.Camera
-
-    fn sphere_geometry(&self) -> []f32 { gfx.sphere(24, 12) }
+    fn commands(&mut self, keys: &gfx.Input, move action: Action) -> Commands { Commands::from_action(move action) }
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {}
+    fn fixed_update(&mut self, input: &gfx.Input) {}
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> Output
+    fn sphere_geometry(&self) -> []f32 { [] }
     fn labels(&self) -> []string { [] }
     fn reload(&mut self, now: f64) -> Result<bool, string> { .Ok(false) }
     fn restart(&mut self) {}
-    fn graded(&self) -> bool { false }
-    fn mesh_view(&self, eye: core.Vec3) -> gfx.MeshView { gfx.mesh_view([eye.x, eye.y, eye.z]) }
-
-    // The HUD of a playtest: one view through `controls.draw_view` (or the
-    // project's own), drawn after the scene and before `ui_draw`. The state
-    // it keeps between frames is the `Hud` the host owns.
-    fn draw_hud(&mut self, hud: &mut controls.Hud, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &controls.Frame) -> controls.Action
+    fn wants_hud(&self) -> bool { false }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &HudFrame) -> Action { .Idle }
 }
 
-// The game's transport: whether the level is being edited, run, or run one
-// tick at a time. One value, so "paused in the studio" cannot be written.
+// Static callbacks pair the same project and device at every resource boundary.
+pub struct ProjectLifecycle<B, P> {
+    setup: Option<fn(&mut P, &mut B, &[]string, &gfx.FrameSize) -> Result<(), string>>,
+    switch_scene: Option<fn(&mut P, &mut B, string) -> Result<(), string>>,
+    release: Option<fn(&mut P, &mut B)>,
+}
+
+impl ProjectLifecycle<B, P> {
+    pub fn new() -> Self { Self { setup: .None, switch_scene: .None, release: .None } }
+}
+
 pub enum Mode { Workspace, Running, Paused }
 
-// What one frame does to the level, decided by the transport.
-pub enum Tick {
-    // Nothing: the studio is up, or the frame is a capture.
-    None,
-    // One simulation tick while paused.
-    Step,
-    // The elapsed seconds with these controls (running).
-    Advance(f64),
-}
+pub struct Simulation { ticks: i32, alpha: f32 }
 
 pub struct Transport {
     mode: Mode,
-    // The frame grading: `None` follows the level's theme until E is pressed.
-    grade: Option<bool>,
+    clock: clock.FixedClock,
+    input: gfx.Input,
+    exact: bool,
 }
 
 impl Transport {
-    pub fn new(mode: Mode, grade: Option<bool>) -> Transport { Transport { mode: mode, grade: grade } }
+    pub fn new(mode: Mode) -> Self {
+        Self { mode: mode, clock: clock.FixedClock::new(), input: gfx.Input::empty(), exact: true }
+    }
 
     pub fn mode(&self) -> Mode { self.mode }
     pub fn playing(&self) -> bool { self.mode != .Workspace }
     pub fn paused(&self) -> bool { self.mode == .Paused }
-    // What the frame is graded with: a choice, else the theme's.
-    pub fn graded(&self, theme_grade: bool) -> bool { self.grade.unwrap_or(theme_grade) }
 
-    // Leave the studio for the game, at the level's start.
-    pub fn play(&mut self) { self.mode = .Running }
+    pub fn reset(&mut self) {
+        self.clock = clock.FixedClock::new()
+        self.input = gfx.Input::empty()
+        self.exact = true
+    }
 
-    // The transport's answer to this frame's keys, HUD action and elapsed
-    // seconds. Captures preserve the simulated position of the current tick.
-    pub fn apply(&mut self, keys: &gfx.Input, action: controls.Action, theme_grade: bool, dt: f64, capturing: bool) -> Tick {
-        if action == .Studio { self.mode = .Workspace }
-        if self.mode == .Workspace { return .None }
-        if keys.hit(.E) { self.grade = .Some(!self.graded(theme_grade)) }
-        if action == .Restart || keys.hit(.R) {
-            self.mode = .Running
+    pub fn play(&mut self) {
+        self.mode = .Running
+        self.reset()
+    }
+
+    pub fn advance(&mut self, commands: &Commands, input: &gfx.Input, elapsed: f64, capturing: bool) -> Simulation {
+        if commands.workspace {
+            self.mode = .Workspace
+            self.reset()
         }
-        if action == .TogglePause || keys.hit(.Q) {
+        if self.mode == .Workspace { return Simulation { ticks: 0, alpha: 1.0 } }
+        if commands.restart { self.play() }
+        if commands.toggle_pause {
             self.mode = if self.mode == .Paused { .Running } else { .Paused }
+            self.reset()
         }
-        if capturing { return .None }
+        if capturing { return Simulation { ticks: 0, alpha: 1.0 } }
         if self.mode == .Paused {
-            // One step per press: the Step button's action, not a held key.
-            if action == .Step { return .Step }
-            return .None
+            if commands.step {
+                self.input = input.clone()
+                return Simulation { ticks: 1, alpha: 1.0 }
+            }
+            return Simulation { ticks: 0, alpha: 1.0 }
         }
-        .Advance(dt)
+        // Edges and relative motion survive a fast display frame without a tick.
+        // Held states and absolute pointer position always come from the newest sample.
+        self.input.held = input.held
+        self.input.pressed = self.input.pressed.bit_or(input.pressed)
+        self.input.mouse.x = input.mouse.x
+        self.input.mouse.y = input.mouse.y
+        self.input.mouse.buttons = input.mouse.buttons
+        self.input.mouse.pressed = self.input.mouse.pressed.bit_or(input.mouse.pressed)
+        self.input.mouse.dx += input.mouse.dx
+        self.input.mouse.dy += input.mouse.dy
+        self.input.mouse.scroll += input.mouse.scroll
+        ticks := self.clock.advance(elapsed)
+        if ticks > 0 { self.exact = false }
+        Simulation { ticks: ticks, alpha: if self.exact { 1.0 } else { self.clock.alpha() } }
+    }
+
+    pub fn tick_input(&mut self) -> gfx.Input {
+        keys := self.input.clone()
+        self.input.pressed = 0
+        self.input.mouse.pressed = 0
+        self.input.mouse.dx = 0.0
+        self.input.mouse.dy = 0.0
+        self.input.mouse.scroll = 0.0
+        keys
     }
 }
 
@@ -121,16 +191,14 @@ pub fn navigation(keys: &gfx.Input) -> ui_view.Navigation {
 // instantiates the same loop with NoWorkspace and depends only on this package.
 pub trait Workspace {
     fn available(&self) -> bool
-    fn poll_tools(&mut self) -> bool { false }
     fn renders_on_request(&self) -> bool { false }
-    fn text_focused(&self) -> bool { false }
     fn capture_path(&self) -> string { "" }
     fn captured(&mut self, result: Result<(), string>) {}
     fn labels(&self) -> []string { [] }
     fn graph(&self) -> &scenegraph.Graph from self
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, camera: input.Camera) -> input.Camera
-    fn shadows(&self) -> bool
-    fn finish(&self) -> gfx.PostProcess
+    fn output(&mut self, frame: &gfx.Frame, dt: f64) -> Output
+    fn sphere_geometry(&self) -> []f32 { [] }
+    fn wants_close(&self, keys: &gfx.Input) -> bool { false }
     fn wants_play(&mut self) -> bool
     fn overlay(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, pointer: &widgets.Pointer, details: &Overlay)
 }
@@ -140,46 +208,52 @@ struct NoWorkspace { graph: scenegraph.Graph }
 impl Workspace for NoWorkspace {
     fn available(&self) -> bool { false }
     fn graph(&self) -> &scenegraph.Graph from self { &self.graph }
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, camera: input.Camera) -> input.Camera { camera }
-    fn shadows(&self) -> bool { false }
-    fn finish(&self) -> gfx.PostProcess { gfx.PostProcess { antialias: false, strength: 0.0 } }
+    fn output(&mut self, frame: &gfx.Frame, dt: f64) -> Output {
+        Output::new(&input.Camera::new(core.vec3(0.0, 0.0, 0.0)), 1.0, gfx.no_sky())
+    }
     fn wants_play(&mut self) -> bool { false }
     fn overlay(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, pointer: &widgets.Pointer, details: &Overlay) {}
 }
 
-pub struct WorkspaceInit { camera: input.Camera, width: f32, height: f32 }
+pub struct WorkspaceLifecycle<B, W> {
+    setup: Option<fn(&mut W, &mut B, &[]string, &gfx.FrameSize) -> Result<(), string>>,
+    poll: Option<fn(&mut W, &mut B) -> bool>,
+    release: Option<fn(&mut W, &mut B)>,
+}
 
-fn no_setup<B: gfx.Device>(tools: &mut NoWorkspace, window: &mut B, argv: &[]string, init: &WorkspaceInit) -> Result<(), string> { .Ok }
+impl WorkspaceLifecycle<B, W> {
+    pub fn new() -> Self { Self { setup: .None, poll: .None, release: .None } }
+}
 
 pub fn run<B: gfx.Backend, P: Project>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
-    argv: &[]string, move initial: P, launch: GameLaunch, shot: string) -> Result<(), string> {
+    argv: &[]string, move initial: P, hooks: ProjectLifecycle<B, P>, launch: GameLaunch, shot: string) -> Result<(), string> {
     mode := if launch == .Preview { Launch.Preview } else { Launch.Game }
-    drive<B, P, NoWorkspace>(open, title, argv, move initial, NoWorkspace { graph: scenegraph.Graph::new() }, no_setup<B>, mode, shot)
+    drive<B, P, NoWorkspace>(open, title, argv, move initial, NoWorkspace { graph: scenegraph.Graph::new() }, move hooks, WorkspaceLifecycle<B, NoWorkspace>::new(), mode, shot)
 }
 
 // The original native entry point adapts a window that owns both roles.
 pub fn drive<B: gfx.Backend, P: Project, W: Workspace>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
     argv: &[]string, move initial: P, move tools: W,
-    setup: fn(&mut W, &mut B, &[]string, &WorkspaceInit) -> Result<(), string>, launch: Launch, shot: string) -> Result<(), string> {
+    hooks: ProjectLifecycle<B, P>, workspace_hooks: WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
     size := default_size(launch)
     window := open(title, size.width, size.height)?
     port := Events<B, NativeEvents> { source: NativeEvents {}, poll: native_poll<B>, text: native_text<B> }
-    drive_port(move window, move port, argv, move initial, move tools, setup, launch, shot)
+    drive_port(move window, move port, argv, move initial, move tools, move hooks, move workspace_hooks, launch, shot)
 }
 
 // A project can combine a graphics device with an independent frame source,
 // for example an embedded view, a replay, or a host-owned event loop.
 pub fn run_on<B: gfx.Device, H: gfx.FrameSource, P: Project>(move window: B, move source: H,
-    argv: &[]string, move initial: P, launch: GameLaunch, shot: string) -> Result<(), string> {
+    argv: &[]string, move initial: P, hooks: ProjectLifecycle<B, P>, launch: GameLaunch, shot: string) -> Result<(), string> {
     mode := if launch == .Preview { Launch.Preview } else { Launch.Game }
-    drive_on(move window, move source, argv, move initial, NoWorkspace { graph: scenegraph.Graph::new() }, no_setup<B>, mode, shot)
+    drive_on(move window, move source, argv, move initial, NoWorkspace { graph: scenegraph.Graph::new() }, move hooks, WorkspaceLifecycle<B, NoWorkspace>::new(), mode, shot)
 }
 
 pub fn drive_on<B: gfx.Device, H: gfx.FrameSource, P: Project, W: Workspace>(move window: B, move source: H,
     argv: &[]string, move initial: P, move tools: W,
-    setup: fn(&mut W, &mut B, &[]string, &WorkspaceInit) -> Result<(), string>, launch: Launch, shot: string) -> Result<(), string> {
+    hooks: ProjectLifecycle<B, P>, workspace_hooks: WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
     port := Events<B, H> { source: move source, poll: host_poll<B, H>, text: host_text<B, H> }
-    drive_port(move window, move port, argv, move initial, move tools, setup, launch, shot)
+    drive_port(move window, move port, argv, move initial, move tools, move hooks, move workspace_hooks, launch, shot)
 }
 
 struct NativeEvents {}
@@ -210,11 +284,45 @@ fn write_capture<B: gfx.Device>(window: &mut B, path: string) -> Result<(), stri
     }
 }
 
+fn has_environment(previous: &Option<gfx.Sky>, sky: &gfx.Sky) -> bool {
+    match previous {
+        .None => false,
+        .Some(old) => {
+            for i in 0..4 {
+                if old.sun[i] != sky.sun[i] || old.sun_color[i] != sky.sun_color[i] ||
+                    old.zenith[i] != sky.zenith[i] || old.horizon[i] != sky.horizon[i] { return false }
+            }
+            old.diffuse_fill == sky.diffuse_fill
+        },
+    }
+}
+
 fn drive_port<B: gfx.Device, H, P: Project, W: Workspace>(move mut window: B, move mut events: Events<B, H>,
-    argv: &[]string, move initial: P, move tools: W,
-    setup: fn(&mut W, &mut B, &[]string, &WorkspaceInit) -> Result<(), string>, launch: Launch, shot: string) -> Result<(), string> {
-    mut project := move initial
-    mut workspace := move tools
+    argv: &[]string, move mut project: P, move mut workspace: W,
+    hooks: ProjectLifecycle<B, P>, workspace_hooks: WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
+    result := loop_frames(&mut window, &mut events, argv, &mut project, &mut workspace, &hooks, &workspace_hooks, launch, shot)
+    match &hooks.release { .Some(release) => release(&mut project, &mut window), .None => {} }
+    match &workspace_hooks.release { .Some(release) => release(&mut workspace, &mut window), .None => {} }
+    window.close()
+    move result
+}
+
+fn load_atlas<B: gfx.Device>(window: &mut B, font: string, density: f32, game_labels: &[]string, studio_labels: &[]string) -> Result<text.Atlas, string> {
+    face := text.load_face(font, ui.RASTER_SIZE * density)
+    if !face.ok { return .Err("font missing: " + face.error) }
+    mut atlas := text.Atlas::new(1024, 1024)
+    if !atlas.add_text(&face, GLYPHS) { return .Err("could not pack UI glyphs") }
+    for label in game_labels {
+        if !atlas.add_text(&face, label) { return .Err("could not pack scene glyphs") }
+    }
+    for label in studio_labels { _ := atlas.add_text(&face, label) }
+    window.ui_atlas(atlas.copy_pixels(), atlas.size(), atlas.size())?
+    .Ok(move atlas)
+}
+
+fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: &mut Events<B, H>,
+    argv: &[]string, project: &mut P, workspace: &mut W,
+    hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
     has_tools := workspace.available() && launch != .Preview && (shot.len == 0 || launch == .Workspace)
     playing := launch != .Workspace
     exporting := launch == .Preview
@@ -223,134 +331,93 @@ fn drive_port<B: gfx.Device, H, P: Project, W: Workspace>(move mut window: B, mo
     device := window.device_name()
     if !exporting { print("device=" + device) }
     capturing := shot.len > 0
-    if capturing {
-        captured := window.capture_next()
-        if captured.is_err() { return stop(move window, captured.unwrap_err()) }
+    if capturing { window.capture_next()? }
+
+    initial_frame := events.poll(&mut events.source, &mut window)
+    size := if initial_frame.width > 0 && initial_frame.height > 0 { initial_frame.size() } else { default_size(launch) }
+    match &hooks.setup {
+        .Some(setup) => { setup(&mut project, &mut window, argv, &size)? },
+        .None => {},
+    }
+    if has_tools {
+        match &workspace_hooks.setup {
+            .Some(setup) => { setup(&mut workspace, &mut window, argv, &size)? },
+            .None => {},
+        }
     }
 
     mut sphere_vertices := project.sphere_geometry()
+    workspace_sphere := if has_tools { workspace.sphere_geometry() } else { [] }
+    mut action := Action.Idle
+    mut transport := Transport::new(if playing { .Running } else { .Workspace })
+    mut environment: Option<gfx.Sky> = .None
 
-    custom_eye := args.flag(argv, "--eye")
-    backdrop: [f32; 4] = [0.24, 0.34, 0.38, 1.0]
-    mut hud := controls.Hud::new()
-    mut action := controls.Action.Idle
-
-    start := args.aim(argv)
-    mut camera := input.Camera::new(start.position)
-    camera.yaw = start.yaw
-    camera.pitch = start.pitch
-    camera.fov = 0.85
-    initial_frame := events.poll(&mut events.source, &mut window)
-    size := if initial_frame.width > 0 && initial_frame.height > 0 { initial_frame.size() } else { default_size(launch) }
-    if has_tools {
-        ready := setup(&mut workspace, &mut window, argv, &WorkspaceInit { camera: camera.clone(), width: f32(size.width), height: f32(size.height) })
-        if ready.is_err() { return stop(move window, ready.unwrap_err()) }
-    }
-
-    // --- lighting: one sun, shared by the sky dome and every surface ---
-    sun := core.normalize(core.vec3(-0.72, 0.88, 0.58))
-    mut sun_push: [f32; 4] = [sun.x, sun.y, sun.z, 3.1]
-    mut sun_color_push: [f32; 4] = [1.0, 0.91, 0.76, 1.0]
-    mut zenith_push: [f32; 4] = [0.13, 0.20, 0.26, 1.0]
-    mut horizon_push: [f32; 4] = [0.70, 0.61, 0.52, 1.0]
-    // Sun view-projection: the light sits back along the sun direction and looks
-    // at the middle of the scene through a box wide enough for the whole demo.
-    light_target := core.vec3(0.0, 0.9, 0.0)
-    light_eye := core.add(light_target, core.scale(sun, 16.0))
-    light_vp := shadow_view(sun, light_target, 10.0)
-    mut light_dir_c: [f32; 4] = [sun.x, sun.y, sun.z, core.dot(light_eye, sun)]
-    sky := gfx.sky_params(sun_push, sun_color_push, zenith_push, horizon_push, light_vp.m, light_dir_c)
-    // The environment maps are built once from the same sky the dome draws,
-    // so reflections and irradiance agree with what is visible.
-    if window.features().environment {
-        environment := window.build_environment(&sky)
-        if environment.is_err() { return stop(move window, environment.unwrap_err()) }
-    }
-
-    disable_post := args.flag(argv, "--no-post")
-    enable_post := args.flag(argv, "--effects") && !disable_post
-    grade: Option<bool> = if disable_post { .Some(false) } else if enable_post { .Some(true) } else { .None }
-    mut transport := Transport::new(if playing { .Running } else { .Workspace }, grade)
-    shadows := !args.flag(argv, "--no-shadows")
-    antialias := !args.flag(argv, "--no-aa")
-
-    // --- editor text: --font <path>, else the platform's UI font ---
-    // The glyphs are rasterized at the display's density (2 on Retina), so
-    // they are sharp there and the same size everywhere: the canvas asks the
-    // atlas how large they are.
+    game_hud := project.wants_hud()
+    has_ui := has_tools || game_hud
+    // Rasterize at display density so the point-based layout stays fixed.
     mut density := if size.scale.is_finite() && size.scale > 0.0 { size.scale } else { 1.0 }
-    font := text.find_font(args.value(argv, "--font"))
-    if font.len == 0 {
-        return stop(move window, "no UI font found; pass --font <path>")
-    }
-    mut face := text.load_face(font, ui.RASTER_SIZE * density)
-    if !face.ok {
-        return stop(move window, "font missing: " + face.error)
-    }
-    mut atlas := text.Atlas::new(1024, 1024)
-    if !atlas.add_text(&face, GLYPHS) { return stop(move window, "could not pack UI glyphs") }
-    for label in project.labels() {
-        if !atlas.add_text(&face, label) { return stop(move window, "could not pack scene glyphs") }
-    }
-    tool_labels := if has_tools { workspace.labels() } else { [] }
-    for label in &tool_labels {
-        _ := atlas.add_text(&face, label)
-    }
-    pixels := atlas.copy_pixels()
-    atlas_size := atlas.size()
-    uploaded := window.ui_atlas(pixels, atlas_size, atlas_size)
-    if uploaded.is_err() { return stop(move window, uploaded.unwrap_err()) }
+    font := if has_ui { text.find_font(args.value(argv, "--font")) } else { "" }
+    if has_ui && font.len == 0 { return .Err("no UI font found; pass --font <path>") }
+    mut atlas: Option<text.Atlas> = .None
     mut canvas := ui.Canvas::new()
     mut fps: f32 = 0.0
 
     mut renderer := scene_renderer.Renderer::new()
     mut frames: i64 = 0
-    mut previous := 0.0
-    mut running := true
+    mut previous: Option<f64> = .None
     mut first := Option<gfx.Frame>.Some(initial_frame)
-    while running {
+    while true {
         frame := match replace(&mut first, .None) {
             .Some(sample) => sample.clone(),
             .None => events.poll(&mut events.source, &mut window),
         }
-        if frame.closed || (frame.input.hit(gfx.Key.Escape) && (transport.playing() || !workspace.text_focused())) { running = false; continue }
-        mut dt := if previous == 0.0 { 0.016 } else { frame.time - previous }
-        previous = frame.time
+        if frame.closed || (!transport.playing() && workspace.wants_close(&frame.input)) { break }
+        mut commands := if transport.playing() { project.commands(&frame.input, replace(&mut action, .Idle)) } else { Commands::from_action(.Idle) }
+        if commands.quit { break }
+        if !has_tools { commands.workspace = false }
+        elapsed := match previous { .Some(time) => frame.time - time, .None => 0.0 }
+        previous = .Some(frame.time)
+        dt := if elapsed.is_finite() && elapsed > 0.0 { elapsed } else { 0.0 }
         if frames > 0 && dt > 0.0 {
             instant := f32(1.0 / dt)
             fps = if fps == 0.0 { instant } else { fps * 0.9 + instant * 0.1 }
         }
 
-        if frame.width <= 0 || frame.height <= 0 { continue }
         mut scene_reloaded := false
         if !capturing {
-            match project.reload(frame.time) {
-                .Ok(changed) => { scene_reloaded = changed },
-                .Err(message) => { _ := sys.eprint("storm: scene reload: " + message) },
+            match commands.scene {
+                .Some(id) => {
+                    switched := match &hooks.switch_scene {
+                        .Some(switch) => switch(&mut project, &mut window, id.clone()),
+                        .None => Result<(), string>.Err("unknown scene: " + id),
+                    }
+                    match switched {
+                        .Ok => { scene_reloaded = true },
+                        .Err(message) => { _ := sys.eprint("storm: " + message) },
+                    }
+                },
+                .None => {
+                    match project.reload(frame.time) {
+                        .Ok(changed) => { scene_reloaded = changed },
+                        .Err(message) => { _ := sys.eprint("storm: scene reload: " + message) },
+                    }
+                },
             }
         }
-        labels_changed := has_tools && workspace.poll_tools()
-        if scene_reloaded { sphere_vertices = project.sphere_geometry() }
+        labels_changed := if has_tools {
+            match &workspace_hooks.poll { .Some(poll) => poll(&mut workspace, &mut window), .None => false }
+        } else { false }
+        if scene_reloaded {
+            transport.reset()
+            sphere_vertices = project.sphere_geometry()
+        }
         density_changed := frame.scale.is_finite() && frame.scale > 0.0 && density != frame.scale
-        if density_changed {
-            face = text.load_face(font, ui.RASTER_SIZE * frame.scale)
-            if !face.ok { return stop(move window, "font missing: " + face.error) }
-            density = frame.scale
-        }
-        if scene_reloaded || labels_changed || density_changed {
-            mut fresh := text.Atlas::new(atlas_size, atlas_size)
-            if !fresh.add_text(&face, GLYPHS) { return stop(move window, "could not pack UI glyphs") }
-            for label in project.labels() {
-                if !fresh.add_text(&face, label) { return stop(move window, "could not pack scene glyphs") }
-            }
-            if has_tools {
-                for label in workspace.labels() {
-                    _ := fresh.add_text(&face, label)
-                }
-            }
-            updated := window.ui_atlas(fresh.copy_pixels(), atlas_size, atlas_size)
-            if updated.is_err() { return stop(move window, updated.unwrap_err()) }
-            atlas = move fresh
+        if density_changed { density = frame.scale }
+        if has_ui && (atlas.is_none() || scene_reloaded || labels_changed || density_changed) {
+            labels := if game_hud { project.labels() } else { [] }
+            tool_labels := if has_tools { workspace.labels() } else { [] }
+            fresh := load_atlas(&mut window, font, density, &labels, &tool_labels)?
+            atlas = .Some(move fresh)
         }
 
         mut tool_capture := if has_tools { workspace.capture_path() } else { "" }
@@ -370,77 +437,66 @@ fn drive_port<B: gfx.Device, H, P: Project, W: Workspace>(move mut window: B, mo
             project.restart()
             transport.play()
         }
-        if action == .Studio && !has_tools { action = .Idle }
-        was_playing := transport.playing()
-        if was_playing && (action == .Restart || frame.input.hit(.R)) { project.restart() }
-        tick := if was_playing { transport.apply(&frame.input, action, project.graded(), dt, capturing) } else { Tick.None }
+        if commands.restart { project.restart() }
+        simulation := transport.advance(&commands, &frame.input, if scene_reloaded { 0.0 } else { dt }, capturing)
         playing := transport.playing()
-        aspect := f32(frame.width) / f32(frame.height)
-        frame_size := frame.size()
-        mut view_camera := camera
-        mut frame_sky := sky.clone()
         if playing {
-            frame_sky.horizon = backdrop.clone()
-            view_camera = project.update(&frame, dt, tick, transport.paused(), capturing, camera, custom_eye, &mut frame_sky)
-        } else {
-            camera = workspace.update(&frame, dt, camera)
-            view_camera = camera
+            if frame.width > 0 && frame.height > 0 { project.sample(&frame, dt, transport.paused()) }
+            for _ in 0..simulation.ticks { project.fixed_update(&transport.tick_input()) }
         }
-        action = .Idle
-        eye := view_camera.position
-        mesh_camera := if playing { project.mesh_view(eye) } else { gfx.mesh_view([eye.x, eye.y, eye.z]) }
-        view := scene_renderer.View { projection: view_camera.view_projection(aspect),
-            inverse_projection: input.inverse_view_projection(&view_camera, aspect), mesh: mesh_camera, sky: frame_sky }
+        if frame.width <= 0 || frame.height <= 0 { continue }
+        output := if playing { project.output(&frame, simulation.alpha) } else { workspace.output(&frame, dt) }
+        if window.features().environment {
+            lighting := output.environment.unwrap_or(output.view.sky.clone())
+            if !has_environment(&environment, &lighting) {
+                window.build_environment(&lighting)?
+                environment = .Some(lighting.clone())
+            }
+        }
+        frame_size := frame.size()
         drawn := if playing {
-            strength: f32 = if transport.graded(project.graded()) { 1.0 } else { 0.0 }
-            finish := gfx.PostProcess { antialias: antialias, strength: strength }
-            renderer.draw_view(&mut window, project.graph(), &frame_size, &view, &sphere_vertices, shadows, &finish)
+            renderer.draw_view(&mut window, project.graph(), &frame_size, &output.view, &sphere_vertices, output.shadows, &output.finish)
         } else {
-            renderer.draw_view(&mut window, workspace.graph(), &frame_size, &view, &sphere_vertices, workspace.shadows(), &workspace.finish())
+            renderer.draw_view(&mut window, workspace.graph(), &frame_size, &output.view, &workspace_sphere, output.shadows, &output.finish)
         }
         passes := match drawn {
             .Ok(.Ready(count)) => count,
             .Ok(.Skipped) => { continue },
-            .Err(message) => { return stop(move window, message) },
+            .Err(message) => { return .Err(message.clone()) },
         }
 
-        canvas.clear()
-        mouse := frame.input.mouse
-        pointer := widgets.Pointer::at(mouse.x, mouse.y, frame.input.button_hit(gfx.Button.Left), frame.input.button_down(gfx.Button.Left))
-        if playing {
-            paused := transport.paused()
-            entry := ui_view.Entry { text: events.text(&mut events.source, &mut window), erase: frame.input.hit(.Backspace) }
-            action = project.draw_hud(&mut hud, &mut canvas, &atlas, &controls.Frame {
-                width: f32(frame.width), height: f32(frame.height), pointer: pointer, navigation: navigation(&frame.input),
-                entry: entry, wheel: mouse.scroll,
-                paused: paused, exact: paused || capturing, can_edit: has_tools,
-            })
-        } else {
-            workspace.overlay(&mut canvas, &atlas, &pointer, &Overlay {
-                width: f32(frame.width), height: f32(frame.height), wheel: mouse.scroll, fps: fps, passes: passes, device: device.clone(), keys: frame.input.clone(), text: events.text(&mut events.source, &mut window),
-            })
+        match &atlas {
+            .Some(packed) => {
+                canvas.clear()
+                mouse := frame.input.mouse
+                pointer := widgets.Pointer::at(mouse.x, mouse.y, frame.input.button_hit(gfx.Button.Left), frame.input.button_down(gfx.Button.Left))
+                if playing && game_hud {
+                    paused := transport.paused()
+                    entry := ui_view.Entry { text: events.text(&mut events.source, &mut window), erase: frame.input.hit(.Backspace) }
+                    action = project.draw_hud(&mut canvas, packed, &HudFrame {
+                        width: f32(frame.width), height: f32(frame.height), pointer: pointer, navigation: navigation(&frame.input),
+                        entry: entry, wheel: mouse.scroll, paused: paused, exact: simulation.alpha == 1.0, can_edit: has_tools,
+                    })
+                } else if !playing {
+                    workspace.overlay(&mut canvas, packed, &pointer, &Overlay {
+                        width: f32(frame.width), height: f32(frame.height), wheel: mouse.scroll, fps: fps, passes: passes, device: device.clone(), keys: frame.input.clone(), text: events.text(&mut events.source, &mut window),
+                    })
+                }
+                window.ui_draw(canvas.take(), [f32(frame.width), f32(frame.height)])?
+            },
+            .None => {},
         }
-        match window.ui_draw(canvas.take(), [f32(frame.width), f32(frame.height)]) {
-            .Ok => {},
-            .Err(message) => { return stop(move window, message) },
-        }
-        ended := window.end()
-        if ended.is_err() {
-            return stop(move window, ended.unwrap_err())
-        }
-        frames = ended.unwrap()
+        frames = window.end()?
         if tool_capture.len > 0 { workspace.captured(write_capture(&mut window, tool_capture)) }
         if capturing {
             match write_capture(&mut window, shot) {
                 .Ok => { if !exporting { _ := sys.eprint("storm: wrote " + shot) } },
-                .Err(message) => { return stop(move window, message) },
+                .Err(message) => { return .Err(message.clone()) },
             }
-            running = false
-            continue
+            break
         }
-        if limit > 0 && frames >= limit { running = false }
+        if limit > 0 && frames >= limit { break }
     }
-    window.close()
     if !exporting { print("storm frames=" + frames.str()) }
     .Ok
 }

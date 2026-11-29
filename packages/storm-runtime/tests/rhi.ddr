@@ -1,7 +1,6 @@
 capability filesystem
 
 import ..src.runtime
-import ..src.controls
 import core
 import gfx
 import input
@@ -12,33 +11,45 @@ import text
 import ui
 
 // A host with its own input, timing and output size. It doesn't implement Device.
-struct Host { samples: i32 }
+struct Host { samples: i32, lifecycle: bool }
 
 impl gfx.FrameSource for Host {
     fn poll(&mut self) -> gfx.Frame {
         self.samples += 1
         width := if self.samples == 1 { 2 } else { 4 }
+        mut input := gfx.Input::empty()
+        if self.lifecycle {
+            if self.samples == 1 || self.samples == 4 { input.pressed = u32(1).shl(i32(gfx.Key.Space)) }
+            if self.samples == 3 { input.pressed = u32(1).shl(i32(gfx.Key.A)) }
+            if self.samples == 4 { input.pressed = input.pressed.bit_or(u32(1).shl(i32(gfx.Key.D))) }
+            time := [0.0, 0.020, 0.035, 0.050, 0.055, 0.060]
+            return gfx.Frame { closed: self.samples > 5, width: width, height: 2, scale: 2.0,
+                time: time[self.samples - 1], resized: true, input: input }
+        }
         gfx.Frame { closed: self.samples > 2, width: width, height: 2, scale: 2.0,
-            time: f64(self.samples) * 0.016, resized: true, input: gfx.Input::empty() }
+            time: f64(self.samples) * 0.016, resized: true, input: input }
     }
     fn take_text(&mut self) -> string { "host input" }
 }
 
 // This basic device has no native window, filesystem, shadows, IBL or post pass.
+enum Mode { Capture, FailFrame, Lifecycle, FailSetup }
+
 struct MemoryDevice {
-    begins: i32, scenes: i32, ends: i32, draws: i32, request_capture: bool, fail: bool, extent: gfx.PixelSize,
+    begins: i32, scenes: i32, ends: i32, draws: i32, request_capture: bool, mode: Mode, extent: gfx.PixelSize,
+    uploaded: i64, released: i64,
 }
 
-fn device(fail: bool) -> MemoryDevice {
+fn device(mode: Mode) -> MemoryDevice {
     extent := gfx.PixelSize { width: 0, height: 0 }
-    MemoryDevice { begins: 0, scenes: 0, ends: 0, draws: 0, request_capture: false, fail: fail, extent: extent }
+    MemoryDevice { begins: 0, scenes: 0, ends: 0, draws: 0, request_capture: false, mode: mode, extent: extent, uploaded: 0, released: 0 }
 }
 
 impl gfx.Device for MemoryDevice {
     fn device_name(&self) -> string { "memory" }
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
         self.begins += 1
-        if self.fail { return .Err("device lost") }
+        if self.mode == .FailFrame { return .Err("device lost") }
         assert(request.mesh_bytes == u64(36) * u64(gfx.VERTEX_BYTES))
         size := request.size.unwrap()
         self.extent = size.pixels()?
@@ -60,17 +71,25 @@ impl gfx.Device for MemoryDevice {
         surface: gfx.Surface) -> Result<(), string> {
         assert(params[3] == 0.0)
         self.draws += 1
+        if self.mode == .Lifecycle { assert(textures.base.id == if self.draws == 1 { 1 } else { 2 }) }
         .Ok
     }
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
-        .Err("this test does not load textures")
+        assert(pixels.len == 4 && width == 1 && height == 1)
+        self.uploaded += 1
+        .Ok(gfx.Texture { id: self.uploaded })
     }
-    fn free_texture(&mut self, texture: gfx.Texture) {}
+    fn free_texture(&mut self, texture: gfx.Texture) {
+        self.released += 1
+        assert(texture.id == self.released)
+    }
     fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> {
+        assert(self.mode == .Capture || self.mode == .FailFrame)
         assert(width > 0 && pixels.len == width * height)
         .Ok
     }
     fn ui_draw(&mut self, vertices: []f32, screen: [f32; 2]) -> Result<(), string> {
+        assert(self.mode == .Capture)
         assert(screen[0] == 4.0 && screen[1] == 2.0)
         .Ok
     }
@@ -88,27 +107,92 @@ impl gfx.Device for MemoryDevice {
     }
     fn end(&mut self) -> Result<i64, string> { self.ends += 1; .Ok(i64(self.ends)) }
     fn close(move self) {
-        if self.fail { assert(self.begins == 1 && self.scenes == 0 && self.ends == 0) }
-        else { assert(self.begins == 2 && self.scenes == 1 && self.draws == 1 && self.ends == 1) }
+        assert(self.released == self.uploaded)
+        match self.mode {
+            .Capture => { assert(self.begins == 2 && self.scenes == 1 && self.draws == 1 && self.ends == 1) },
+            .FailFrame => { assert(self.begins == 1 && self.scenes == 0 && self.ends == 0) },
+            .Lifecycle => { assert(self.begins == 5 && self.scenes == 4 && self.draws == 4 && self.ends == 4 && self.uploaded == 2) },
+            .FailSetup => { assert(self.begins == 0 && self.uploaded == 1) },
+        }
     }
 }
 
-struct Project { scene: scene.Graph }
+struct Project {
+    scene: scene.Graph, texture: gfx.Texture,
+    mode: Mode, ticks: i32, switched: bool, switches: i32,
+}
 
-fn level() -> Project {
+fn level(mode: Mode) -> Project {
     mut world := scene.Graph::new()
     node := world.create_root(core.vec3(0.0, 0.0, 0.0))
     _ := world.set_shape(node, .Cube)
     world.propagate()
-    Project { scene: move world }
+    Project { scene: move world, texture: gfx.no_texture(), mode: mode, ticks: 0, switched: false, switches: 0 }
+}
+
+fn load_texture<B: gfx.Device>(project: &mut Project, device: &mut B) -> Result<(), string> {
+    sampler := gfx.sampler()
+    texture := device.upload_texture([u8(0), 0, 0, 255], 1, 1, .Srgb, &sampler)?
+    material := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    _ := project.scene.set_material(project.scene.nodes()[0], scene.textured(move material, texture))
+    if project.texture.id != 0 { device.free_texture(project.texture) }
+    project.texture = texture
+    .Ok
+}
+
+fn setup<B: gfx.Device>(project: &mut Project, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    assert(size.width == 2 && size.height == 2 && size.scale == 2.0)
+    load_texture(&mut project, &mut device)?
+    if project.mode == .FailSetup { return .Err("setup refused") }
+    .Ok
+}
+
+fn release<B: gfx.Device>(project: &mut Project, device: &mut B) {
+    if project.texture.id != 0 { device.free_texture(project.texture) }
+}
+
+fn switch_scene<B: gfx.Device>(project: &mut Project, device: &mut B, id: string) -> Result<(), string> {
+    project.switches += 1
+    assert(project.ticks == 1)
+    if id == "missing" {
+        assert(project.switched && project.switches == 2)
+        return .Err("unknown test scene")
+    }
+    assert(id == "second" && !project.switched)
+    load_texture(&mut project, &mut device)?
+    project.switched = true
+    .Ok
+}
+
+fn lifecycle() -> runtime.ProjectLifecycle<MemoryDevice, Project> {
+    runtime.ProjectLifecycle<MemoryDevice, Project> {
+        setup: .Some(setup<MemoryDevice>), switch_scene: .Some(switch_scene<MemoryDevice>), release: .Some(release<MemoryDevice>),
+    }
 }
 
 impl runtime.Project for Project {
     fn graph(&self) -> &scene.Graph from self { &self.scene }
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, tick: runtime.Tick, paused: bool, capturing: bool,
-        camera: input.Camera, custom_eye: bool, sky: &mut gfx.Sky) -> input.Camera { camera }
-    fn draw_hud(&mut self, hud: &mut controls.Hud, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &controls.Frame) -> controls.Action {
-        assert(frame.entry.text == "host input")
+    fn commands(&mut self, keys: &gfx.Input, move action: runtime.Action) -> runtime.Commands {
+        if keys.hit(.A) { return runtime.Commands::from_action(.Scene("second")) }
+        if keys.hit(.D) { return runtime.Commands::from_action(.Scene("missing")) }
+        runtime.Commands::from_action(move action)
+    }
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        assert(self.mode == .Lifecycle && self.ticks < 2 && keys.hit(.Space))
+        self.ticks += 1
+    }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> runtime.Output {
+        if self.mode == .Lifecycle {
+            if frame.time == 0.035 || frame.time == 0.050 {
+                assert(self.switched && self.ticks == 1 && alpha == 1.0)
+            }
+            if frame.time == 0.055 { assert(self.switched && self.ticks == 2 && (alpha - 0.2).abs() < 0.00001) }
+        }
+        runtime.Output::new(&input.Camera::new(core.vec3(0.0, 0.0, 0.0)), f32(frame.width) / f32(frame.height), gfx.no_sky())
+    }
+    fn wants_hud(&self) -> bool { self.mode == .Capture || self.mode == .FailFrame }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &runtime.HudFrame) -> runtime.Action {
+        assert(self.mode == .Capture && frame.entry.text == "host input" && frame.exact)
         .Idle
     }
 }
@@ -119,7 +203,7 @@ impl runtime.Project for Project {
     defer { _ := fs.remove_all(temp.value) }
     shot := temp.value + "/frame.ppm"
     options: []string = ["--effects"]
-    outcome := runtime.run_on(device(false), Host { samples: 0 }, &options, level(), .Preview, shot)
+    outcome := runtime.run_on(device(.Capture), Host { samples: 0, lifecycle: false }, &options, level(.Capture), lifecycle(), .Preview, shot)
     assert(outcome.is_ok())
     data := sys.read_u8_limit(shot, 256)
     header := "P6\n8 4\n255\n"
@@ -130,6 +214,17 @@ impl runtime.Project for Project {
 
 @test fn a_resize_does_not_hide_a_device_failure() {
     options: []string = []
-    outcome := runtime.run_on(device(true), Host { samples: 0 }, &options, level(), .Game, "")
+    outcome := runtime.run_on(device(.FailFrame), Host { samples: 0, lifecycle: false }, &options, level(.FailFrame), lifecycle(), .Game, "")
     assert(outcome.is_err() && outcome.unwrap_err() == "device lost")
+}
+
+@test fn a_project_uses_device_resources_and_replaces_scenes_without_requiring_a_font() {
+    options := ["--font", "/missing/scene-font"]
+    result := runtime.run_on(device(.Lifecycle), Host { samples: 0, lifecycle: true }, &options, level(.Lifecycle), lifecycle(), .Game, "")
+    assert(result.is_ok())
+}
+
+@test fn failed_project_setup_releases_its_resources_before_device_close() {
+    result := runtime.run_on(device(.FailSetup), Host { samples: 0, lifecycle: true }, &[], level(.FailSetup), lifecycle(), .Game, "")
+    assert(result.is_err() && result.unwrap_err() == "setup refused")
 }

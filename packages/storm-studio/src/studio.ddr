@@ -188,8 +188,8 @@ pub fn launch_mode(argv: &[]string, fallback: runtime.Launch) -> runtime.Launch 
 }
 
 struct Workspace {
-    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
-    packed_query: string, headless: bool, handles: []gfx.Texture,
+    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, camera: input.Camera, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
+    packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture,
 }
 
 impl Workspace {
@@ -198,8 +198,8 @@ impl Workspace {
         Self { graph: scenegraph.Graph::new(),
             study: gallery.Study { hub: missing, floor: missing, ring: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
-            baseline: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), glass_visible: true, collectibles: missing,
-            agent: agent.session(directory), packed_query: "", headless: headless, handles: [] }
+            baseline: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), camera: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), glass_visible: true, collectibles: missing,
+            agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [] }
     }
 }
 
@@ -212,8 +212,20 @@ fn reset_collectibles(workspace: &mut Workspace) {
     game.spawn_under(&mut workspace.graph, workspace.collectibles)
 }
 
-fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, init: &runtime.WorkspaceInit) -> Result<(), string> {
-    workspace.baseline = init.camera.clone()
+pub fn camera(argv: &[]string) -> input.Camera {
+    start := args.aim(argv, core.vec3(0.0, 0.9, 0.0)).unwrap_or(args.Aim {
+        position: core.vec3(0.0, 4.0, 10.8), yaw: 0.0, pitch: -0.22,
+    })
+    mut camera := input.Camera::new(start.position)
+    camera.yaw = start.yaw
+    camera.pitch = start.pitch
+    camera.fov = 0.85
+    camera
+}
+
+fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    workspace.baseline = camera(argv)
+    workspace.camera = workspace.baseline.clone()
     workspace.study = gallery.build(&mut workspace.graph)
     reset_collectibles(&mut workspace)
     workspace.graph.propagate()
@@ -222,9 +234,11 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
     glb := args.value(argv, "--glb")
     mut selected := workspace.study.ring
     if glb.len > 0 {
-        vp := init.camera.view_projection(init.width / init.height)
+        width := f32(size.width)
+        height := f32(size.height)
+        vp := workspace.camera.view_projection(width / height)
         selected = load_model_into(&mut window, &mut workspace, glb,
-            core.vec3(0.0, gallery.PLINTH_TOP, 0.0), &vp, &view(init.width, init.height), init.width, init.height)?
+            core.vec3(0.0, gallery.PLINTH_TOP, 0.0), &vp, &view(width, height), width, height)?
         gallery.clear_pieces(&mut workspace.graph, &workspace.study)
     }
     workspace.graph.propagate()
@@ -235,16 +249,22 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
     .Ok
 }
 
+fn release<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) {
+    for handle in workspace.handles { window.free_texture(handle) }
+    workspace.handles = []
+}
+
+fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool {
+    agent.poll(&mut workspace.agent, &mut workspace.editor, &mut workspace.graph, sys.now_ms())
+    refresh := replace(&mut workspace.agent.labels_changed, false) || workspace.packed_query != workspace.editor.query
+    if refresh { workspace.packed_query = workspace.editor.query.clone() }
+    refresh
+}
+
 impl runtime.Workspace for Workspace {
     fn available(&self) -> bool { true }
     fn renders_on_request(&self) -> bool { self.headless }
-    fn text_focused(&self) -> bool { editor.typing(&self.editor) }
-    fn poll_tools(&mut self) -> bool {
-        agent.poll(&mut self.agent, &mut self.editor, &mut self.graph, sys.now_ms())
-        refresh := replace(&mut self.agent.labels_changed, false) || self.packed_query != self.editor.query
-        if refresh { self.packed_query = self.editor.query.clone() }
-        refresh
-    }
+    fn wants_close(&self, keys: &gfx.Input) -> bool { keys.hit(.Escape) && !editor.typing(&self.editor) }
     fn capture_path(&self) -> string {
         if self.agent.capture.len == 0 { "" } else { self.agent.capture + "/frame.ppm" }
     }
@@ -262,9 +282,10 @@ impl runtime.Workspace for Workspace {
         for node in self.graph.nodes() { labels.push(self.graph.name(node)) }
         labels
     }
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, previous: input.Camera) -> input.Camera {
-        mut camera := previous
-        elapsed := if dt > 0.1 { 0.1 } else { dt }
+    fn output(&mut self, frame: &gfx.Frame, dt: f64) -> runtime.Output {
+        mut camera := self.camera.clone()
+        initial := replace(&mut self.first_frame, false)
+        elapsed := if initial && dt == 0.0 { 0.016 } else if dt > 0.1 { 0.1 } else { dt }
         keys := &frame.input
         if !editor.typing(&self.editor) {
             over_view := editor.in_viewport(&self.editor, keys.mouse.x, keys.mouse.y, f32(frame.width), f32(frame.height))
@@ -289,12 +310,14 @@ impl runtime.Workspace for Workspace {
         }
         self.graph.propagate()
         _ := game.collect_orbs(&mut self.graph, camera.position)
-        camera
+        self.camera = camera.clone()
+        aspect := f32(frame.width) / f32(frame.height)
+        mut result := runtime.Output::new(&camera, aspect, gallery.lighting())
+        result.shadows = self.editor.shadows
+        result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
+        result
     }
-    fn shadows(&self) -> bool { self.editor.shadows }
-    fn finish(&self) -> gfx.PostProcess {
-        gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
-    }
+    fn sphere_geometry(&self) -> []f32 { gfx.sphere(24, 12) }
     fn wants_play(&mut self) -> bool { replace(&mut self.editor.play_requested, false) }
     fn overlay(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, pointer: &widgets.Pointer, details: &runtime.Overlay) {
         editor.draw(&mut self.editor, &mut canvas, atlas, &mut self.graph, pointer, &editor.Frame {
@@ -325,20 +348,22 @@ fn workspace_for(session: &Option<mailbox.Session>, argv: &[]string) -> Workspac
 }
 
 pub fn run<B: gfx.Backend, P: runtime.Project>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
-    argv: &[]string, move initial: P, launch: runtime.Launch, shot: string) -> Result<(), string> {
+    argv: &[]string, move initial: P, hooks: runtime.ProjectLifecycle<B, P>, launch: runtime.Launch, shot: string) -> Result<(), string> {
     mut session := open_session(argv, launch, shot)?
     defer { close_session(&mut session) }
     workspace := workspace_for(&session, argv)
-    runtime.drive<B, P, Workspace>(open, title, argv, move initial, move workspace, setup<B>, launch, shot)
+    workspace_hooks := runtime.WorkspaceLifecycle<B, Workspace> { setup: .Some(setup<B>), poll: .Some(poll_tools<B>), release: .Some(release<B>) }
+    runtime.drive<B, P, Workspace>(open, title, argv, move initial, move workspace, move hooks, move workspace_hooks, launch, shot)
 }
 
 pub fn run_on<B: gfx.Device, H: gfx.FrameSource, P: runtime.Project>(move window: B, move source: H,
-    argv: &[]string, move initial: P, launch: runtime.Launch, shot: string) -> Result<(), string> {
+    argv: &[]string, move initial: P, hooks: runtime.ProjectLifecycle<B, P>, launch: runtime.Launch, shot: string) -> Result<(), string> {
     mut session := match open_session(argv, launch, shot) {
         .Ok(opened) => move opened,
         .Err(reason) => { window.close(); return .Err(reason) },
     }
     defer { close_session(&mut session) }
     workspace := workspace_for(&session, argv)
-    runtime.drive_on(move window, move source, argv, move initial, move workspace, setup<B>, launch, shot)
+    workspace_hooks := runtime.WorkspaceLifecycle<B, Workspace> { setup: .Some(setup<B>), poll: .Some(poll_tools<B>), release: .Some(release<B>) }
+    runtime.drive_on(move window, move source, argv, move initial, move workspace, move hooks, move workspace_hooks, launch, shot)
 }

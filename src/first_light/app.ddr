@@ -5,19 +5,38 @@ import .play
 import scene
 import runtime
 import runtime.args as args
-import runtime.controls as controls
 import runtime.watch as watch
 import text
 import ui
+import ui.view as ui_view
+import .controls
 import .play_view
 
 pub struct Game {
     session: play.Session, view: play_view.View, watcher: watch.Watch,
+    eye: Option<input.Camera>, environment: gfx.Sky, finish: gfx.PostProcess, shadows: bool,
+    interaction: ui_view.State,
+}
+
+fn lighting() -> gfx.Sky {
+    sun := core.normalize(core.vec3(-0.72, 0.88, 0.58))
+    gfx.sky_params([sun.x, sun.y, sun.z, 3.1], [1.0, 0.91, 0.76, 1.0],
+        [0.13, 0.20, 0.26, 1.0], [0.70, 0.61, 0.52, 1.0], core.identity().m, [sun.x, sun.y, sun.z, 0.0])
 }
 
 pub fn project(move session: play.Session, move watcher: watch.Watch) -> Result<Game, string> {
     view := play_view.build(&session)
-    .Ok(Game { session: move session, view: move view, watcher: move watcher })
+    .Ok(Game { session: move session, view: move view, watcher: move watcher, eye: .None, environment: lighting(),
+        finish: gfx.PostProcess { antialias: true, strength: 0.0 }, shadows: true, interaction: ui_view.State::new() })
+}
+
+pub fn flags(move common: []args.Flag) -> []args.Flag {
+    mut all := move common
+    all.push(args.Flag { name: "--play", args: "", text: "run First light" })
+    all.push(args.Flag { name: "--scene", args: "FILE", text: "load a First light level from a scene file" })
+    all.push(args.Flag { name: "--watch", args: "", text: "with --scene: reload when the file is saved" })
+    all.push(args.Flag { name: "--mcp", args: "", text: "serve the First light tools over MCP stdio" })
+    all
 }
 
 pub fn load(argv: &[]string) -> Result<Game, string> {
@@ -29,6 +48,46 @@ pub fn load(argv: &[]string) -> Result<Game, string> {
     source := if path.len > 0 { play.read_source(path)? } else { "" }
     level := if path.len > 0 { play.decode(source)? } else { play.demo() }
     project(play.start(&level), watch.new(if watching { path } else { "" }, source))
+}
+
+fn install(game: &mut Game, level: &play.Scene) {
+    session := play.start(level)
+    game.view = play_view.build(&session)
+    game.session = move session
+    game.interaction = ui_view.State::new()
+}
+
+fn install_path(game: &mut Game, id: string) -> Result<(), string> {
+    source := play.read_source(id)?
+    level := play.decode(source)?
+    install(&mut game, &level)
+    if game.watcher.path.len > 0 { game.watcher = watch.new(id, source) }
+    .Ok
+}
+
+fn setup<B: gfx.Device>(game: &mut Game, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    if args.flag(argv, "--eye") {
+        start := args.aim(argv, core.vec3(0.0, 0.9, 0.0)).unwrap_or(args.Aim {
+            position: core.vec3(0.0, 4.0, 10.8), yaw: 0.0, pitch: -0.22,
+        })
+        mut camera := input.Camera::new(start.position)
+        camera.yaw = start.yaw
+        camera.pitch = start.pitch
+        camera.fov = 0.85
+        game.eye = .Some(camera)
+    }
+    game.shadows = !args.flag(argv, "--no-shadows")
+    game.finish.antialias = !args.flag(argv, "--no-aa")
+    game.finish.strength = if args.flag(argv, "--effects") && !args.flag(argv, "--no-post") { 1.0 } else { 0.0 }
+    .Ok
+}
+
+pub fn lifecycle<B: gfx.Device>() -> runtime.ProjectLifecycle<B, Game> {
+    runtime.ProjectLifecycle<B, Game> { setup: .Some(setup<B>), switch_scene: .Some(switch_scene<B>), release: .None }
+}
+
+fn switch_scene<B: gfx.Device>(game: &mut Game, device: &mut B, id: string) -> Result<(), string> {
+    install_path(&mut game, id)
 }
 
 impl runtime.Project for Game {
@@ -43,10 +102,7 @@ impl runtime.Project for Game {
         if self.watcher.path.len == 0 { return .Ok(false) }
         match watch.poll(&mut self.watcher, now, play.read_source, play.decode)? {
             .Some(level) => {
-                session := play.start(&level)
-                view := play_view.build(&session)
-                self.session = move session
-                self.view = move view
+                install(&mut self, &level)
                 .Ok(true)
             },
             .None => .Ok(false),
@@ -55,28 +111,41 @@ impl runtime.Project for Game {
     fn restart(&mut self) {
         self.session = play.start(&self.session.scene)
     }
-    fn update(&mut self, frame: &gfx.Frame, dt: f64, tick: runtime.Tick, paused: bool, capturing: bool,
-        camera: input.Camera, custom_eye: bool, sky: &mut gfx.Sky) -> input.Camera {
-        aspect := f32(frame.width) / f32(frame.height)
-        _ := dt
-        input := play_view.controls(&frame.input)
-        match tick {
-            .Step => play.step(&mut self.session, input),
-            .Advance(seconds) => { _ := play.advance(&mut self.session, seconds, input) },
-            .None => {},
+    fn commands(&mut self, keys: &gfx.Input, move action: runtime.Action) -> runtime.Commands {
+        mut commands := runtime.Commands::from_action(move action)
+        if !commands.workspace && keys.hit(.E) {
+            self.finish.strength = 1.0 - self.finish.strength
         }
-        play_view.sync(&mut self.view, &self.session, paused || capturing)
-        area := play_view.framing(&self.view, &self.session, paused || capturing)
+        commands.restart = commands.restart || keys.hit(.R)
+        commands.toggle_pause = commands.toggle_pause || keys.hit(.Q)
+        commands.quit = commands.quit || keys.hit(.Escape)
+        commands
+    }
+    fn fixed_update(&mut self, input: &gfx.Input) {
+        play.step(&mut self.session, play_view.controls(input))
+    }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> runtime.Output {
+        aspect := f32(frame.width) / f32(frame.height)
+        play_view.sync(&mut self.view, &self.session, alpha)
+        area := play_view.framing(&self.view, &self.session, alpha)
+        mut sky := self.environment.clone()
+        sky.horizon = [0.24, 0.34, 0.38, 1.0]
         sun := core.vec3(sky.sun[0], sky.sun[1], sky.sun[2])
         radius := 4.0 + core.length(area.extent)
         sky.light_vp = runtime.shadow_view(sun, area.center, radius).m
         sky.light_dir_c = [sun.x, sun.y, sun.z, core.dot(area.center, sun) + radius * 1.6]
-        if custom_eye { camera } else { play_view.camera(&area, aspect) }
+        camera := match self.eye { .Some(eye) => eye.clone(), .None => play_view.camera(&area, aspect) }
+        mut result := runtime.Output::new(&camera, aspect, move sky)
+        result.shadows = self.shadows
+        result.finish = self.finish.clone()
+        result.environment = .Some(self.environment.clone())
+        result
     }
-    fn draw_hud(&mut self, hud: &mut controls.Hud, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &controls.Frame) -> controls.Action {
-        action := controls.draw_view(&mut hud.interaction, &mut canvas, atlas, frame, &controls.Playbar {
+    fn wants_hud(&self) -> bool { true }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &runtime.HudFrame) -> runtime.Action {
+        action := controls.draw_view(&mut self.interaction, &mut canvas, atlas, frame, &controls.Playbar {
             title: self.session.scene.name.clone(), tick: self.session.tick, has_player: self.session.player >= 0,
-            has_goal: self.view.has_goal, won: self.session.won, restarts: play.restarts(&self.session),
+            has_goal: self.view.has_goal, won: self.session.won, restarts: self.session.restarts,
         })
         if watch.failed(&self.watcher) { controls.reload_error(&mut canvas, atlas, frame.width) }
         action
