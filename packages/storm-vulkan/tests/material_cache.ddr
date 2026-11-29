@@ -1,0 +1,175 @@
+capability unsafe
+
+import gfx
+import std.ffi as ffi
+import vk.enums as enums
+import vk.layout as vk
+import ..src.state
+import ..src.texture
+
+@repr(C)
+struct Calls {
+    made: i32, reset: i32, allocated: i32, written: i32, destroyed: i32, capacity: u32,
+    views: [ptr; 5], samplers: [ptr; 5],
+}
+
+extern "C" fn pool(device: ptr, info: ptr, allocator: ptr, out: ptr) -> i32 {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        info_owner: u8 = 0
+        details := ffi.from_ptr<vk.DescriptorPoolCreateInfo>(info).as_ref(&info_owner).unwrap()
+        calls.made += 1
+        calls.capacity = details.maxSets
+        store_ptr(out, ptr(usize(calls.made)))
+        0
+    }
+}
+
+extern "C" fn reset(device: ptr, pool_handle: ptr, flags: u32) -> i32 {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.reset += 1
+        0
+    }
+}
+
+extern "C" fn take(device: ptr, info: ptr, out: ptr) -> i32 {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        info_owner: u8 = 0
+        details := ffi.from_ptr<vk.DescriptorSetAllocateInfo>(info).as_ref(&info_owner).unwrap()
+        assert(details.descriptorSetCount == 1 && details.descriptorPool != ptr(0))
+        calls.allocated += 1
+        store_ptr(out, ptr(usize(calls.allocated)))
+        0
+    }
+}
+
+extern "C" fn write(device: ptr, count: u32, specs: ptr, copies: u32, copy_specs: ptr) {
+    unsafe {
+        assert(count == 5 && copies == 0)
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        info_owner: u8 = 0
+        writes := ffi.from_ptr<[vk.WriteDescriptorSet; 5]>(specs).as_ref(&info_owner).unwrap()
+        calls.written += 1
+        for i in 0..5 {
+            item := &writes[i]
+            assert(item.dstSet == ptr(usize(calls.allocated)) && item.dstBinding == u32(i))
+            assert(item.descriptorCount == 1 && item.descriptorType == enums.descriptor_type(.CombinedImageSampler))
+            image := ffi.from_ptr<vk.DescriptorImageInfo>(item.pImageInfo).as_ref(&info_owner).unwrap()
+            assert(image.imageLayout == enums.image_layout(.ShaderReadOnlyOptimal))
+            calls.views[i] = image.imageView
+            calls.samplers[i] = image.sampler
+        }
+    }
+}
+
+extern "C" fn destroy_pool(device: ptr, pool_handle: ptr, allocator: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.destroyed += 1
+    }
+}
+
+extern "C" fn destroy_layout(device: ptr, layout: ptr, allocator: ptr) {}
+
+unsafe fn connect(r: &mut state.Renderer, device: ptr, slots: ptr) {
+    r.device = device
+    r.material.table = slots
+    r.material.flat.view = ptr(1500)
+    r.material.flat.sampler = ptr(1501)
+    r.api.CreateDescriptorPool = pool
+    r.api.ResetDescriptorPool = reset
+    r.api.AllocateDescriptorSets = take
+    r.api.UpdateDescriptorSets = write
+    r.api.DestroyDescriptorPool = destroy_pool
+    r.api.DestroyDescriptorSetLayout = destroy_layout
+}
+
+unsafe fn texture_at(table: &mut texture.Table, slot: i32) -> gfx.Texture {
+    table.slots[slot].image = ptr(1)
+    table.slots[slot].view = ptr(usize(100 + slot))
+    table.slots[slot].sampler = ptr(usize(200 + slot))
+    gfx.Texture { id: texture.claim(&mut table, slot).unwrap() }
+}
+
+unsafe fn dispose(r: &mut state.Renderer) {
+    r.material.table = ptr(0)
+    r.material.flat = zeroed()
+    texture.destroy(&mut r)
+}
+
+@test fn a_material_set_is_immutable_and_uses_all_five_handles() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut table: texture.Table = zeroed()
+        mut calls: Calls = zeroed()
+        connect(&mut r, addr(&mut calls), addr(&mut table))
+        defer { dispose(&mut r) }
+        table.slots[0].view = ptr(100)
+        table.slots[0].sampler = ptr(200)
+        maps := gfx.Textures { base: texture_at(&mut table, 1), metallic_roughness: texture_at(&mut table, 2),
+            normal: texture_at(&mut table, 3), occlusion: texture_at(&mut table, 4), emissive: texture_at(&mut table, 5) }
+        assert(texture.begin_frame(&mut r).is_ok())
+        assert(calls.made == 0 && r.material.cache == ptr(0))
+        full := texture.bind(&mut r, &maps)
+        assert(full == ptr(1) && calls.made == 1 && calls.reset == 0 && calls.written == 1)
+        for i in 0..5 {
+            assert(calls.views[i] == ptr(usize(101 + i)) && calls.samplers[i] == ptr(usize(201 + i)))
+        }
+        assert(texture.bind(&mut r, &maps) == full && calls.allocated == 1 && calls.written == 1)
+
+        for i in 0..5 {
+            mut changed := maps.clone()
+            match i {
+                0 => { changed.base = gfx.no_texture() },
+                1 => { changed.metallic_roughness = gfx.no_texture() },
+                2 => { changed.normal = gfx.no_texture() },
+                3 => { changed.occlusion = gfx.no_texture() },
+                _ => { changed.emissive = gfx.no_texture() },
+            }
+            set := texture.bind(&mut r, &changed)
+            assert(set != ptr(0) && set != full)
+            assert(calls.views[i] == (if i == 2 { ptr(1500) } else { ptr(100) }))
+            assert(calls.samplers[i] == (if i == 2 { ptr(1501) } else { ptr(200) }))
+        }
+        assert(calls.allocated == 6 && calls.written == 6)
+        assert(texture.revoke(&mut table, maps.emissive.id))
+        assert(texture.bind(&mut r, &maps) == ptr(0))
+        mut replacement := maps.clone()
+        replacement.emissive = texture_at(&mut table, 5)
+        assert(replacement.emissive.id != maps.emissive.id)
+        assert(texture.bind(&mut r, &replacement) == ptr(7))
+        assert(calls.allocated == 7 && calls.written == 7 && calls.reset == 0)
+    }
+}
+
+@test fn pools_grow_on_misses_and_only_reset_when_used_after_a_fence() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut table: texture.Table = zeroed()
+        mut calls: Calls = zeroed()
+        connect(&mut r, addr(&mut calls), addr(&mut table))
+        defer { dispose(&mut r) }
+        mut maps: []gfx.Texture = []
+        for slot in 1..33 { maps.push(texture_at(&mut table, slot)) }
+        assert(texture.begin_frame(&mut r).is_ok())
+        for i in 0..300 {
+            mut pair := gfx.no_textures()
+            pair.base = maps[i % maps.len]
+            pair.emissive = maps[i / maps.len]
+            assert(texture.bind(&mut r, &pair) == ptr(usize(i + 1)))
+        }
+        assert(calls.made == 2 && calls.capacity == 512 && calls.allocated == 300 && calls.written == 300)
+        assert(texture.begin_frame(&mut r).is_ok())
+        assert(texture.begin_frame(&mut r).is_ok())
+        assert(calls.reset == 0 && calls.destroyed == 0)
+        assert(texture.bind(&mut r, &gfx.no_textures()) == ptr(301))
+        assert(calls.reset == 1 && calls.made == 2 && calls.destroyed == 0)
+    }
+}

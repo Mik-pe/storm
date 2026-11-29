@@ -7,16 +7,15 @@
 // level i-1 into level i for the rest of the chain (the device is asked
 // whether the format can blit and filter; without it the chain is one level).
 //
-// The descriptor set of a draw is not the texture's: set 1 binds the five
-// maps of one material, which are five different images, so it is written
-// per draw (bind) out of a pool that begin resets. A texture owns its image,
-// its sampler and nothing else.
+// Set 1 binds all five material maps. Sets are immutable within a frame
+// and the cache shares them between draws of the same material.
 capability unsafe
 
 import gfx
 import gfx.texture_ids as ids
 import sys
 import std.ffi as ffi
+import std.hash as hash
 import .device as device
 import vk.enums as enums
 import vk.layout as vkl
@@ -54,23 +53,19 @@ pub struct Table {
     slots: [Slot; 64],
 }
 
-// Everything set 1 of the mesh pipeline owns: the layout, the pool the sets
-// of the frame come from and how many it holds and has taken (a frame whose
-// draws outgrow its pool gets a second, larger one: there is no ceiling), the
-// table (its own allocation, so a helper can hold `&mut` to it beside a
-// shared `&Renderer`), the flat normal the normal binding falls back on (a
-// texture of its own: white would be a normal pointing off the surface), and
-// whether this device can build the mip chain by blit (1) or not (0). All
-// zeroed with the renderer; setup fills it, destroy empties it.
+// Set 1's layout, pools, cache, and textures. Pools and cache are created
+// on the first material draw. The table owns the white fallback and the
+// material owns the flat normal fallback.
 @repr(C)
 pub struct Material {
     setLayout: ptr,
-    // The frame's pools: the first holds `sets` draws, and one that runs out
-    // adds the next at twice the size. begin frees them all after the fence.
     pools: [ptr; 8],
     poolCount: u32,
+    poolIndex: u32,
     sets: u32,
     taken: u32,
+    cache: ptr,
+    epoch: u64,
     table: ptr,
     flat: Slot,
     blit: u32,
@@ -82,6 +77,18 @@ pub struct Material {
 // Past the last, the draw is refused with a reason, never drawn wrong.
 pub const INITIAL_SETS: u32 = 256
 pub const POOLS: u32 = 8
+
+const CACHE_BUCKETS: i32 = 64
+const CACHE_WAYS: i32 = 4
+const CACHE_ENTRIES: i32 = CACHE_BUCKETS * CACHE_WAYS
+
+@repr(C)
+struct Entry { ids: [i64; BINDINGS], set: ptr, epoch: u64 }
+
+@repr(C)
+struct Cache { entries: [Entry; CACHE_ENTRIES] }
+
+struct Lookup { index: i32, set: ptr }
 
 @link("c")
 extern "C" {
@@ -168,17 +175,6 @@ pub unsafe fn revoke(table: &mut Table, id: i64) -> bool {
 pub unsafe fn slot_of(table: &Table, id: i64) -> i32 {
     if id == 0 { return 0 }
     if live(table, id) { ids.index(id) } else { -1 }
-}
-
-unsafe fn bind_sampler(r: &state.Renderer, set: ptr, binding: u32, sampler: ptr, view: ptr) {
-    image := vkl.DescriptorImageInfo { sampler: sampler, imageView: view, imageLayout: enums.image_layout(.ShaderReadOnlyOptimal) }
-    mut write: vkl.WriteDescriptorSet = vkl.WriteDescriptorSet::new()
-    write.dstSet = set
-    write.dstBinding = binding
-    write.descriptorCount = 1
-    write.descriptorType = enums.descriptor_type(.CombinedImageSampler)
-    write.pImageInfo = addr(&image)
-    r.api.UpdateDescriptorSets(r.device, 1, addr(&write), 0, ptr(0))
 }
 
 // Allocate and begin a one-time command buffer from the renderer's pool.
@@ -361,7 +357,7 @@ unsafe fn idle_and_completed(r: &state.Renderer) -> bool {
     r.api.WaitForFences(r.device, u32(r.fences.len), addr(&r.fences[0]), 1, 0) == 0
 }
 
-// Build the layout, the pool and the white fallback in slot 0 (with the
+// Build the layout and the white fallback in slot 0 (with the
 // default sampler), then the flat normal the normal binding falls back on.
 // The format features decide the mip chain: `blit` is 1 when the device can
 // blit and filter this format.
@@ -386,9 +382,6 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     mut code := r.api.CreateDescriptorSetLayout(r.device, addr(&layout), ptr(0), addr(&mut r.material.setLayout))
     if code != 0 { return device.fail(&mut r, code, .Texture) }
 
-    code = make_pool(&mut r, INITIAL_SETS)
-    if code != 0 { return device.fail(&mut r, code, .Texture) }
-
     r.material.table = allocate(1, size_of(Table))
     if r.material.table == ptr(0) { return device.fail(&mut r, 0, .Texture) }
     default := gfx.sampler()
@@ -406,12 +399,7 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     .Ready
 }
 
-// Create a pool holding `sets` draws and make it the one `bind` takes from.
-// The pools of the frame are kept (up to POOLS) so begin can free them once
-// the frame is done; one that ran out is not reused. The return is the
-// driver's VkResult and nothing else: the pool limit is the caller's to
-// check, for only `bind` can reach it, and a sentinel here would be read
-// as a VkResult by every `result_name` on the way up.
+// The renderer keeps each pool until close. Capacities double in pool order.
 unsafe fn make_pool(r: &mut state.Renderer, sets: u32) -> i32 {
     size := vkl.DescriptorPoolSize { type: enums.descriptor_type(.CombinedImageSampler), descriptorCount: sets * u32(BINDINGS) }
     mut pool: vkl.DescriptorPoolCreateInfo = vkl.DescriptorPoolCreateInfo::new()
@@ -422,26 +410,20 @@ unsafe fn make_pool(r: &mut state.Renderer, sets: u32) -> i32 {
     code := r.api.CreateDescriptorPool(r.device, addr(&pool), ptr(0), addr(&mut made))
     if code != 0 { return code }
     r.material.pools[i32(r.material.poolCount)] = made
-    r.material.poolCount = r.material.poolCount + 1
-    r.material.sets = sets
-    r.material.taken = 0
+    r.material.poolCount += 1
     0
 }
 
-// Free every pool of the last frame and start this one with a first pool as
-// large as the largest the last frame needed. Called after the frame's fence
-// has been waited for, so no set is in use. The refusal names what the
-// driver said; the frame's first pool is never refused by the pool limit,
-// for begin has just emptied it.
+// Called after both frame fences. Pools restart lazily when first used, so
+// a frame without materials issues no Vulkan pool calls.
 pub unsafe fn begin_frame(r: &mut state.Renderer) -> Result<(), string> {
     if r.material.table == ptr(0) { return .Ok }
-    largest := r.material.sets
-    for p in 0..i32(r.material.poolCount) { r.api.DestroyDescriptorPool(r.device, r.material.pools[p], ptr(0)) }
-    r.material.poolCount = 0
     mut owner: u8 = 0
     collect_retired(&r, ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap())
-    code := make_pool(&mut r, largest)
-    if code != 0 { return .Err("the material descriptor pool could not be made (" + enums.result_name(code) + ")") }
+    r.material.epoch += 1
+    r.material.poolIndex = 0
+    r.material.sets = INITIAL_SETS
+    r.material.taken = 0
     .Ok
 }
 
@@ -449,49 +431,98 @@ fn material_ids(textures: &gfx.Textures) -> [i64; BINDINGS] {
     [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
 }
 
+unsafe fn live_material(table: &Table, handles: &[i64; BINDINGS]) -> bool {
+    for id in handles { if id != 0 && !live(table, id) { return false } }
+    true
+}
+
 pub unsafe fn valid_material(r: &state.Renderer, textures: &gfx.Textures) -> bool {
     if r.material.table == ptr(0) { return false }
     owner: u8 = 0
     table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
-    for id in material_ids(textures) {
-        if id != 0 && !live(table, id) { return false }
-    }
-    true
+    live_material(table, &material_ids(textures))
 }
 
-// Resolve every upload before changing descriptors or recording vertices.
-pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
-    if r.material.table == ptr(0) { return ptr(0) }
-    handles := material_ids(textures)
-    owner: u8 = 0
-    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
-    mut slots: [i32; BINDINGS] = [0; BINDINGS]
-    for b in 0..BINDINGS {
-        slots[b] = slot_of(table, handles[b])
-        if slots[b] < 0 { return ptr(0) }
+unsafe fn take_set(r: &mut state.Renderer) -> ptr {
+    if r.material.taken == r.material.sets {
+        if r.material.poolIndex + 1 == POOLS { return ptr(0) }
+        r.material.poolIndex += 1
+        r.material.sets *= 2
+        r.material.taken = 0
     }
-    if r.material.taken >= r.material.sets {
-        if r.material.poolCount >= POOLS { return ptr(0) }
-        code := make_pool(&mut r, r.material.sets * 2)
-        if code != 0 { return ptr(0) }
+    index := i32(r.material.poolIndex)
+    if r.material.poolIndex == r.material.poolCount {
+        if make_pool(&mut r, r.material.sets) != 0 { return ptr(0) }
+    } else if r.material.taken == 0 {
+        if r.api.ResetDescriptorPool(r.device, r.material.pools[index], 0) != 0 { return ptr(0) }
     }
     mut set := ptr(0)
     mut allocation: vkl.DescriptorSetAllocateInfo = vkl.DescriptorSetAllocateInfo::new()
-    allocation.descriptorPool = r.material.pools[i32(r.material.poolCount - 1)]
+    allocation.descriptorPool = r.material.pools[index]
     allocation.descriptorSetCount = 1
     allocation.pSetLayouts = addr(&r.material.setLayout)
-    code := r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set))
-    if code != 0 { return ptr(0) }
-    r.material.taken = r.material.taken + 1
-    for b in 0..BINDINGS {
-        slot := slots[b]
-        if b == NORMAL_BINDING && slot == 0 {
-            bind_sampler(&r, set, u32(b), r.material.flat.sampler, r.material.flat.view)
-        } else {
-            image := &table.slots[slot]
-            bind_sampler(&r, set, u32(b), image.sampler, image.view)
-        }
+    if r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set)) != 0 { return ptr(0) }
+    r.material.taken += 1
+    set
+}
+
+fn same_key(a: &[i64; BINDINGS], b: &[i64; BINDINGS]) -> bool {
+    for i in 0..BINDINGS { if a[i] != b[i] { return false } }
+    true
+}
+
+unsafe fn lookup(cache: &Cache, ids: &[i64; BINDINGS], epoch: u64) -> Lookup {
+    mut key := hash.Hasher::new()
+    for id in ids { key.write_i64(id) }
+    start := i32(key.finish().bit_and(u64(CACHE_BUCKETS - 1))) * CACHE_WAYS
+    for i in start..start + CACHE_WAYS {
+        entry := &cache.entries[i]
+        if entry.epoch != epoch { return Lookup { index: i, set: ptr(0) } }
+        if same_key(&entry.ids, ids) { return Lookup { index: i, set: entry.set } }
     }
+    // Eviction discards only the lookup entry. The recorded set stays alive
+    // and unchanged until the fenced reset of its pool.
+    Lookup { index: start, set: ptr(0) }
+}
+
+unsafe fn write_set(r: &state.Renderer, table: &Table, set: ptr, handles: &[i64; BINDINGS]) {
+    mut images: [vkl.DescriptorImageInfo; BINDINGS] = zeroed()
+    mut writes: [vkl.WriteDescriptorSet; BINDINGS] = [vkl.WriteDescriptorSet::new(); BINDINGS]
+    for b in 0..BINDINGS {
+        id := handles[b]
+        slot := if id == 0 { 0 } else { ids.index(id) }
+        (sampler, view) := if b == NORMAL_BINDING && id == 0 { (r.material.flat.sampler, r.material.flat.view) }
+            else { (table.slots[slot].sampler, table.slots[slot].view) }
+        images[b] = vkl.DescriptorImageInfo { sampler: sampler, imageView: view,
+            imageLayout: enums.image_layout(.ShaderReadOnlyOptimal) }
+        writes[b].dstSet = set
+        writes[b].dstBinding = u32(b)
+        writes[b].descriptorCount = 1
+        writes[b].descriptorType = enums.descriptor_type(.CombinedImageSampler)
+        writes[b].pImageInfo = addr(&images[b])
+    }
+    r.api.UpdateDescriptorSets(r.device, u32(BINDINGS), addr(&writes[0]), 0, ptr(0))
+}
+
+pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
+    if r.material.table == ptr(0) || r.material.epoch == 0 { return ptr(0) }
+    handles := material_ids(textures)
+    mut table_owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&table_owner).unwrap()
+    if !live_material(table, &handles) { return ptr(0) }
+    if r.material.cache == ptr(0) {
+        r.material.cache = allocate(1, size_of(Cache))
+        if r.material.cache == ptr(0) { return ptr(0) }
+    }
+    mut cache_owner: u8 = 0
+    cache := ffi.from_ptr_mut<Cache>(r.material.cache).as_mut(&mut cache_owner).unwrap()
+    found := lookup(cache, &handles, r.material.epoch)
+    if found.set != ptr(0) { return found.set }
+
+    set := take_set(&mut r)
+    if set == ptr(0) { return ptr(0) }
+    write_set(&r, table, set, &handles)
+    cache.entries[found.index] = Entry { ids: handles, set: set, epoch: r.material.epoch }
     set
 }
 
@@ -550,6 +581,8 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
     r.material.flat = flat
     for p in 0..i32(r.material.poolCount) { r.api.DestroyDescriptorPool(r.device, r.material.pools[p], ptr(0)) }
     r.material.poolCount = 0
+    release(r.material.cache)
+    r.material.cache = ptr(0)
     r.api.DestroyDescriptorSetLayout(r.device, r.material.setLayout, ptr(0))
     r.material.setLayout = ptr(0)
 }
