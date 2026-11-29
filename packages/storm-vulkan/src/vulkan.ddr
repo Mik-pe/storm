@@ -279,16 +279,24 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     if present {
         mut acquired := r.api.AcquireNextImageKHR(r.device, r.swapchain, 18446744073709551615,
             r.image_available[slot], ptr(0), addr(&mut image_index))
-        if records.is_out_of_date(acquired) {
+        // Out of date: the frame cannot be drawn into this swapchain, so
+        // rebuild it once and ask again. Anything but a success after that
+        // (or an unknown code, `.None` — never a success) is a refusal that
+        // spells the code the driver gave.
+        mut retry := records.is_out_of_date(enums.result_of(acquired))
+        if retry {
             (width, height) := presentation.drawable_size(&r.presentation)
             if width <= 0 || height <= 0 { return .Ok(.Unavailable) }
             failed := recreate(&mut r)
             if failed != .Ready { return .Err("swapchain is out of date and could not be recreated at " + describe(&r, failed)) }
             acquired = r.api.AcquireNextImageKHR(r.device, r.swapchain, 18446744073709551615,
                 r.image_available[slot], ptr(0), addr(&mut image_index))
+            retry = records.is_out_of_date(enums.result_of(acquired))
         }
-        if records.is_out_of_date(acquired) { return .Ok(.Unavailable) }
-        if !records.is_success(acquired) { return .Err("acquiring a swapchain image failed (" + enums.result_name(acquired) + ")") }
+        if retry { return .Ok(.Unavailable) }
+        if !records.is_success(enums.result_of(acquired)) {
+            return .Err("acquiring a swapchain image failed (" + enums.result_name(acquired) + ")")
+        }
         trace_step(&r, "acquired image " + i32(image_index).str())
     }
     _ := r.api.ResetFences(r.device, 1, addr(&mut r.fences[slot]))
@@ -473,11 +481,12 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
     presented := r.api.QueuePresentKHR(r.queue, addr(&present))
     trace_step(&r, "presented " + presented.str())
     state.set_pass(&mut r, .Idle)
-    if records.is_out_of_date(presented) {
+    presented_result := enums.result_of(presented)
+    if records.is_out_of_date(presented_result) {
         // The frame was not shown; build a new swapchain before the next one.
         failed := recreate(&mut r)
         if failed != .Ready { return draw_error(r.frameIndex, "swapchain is out of date and could not be recreated at " + describe(&r, failed)) }
-    } else if presented == i32(enums.VkResult.SuboptimalKHR) {
+    } else if records.is_suboptimal(presented_result) {
         // Shown, but the swapchain no longer matches the window: rebuild it
         // now that presenting is done, and let the frame count as delivered.
         failed := recreate(&mut r)
