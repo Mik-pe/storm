@@ -1,9 +1,8 @@
 // Material textures: a table of uploaded 2D images, each with its own
 // sampler (built from the gfx.Sampler it was uploaded with).
 //
-// A texture handle is a value, `generation << 16 | slot + 1`; slot 0 is a white
-// 1x1 fallback that handle 0 always resolves to, so a draw without a texture
-// takes the same shader path as one with it and nothing branches per draw.
+// Uploaded handles use process-wide, even tickets. Handle 0 binds the
+// identity texture for the material channel.
 // Every upload is a one-time command buffer: copy into level 0, then blit
 // level i-1 into level i for the rest of the chain (the device is asked
 // whether the format can blit and filter; without it the chain is one level).
@@ -15,6 +14,8 @@
 capability unsafe
 
 import gfx
+import gfx.texture_ids as ids
+import sys
 import std.ffi as ffi
 import .device as device
 import vk.enums as enums
@@ -35,18 +36,15 @@ pub const FEATURE_BLIT_SRC: u32 = 1024
 pub const FEATURE_BLIT_DST: u32 = 2048
 pub const FEATURE_LINEAR_FILTER: u32 = 32768
 
-// One uploaded texture: its Vulkan objects and the generation its handle
-// carries. A null image marks a free slot. `linear` says whether the image
-// was created UNORM (1) or sRGB (0), so one table holds a base colour and
-// its maps.
+// An upload owns the Vulkan objects until the render fences complete.
+// A zero id in an occupied nonzero slot marks an upload awaiting retirement.
 @repr(C)
 pub struct Slot {
     image: ptr,
     memory: ptr,
     view: ptr,
     sampler: ptr,
-    generation: i64,
-    linear: u32,
+    id: i64,
 }
 
 // The textures of a window. Slot 0 is the white fallback and is never
@@ -95,14 +93,17 @@ extern "C" {
     fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
 }
 
-// The two halves of a handle -- the slot it carries (-1 for the zero
-// handle) and its generation. The format is the contract, so the test that
-// pins it reads them; nothing else does.
-pub fn index_of(id: i64) -> i32 { i32(id.bit_and(0xFFFF)) - 1 }
-
-pub fn generation_of(id: i64) -> i64 { id.shr(16) }
-
-pub fn handle(slot: i32, generation: i64) -> i64 { generation.shl(16).bit_or(i64(slot + 1)) }
+unsafe fn identity(slot: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("texture identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(slot, 2 * (serial + 1)))
+        }
+    }
+    .Err("texture identities are exhausted")
+}
 
 // Levels in a full mip chain for a width x height image, the larger side
 // halved until it is one texel: 1 for 1x1, 2 for 2x2, 11 for 1920.
@@ -140,28 +141,33 @@ pub unsafe fn first_free(table: &Table) -> i32 {
     slot
 }
 
-// Whether a handle still names a live texture (its slot's generation matches
-// and the slot holds an image). Zero, out of range and freed handles are
-// not live.
 pub unsafe fn live(table: &Table, id: i64) -> bool {
-    index := index_of(id)
-    if index < 1 || index >= CAPACITY { return false }
-    table.slots[index].image != ptr(0) && table.slots[index].generation == generation_of(id)
+    index := ids.index(id)
+    if id <= 0 || index < 1 || index >= CAPACITY { return false }
+    table.slots[index].image != ptr(0) && table.slots[index].id == id
 }
 
-// Whether a slot holds an image.
-unsafe fn occupied(table: &Table, slot: i32) -> bool { table.slots[slot].image != ptr(0) }
-
-// Move a slot to its next generation and hand back the handle that names it.
-pub unsafe fn claim(table: &mut Table, slot: i32) -> i64 {
-    table.slots[slot].generation = table.slots[slot].generation + 1
-    handle(slot, table.slots[slot].generation)
+pub unsafe fn valid_handle(r: &state.Renderer, id: i64) -> bool {
+    if r.material.table == ptr(0) { return false }
+    owner: u8 = 0
+    live(ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap(), id)
 }
 
-// The slot a handle names: its own when it is live, the fallback's
-// otherwise (a freed texture draws white, it does not draw garbage).
+pub unsafe fn claim(table: &mut Table, slot: i32) -> Result<i64, string> {
+    id := identity(slot)?
+    table.slots[slot].id = id
+    .Ok(id)
+}
+
+pub unsafe fn revoke(table: &mut Table, id: i64) -> bool {
+    if !live(&table, id) { return false }
+    table.slots[ids.index(id)].id = 0
+    true
+}
+
 pub unsafe fn slot_of(table: &Table, id: i64) -> i32 {
-    if live(table, id) { index_of(id) } else { 0 }
+    if id == 0 { return 0 }
+    if live(table, id) { ids.index(id) } else { -1 }
 }
 
 unsafe fn bind_sampler(r: &state.Renderer, set: ptr, binding: u32, sampler: ptr, view: ptr) {
@@ -187,7 +193,10 @@ unsafe fn begin(r: &state.Renderer, cmd_out: ptr) -> i32 {
     mut info: vkl.CommandBufferBeginInfo = vkl.CommandBufferBeginInfo::new()
     info.flags = enums.command_buffer_usage(.OneTimeSubmit)
     code = r.api.BeginCommandBuffer(cmd, addr(&info))
-    if code != 0 { return code }
+    if code != 0 {
+        r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&cmd))
+        return code
+    }
     store_ptr(cmd_out, cmd)
     0
 }
@@ -198,9 +207,8 @@ unsafe fn finish(r: &state.Renderer, cmd: ptr) -> i32 {
     submit.commandBufferCount = 1
     submit.pCommandBuffers = addr(&cmd)
     mut code := r.api.QueueSubmit(r.queue, 1, addr(&submit), ptr(0))
-    if code != 0 { return code }
-    code = r.api.QueueWaitIdle(r.queue)
-    _ := r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&cmd))
+    if code == 0 { code = r.api.QueueWaitIdle(r.queue) }
+    r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&cmd))
     code
 }
 
@@ -220,10 +228,12 @@ unsafe fn create_image(r: &state.Renderer, format: enums.Format, width: u32, hei
     mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut image))
     if code != 0 { return code }
     mut requirements: vkl.MemoryRequirements = zeroed()
+    store_ptr(image_out, image)
     r.api.GetImageMemoryRequirements(r.device, image, addr(&mut requirements))
     mut memory := ptr(0)
     code = device.allocate(r, &requirements, .None, addr(&mut memory))
     if code != 0 { return code }
+    store_ptr(memory_out, memory)
     code = r.api.BindImageMemory(r.device, image, memory, 0)
     if code != 0 { return code }
     mut view: vkl.ImageViewCreateInfo = vkl.ImageViewCreateInfo::new()
@@ -236,8 +246,6 @@ unsafe fn create_image(r: &state.Renderer, format: enums.Format, width: u32, hei
     mut view_handle := ptr(0)
     code = r.api.CreateImageView(r.device, addr(&view), ptr(0), addr(&mut view_handle))
     if code != 0 { return code }
-    store_ptr(image_out, image)
-    store_ptr(memory_out, memory)
     store_ptr(view_out, view_handle)
     0
 }
@@ -245,7 +253,7 @@ unsafe fn create_image(r: &state.Renderer, format: enums.Format, width: u32, hei
 // Record the upload of `pixels` (RGBA8, width x height) into `image`: copy
 // into level 0, then blit each next level from the one before it when the
 // device can, and leave every level readable by the fragment shader.
-unsafe fn record_upload(r: &state.Renderer, cmd: ptr, staging: ptr, image: ptr, width: i32, height: i32, levels: i32, can_blit: bool) {
+unsafe fn record_upload(r: &state.Renderer, cmd: ptr, staging: ptr, image: ptr, width: i32, height: i32, levels: i32, can_blit: bool) -> i32 {
     records.transition_image(r, cmd, image, 0, u32(levels), 1, records.transition(.Undefined, .TransferDstOptimal, .None, .TransferWrite, .TopOfPipe, .Transfer))
     mut copy: vkl.BufferImageCopy = zeroed()
     copy.imageSubresource.aspectMask = enums.image_aspect(.Color)
@@ -277,7 +285,7 @@ unsafe fn record_upload(r: &state.Renderer, cmd: ptr, staging: ptr, image: ptr, 
         }
     }
     records.transition_image(r, cmd, image, 0, u32(levels), 1, records.transition(.TransferSrcOptimal, .ShaderReadOnlyOptimal, .TransferReadWrite, .ShaderRead, .Transfer, .FragmentShader))
-    _ := r.api.EndCommandBuffer(cmd)
+    r.api.EndCommandBuffer(cmd)
 }
 
 // Build the sampler of one texture from its spec: the one place that knows
@@ -306,58 +314,51 @@ fn wrap(mode: gfx.Wrap) -> enums.SamplerAddressMode {
     match mode { .Repeat => .Repeat, .MirroredRepeat => .MirroredRepeat, .ClampToEdge => .ClampToEdge }
 }
 
-// Upload pixels into a slot: image, memory, view and sampler. The slot's
-// generation is bumped by the caller.
-unsafe fn upload_slot(r: &state.Renderer, table: &mut Table, slot: i32, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> i32 {
-    place := &mut table.slots[slot]
+// A slot owns each native handle as soon as it is created.
+unsafe fn upload_slot(r: &state.Renderer, place: &mut Slot, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> i32 {
     format := format_of(encoding)
     levels := if r.material.blit == 1 && spec.mips != .None { mip_levels(width, height) } else { 1 }
     mut code := create_image(r, format, u32(width), u32(height), u32(levels), addr(&mut place.image), addr(&mut place.memory), addr(&mut place.view))
     if code != 0 { return code }
-    place.linear = if encoding == .Linear { 1 } else { 0 }
     bytes := u64(width) * u64(height) * u64(gfx.TEXTURE_BYTES_PER_PIXEL)
     mut staging := ptr(0)
     mut staging_memory := ptr(0)
     mut mapped := ptr(0)
     code = device.staging_buffer(r, bytes, addr(&mut staging), addr(&mut staging_memory), addr(&mut mapped))
     if code != 0 { return code }
+    defer { device.release_staging(r, staging, staging_memory) }
     _ := copy_bytes(mapped, addr(&pixels[0]), usize(bytes))
     mut cmd := ptr(0)
     code = begin(r, addr(&mut cmd))
     if code != 0 { return code }
-    record_upload(r, cmd, staging, place.image, width, height, levels, r.material.blit == 1)
+    code = record_upload(r, cmd, staging, place.image, width, height, levels, r.material.blit == 1)
+    if code != 0 {
+        r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&cmd))
+        return code
+    }
     code = finish(r, cmd)
-    device.release_staging(r, staging, staging_memory)
     if code != 0 { return code }
-    code = make_sampler(&r, spec, addr(&mut place.sampler))
-    code
+    make_sampler(r, spec, addr(&mut place.sampler))
 }
 
-// Free the Vulkan objects of table slot `slot`. A freed slot keeps its
-// generation and has a null image, so a stale handle resolves to the
-// fallback until the slot is reused.
-unsafe fn free_slot(r: &state.Renderer, table: &mut Table, slot: i32) {
-    place := &mut table.slots[slot]
-    r.api.DestroyImageView(r.device, place.view, ptr(0))
-    r.api.DestroyImage(r.device, place.image, ptr(0))
-    r.api.FreeMemory(r.device, place.memory, ptr(0))
-    r.api.DestroySampler(r.device, place.sampler, ptr(0))
-    place.view = ptr(0)
-    place.image = ptr(0)
-    place.memory = ptr(0)
-    place.sampler = ptr(0)
+unsafe fn destroy_slot(r: &state.Renderer, place: &mut Slot) {
+    if place.sampler != ptr(0) { r.api.DestroySampler(r.device, place.sampler, ptr(0)) }
+    if place.view != ptr(0) { r.api.DestroyImageView(r.device, place.view, ptr(0)) }
+    if place.image != ptr(0) { r.api.DestroyImage(r.device, place.image, ptr(0)) }
+    if place.memory != ptr(0) { r.api.FreeMemory(r.device, place.memory, ptr(0)) }
+    place = zeroed()
 }
 
-// The same for the flat normal, which is a slot outside the table.
-unsafe fn free_flat(r: &mut state.Renderer) {
-    r.api.DestroyImageView(r.device, r.material.flat.view, ptr(0))
-    r.api.DestroyImage(r.device, r.material.flat.image, ptr(0))
-    r.api.FreeMemory(r.device, r.material.flat.memory, ptr(0))
-    r.api.DestroySampler(r.device, r.material.flat.sampler, ptr(0))
-    r.material.flat.view = ptr(0)
-    r.material.flat.image = ptr(0)
-    r.material.flat.memory = ptr(0)
-    r.material.flat.sampler = ptr(0)
+unsafe fn collect_retired(r: &state.Renderer, table: &mut Table) {
+    for index in 1..CAPACITY {
+        place := &mut table.slots[index]
+        if place.id == 0 && place.image != ptr(0) { destroy_slot(r, &mut place) }
+    }
+}
+
+unsafe fn idle_and_completed(r: &state.Renderer) -> bool {
+    if state.pass(r) != .Idle { return false }
+    r.api.WaitForFences(r.device, u32(r.fences.len), addr(&r.fences[0]), 1, 0) == 0
 }
 
 // Build the layout, the pool and the white fallback in slot 0 (with the
@@ -393,40 +394,16 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     default := gfx.sampler()
     mut tbl_owner: u8 = 0
     table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
-    code = upload_slot(&r, table, 0, [255, 255, 255, 255], 1, 1, .Srgb, &default)
+    code = upload_slot(&r, &mut table.slots[0], [255, 255, 255, 255], 1, 1, .Srgb, &default)
     if code != 0 { return device.fail(&mut r, code, .Texture) }
     // The flat normal is a texture outside the table: no handle names it, the
     // normal binding resolves to it, and destroy frees it with the table.
     // It is uploaded like any slot, into the one place it lives.
     mut place := r.material.flat
-    code = upload_flat(&r, &mut place)
-    if code != 0 { return device.fail(&mut r, code, .Texture) }
+    code = upload_slot(&r, &mut place, [127, 127, 255, 255], 1, 1, .Linear, &default)
     r.material.flat = place
+    if code != 0 { return device.fail(&mut r, code, .Texture) }
     .Ready
-}
-
-// The flat normal (127, 127, 255): what a surface without a normal map
-// has, read as written.
-unsafe fn upload_flat(r: &state.Renderer, place: &mut Slot) -> i32 {
-    mut code := create_image(r, .R8G8B8A8_UNORM, 1, 1, 1, addr(&mut place.image), addr(&mut place.memory), addr(&mut place.view))
-    if code != 0 { return code }
-    place.linear = 1
-    mut staging := ptr(0)
-    mut staging_memory := ptr(0)
-    mut mapped := ptr(0)
-    code = device.staging_buffer(r, 4, addr(&mut staging), addr(&mut staging_memory), addr(&mut mapped))
-    if code != 0 { return code }
-    normal: [u8; 4] = [127, 127, 255, 255]
-    _ := copy_bytes(mapped, addr(&normal[0]), 4)
-    mut cmd := ptr(0)
-    code = begin(r, addr(&mut cmd))
-    if code != 0 { return code }
-    record_upload(r, cmd, staging, place.image, 1, 1, 1, false)
-    code = finish(r, cmd)
-    device.release_staging(r, staging, staging_memory)
-    if code != 0 { return code }
-    code = make_sampler(&r, &gfx.sampler(), addr(&mut place.sampler))
-    code
 }
 
 // Create a pool holding `sets` draws and make it the one `bind` takes from.
@@ -461,78 +438,101 @@ pub unsafe fn begin_frame(r: &mut state.Renderer) -> Result<(), string> {
     largest := r.material.sets
     for p in 0..i32(r.material.poolCount) { r.api.DestroyDescriptorPool(r.device, r.material.pools[p], ptr(0)) }
     r.material.poolCount = 0
+    mut owner: u8 = 0
+    collect_retired(&r, ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap())
     code := make_pool(&mut r, largest)
     if code != 0 { return .Err("the material descriptor pool could not be made (" + enums.result_name(code) + ")") }
     .Ok
 }
 
-// Allocate the next set of the frame and write the five maps into it. The
-// normal binding's identity is the flat normal; every other missing map is
-// white. A pool that runs out is followed by one twice its size; when the
-// frame has used every pool it can have, the set is null and the caller
-// refuses the draw with a reason.
-// Returns 0 when the frame has used every pool it can have or the device
-// refused one; the caller refuses the draw with a reason.
+fn material_ids(textures: &gfx.Textures) -> [i64; BINDINGS] {
+    [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
+}
+
+pub unsafe fn valid_material(r: &state.Renderer, textures: &gfx.Textures) -> bool {
+    if r.material.table == ptr(0) { return false }
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    for id in material_ids(textures) {
+        if id != 0 && !live(table, id) { return false }
+    }
+    true
+}
+
+// Resolve every upload before changing descriptors or recording vertices.
 pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
     if r.material.table == ptr(0) { return ptr(0) }
+    handles := material_ids(textures)
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    mut slots: [i32; BINDINGS] = [0; BINDINGS]
+    for b in 0..BINDINGS {
+        slots[b] = slot_of(table, handles[b])
+        if slots[b] < 0 { return ptr(0) }
+    }
     if r.material.taken >= r.material.sets {
-        // The limit is checked here, where it can be reached, so make_pool's
-        // return stays a VkResult all the way up.
         if r.material.poolCount >= POOLS { return ptr(0) }
-        if make_pool(&mut r, r.material.sets * 2) != 0 { return ptr(0) }
+        code := make_pool(&mut r, r.material.sets * 2)
+        if code != 0 { return ptr(0) }
     }
     mut set := ptr(0)
     mut allocation: vkl.DescriptorSetAllocateInfo = vkl.DescriptorSetAllocateInfo::new()
     allocation.descriptorPool = r.material.pools[i32(r.material.poolCount - 1)]
     allocation.descriptorSetCount = 1
     allocation.pSetLayouts = addr(&r.material.setLayout)
-    if r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set)) != 0 { return ptr(0) }
+    code := r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set))
+    if code != 0 { return ptr(0) }
     r.material.taken = r.material.taken + 1
-    // The five maps in binding order, each as the (sampler, view) its
-    // handle names: the white fallback for a missing one, the flat normal
-    // for a missing normal map.
-    ids := [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
-    mut tbl_owner: u8 = 0
-    table := ffi.from_ptr<Table>(r.material.table).as_ref(&tbl_owner).unwrap()
     for b in 0..BINDINGS {
-        if b == NORMAL_BINDING && !live(table, ids[i32(b)]) {
+        slot := slots[b]
+        if b == NORMAL_BINDING && slot == 0 {
             bind_sampler(&r, set, u32(b), r.material.flat.sampler, r.material.flat.view)
         } else {
-            bind_sampler(&r, set, u32(b), sampler_of(table, ids[i32(b)]), view_of(table, ids[i32(b)]))
+            image := &table.slots[slot]
+            bind_sampler(&r, set, u32(b), image.sampler, image.view)
         }
     }
     set
 }
 
-// The image view of the texture a handle names, the fallback's for one
-// that is not live.
-pub unsafe fn view_of(table: &Table, id: i64) -> ptr { table.slots[slot_of(table, id)].view }
+pub unsafe fn view_of(table: &Table, id: i64) -> ptr {
+    slot := slot_of(table, id)
+    if slot < 0 { ptr(0) } else { table.slots[slot].view }
+}
 
-// The sampler of the texture a handle names, resolved like view_of.
-pub unsafe fn sampler_of(table: &Table, id: i64) -> ptr { table.slots[slot_of(table, id)].sampler }
+pub unsafe fn sampler_of(table: &Table, id: i64) -> ptr {
+    slot := slot_of(table, id)
+    if slot < 0 { ptr(0) } else { table.slots[slot].sampler }
+}
 
 // Upload RGBA8 pixels as a new texture: the first free slot, or the error.
 pub unsafe fn upload(r: &mut state.Renderer, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> Result<i64, string> {
     gfx.validate_rgba8(width, height, pixels.len)?
     if r.material.table == ptr(0) { return .Err("textures are not available on this window") }
-    mut tbl_owner: u8 = 0
-    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
-    slot := first_free(&table)
+    mut owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
+    mut slot := first_free(&table)
+    if slot == CAPACITY && idle_and_completed(&r) {
+        collect_retired(&r, &mut table)
+        slot = first_free(&table)
+    }
     if slot == CAPACITY { return .Err("the texture table is full") }
-    mut code := upload_slot(&r, &mut table, slot, pixels, width, height, encoding, spec)
-    if code != 0 { return .Err("texture upload failed with " + enums.result_name(code)) }
-    .Ok(claim(&mut table, slot))
+    id := claim(&mut table, slot)?
+    place := &mut table.slots[slot]
+    code := upload_slot(&r, &mut place, pixels, width, height, encoding, spec)
+    if code != 0 {
+        destroy_slot(&r, &mut place)
+        return .Err("texture upload failed with " + enums.result_name(code))
+    }
+    .Ok(id)
 }
 
-// Free a texture. Unknown, zero and already freed handles are ignored: a
-// handle is a value, and a stale one must be harmless.
+// A revoked slot is unavailable for reuse until all recorded bindings are done.
 pub unsafe fn free(r: &mut state.Renderer, id: i64) {
     if r.material.table == ptr(0) { return }
-    mut tbl_owner: u8 = 0
-    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
-    if !live(&table, id) { return }
-    _ := r.api.QueueWaitIdle(r.queue)
-    free_slot(&r, &mut table, index_of(id))
+    mut owner: u8 = 0
+    table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
+    if revoke(&mut table, id) && idle_and_completed(&r) { collect_retired(&r, &mut table) }
 }
 
 pub unsafe fn destroy(r: &mut state.Renderer) {
@@ -540,12 +540,14 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
         mut tbl_owner: u8 = 0
         table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut tbl_owner).unwrap()
         for slot in 0..CAPACITY {
-            if occupied(&table, slot) { free_slot(&r, &mut table, slot) }
+            destroy_slot(&r, &mut table.slots[slot])
         }
         release(r.material.table)
         r.material.table = ptr(0)
     }
-    if r.material.flat.image != ptr(0) { free_flat(&mut r) }
+    mut flat := r.material.flat
+    destroy_slot(&r, &mut flat)
+    r.material.flat = flat
     for p in 0..i32(r.material.poolCount) { r.api.DestroyDescriptorPool(r.device, r.material.pools[p], ptr(0)) }
     r.material.poolCount = 0
     r.api.DestroyDescriptorSetLayout(r.device, r.material.setLayout, ptr(0))

@@ -1,6 +1,5 @@
 // Material textures on Metal: a list of uploaded 2D textures, slot 0 a white
-// 1x1 fallback, with the same handle arithmetic as the Vulkan backend:
-// `generation << 16 | slot + 1`, zero always the fallback. Each texture is
+// 1x1 fallback. Uploaded handles use process-wide, odd tickets. Each texture is
 // one mip level (replaceRegion fills level 0 only) and owns its sampler,
 // made from the gfx.Sampler it was uploaded with, in the pixel format its
 // encoding names: sRGB for a colour, Unorm for a map read as written.
@@ -10,6 +9,8 @@
 capability unsafe
 
 import gfx
+import gfx.texture_ids as ids
+import sys
 import .device as device
 import .enums as enums
 import .objc as objc
@@ -17,8 +18,8 @@ import .objc as objc
 pub const CAPACITY: i32 = 64
 
 // One uploaded texture: the Metal texture object, its sampler state, and
-// the generation its handle carries. A null image marks a freed slot.
-pub struct Texture { image: ptr, sampler: ptr, generation: i64 }
+// its public identity. A null image marks a freed slot.
+pub struct Texture { image: ptr, sampler: ptr, id: i64 }
 
 // The flat normal, what a material without a normal map binds at that
 // index: (127, 127, 255) read linearly is the surface's own normal.
@@ -29,21 +30,27 @@ fn format_of(encoding: gfx.Encoding) -> enums.PixelFormat {
     if encoding == .Linear { .RGBA8Unorm } else { .RGBA8Unorm_sRGB }
 }
 
-pub fn slot_of(id: i64) -> i32 { i32(id.bit_and(0xFFFF)) - 1 }
+pub fn slot_of(id: i64) -> i32 { ids.index(id) }
 
-pub fn generation_of(id: i64) -> i64 { id.shr(16) }
-
-pub fn handle(slot: i32, generation: i64) -> i64 { generation.shl(16).bit_or(i64(slot + 1)) }
+unsafe fn identity(slot: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("texture identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(slot, 2 * serial + 1))
+        }
+    }
+    .Err("texture identities are exhausted")
+}
 
 // The white 1x1 fallback in slot 0 of a fresh list, with the default sampler,
 // and the flat normal beside it.
 pub unsafe fn setup(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, flat: &mut Flat) -> Result<(), string> {
     default := gfx.sampler()
-    made := device.sampler(rt, gpu, &default)?
-    white := device.texture(rt, gpu, .Type2D, .RGBA8Unorm_sRGB, 1, 1, 1, .ShaderRead, .Shared)?
-    pixels: [u8; 4] = [255, 255, 255, 255]
-    device.upload(rt, white, 1, 1, 4, addr(&pixels[0]))
-    textures.push(Texture { image: white, sampler: made, generation: 1 })
+    pixels: []u8 = [255, 255, 255, 255]
+    white := create(rt, gpu, &pixels, 1, 1, .Srgb, &default, 0)?
+    textures.push(white)
     flat.image = device.texture(rt, gpu, .Type2D, .RGBA8Unorm, 1, 1, 1, .ShaderRead, .Shared)?
     flat.sampler = device.sampler(rt, gpu, &default)?
     normal: [u8; 4] = [127, 127, 255, 255]
@@ -58,25 +65,34 @@ pub unsafe fn destroy_flat(rt: &objc.Runtime, flat: &mut Flat) {
     flat.sampler = ptr(0)
 }
 
-// Whether a handle still names a live texture: its slot exists, its
-// generation matches and it holds an image.
+// Whether a handle names a live upload in this renderer.
 pub unsafe fn live(textures: &[]Texture, id: i64) -> bool {
-    if id == 0 { return false }
+    if id <= 0 { return false }
     slot := slot_of(id)
     if slot < 1 || slot >= CAPACITY || slot >= textures.len { return false }
-    textures[slot].generation == generation_of(id) && textures[slot].image != ptr(0)
+    textures[slot].id == id && textures[slot].image != ptr(0)
 }
 
-// The texture a handle names, or the fallback for zero, unknown and freed
-// handles: a stale handle draws white, it does not draw garbage.
+// Only an explicit zero names the identity.
 pub unsafe fn image_of(textures: &[]Texture, id: i64) -> ptr {
-    if live(textures, id) { textures[slot_of(id)].image } else { textures[0].image }
+    if id == 0 { return textures[0].image }
+    if live(textures, id) { textures[slot_of(id)].image } else { ptr(0) }
 }
 
-// The sampler of the texture a handle names, resolved like image_of: a stale
-// handle samples the fallback with the fallback's sampler.
 pub unsafe fn sampler_of(textures: &[]Texture, id: i64) -> ptr {
-    if live(textures, id) { textures[slot_of(id)].sampler } else { textures[0].sampler }
+    if id == 0 { return textures[0].sampler }
+    if live(textures, id) { textures[slot_of(id)].sampler } else { ptr(0) }
+}
+
+unsafe fn create(rt: &objc.Runtime, gpu: ptr, pixels: &[]u8, width: i32, height: i32,
+    encoding: gfx.Encoding, spec: &gfx.Sampler, id: i64) -> Result<Texture, string> {
+    image := device.texture(rt, gpu, .Type2D, format_of(encoding), u64(width), u64(height), 1, .ShaderRead, .Shared)?
+    made := match device.sampler(rt, gpu, spec) {
+        .Ok(value) => value,
+        .Err(message) => { rt.release(image); return .Err(message) },
+    }
+    device.upload(rt, image, u64(width), u64(height), u64(width) * u64(gfx.TEXTURE_BYTES_PER_PIXEL), addr(&pixels[0]))
+    .Ok(Texture { image: image, sampler: made, id: id })
 }
 
 pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> Result<i64, string> {
@@ -84,28 +100,20 @@ pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, pixe
     mut slot := 1
     while slot < textures.len && textures[slot].image != ptr(0) { slot = slot + 1 }
     if slot == CAPACITY { return .Err("the texture table is full") }
-    image := device.texture(rt, gpu, .Type2D, format_of(encoding), u64(width), u64(height), 1, .ShaderRead, .Shared)?
-    made := device.sampler(rt, gpu, spec)?
-    device.upload(rt, image, u64(width), u64(height), u64(width) * u64(gfx.TEXTURE_BYTES_PER_PIXEL), addr(&pixels[0]))
-    generation := if slot < textures.len { textures[slot].generation + 1 } else { 1 }
-    if slot < textures.len {
-        textures[slot] = Texture { image: image, sampler: made, generation: generation }
-    } else {
-        textures.push(Texture { image: image, sampler: made, generation: generation })
-    }
-    .Ok(handle(slot, generation))
+    id := identity(slot)?
+    uploaded := create(rt, gpu, &pixels, width, height, encoding, spec, id)?
+    if slot < textures.len { textures[slot] = uploaded }
+    else { textures.push(uploaded) }
+    .Ok(id)
 }
 
-// Free a texture. Unknown, zero and already freed handles are ignored.
 pub unsafe fn free(rt: &objc.Runtime, textures: &mut []Texture, id: i64) {
-    if id == 0 { return }
+    if !live(&textures, id) { return }
     slot := slot_of(id)
-    if slot < 1 || slot >= CAPACITY { return }
-    if textures[slot].generation != generation_of(id) || textures[slot].image == ptr(0) { return }
+    // The command buffer retains its encoded textures and samplers through execution.
     rt.release(textures[slot].image)
     rt.release(textures[slot].sampler)
-    textures[slot].image = ptr(0)
-    textures[slot].sampler = ptr(0)
+    textures[slot] = Texture { image: ptr(0), sampler: ptr(0), id: 0 }
 }
 
 pub unsafe fn destroy(rt: &objc.Runtime, textures: &mut []Texture) {
