@@ -113,8 +113,9 @@ Storms egna paket följer med i samma Git-klon och kan byggas och testas var fö
 `runtime.Project.draw_hud` ger spel en pekare, tangentnavigering, textinmatning
 och ett `view.State` som lever mellan bildrutorna. Bygg en `View<Action>`,
 rita den med `view.frame` och hantera den typade händelsen i spelet.
-First lights paus-, steg- och omstartsknappar använder den vägen. Runtime
-stöder även spel som fortfarande använder `Project.hud` och `controls.draw`.
+First lights paus-, steg- och omstartsknappar använder den vägen. `draw_hud`
+är obligatorisk i `Project`, som `graph` och `update`; den tidigare
+`Project.hud`-adaptern är borta (`2f4f2d0`).
 [First lights UI](packages/storm-runtime/src/controls.ddr)
 
 `View.clipped` och `View.scroll` använder samma klippyta för geometri,
@@ -344,7 +345,7 @@ efter den. Se `docs/dogfood.md` "Om ECS-frågorna".
 doc := gltf.load("model.glb")
 if !doc.ok { print(doc.error); return 1 }
 mesh := gltf.load_mesh(&doc)
-stream := gltf.interleave(&mesh)   // [x,y,z,nx,ny,nz,u,v] per vertex
+stream := gltf.interleave(&mesh)   // gfx.VERTEX_FLOATS = 12 per vertex: pos, normal, uv, tangent
 ```
 
 Laddaren läser `.glb` (JSON- och BIN-chunk) och `.gltf`. Accessorns

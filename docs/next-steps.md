@@ -42,15 +42,16 @@ frågorna tar `Option<VkResult>` och `.None` är aldrig en success;
 fynd 123: de 150 `code != 0`/`code == 0` i `storm-vulkan` — `fail()`/`describe()` ska ta
 `Option<VkResult>` i stället för rå `i32`, ett kluster i taget med AE = 0. Registrets tester (Khronos-tabellerna, C-ABI-storlekar,
 paren, `load()` mot riktiga libvulkan) följde med till `storm-vk/tests`.
-Kvar i storm-vk var `state.ddr`:s `MemoryProperties` (läst ur ett rått
-`raw[]`-fältord i `device.ddr`, med heap *i* på ord `66 + i` där registriet
-har `66 + 4i`) och `Properties`/`Limits` (en handskriven post vars sista
-1 024 byte var en gissad `rest: [u64; 128]`) — båda är
-sedan 2026-11-26 registriets poster (`VkPhysicalDeviceMemoryProperties`,
-520 byte, och `VkPhysicalDeviceProperties`, 824 byte, var och en med
-sina offsets pinnade mot gcc), och generatorn vägrar en bredd den inte
-översätter i stället för att skriva `u32`. Kvar: `DisplayEncoding`/
-`FrameViewport` (Storms poster med egna fält, därför handskrivna i `records.ddr`).
+`state.ddr`:s `MemoryProperties` (förut läst ur ett rått `raw[]`-fältord i
+`device.ddr`, med heap *i* på ord `66 + i` där registriet har `66 + 4i`) och
+`Properties`/`Limits` (förut en handskriven post vars sista 1 024 byte var en
+gissad `rest: [u64; 128]`) är sedan 2026-11-26 registriets poster
+(`VkPhysicalDeviceMemoryProperties`, 520 byte, och `VkPhysicalDeviceProperties`,
+824 byte, var och en med sina offsets pinnade mot gcc), och generatorn vägrar
+en bredd den inte översätter i stället för att skriva `u32`. Det enda i
+`storm-vulkan` som fortfarande är Storms egen C-post är `DisplayEncoding`/
+`FrameViewport` i `records.ddr` (de har fält registret inte känner), och det
+är ett val, inte ett kvarstående: de hör till Storm, inte till registret.
 `VkPhysicalDeviceType` är sedan 2026-11-27 i `enums.ddr` med alla fem
 varianterna (registriet äger talen; `--check enums` fallerar om de skiljer sig),
 och enhetsvalet läser `properties.deviceType` genom `records.device_rank` —
@@ -1022,7 +1023,7 @@ Kvar efter 0f, i den ordning värde:
 
 ## 4. glTF-scener
 
-Studion och Blomsterskogen läser den aktiva glTF-scenen med nodtransformer, triangelprimitiver, PBR-material och bildtexturer (`baseColorTexture`, 3c). **Skelett läses sedan `b5bce9b` (2026-11-27)** — `gltf.skin_bindings` (`skins`, `JOINTS_0`/`WEIGHTS_0` som `core.Influence`) och `storm-scene` `bind_skin` + `skinning.deform` i båda pass — men bara av Blomsterskogen (`src/art_asset.ddr:37`, `woodland.ddr:165`, via git-rev `46a5c93`): inget program i Storm-repot anropar dem och inget test i `storm-gltf` täcker `skin_bindings`. De är publik kontrakt för ett nedströmsprojekt och får inte raderas som "döda" (fynd 64: `W1003` ser bara privata funktioner, och en `pub fn` utan anropare i trädet varnar aldrig). Kvar: **importerade animationsspår** — paketet läser ingen `animations`-data. Blomsterskogens rävrörelser är egenbyggda spår i scengrafens leder (`storm-scene` `animation.ddr`: `Clip`, `sample`, `mix`, `solve_two_bone`), inte importerade: `vallmo.glb` har **0** animationer (mätt), så spelet behöver dem inte idag — det är Katlas `Fox.glb` som visar vad en export faktiskt innehåller.
+Studion och Blomsterskogen läser den aktiva glTF-scenen med nodtransformer, triangelprimitiver, PBR-material och bildtexturer (`baseColorTexture`, 3c). **Skelett läses sedan `b5bce9b` (2026-11-27)** — `gltf.skin_bindings` (`skins`, `JOINTS_0`/`WEIGHTS_0` som `core.Influence`) och `storm-scene` `bind_skin` + `skinning.deform` i båda pass — men bara av Blomsterskogen (`src/art_asset.ddr:37`, `woodland.ddr:165`, via git-rev `46a5c93`): inget program i Storm-repot anropar dem och inget test i `storm-gltf` täcker `skin_bindings`. De är publik kontrakt för ett nedströmsprojekt och får inte raderas som "döda" (fynd 64: `W1003` ser bara privata funktioner, och en `pub fn` utan anropare i trädet varnar aldrig). Importerade animationsspår läses sedan 2026-11-28 (`animations.ddr`, se "Landat 2026-11-28 (uppgift 3, steg i + iii)" nedan). Blomsterskogens rävrörelser är egenbyggda spår i scengrafens leder (`storm-scene` `animation.ddr`: `Clip`, `sample`, `mix`, `solve_two_bone`), inte importerade: `vallmo.glb` har **0** animationer (mätt), så spelet behöver dem inte idag — det är Katlas `Fox.glb` som visar vad en export faktiskt innehåller.
 
 **Research: importerade animationer (2026-11-28).** Fyra frågor ställdes till filerna, till specen och till Filament och Bevy. Tre mätningar gjordes i Python (`~/tmp-emis/fox_*_probe.py`, scratch — en mätning vid ett tillfälle, inte ett verktyg): Euler round-trip, fel för tre interpolationsvägar, och slerp→Euler.
 

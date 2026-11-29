@@ -179,24 +179,24 @@
   **En siffra i det här avsnittet är en mätning på en kompilator:** står
   ingen version vid den gäller den inte.
 
-Registret är ett eget paket, **`storm-vk`** (2 269 rader, allt genererat ur
+Registret är ett eget paket, **`storm-vk`** (2 298 rader, allt genererat ur
 `vk.xml` av `tools/vk.ddr`, noll import av `gfx`/`core`): `api.ddr` (347:
 82 prototyper + `load()`), `layout.ddr` (1 479: 81 poster — 77 registriposter
 med `new()` + fyra par-poster, se §6), `enums.ddr` (472: 36 enums, 35
 konverterare, `result_name`, `result_of` och registrets konstanter). Det som är Storms
-val står i storm-vulkan `records.ddr` (242): vertexformaten, `Blend` och
+val står i storm-vulkan `records.ddr` (256): vertexformaten, `Blend` och
 `apply_*`-skrivarna, `Transition` och image-barriären,
 `DisplayEncoding`/`FrameViewport`, descriptor-orden och vad ett
 swapchain-tal betyder Storm.
 
-Lagren i storm-vulkan (4 743 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-29 med `wc -l` per fil:
+Lagren i storm-vulkan (4 766 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-29 med `wc -l` per fil (`surface.ddr` på 19 rader kom med RHI-delningen `09f37a2` och räknades inte in i den första summan):
 
 | Lager | Moduler | Rader |
 |---|---|---|
 | FFI-bindings | `sdl.ddr` (Storms enda handskrivna FFI; Vulkan ligger i `storm-vk`), `surface.ddr` (en yta från en värd, §2.2) | 293 |
 | Storms värden ovanpå registret | `records.ddr` | 242 |
-| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 219 |
-| Orkestrering | `vulkan.ddr`, `state.ddr` | 989 |
+| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 220 |
+| Orkestrering | `vulkan.ddr`, `state.ddr` | 997 |
 
 `ui.ddr` och `post.ddr` räknades förut som "app-nära kod". De är inte det:
 var och en skapar Vulkan-resurser (`VkImage`, `VkPipeline`,
