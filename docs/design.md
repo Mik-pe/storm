@@ -68,8 +68,8 @@
   och varje post har en `new()`-fabrik som skriver strukturtypen, så talet
   finns på en rad per post i en fil ingen skriver för hand (§6).
 - **Enums är ett eget lager, och lagret är ett eget paket:** `storm-vk/enums.ddr`
-  (genererad, §6) har 36 `pub enum`, 35 konverterare, `result_name` och tre
-  konstanter — inget `unsafe`, ingen import, inget Storm. Storms skrivare av
+  (genererad, §6) har 36 `pub enum`, 35 konverterare, `result_name`, `result_of`
+  och tre konstanter — inget `unsafe`, ingen import, inget Storm. Storms skrivare av
   C-poster (`apply_blend`, `apply_vertex_input`, `apply_ui_vertices`,
   `transition_image`) och de värden de skriver (`Blend`, `alpha_over`,
   `shadow_max`, `Transition`, `to_present`) står i
@@ -182,8 +182,8 @@
 Registret är ett eget paket, **`storm-vk`** (2 269 rader, allt genererat ur
 `vk.xml` av `tools/vk.ddr`, noll import av `gfx`/`core`): `api.ddr` (347:
 82 prototyper + `load()`), `layout.ddr` (1 479: 81 poster — 77 registriposter
-med `new()` + fyra par-poster, se §6), `enums.ddr` (443: 36 enums, 35
-konverterare, `result_name` och registrets konstanter). Det som är Storms
+med `new()` + fyra par-poster, se §6), `enums.ddr` (472: 36 enums, 35
+konverterare, `result_name`, `result_of` och registrets konstanter). Det som är Storms
 val står i storm-vulkan `records.ddr` (242): vertexformaten, `Blend` och
 `apply_*`-skrivarna, `Transition` och image-barriären,
 `DisplayEncoding`/`FrameViewport`, descriptor-orden och vad ett

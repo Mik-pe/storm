@@ -29,9 +29,18 @@ Ingen fil har en markör och ingen importerar `gfx` eller `core`;
 `dunder run tools/vk.ddr -- /tmp/vk.xml --check` — `--` krävs, annars äter
 `dunder run` flaggan själv (`unknown option: --check`). Storms val ovanpå
 registret — vertexformaterna, `Blend` och `apply_*`, `DisplayEncoding`/
-`FrameViewport`, `binding_word`/`stages_word`, `is_success`/`is_out_of_date`,
-vilka display-format capture läser — bor i `storm-vulkan/records.ddr` (242
-rader, handskrivna). Registrets tester (Khronos-tabellerna, C-ABI-storlekar,
+`FrameViewport`, `binding_word`/`stages_word`, `is_success`/`is_out_of_date`/
+`is_suboptimal`, vilka display-format capture läser — bor i
+`storm-vulkan/records.ddr` (256 rader, handskrivna). **Vägen in från
+drivrutinens `i32` är sedan 2026-11-29 `enums.result_of(code) ->
+Option<VkResult>`** (genererad ur samma varianttabell som enumen, fynd 123:s
+rekommendation): varje valt tal är sin variant, allt annat — ett tal registret
+namnger men Storm inte valt, eller inget VkResult — är `.None`, och
+`result_name` stavar det ändå (två frågor, två ägare). De tre swapchain-
+frågorna tar `Option<VkResult>` och `.None` är aldrig en success;
+`vulkan.ddr` har ingen `== i32(enums.VkResult.X)` kvar (0, var 1). Kvar av
+fynd 123: de 150 `code != 0`/`code == 0` i `storm-vulkan` — `fail()`/`describe()` ska ta
+`Option<VkResult>` i stället för rå `i32`, ett kluster i taget med AE = 0. Registrets tester (Khronos-tabellerna, C-ABI-storlekar,
 paren, `load()` mot riktiga libvulkan) följde med till `storm-vk/tests`.
 Kvar i storm-vk var `state.ddr`:s `MemoryProperties` (läst ur ett rått
 `raw[]`-fältord i `device.ddr`, med heap *i* på ord `66 + i` där registriet
