@@ -1,0 +1,150 @@
+import ..physics
+import ..math
+import .dynamics
+import .sweep
+import std.math as _
+
+const ITERATIONS: i32 = 64
+const DEPARTURE_HALVINGS: i32 = 24
+
+pub enum Cast { Clear, Contact(sweep.Hit), Limit(f32) }
+
+struct Motion {
+    linear: math.Vec3,
+    angular: math.Vec3,
+    radius: f32,
+    angular_speed: f32,
+    turning_radius: f32,
+}
+
+pub fn radius(body: &physics.Body) -> f32 {
+    if body.shape == .Sphere { return body.half_extents.x }
+    math.length(body.half_extents)
+}
+
+fn motion(body: &dynamics.Body, linear: math.Vec3, angular: math.Vec3) -> Motion {
+    bound := radius(&body.linear)
+    angular_speed := if body.linear.shape == .Box { math.length(angular) } else { 0.0 }
+    mut turning_radius: f32 = 0.0
+    if angular_speed > 0.0 {
+        axis := math.scale(angular, 1.0 / angular_speed)
+        basis := dynamics.axes(body)
+        half := body.linear.half_extents
+        // The distance to the spin axis is rotation-invariant. The sum
+        // bounds the lever of every corner, even for a long thin propeller.
+        turning_radius = math.length(math.cross(axis, basis[0])) * half.x +
+        math.length(math.cross(axis, basis[1])) * half.y +
+        math.length(math.cross(axis, basis[2])) * half.z
+        if bound < turning_radius { turning_radius = bound }
+    }
+    Motion { linear: linear, angular: angular, radius: bound, angular_speed: angular_speed, turning_radius: turning_radius }
+}
+
+fn pose(origin: &dynamics.Body, movement: &Motion, time: f32) -> dynamics.Body {
+    mut at := origin.clone()
+    at.linear.position = math.add(origin.linear.position, math.scale(movement.linear, time))
+    if movement.angular_speed > 0.0 { at.orientation = dynamics.advance_orientation(origin.orientation, movement.angular, time) }
+    at
+}
+
+fn turning(m: &Motion, n: math.Vec3) -> f64 {
+    if m.angular_speed == 0.0 { return 0.0 }
+    f64(math.length(math.cross(m.angular, n))) * f64(m.turning_radius)
+}
+
+fn projected_speed(a: &Motion, b: &Motion, n: math.Vec3) -> f64 {
+    f64(math.dot(math.sub(a.linear, b.linear), n)) + turning(a, n) + turning(b, n)
+}
+
+fn contact_speed(point: math.Vec3, a: &dynamics.Body, ma: &Motion, b: &dynamics.Body, mb: &Motion, normal: math.Vec3) -> f32 {
+    va := math.add(ma.linear, math.cross(ma.angular, math.sub(point, a.linear.position)))
+    vb := math.add(mb.linear, math.cross(mb.angular, math.sub(point, b.linear.position)))
+    math.dot(math.sub(vb, va), normal)
+}
+
+fn projected_gap(a: &dynamics.Body, ma: &Motion, b: &dynamics.Body, mb: &Motion, n: math.Vec3, time: f32) -> f64 {
+    centers := math.add(math.sub(b.linear.position, a.linear.position), math.scale(math.sub(mb.linear, ma.linear), time))
+    f64(math.dot(centers, n)) - sweep.affine_radius(&a.linear, a.orientation, ma.angular, n, time) -
+    sweep.affine_radius(&b.linear, b.orientation, mb.angular, n, time)
+}
+
+// Project each box corner along one fixed separating axis. Its Taylor
+// remainder in that projection is bounded by |ω × n| |ω| R * t² / 2.
+// Every pair's quadratic lower bound is concave, so checking the endpoints
+// certifies the entire interval, even when either body starts near contact.
+fn depart(a: &dynamics.Body, ma: &Motion, b: &dynamics.Body, mb: &Motion, n: math.Vec3, margin: f64, remaining: f32) -> f32 {
+    initial := projected_gap(a, ma, b, mb, n, 0.0)
+    floor := if initial < -margin { initial } else { -margin }
+    curvature := (turning(ma, n) * f64(ma.angular_speed) + turning(mb, n) * f64(mb.angular_speed)) * 0.5
+    mut trial := remaining
+    for _ in 0..DEPARTURE_HALVINGS {
+        bound := projected_gap(a, ma, b, mb, n, trial) - curvature * f64(trial) * f64(trial)
+        if bound >= floor { return trial }
+        trial *= 0.5
+    }
+    0.0
+}
+
+// Both angular velocities stay fixed for this cast. A Limit is the last
+// conservatively reached pose and must bound the caller's integration.
+pub fn cast(a: &dynamics.Body, velocity_a: math.Vec3, omega_a: math.Vec3,
+    b: &dynamics.Body, velocity_b: math.Vec3, omega_b: math.Vec3, dt: f32) -> Cast {
+    if !(dt > 0.0) || !dt.is_finite() { return .Limit(0.0) }
+    // Work in A's translating frame; this avoids losing narrow clearances
+    // when the world-space impact lies far from the origin.
+    mut first := a.clone()
+    mut second := b.clone()
+    first.linear.position = math.vec3(0.0, 0.0, 0.0)
+    second.linear.position = math.sub(b.linear.position, a.linear.position)
+    ma := motion(&first, first.linear.position, omega_a)
+    mb := motion(&second, math.sub(velocity_b, velocity_a), omega_b)
+    if !ma.radius.is_finite() || !mb.radius.is_finite() || !ma.angular_speed.is_finite() || !mb.angular_speed.is_finite() ||
+    !math.dot(second.linear.position, second.linear.position).is_finite() || !math.dot(mb.linear, mb.linear).is_finite() {
+        return .Limit(0.0)
+    }
+    margin := (f64(ma.radius) + f64(mb.radius)) * 0.000004
+    mut elapsed: f32 = 0.0
+
+    for _ in 0..ITERATIONS {
+        aa := pose(&first, &ma, elapsed)
+        bb := pose(&second, &mb, elapsed)
+        separation := sweep.pose_gap(&aa.linear, aa.orientation, &bb.linear, bb.orientation)
+        remaining := dt - elapsed
+        mut allowed_time: f32 = 0.0
+        if separation.gap > margin {
+            speed := projected_speed(&ma, &mb, separation.normal)
+            if speed <= 0.0 { return .Clear }
+            safe := (separation.gap - margin * 0.25) / speed
+            if safe >= f64(remaining) { return .Clear }
+            // Stay below the bound when narrowing to the pose integrator's f32 time.
+            allowed_time = f32(safe * 0.999999)
+        } else {
+            match dynamics.contact_with_margin(&aa, &bb, f32(margin * 2.0)) {
+                .None => {},
+                .Some(hit) => {
+                    mut closing := f32(0.0)
+                    mut position := aa.linear.position
+                    for i in 0..hit.count {
+                        point := hit.points[i].position
+                        speed := contact_speed(point, &aa, &ma, &bb, &mb, hit.normal)
+                        if speed < closing { closing = speed; position = point }
+                    }
+                    speed_scale := math.length(mb.linear) + ma.angular_speed * ma.turning_radius + mb.angular_speed * mb.turning_radius
+                    if closing < -speed_scale * 0.000001 {
+                        return .Contact(sweep.Hit {
+                            fraction: elapsed / dt, normal: hit.normal,
+                            point: math.add(position, math.add(a.linear.position, math.scale(velocity_a, elapsed))),
+                            started_overlapping: elapsed == 0.0 && separation.gap < 0.0
+                        })
+                    }
+                },
+            }
+            allowed_time = depart(&aa, &ma, &bb, &mb, separation.normal, margin, remaining)
+            if allowed_time >= remaining { return .Clear }
+        }
+        next := elapsed + allowed_time
+        if next <= elapsed || !next.is_finite() { break }
+        elapsed = next
+    }
+    .Limit(elapsed / dt)
+}
