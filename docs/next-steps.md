@@ -157,3 +157,13 @@ spels system behöver behandla dem där.
   [renderingsarkitekturen](design.md#4-rendering).
 - Studio kan visa en bild i golvets befintliga UV-område.
   En upprepad golvtextur behöver skala per yta i materialet.
+
+## 10. Fysik
+
+Glesa aktiva kroppar och rotationslåsta kroppar i vila når de
+uppsatta p95-målen på båda maskinerna. Det aktiva provet med
+384 fritt roterande lådor tar längre än ett tick vid 60 Hz på
+Mikparchy. Nästa prestandasteg är att minska den kostnaden och
+bevara stapelns höjd, inträngning och drift. Kör om både aktiva
+och sovande prov efter en ändring i kontakt- eller sömnreglerna.
+[Fysikens mätningar och kvalitetskrav](physics.md)

@@ -112,6 +112,29 @@ AppKit-tangentkoder översätts till samma `gfx.Key`. Musknappar översätts
 till typade `gfx.Button` före kodning i bitfält. De inbyggda backendarna
 hanterar varsitt aktivt fönster per process.
 
+### 2.3. Fysik
+
+`storm.physics.world.World` äger kroppar, rumsligt index och
+kontaktlösare. Använd `BodyId` med den värld som skapade handtaget.
+Generationen skiljer kroppar som använder samma plats vid olika tider. `spawn` låser rotationen. `spawn_rigid` tar även en
+kvaternion och låter dynamiska kroppar rotera. Spelet anropar
+`step` i sin fasta tick och läser av position och orientering
+för att uppdatera sina scennoder.
+
+Bredfasen använder ett balanserat träd med axelriktade
+avgränsningsboxar. Kontaktlösaren hanterar sfärer och orienterade
+lådor. Den väljer en kontaktfläck på upp till fyra punkter och
+löser normalimpulserna gemensamt för samma kontaktfläck. Kontakter
+kan hålla ihop sovande öar. En impuls eller en
+ändring av stödet väcker berörda kroppar. Kontinuerlig kollisionsdetektion
+söker första kontakt längs translationen och sveper också roterande
+lådor. `raycast` hittar närmaste träff längs ett segment.
+
+`storm.physics.step` finns för den fristående kroppssamling som
+First light använder. Den vägen löser translation och spelets
+enkelriktade plattformar. Båda ingångarna kan köras fönsterlöst.
+[Fysikens mätprotokoll och provresultat](physics.md)
+
 ## 3. Scengraf och tillgångar
 
 `storm.scene.Graph` lagrar hierarki, geometri, material och transformer i

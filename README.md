@@ -79,7 +79,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "4a412a75627034a26fca726f801b7f911387e407", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "1562dbf42aea65f2a9992a360ecd733ff6ab5a85", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik
@@ -113,6 +113,10 @@ Rena moduler som `storm.math`, `storm.ecs`, `storm.time`,
 när spelet behöver `storm.scene.file` eller vill läsa tillgångar.
 Backendpaketen deklareras i det program som öppnar fönstret.
 [Kapabilitetsgränserna](docs/design.md#6-agentprotokoll-och-kapabiliteter)
+
+För en fysikvärld med egna kroppshandtag, rotation och viloläge
+använder du `storm.physics.world.World`.
+[Fysikens API och mätningar](docs/physics.md)
 
 ### ECS
 
