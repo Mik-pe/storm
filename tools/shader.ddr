@@ -1,0 +1,157 @@
+// Build one embeddable graphics program from a pair of GLSL stages.
+capability filesystem, process, stdio
+
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as process
+import sys
+
+struct Stage { code: []u8, source: string }
+
+fn run(tool: string, move arguments: []string) -> Result<string, string> {
+    proc := process.run(tool, move arguments)
+    if !proc.ok || proc.code != 0 { return .Err(tool + " failed\n" + proc.stdout_text() + proc.stderr_text()) }
+    .Ok(proc.stdout_text())
+}
+
+fn compile(file: string, kind: string, include_dir: string, output: string, defines: []string) -> Result<(), string> {
+    mut args: []string = ["-V", "--spirv-val", "-S", kind.clone(), "-I" + include_dir]
+    for define in defines { args.push("-D" + define) }
+    args.push(file.clone())
+    args.push("-o")
+    args.push(output.clone())
+    _ := run("glslangValidator", move args)?
+    .Ok
+}
+
+fn interface(file: string, vertex: bool) -> Result<string, string> {
+    text := run("spirv-cross", [file.clone(), "--reflect"])?
+    doc := json.Doc::parse_text(text)
+    if !doc.ok { return .Err("invalid shader reflection") }
+    for (key, _) in doc.members(doc.root) {
+        if key != "entryPoints" && key != "types" && key != "inputs" && key != "outputs" &&
+        key != "textures" && key != "push_constants" {
+            return .Err("unsupported shader resource or feature: " + key)
+        }
+    }
+    textures := doc.field(doc.root, "textures")
+    if doc.count(textures) > 1 || (vertex && doc.count(textures) != 0) { return .Err("one fragment texture is available") }
+    for t in doc.children(textures) {
+        if doc.get_str(t, "type").unwrap_or_default() != "sampler2D" || doc.get_i64(t, "set").unwrap_or(-1) != 0 ||
+        doc.get_i64(t, "binding").unwrap_or(-1) != 0 || doc.field(t, "array") >= 0 {
+            return .Err("the sampled image must be sampler2D at set 0 binding 0")
+        }
+    }
+    blocks := doc.field(doc.root, "push_constants")
+    if doc.count(blocks) > 1 { return .Err("only one shader parameter block is available") }
+    for block in doc.children(blocks) {
+        record := doc.field(doc.field(doc.root, "types"), doc.get_str(block, "type").unwrap_or_default())
+        fields := doc.field(record, "members")
+        member := doc.at(fields, 0)
+        dims := doc.field(member, "array")
+        if doc.count(fields) != 1 || doc.get_str(member, "type").unwrap_or_default() != "vec4" ||
+        doc.get_i64(member, "offset").unwrap_or(-1) != 0 || doc.get_i64(member, "array_stride").unwrap_or(-1) != 16 ||
+        doc.count(dims) != 1 || doc.as_i64(doc.at(dims, 0)).unwrap_or(-1) != 4 {
+            return .Err("the draw parameter block must contain vec4[4] at offset zero")
+        }
+    }
+    if vertex {
+        types: [string; 4] = ["vec3", "vec3", "vec2", "vec4"]
+        for input in doc.children(doc.field(doc.root, "inputs")) {
+            loc := doc.get_i64(input, "location").unwrap_or(-1)
+            if loc < 0 || loc >= 4 || doc.get_str(input, "type").unwrap_or_default() != types[i32(loc)] || doc.field(input, "array") >= 0 {
+                return .Err("vertex locations 0..3 are position, normal, UV and tangent")
+            }
+        }
+        return .Ok("")
+    }
+    outputs := doc.field(doc.root, "outputs")
+    color := doc.at(outputs, 0)
+    if doc.count(outputs) != 1 || doc.get_i64(color, "location").unwrap_or(-1) != 0 ||
+    doc.get_str(color, "type").unwrap_or_default() != "vec4" || doc.field(color, "array") >= 0 {
+        return .Err("the fragment shader must write one vec4 at location 0")
+    }
+    .Ok(doc.get_str(color, "name").unwrap_or_default())
+}
+
+fn stage(file: string, translated: string, kind: string, entry: string) -> Result<Stage, string> {
+    result := sys.read_u8(file)
+    if !result.ok { return .Err("cannot read " + file) }
+    source := run("spirv-cross", [translated.clone(), "--msl", "--msl-version", "20100",
+        "--rename-entry-point", "main", entry.clone(), kind.clone()])?
+    .Ok(Stage { code: result.value, source: move source })
+}
+
+fn compile_pair(vert: string, frag: string, dir: string) -> Result<[]u8, string> {
+    v := path.join(dir, "vertex.spv")
+    f := path.join(dir, "fragment.spv")
+    unorm := path.join(dir, "unorm.spv")
+    combined := path.join(dir, "color.frag")
+    vd := path.dirname(vert)
+    fd := path.dirname(frag)
+    compile(vert, "vert", vd, v, [])?
+    compile(frag, "frag", fd, f, [])?
+    _ := interface(v, true)?
+    color := interface(f, false)?
+    input := sys.read_text(frag)
+    if !input.ok { return .Err("cannot read " + frag) }
+    // Each attachment receives one linear-to-display conversion. On an sRGB
+    // attachment the native store performs it. The alternate source is baked
+    // for devices that always expose UNORM color attachments.
+    wrapper := """
+        #undef main
+        #ifndef STORM_UNORM
+        layout(constant_id = 0) const bool storm_srgb_store = false;
+        #else
+        const bool storm_srgb_store = false;
+        #endif
+        void main() {
+            storm_user_fragment();
+            if (!storm_srgb_store) {
+                vec3 c = STORM_COLOR.rgb;
+                STORM_COLOR.rgb = mix(1.055 * pow(max(c, 0.0), vec3(1.0 / 2.4)) - 0.055,
+                                      12.92 * c, lessThanEqual(c, vec3(0.0031308)));
+            }
+        }
+        """
+    if !sys.write_text(combined, input.value + "\n#define STORM_COLOR " + color + "\n" + wrapper).ok { return .Err("cannot write the fragment wrapper") }
+    compile(combined, "frag", fd, f, ["main=storm_user_fragment"])?
+    compile(combined, "frag", fd, unorm, ["main=storm_user_fragment", "STORM_UNORM=1"])?
+    // Link the authored stages to validate their varyings. No linked image
+    // is needed at runtime because devices create separate stage modules.
+    _ := run("glslangValidator", ["-V", "-l", "--validate-io", "-I" + vd, "-I" + fd, vert.clone(), frag.clone(), "-o", path.join(dir, "linked.spv")])?
+    vertex := stage(v, v, "vert", "storm_vertex")?
+    fragment := stage(f, unorm, "frag", "storm_fragment")?
+    mut result := bytes.from_text("STSH")
+    bytes.append_le(&mut result, 1, 4)
+    for n in [vertex.code.len, vertex.source.len, fragment.code.len, fragment.source.len] { bytes.append_le(&mut result, i64(n), 4) }
+    bytes.extend_range(&mut result, &vertex.code, 0, vertex.code.len)
+    bytes.append_utf8(&mut result, vertex.source)
+    bytes.extend_range(&mut result, &fragment.code, 0, fragment.code.len)
+    bytes.append_utf8(&mut result, fragment.source)
+    .Ok(move result)
+}
+
+fn build(vert: string, frag: string, output: string) -> Result<(), string> {
+    temp := fs.temp_dir("storm-shader-")
+    if !temp.ok { return .Err("could not create a temporary shader directory") }
+    defer { _ := fs.remove_all(temp.value) }
+    packed := compile_pair(vert, frag, temp.value)?
+    match fs.write_private_atomic(output, &packed) {
+        .Ok => .Ok,
+        .Err(reason) => .Err("cannot write " + output + ": " + sys.io_error_message(reason)),
+    }
+}
+
+fn main() -> i32 {
+    if sys.arg_count() != 4 {
+        _ := sys.eprint("usage: dunder run tools/shader.ddr -- INPUT.vert INPUT.frag OUTPUT.stormshader")
+        return 2
+    }
+    match build(sys.arg(1), sys.arg(2), sys.arg(3)) {
+        .Ok => 0,
+        .Err(reason) => { _ := sys.eprint(reason); 1 },
+    }
+}
