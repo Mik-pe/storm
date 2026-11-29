@@ -13,6 +13,7 @@ import gfx
 import gltf
 import image
 import std.fs as fs
+import std.json as json
 // Aliased: `path` is the parameter every loader here takes, and a local or
 // parameter shadows a module alias.
 import std.path as filepath
@@ -20,6 +21,7 @@ import input
 import runtime
 import runtime.args as args
 import scene as scenegraph
+import scene.document_file as scene_file
 import text
 import sys
 import ui
@@ -171,6 +173,7 @@ fn load_ground<B: gfx.Device>(window: &mut B, workspace: &mut Workspace, path: s
 pub fn flags() -> []args.Flag {
     mut list := args.flags()
     list.push(args.Flag { name: "--studio", args: "", text: "open the material studio" })
+    list.push(args.Flag { name: "--document", args: "FILE", text: "open a saved Storm document in Studio" })
     list.push(args.Flag { name: "--glb", args: "MODEL.glb", text: "load a model on the studio plinth" })
     list.push(args.Flag { name: "--texture", args: "FLOOR.ppm", text: "use a Storm capture as the studio floor texture" })
     list.push(args.Flag { name: "--no-glass", args: "", text: "start the studio without glass" })
@@ -183,13 +186,14 @@ pub fn flags() -> []args.Flag {
 
 pub fn launch_mode(argv: &[]string, fallback: runtime.Launch) -> runtime.Launch {
     if args.flag(argv, "--scene") || args.flag(argv, "--play") { return .Game }
-    if args.flag(argv, "--studio") || args.flag(argv, "--glb") { return .Workspace }
+    if args.flag(argv, "--studio") || args.flag(argv, "--glb") || args.flag(argv, "--document") { return .Workspace }
     fallback
 }
 
 struct Workspace {
     graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, camera: input.Camera, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture,
+    authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
 }
 
 impl Workspace {
@@ -199,7 +203,46 @@ impl Workspace {
             study: gallery.Study { hub: missing, floor: missing, ring: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
             baseline: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), camera: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), glass_visible: true, collectibles: missing,
-            agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [] }
+            agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [],
+            authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study" }
+    }
+
+    fn initial_camera(&self) -> input.Camera {
+        entity := self.authored_camera.unwrap_or(ecs.Entity { index: -1, generation: 0 })
+        match self.graph.camera(entity) {
+            .Some(lens) => input.Camera::from_transform(&self.graph.world(entity).matrix, lens.fov, lens.near_clip, lens.far_clip),
+            .None => self.baseline.clone(),
+        }
+    }
+
+    fn open_document<B: gfx.Device>(&mut self, window: &mut B, path: string) -> Result<(), string> {
+        mut document := scene_file.load(path)?
+        handles := assets.hydrate(&mut window, &mut document.graph, filepath.dirname(path))?
+        release(&mut self, &mut window)
+        self.handles = move handles
+        self.gallery_active = false
+        self.lighting = move document.sky
+        self.authored_camera = document.camera
+        self.graph = move document.graph
+        self.camera = self.initial_camera()
+        self.title = filepath.basename(path)
+        self.agent.epoch += 1
+        editor.reset_document(&mut self.editor, &self.graph)
+        .Ok
+    }
+
+    fn document_request<B: gfx.Device>(&mut self, window: &mut B, request: &agent.FileRequest) -> Result<string, string> {
+        match request.action {
+            .Save => {
+                camera := match self.authored_camera {
+                    .Some(entity) => if self.graph.is_alive(entity) { .Some(entity) } else { .None },
+                    .None => Option<ecs.Entity>.None,
+                }
+                scene_file.save_graph(&self.graph, &self.lighting, camera, request.path)?
+            },
+            .Load => { self.open_document(&mut window, request.path)? },
+        }
+        .Ok("{\"path\":" + json.quote(request.path) + "}")
     }
 }
 
@@ -226,6 +269,12 @@ pub fn camera(argv: &[]string) -> input.Camera {
 fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
     workspace.baseline = camera(argv)
     workspace.camera = workspace.baseline.clone()
+    workspace.editor.glass = !args.flag(argv, "--no-glass")
+    workspace.editor.shadows = !args.flag(argv, "--no-shadows")
+    workspace.editor.effects = args.flag(argv, "--effects") && !args.flag(argv, "--no-post")
+    workspace.editor.antialias = !args.flag(argv, "--no-aa")
+    document := args.value(argv, "--document")
+    if document.len > 0 { return workspace.open_document(&mut window, document) }
     workspace.study = gallery.build(&mut workspace.graph)
     reset_collectibles(&mut workspace)
     workspace.graph.propagate()
@@ -242,23 +291,35 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
         gallery.clear_pieces(&mut workspace.graph, &workspace.study)
     }
     workspace.graph.propagate()
-    workspace.editor = editor.new(selected, !args.flag(argv, "--no-glass"), !args.flag(argv, "--no-shadows"),
-        args.flag(argv, "--effects") && !args.flag(argv, "--no-post"))
+    workspace.editor.selected = selected
     editor.collapse(&mut workspace.editor, workspace.collectibles)
-    workspace.editor.antialias = !args.flag(argv, "--no-aa")
     .Ok
 }
 
 fn release<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) {
-    for handle in workspace.handles { window.free_texture(handle) }
-    workspace.handles = []
+    for handle in replace(&mut workspace.handles, []) { window.free_texture(handle) }
 }
 
 fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool {
-    agent.poll(&mut workspace.agent, &mut workspace.editor, &mut workspace.graph, sys.now_ms())
-    refresh := replace(&mut workspace.agent.labels_changed, false) || workspace.packed_query != workspace.editor.query
+    match agent.poll(&mut workspace.agent, &mut workspace.editor, &mut workspace.graph, sys.now_ms()) {
+        .Some(request) => { mailbox.reply(request.directory, workspace.document_request(&mut window, &request)) },
+        .None => {},
+    }
+    refresh := replace(&mut workspace.editor.labels_changed, false) || workspace.packed_query != workspace.editor.query
     if refresh { workspace.packed_query = workspace.editor.query.clone() }
     refresh
+}
+
+fn lighting(source: &Option<scenegraph.Lighting>) -> gfx.Sky {
+    sky := match source { .Some(sky) => sky, .None => { return gallery.lighting() } }
+    center := core.vec3(0.0, 0.9, 0.0)
+    mut sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
+    if core.length(sun) == 0.0 { sun = core.normalize(core.vec3(-0.72, 0.88, 0.58)) }
+    eye := core.add(center, core.scale(sun, 16.0))
+    mut result := gfx.sky_params([sun.x, sun.y, sun.z, sky.sun[3]], sky.sun_color.clone(), sky.zenith.clone(), sky.horizon.clone(),
+        runtime.shadow_view(sun, center, 10.0).m, [sun.x, sun.y, sun.z, core.dot(eye, sun)])
+    result.diffuse_fill = sky.diffuse_fill
+    result
 }
 
 impl runtime.Workspace for Workspace {
@@ -278,7 +339,7 @@ impl runtime.Workspace for Workspace {
 
     fn graph(&self) -> &scenegraph.Graph from self { &self.graph }
     fn labels(&self) -> []string {
-        mut labels: []string = [self.editor.query.clone()]
+        mut labels: []string = [self.title.clone(), self.editor.query.clone()]
         for node in self.graph.nodes() { labels.push(self.graph.name(node)) }
         labels
     }
@@ -291,28 +352,28 @@ impl runtime.Workspace for Workspace {
             over_view := editor.in_viewport(&self.editor, keys.mouse.x, keys.mouse.y, f32(frame.width), f32(frame.height))
             camera.update(keys, f32(elapsed), over_view && keys.button_down(.Right))
             if keys.hit(.R) {
-                camera = self.baseline.clone()
-                reset_collectibles(&mut self)
+                camera = self.initial_camera()
+                if self.gallery_active { reset_collectibles(&mut self) }
             }
             if keys.hit(.F) { self.editor.focus = !self.editor.focus }
             if keys.hit(.T) { self.editor.glass = !self.editor.glass }
             if keys.hit(.G) { self.editor.shadows = !self.editor.shadows }
             if keys.hit(.E) { self.editor.effects = !self.editor.effects }
         }
-        if self.glass_visible != self.editor.glass {
+        if self.gallery_active && self.glass_visible != self.editor.glass {
             for pane in [self.study.left, self.study.right] {
                 if self.editor.glass { _ := self.graph.set_shape(pane, .Cube) } else { _ := self.graph.remove_shape(pane) }
             }
             self.glass_visible = self.editor.glass
         }
-        if self.graph.is_alive(self.study.hub) {
+        if self.gallery_active && self.graph.is_alive(self.study.hub) {
             self.graph.set_rotation(self.study.hub, self.graph.local(self.study.hub).rotation_y + f32(elapsed) * 0.10)
         }
         self.graph.propagate()
-        _ := game.collect_orbs(&mut self.graph, camera.position)
+        if self.gallery_active { _ := game.collect_orbs(&mut self.graph, camera.position) }
         self.camera = camera.clone()
         aspect := f32(frame.width) / f32(frame.height)
-        mut result := runtime.Output::new(&camera, aspect, gallery.lighting())
+        mut result := runtime.Output::new(&camera, aspect, lighting(&self.lighting))
         result.shadows = self.editor.shadows
         result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
         result
@@ -321,13 +382,18 @@ impl runtime.Workspace for Workspace {
     fn overlay(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, pointer: &widgets.Pointer, details: &runtime.Overlay) {
         editor.draw(&mut self.editor, &mut canvas, atlas, &mut self.graph, pointer, &editor.Frame {
             w: details.width, h: details.height, wheel: details.wheel, navigation: runtime.navigation(&details.keys),
-            entry: view_ui.Entry { text: details.text.clone(), erase: details.keys.hit(.Backspace) }, title: "Material study",
+            entry: view_ui.Entry { text: details.text.clone(), erase: details.keys.hit(.Backspace) }, title: self.title.clone(),
             fps: details.fps, passes: details.passes, device: details.device.clone(), can_play: true,
         })
     }
 }
 
 fn open_session(argv: &[]string, launch: runtime.Launch, shot: string) -> Result<Option<mailbox.Session>, string> {
+    if args.flag(argv, "--document") {
+        if args.value(argv, "--document").len == 0 { return .Err("--document requires a file") }
+        if launch != .Workspace { return .Err("--document needs Studio") }
+        if args.flag(argv, "--glb") || args.flag(argv, "--texture") { return .Err("--document cannot be combined with --glb or --texture") }
+    }
     if launch != .Workspace && args.value(argv, "--texture").len > 0 { return .Err("--texture needs the studio") }
     endpoint := args.value(argv, "--editor-session")
     if endpoint.len > 0 && (launch != .Workspace || shot.len > 0) {

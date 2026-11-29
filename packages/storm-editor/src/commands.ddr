@@ -32,7 +32,7 @@ fn valid_name(name: string) -> bool {
 
 fn finite(value: core.Vec3) -> bool { value.x.is_finite() && value.y.is_finite() && value.z.is_finite() }
 
-pub fn create(graph: &mut scene.Graph, spec: &NewNode) -> Result<ecs.Entity, string> {
+fn create(graph: &mut scene.Graph, spec: &NewNode) -> Result<ecs.Entity, string> {
     if !valid_name(spec.name) || !finite(spec.position) { return .Err("Invalid object name or position") }
     node := match spec.parent {
         .Some(parent) => { alive(graph, parent)?; graph.create_child(parent, spec.position) },
@@ -50,38 +50,9 @@ pub fn create(graph: &mut scene.Graph, spec: &NewNode) -> Result<ecs.Entity, str
     .Ok(node)
 }
 
-pub fn remove(graph: &mut scene.Graph, entity: ecs.Entity) -> Result<(), string> {
-    alive(graph, entity)?
-    _ := graph.destroy(entity)
-    graph.propagate()
-    .Ok
-}
-
-pub fn visible(graph: &mut scene.Graph, entity: ecs.Entity, enabled: bool) -> Result<(), string> {
-    alive(graph, entity)?
-    graph.set_visible(entity, enabled)
-    graph.propagate()
-    .Ok
-}
-
 fn allowed(value: f32, high: f32) -> bool { value.is_finite() && value >= 0.0 && value <= high }
 
-pub fn set_surface(graph: &mut scene.Graph, entity: ecs.Entity, field: scene.MaterialField, value: f32) -> Result<(), string> {
-    alive(graph, entity)?
-    if !allowed(value, if field == .Emissive { 4.0 } else { 1.0 }) { return .Err("Material value is out of range") }
-    if !graph.set_material_value(entity, field, value) { return .Err("Object has no material") }
-    .Ok
-}
-
-pub fn set_transform(graph: &mut scene.Graph, entity: ecs.Entity, field: scene.TransformField, value: f32) -> Result<(), string> {
-    alive(graph, entity)?
-    if !value.is_finite() { return .Err("Transform must be finite") }
-    _ := graph.set_transform_value(entity, field, value)
-    graph.propagate()
-    .Ok
-}
-
-pub fn edit(graph: &mut scene.Graph, entity: ecs.Entity, change: &Patch) -> Result<(), string> {
+fn validate(graph: &scene.Graph, entity: ecs.Entity, change: &Patch) -> Result<(), string> {
     alive(graph, entity)?
     if change.name.is_some() && !valid_name(change.name.clone().unwrap()) { return .Err("Invalid object name") }
     for v in [change.position, change.rotation, change.scale] {
@@ -95,7 +66,10 @@ pub fn edit(graph: &mut scene.Graph, entity: ecs.Entity, change: &Patch) -> Resu
         }
         if mat.emission.is_some() && !allowed(mat.emission.unwrap(), 4.0) { return .Err("Emission is out of range") }
     }
-    // Commit only after every field has been validated.
+    .Ok
+}
+
+fn apply(graph: &mut scene.Graph, entity: ecs.Entity, change: &Patch) {
     if change.name.is_some() { _ := graph.set_name(entity, change.name.clone().unwrap()) }
     if change.position.is_some() { graph.set_position(entity, change.position.unwrap()) }
     if change.rotation.is_some() {
@@ -113,5 +87,167 @@ pub fn edit(graph: &mut scene.Graph, entity: ecs.Entity, change: &Patch) -> Resu
         }
     }
     graph.propagate()
-    .Ok
+}
+
+fn prior<T: Copy>(requested: Option<T>, current: T) -> Option<T> {
+    if requested.is_some() { .Some(current) } else { .None }
+}
+
+fn inverse_patch(graph: &scene.Graph, entity: ecs.Entity, requested: &Patch) -> Patch {
+    local := graph.local(entity)
+    material := match requested.material {
+        .Some(channels) => {
+            .Some(MaterialPatch {
+                red: prior(channels.red, graph.material_value(entity, .BaseR)),
+                green: prior(channels.green, graph.material_value(entity, .BaseG)),
+                blue: prior(channels.blue, graph.material_value(entity, .BaseB)),
+                opacity: prior(channels.opacity, graph.material_value(entity, .BaseA)),
+                metallic: prior(channels.metallic, graph.material_value(entity, .Metallic)),
+                roughness: prior(channels.roughness, graph.material_value(entity, .Roughness)),
+                emission: prior(channels.emission, graph.material_value(entity, .Emissive)),
+            })
+        },
+        .None => Option<MaterialPatch>.None,
+    }
+    Patch {
+        name: if requested.name.is_some() { .Some(graph.name(entity)) } else { .None },
+        position: prior(requested.position, local.position),
+        rotation: prior(requested.rotation, core.vec3(local.rotation_x, local.rotation_y, local.rotation_z)),
+        scale: prior(requested.scale, local.scale),
+        visible: prior(requested.visible, local.visible),
+        material: material,
+    }
+}
+
+pub enum Field { Surface(scene.MaterialField), Transform(scene.TransformField) }
+
+fn same_field(a: Field, b: Field) -> bool {
+    match a {
+        .Surface(channel) => match b { .Surface(other) => channel == other, _ => false },
+        .Transform(component) => match b { .Transform(other) => component == other, _ => false },
+    }
+}
+
+fn field_value(graph: &scene.Graph, entity: ecs.Entity, field: Field) -> f32 {
+    match field {
+        .Surface(channel) => graph.material_value(entity, channel),
+        .Transform(component) => graph.transform_value(entity, component),
+    }
+}
+
+fn apply_field(graph: &mut scene.Graph, entity: ecs.Entity, field: Field, value: f32) {
+    match field {
+        .Surface(channel) => { _ := graph.set_material_value(entity, channel, value) },
+        .Transform(component) => {
+            _ := graph.set_transform_value(entity, component, value)
+            graph.propagate()
+        },
+    }
+}
+
+struct SliderChange { node: ecs.Entity, field: Field, value: f32, inverse: f32 }
+
+enum Change { Remove(ecs.Entity), Restore(scene.DetachedNode), Edit(ecs.Entity, Patch, Patch), Slide(SliderChange) }
+
+pub opaque struct History { past: []Change, future: []Change }
+
+fn reverse(from: &mut []Change, to: &mut []Change, graph: &mut scene.Graph) -> bool {
+    while from.len > 0 {
+        change := from.pop()
+        inverse := match move change {
+            .Remove(entity) => {
+                node := match graph.take_node(entity) { .Some(node) => move node, .None => { continue } }
+                graph.propagate()
+                Change.Restore(move node)
+            },
+            .Restore(node) => {
+                entity := graph.restore_node(move node)
+                graph.propagate()
+                Change.Remove(entity)
+            },
+            .Edit(entity, patch, opposite) => {
+                if !graph.is_alive(entity) { continue }
+                apply(&mut graph, entity, &patch)
+                Change.Edit(entity, move opposite, move patch)
+            },
+            .Slide(slider) => {
+                if !graph.is_alive(slider.node) { continue }
+                apply_field(&mut graph, slider.node, slider.field, slider.value)
+                Change.Slide(SliderChange { node: slider.node, field: slider.field, value: slider.inverse, inverse: slider.value })
+            },
+        }
+        to.push(move inverse)
+        return true
+    }
+    false
+}
+
+impl History {
+    pub fn new() -> Self { Self { past: [], future: [] } }
+    pub fn can_undo(&self) -> bool { self.past.len > 0 }
+    pub fn can_redo(&self) -> bool { self.future.len > 0 }
+
+    fn record(&mut self, graph: &mut scene.Graph, move inverse: Change) {
+        while self.future.len > 0 {
+            abandoned := self.future.pop()
+            match move abandoned { .Restore(node) => { graph.discard_node(move node) }, _ => {} }
+        }
+        self.past.push(move inverse)
+    }
+
+    pub fn create(&mut self, graph: &mut scene.Graph, spec: &NewNode) -> Result<ecs.Entity, string> {
+        entity := create(&mut graph, spec)?
+        self.record(&mut graph, .Remove(entity))
+        .Ok(entity)
+    }
+
+    pub fn remove(&mut self, graph: &mut scene.Graph, entity: ecs.Entity) -> Result<(), string> {
+        alive(graph, entity)?
+        node := graph.take_node(entity).unwrap()
+        graph.propagate()
+        self.record(&mut graph, .Restore(move node))
+        .Ok
+    }
+
+    pub fn edit(&mut self, graph: &mut scene.Graph, entity: ecs.Entity, patch: &Patch) -> Result<(), string> {
+        validate(graph, entity, patch)?
+        if !patch.name.is_some() && !patch.position.is_some() && !patch.rotation.is_some() && !patch.scale.is_some() && !patch.visible.is_some() {
+            channels := match patch.material { .Some(channels) => channels, .None => { return .Ok } }
+            if !channels.red.is_some() && !channels.green.is_some() && !channels.blue.is_some() && !channels.opacity.is_some() &&
+                !channels.metallic.is_some() && !channels.roughness.is_some() && !channels.emission.is_some() { return .Ok }
+        }
+        before := inverse_patch(graph, entity, patch)
+        apply(&mut graph, entity, patch)
+        self.record(&mut graph, .Edit(entity, move before, patch.clone()))
+        .Ok
+    }
+
+    pub fn slide(&mut self, graph: &mut scene.Graph, entity: ecs.Entity, field: Field, value: f32, continues: bool) -> bool {
+        if !graph.is_alive(entity) || !value.is_finite() { return false }
+        match field {
+            .Surface(channel) => {
+                if !graph.has_material(entity) || !allowed(value, if channel == .Emissive { 4.0 } else { 1.0 }) { return false }
+            },
+            .Transform(_) => {},
+        }
+        before := field_value(graph, entity, field)
+        if before == value { return false }
+        apply_field(&mut graph, entity, field, value)
+        if continues && self.past.len > 0 {
+            match &mut self.past[self.past.len - 1] {
+                .Slide(slider) => {
+                    if slider.node.index == entity.index && slider.node.generation == entity.generation && same_field(slider.field, field) {
+                        slider.inverse = value
+                        return true
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.record(&mut graph, .Slide(SliderChange { node: entity, field: field, value: before, inverse: value }))
+        true
+    }
+
+    pub fn undo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.past, &mut self.future, &mut graph) }
+    pub fn redo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.future, &mut self.past, &mut graph) }
 }

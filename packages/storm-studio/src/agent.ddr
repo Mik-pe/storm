@@ -28,6 +28,10 @@ const TOOLS: string = r#"""
   {"name":"editor_create","description":"Create and select a new primitive or empty group. Position is local to the optional parent.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"shape":{"type":"string","enum":["cube","sphere","plane","group"]},"parent":OBJECT_ID,"position":VECTOR3},"required":["name","shape"],"additionalProperties":false}},
   {"name":"editor_edit","description":"Atomically patch only the supplied fields on a live object. Rotation is X, Y, Z in radians. Material colors are linear.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID,"name":{"type":"string","minLength":1},"position":VECTOR3,"rotation":VECTOR3,"scale":VECTOR3,"visible":{"type":"boolean"},"material":{"type":"object","properties":{"red":CHANNEL,"green":CHANNEL,"blue":CHANNEL,"opacity":CHANNEL,"metallic":CHANNEL,"roughness":CHANNEL,"emission":{"type":"number","minimum":0,"maximum":4}},"additionalProperties":false}},"required":["id"],"additionalProperties":false}},
   {"name":"editor_delete","description":"Delete one object. Its children remain in the scene as roots.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID},"required":["id"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"editor_undo","description":"Undo the latest scene edit in the live Studio session.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"editor_redo","description":"Redo the last undone scene edit in the live Studio session.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"editor_save","description":"Save the current Studio scene to a Storm document. Use an absolute path to avoid ambiguity.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}},
+  {"name":"editor_load","description":"Open a Storm document, replacing the current Studio scene and clearing edit history. Use an absolute path to avoid ambiguity.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
   {"name":"editor_screenshot","description":"Capture a PNG of the current Studio frame, including the viewport and panels.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}
 ]}
 """#
@@ -36,16 +40,21 @@ pub fn catalog() -> string {
     text.replace(text.replace(text.replace(TOOLS, "OBJECT_ID", OBJECT_ID), "VECTOR3", VECTOR), "CHANNEL", CHANNEL)
 }
 
-fn wire_id(entity: ecs.Entity) -> string { entity.index.str() + ":" + entity.generation.str() }
+const GENERATIONS: i64 = 2147483648
 
-fn entity_id(raw: string) -> Result<ecs.Entity, string> {
+fn wire_id(entity: ecs.Entity, epoch: i64) -> string {
+    entity.index.str() + ":" + (epoch * GENERATIONS + i64(entity.generation)).str()
+}
+
+fn entity_id(raw: string, epoch: i64) -> Result<ecs.Entity, string> {
     cut := text.find(raw, ":").unwrap_or(-1)
     if cut <= 0 { return .Err("Use an object ID from editor_inspect") }
     index := parse.integer(raw[0..cut])
     generation := parse.integer(raw[cut + 1..raw.len])
     if !index.ok || !generation.ok || index.value < 0 || generation.value < 0 ||
-    index.value > 2147483647 || generation.value > 2147483647 { return .Err("Use an object ID from editor_inspect") }
-    .Ok(ecs.Entity { index: i32(index.value), generation: i32(generation.value) })
+    index.value > 2147483647 { return .Err("Use an object ID from editor_inspect") }
+    if generation.value / GENERATIONS != epoch { return .Err("Object belongs to an older scene. Inspect the scene for its current ID.") }
+    .Ok(ecs.Entity { index: i32(index.value), generation: i32(generation.value % GENERATIONS) })
 }
 
 fn vector(doc: &json.Doc, at: i32) -> Option<core.Vec3> {
@@ -90,11 +99,11 @@ fn write_surface(w: &mut json.Writer, graph: &scene.Graph, node: ecs.Entity) {
     w.end()
 }
 
-pub fn snapshot(state: &editor.State, graph: &scene.Graph) -> Result<string, string> {
+fn snapshot(state: &editor.State, graph: &scene.Graph, epoch: i64) -> Result<string, string> {
     mut w := json.Writer::new()
     w.object()
     w.key("selected")
-    if graph.is_alive(state.selected) { w.string(wire_id(state.selected)) } else { w.null() }
+    if graph.is_alive(state.selected) { w.string(wire_id(state.selected, epoch)) } else { w.null() }
     w.key("search"); w.string(state.query)
     w.key("nodes")
     w.array()
@@ -102,10 +111,10 @@ pub fn snapshot(state: &editor.State, graph: &scene.Graph) -> Result<string, str
         node := row.entity
         transform := graph.local(node)
         w.object()
-        w.key("id"); w.string(wire_id(node))
+        w.key("id"); w.string(wire_id(node, epoch))
         w.key("name"); w.string(graph.name(node))
         w.key("parent")
-        match graph.parent_of(node) { .Some(parent) => { w.string(wire_id(parent)) }, .None => { w.null() } }
+        match graph.parent_of(node) { .Some(parent) => { w.string(wire_id(parent, epoch)) }, .None => { w.null() } }
         w.key("shape")
         shape := match graph.shape(node) { .Some(.Cube) => "cube", .Some(.Sphere) => "sphere", .Some(.Plane) => "plane", .Some(.Mesh) => "mesh", .None => "group" }
         w.string(shape)
@@ -121,14 +130,18 @@ pub fn snapshot(state: &editor.State, graph: &scene.Graph) -> Result<string, str
     match w.finish() { .Ok(body) => .Ok(body), .Err(_) => .Err("Could not encode scene") }
 }
 
-pub struct Session { directory: string, specs: json.Doc, next_poll: i64, capture: string, labels_changed: bool }
+pub struct Session { directory: string, specs: json.Doc, next_poll: i64, capture: string, epoch: i64 }
+pub enum FileAction { Save, Load }
+pub struct FileRequest { directory: string, action: FileAction, path: string }
 
 pub fn session(directory: string) -> Session {
-    Session { directory: directory.clone(), specs: json.Doc::parse_text(catalog()), next_poll: 0, capture: "", labels_changed: false }
+    Session { directory: directory.clone(), specs: json.Doc::parse_text(catalog()), next_poll: 0, capture: "", epoch: 0 }
 }
 
-fn dispatch(host: &mut Session, state: &mut editor.State, graph: &mut scene.Graph, name: string, doc: &json.Doc, args: i32) -> Result<string, string> {
-    if name == "editor_inspect" { return snapshot(state, graph) }
+fn dispatch(state: &mut editor.State, graph: &mut scene.Graph, epoch: i64, name: string, doc: &json.Doc, args: i32) -> Result<string, string> {
+    if name == "editor_inspect" { return snapshot(state, graph, epoch) }
+    if name == "editor_undo" { editor.undo(&mut state, &mut graph)?; return .Ok("{}") }
+    if name == "editor_redo" { editor.redo(&mut state, &mut graph)?; return .Ok("{}") }
     if name == "editor_search" {
         editor.search(&mut state, doc.get_str(args, "query").unwrap())?
         return .Ok("{\"query\":" + json.quote(state.query) + "}")
@@ -137,7 +150,7 @@ fn dispatch(host: &mut Session, state: &mut editor.State, graph: &mut scene.Grap
     if name == "editor_create" {
         mut parent: Option<ecs.Entity> = .None
         parent_arg := doc.get_str(args, "parent")
-        if parent_arg.is_some() { parent = .Some(entity_id(parent_arg.unwrap())?) }
+        if parent_arg.is_some() { parent = .Some(entity_id(parent_arg.unwrap(), epoch)?) }
         shape := match doc.get_str(args, "shape").unwrap() {
             "cube" => Option < scene.Shape > .Some(.Cube), "sphere" => .Some(.Sphere), "plane" => .Some(.Plane), _ => .None,
         }
@@ -145,16 +158,13 @@ fn dispatch(host: &mut Session, state: &mut editor.State, graph: &mut scene.Grap
             name: doc.get_str(args, "name").unwrap(), shape: shape, parent: parent,
             position: vector(doc, doc.field(args, "position")).unwrap_or(core.vec3(0.0, 0.0, 0.0))
         }
-        item = commands.create(&mut graph, &spec)?
-        editor.select(&mut state, graph, item)?
-        host.labels_changed = true
+        item = editor.create(&mut state, &mut graph, &spec)?
     } else {
-        item = entity_id(doc.get_str(args, "id").unwrap())?
+        item = entity_id(doc.get_str(args, "id").unwrap(), epoch)?
         if name == "editor_select" { editor.select(&mut state, graph, item)? }
         else if name == "editor_delete" {
-            commands.remove(&mut graph, item)?
-            editor.removed(&mut state, graph)
-            return .Ok("{\"removed\":" + json.quote(wire_id(item)) + "}")
+            editor.remove(&mut state, &mut graph, item)?
+            return .Ok("{\"removed\":" + json.quote(wire_id(item, epoch)) + "}")
         } else {
             patch := commands.Patch {
                 name: doc.get_str(args, "name"),
@@ -162,28 +172,34 @@ fn dispatch(host: &mut Session, state: &mut editor.State, graph: &mut scene.Grap
                 scale: vector(doc, doc.field(args, "scale")), visible: doc.get_bool(args, "visible"),
                 material: material(doc, doc.field(args, "material"))
             }
-            commands.edit(&mut graph, item, &patch)?
-            if patch.name.is_some() { host.labels_changed = true }
+            editor.edit(&mut state, &mut graph, item, &patch)?
         }
     }
-    .Ok("{\"id\":" + json.quote(wire_id(item)) + "}")
+    .Ok("{\"id\":" + json.quote(wire_id(item, epoch)) + "}")
 }
 
-pub fn poll(host: &mut Session, state: &mut editor.State, graph: &mut scene.Graph, now: i64) {
-    if host.directory.len == 0 || now < host.next_poll || host.capture.len > 0 { return }
+pub fn poll(host: &mut Session, state: &mut editor.State, graph: &mut scene.Graph, now: i64) -> Option<FileRequest> {
+    if host.directory.len == 0 || now < host.next_poll || host.capture.len > 0 { return .None }
     host.next_poll = now + 40
     match mailbox.next(host.directory) {
-        .None => {},
+        .None => .None,
         .Some(request) => {
             doc := json.Doc::parse_text(request.body)
             name := doc.get_str(doc.root, "name").unwrap_or_default()
             input := doc.field(doc.root, "arguments")
             spec := schema.schema(&host.specs, name)
-            if !doc.ok || spec < 0 { mailbox.reply(request.directory, .Err("Unknown editor command. Use tools/list.")); return }
+            if !doc.ok || spec < 0 { mailbox.reply(request.directory, .Err("Unknown editor command. Use tools/list.")); return .None }
             error := schema.validate(&host.specs, spec, &doc, input, "arguments")
-            if error.len > 0 { mailbox.reply(request.directory, .Err(error)); return }
-            if name == "editor_screenshot" { host.capture = request.directory; return }
-            mailbox.reply(request.directory, dispatch(&mut host, &mut state, &mut graph, name, &doc, input))
+            if error.len > 0 { mailbox.reply(request.directory, .Err(error)); return .None }
+            if name == "editor_screenshot" { host.capture = request.directory; return .None }
+            if name == "editor_save" || name == "editor_load" {
+                return .Some(FileRequest {
+                    directory: request.directory, path: doc.get_str(input, "path").unwrap(),
+                    action: if name == "editor_save" { FileAction.Save } else { FileAction.Load },
+                })
+            }
+            mailbox.reply(request.directory, dispatch(&mut state, &mut graph, host.epoch, name, &doc, input))
+            .None
         },
     }
 }
@@ -195,10 +211,10 @@ fn wire(name: string, arguments: string) -> string {
 fn invoke(endpoint: &mut string, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
     if name == "editor_screenshot" {
         png := screenshot(endpoint)?
-        return .Ok(.Image(protocol.Image { mime_type: "image/png", data: png }))
+        return .Ok(protocol.Content.Image(protocol.Image { mime_type: "image/png", data: png }))
     }
     result := mailbox.call(endpoint.clone(), wire(name, if args < 0 { "{}" } else { doc.raw_json(args) }), false)?
-    .Ok(.Json(result.json))
+    .Ok(protocol.Content.Json(result.json))
 }
 
 fn screenshot(endpoint: &string) -> Result<string, string> {

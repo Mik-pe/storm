@@ -24,7 +24,7 @@ struct Reveal { node: ecs.Entity, children: bool }
 enum Action {
     Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity),
     Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
-    Setting(Setting), Panel(Panel), Focus, Play, Search,
+    Setting(Setting), Panel(Panel), Focus, Play, Search, Undo, Redo,
 }
 
 pub struct State {
@@ -42,11 +42,15 @@ pub struct State {
     shadows: bool,
     effects: bool,
     antialias: bool,
+    history: commands.History,
+    dragging: bool,
+    labels_changed: bool,
 }
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
     State { controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
-        tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true }
+        tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true,
+        history: commands.History::new(), dragging: false, labels_changed: false }
 }
 
 pub struct Frame {
@@ -298,14 +302,26 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
     out.scroll(visible, &state.inspector_scroll, move controls)
 }
 
-fn footer(out: &mut view.View<Action>, r: &layout.Rect, frame: &Frame, style: &view.Style) {
+fn footer(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &Frame, style: &view.Style) {
     out.fill(r.clone(), style.root.clone())
     out.fill(layout.rect(r.x, r.y, r.w, 1.0), style.border.clone())
-    if frame.can_play && r.w < 400.0 {
+    play_in_footer := frame.can_play && r.w < 400.0
+    if play_in_footer {
         play := layout.rect(9.0, r.y + 3.0, 60.0, r.h - 6.0)
         if play.visible_in(r) { out.button(play, view.key(1, 2), "Play", .Primary, .Play) }
-    } else if r.w > 420.0 {
-        out.label(layout.rect(12.0, r.y, r.w - 160.0, r.h), frame.device + "   /   " + frame.passes.str() + " passes", .Quiet, .Start)
+    }
+    start: f32 = if play_in_footer { 76.0 } else { 9.0 }
+    history_bounds := layout.rect(r.x, r.y, r.w - 112.0, r.h)
+    undo := layout.rect(start, r.y + 3.0, 56.0, r.h - 6.0)
+    redo := layout.rect(start + 60.0, r.y + 3.0, 56.0, r.h - 6.0)
+    if undo.visible_in(&history_bounds) {
+        out.button(undo, view.key(8, 0), "Undo", if state.history.can_undo() { .Outline } else { .Disabled }, .Undo)
+    }
+    if redo.visible_in(&history_bounds) {
+        out.button(redo, view.key(8, 1), "Redo", if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
+    }
+    if r.w > 420.0 {
+        out.label(layout.rect(138.0, r.y, r.w - 262.0, r.h), frame.device + "   /   " + frame.passes.str() + " passes", .Quiet, .Start)
     }
     fps := if frame.fps > 0.0 { i32(frame.fps + 0.5).str() + " FPS" } else { "– FPS" }
     out.label(layout.rect(r.w - 114.0, r.y, 100.0, r.h), fps, .Quiet, .End)
@@ -341,6 +357,53 @@ pub fn removed(state: &mut State, graph: &scene.Graph) {
     state.inspector_scroll.reset()
 }
 
+pub fn create(state: &mut State, graph: &mut scene.Graph, spec: &commands.NewNode) -> Result<ecs.Entity, string> {
+    state.dragging = false
+    entity := state.history.create(&mut graph, spec)?
+    select(&mut state, graph, entity)?
+    state.labels_changed = true
+    .Ok(entity)
+}
+
+pub fn remove(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity) -> Result<(), string> {
+    state.dragging = false
+    state.history.remove(&mut graph, entity)?
+    removed(&mut state, graph)
+    state.labels_changed = true
+    .Ok
+}
+
+pub fn edit(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity, patch: &commands.Patch) -> Result<(), string> {
+    state.dragging = false
+    state.history.edit(&mut graph, entity, patch)?
+    if patch.name.is_some() { state.labels_changed = true }
+    .Ok
+}
+
+pub fn undo(state: &mut State, graph: &mut scene.Graph) -> Result<(), string> {
+    state.dragging = false
+    if !state.history.undo(&mut graph) { return .Err("There is nothing to undo") }
+    removed(&mut state, graph)
+    state.labels_changed = true
+    .Ok
+}
+
+pub fn redo(state: &mut State, graph: &mut scene.Graph) -> Result<(), string> {
+    state.dragging = false
+    if !state.history.redo(&mut graph) { return .Err("There is nothing to redo") }
+    removed(&mut state, graph)
+    state.labels_changed = true
+    .Ok
+}
+
+pub fn reset_document(state: &mut State, graph: &scene.Graph) {
+    first := if graph.len() == 0 { ecs.Entity { index: -1, generation: 0 } } else { graph.nodes()[0] }
+    mut fresh := new(first, state.glass, state.shadows, state.effects)
+    fresh.antialias = state.antialias
+    fresh.labels_changed = true
+    state = move fresh
+}
+
 fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
     match action {
         .Select(entity) => { _ := select(&mut state, graph, entity) },
@@ -356,17 +419,20 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
         .AddCube => {
             spec := commands.NewNode { name: "Cube " + graph.len().str(), shape: .Some(.Cube),
                 parent: .None, position: core.vec3(0.0, 0.72, 3.6) }
-            match commands.create(&mut graph, &spec) {
-                .Ok(entity) => { _ := select(&mut state, graph, entity) },
-                .Err(_) => {},
+            _ := create(&mut state, &mut graph, &spec)
+        },
+        .Delete(entity) => { _ := remove(&mut state, &mut graph, entity) },
+        .Visibility(entity) => {
+            if graph.is_alive(entity) {
+                patch := commands.Patch {
+                    name: .None, material: .None, position: .None, rotation: .None, scale: .None,
+                    visible: .Some(!graph.local(entity).visible),
+                }
+                _ := edit(&mut state, &mut graph, entity, &patch)
             }
         },
-        .Delete(entity) => {
-            if commands.remove(&mut graph, entity).is_ok() { removed(&mut state, graph) }
-        },
-        .Visibility(entity) => {
-            if graph.is_alive(entity) { _ := commands.visible(&mut graph, entity, !graph.local(entity).visible) }
-        },
+        .Undo => { _ := undo(&mut state, &mut graph) },
+        .Redo => { _ := redo(&mut state, &mut graph) },
         .Setting(setting) => {
             match setting {
                 .Glass => { state.glass = !state.glass },
@@ -382,11 +448,13 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
     }
 }
 
-fn slide(graph: &mut scene.Graph, action: Action, value: f32) {
+fn slide(state: &mut State, graph: &mut scene.Graph, action: Action, value: f32) {
     match action {
-        .Surface(entity, field) => { _ := commands.set_surface(&mut graph, entity, field, value) },
+        .Surface(entity, field) => {
+            state.dragging = state.history.slide(&mut graph, entity, .Surface(field), value, state.dragging)
+        },
         .Transform(entity, field) => {
-            _ := commands.set_transform(&mut graph, entity, field, value)
+            state.dragging = state.history.slide(&mut graph, entity, .Transform(field), value, state.dragging)
         },
         _ => {},
     }
@@ -400,15 +468,16 @@ pub fn draw(state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas, graph
     toolbar(&mut composition, state, &boxes, frame, &style)
     if boxes.tree.w > 0.0 { tree(&mut composition, &mut state, &graph, &boxes.tree, pointer, frame.wheel, &style) }
     if boxes.inspector.w > 0.0 { inspector(&mut composition, &mut state, &graph, &boxes.inspector, pointer, frame.wheel, &style) }
-    footer(&mut composition, &boxes.footer, frame, &style)
+    footer(&mut composition, state, &boxes.footer, frame, &style)
     event := view.frame(&composition, &mut state.controls, &mut canvas, atlas, pointer, &style, frame.navigation, &frame.entry)
     if boxes.toolbar.h >= 38.0 && boxes.toolbar.w >= 40.0 {
         canvas.triangle(27.0, 11.0, 15.0, 29.0, 23.0, 26.0, &style.accent)
         canvas.triangle(22.0, 40.0, 35.0, 20.0, 25.0, 24.0, &style.accent)
     }
+    if !pointer.down || pointer.pressed || frame.navigation != .None { state.dragging = false }
     match event {
         .Some(.Press(action)) => { press(&mut state, &mut graph, action) },
-        .Some(.Slide(action, value)) => { slide(&mut graph, action, value) },
+        .Some(.Slide(action, value)) => { slide(&mut state, &mut graph, action, value) },
         .Some(.Text(action, value)) => { match action { .Search => { _ := search(&mut state, value) }, _ => {} } },
         .None => {},
     }
