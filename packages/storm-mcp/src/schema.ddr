@@ -1,4 +1,166 @@
 import std.json as json
+import std.map as map
+
+pub fn check_catalog(catalog: &json.Doc) -> Result<(), string> {
+    if !catalog.ok {
+        return .Err("Invalid tool catalog JSON at byte " + catalog.offset.str() + ": " + catalog.error)
+    }
+    root := catalog.root
+    tools := catalog.field(root, "tools")
+    if catalog.kind(tools) != .Array { return .Err("Tool catalog must have a tools array") }
+    unique_keys(catalog, root, "catalog")?
+    mut fields := catalog.members(root)
+    while true {
+        (key, value) := match fields.next() { .Some(member) => member, .None => { break } }
+        if key == "tools" { continue }
+        if key == "_meta" && catalog.kind(value) == .Object { continue }
+        return .Err("Unexpected tool catalog field: " + key)
+    }
+
+    mut names := map.Map<string, bool>::new()
+    mut index := 0
+    for entry in catalog.children(tools) {
+        path := "tools[" + index.str() + "]"
+        if catalog.kind(entry) != .Object { return .Err(path + " must be an object") }
+        name := catalog.get_str(entry, "name").unwrap_or_default()
+        if !tool_name(name) { return .Err(path + ".name must contain 1–128 ASCII letters, digits, underscores, hyphens or periods") }
+        if names.contains(name) { return .Err(path + ".name duplicates the tool " + name) }
+        names.put(name, true)
+        input := catalog.field(entry, "inputSchema")
+        if catalog.get_str(input, "type").unwrap_or_default() != "object" { return .Err(path + ".inputSchema must declare type object") }
+        mut fields := catalog.members(entry)
+        while true {
+            (key, value) := match fields.next() { .Some(member) => member, .None => { break } }
+            field := path + "." + key
+            match key {
+                "name" => {},
+                "inputSchema" => { check_schema(catalog, value, field)? },
+                "description" | "title" => { check_kind(catalog, value, .String, field)? },
+                "_meta" => { check_kind(catalog, value, .Object, field)? },
+                "annotations" => { check_annotations(catalog, value, field)? },
+                _ => { return .Err(field + " is unsupported") },
+            }
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+fn tool_name(name: string) -> bool {
+    if name.len < 1 || name.len > 128 { return false }
+    for index in 0..name.len {
+        byte := name[index]
+        if (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9') ||
+        byte == b'_' || byte == b'-' || byte == b'.' { continue }
+        return false
+    }
+    true
+}
+
+fn unique_keys(doc: &json.Doc, node: i32, path: string) -> Result<(), string> {
+    if doc.kind(node) == .Object {
+        mut seen := map.Map<string, bool>::new()
+        mut members := doc.members(node)
+        while true {
+            (key, value) := match members.next() { .Some(member) => member, .None => { break } }
+            if seen.contains(key) { return .Err(path + " has duplicate key " + key) }
+            child := path + "." + key
+            seen.put(key, true)
+            unique_keys(doc, value, child)?
+        }
+    } else if doc.kind(node) == .Array {
+        mut index := 0
+        for value in doc.children(node) {
+            unique_keys(doc, value, path + "[" + index.str() + "]")?
+            index += 1
+        }
+    }
+    .Ok(())
+}
+
+fn check_kind(doc: &json.Doc, node: i32, want: json.Kind, path: string) -> Result<(), string> {
+    if doc.kind(node) == want { return .Ok(()) }
+    expected := match want {
+        .String => "a string",
+        .Array => "an array",
+        .Object => "an object",
+        .Bool => "a boolean",
+        _ => "a supported JSON value",
+    }
+    .Err(path + " must be " + expected)
+}
+
+fn check_annotations(doc: &json.Doc, node: i32, path: string) -> Result<(), string> {
+    check_kind(doc, node, .Object, path)?
+    mut members := doc.members(node)
+    while true {
+        (key, value) := match members.next() { .Some(member) => member, .None => { break } }
+        match key {
+            "title" => { check_kind(doc, value, .String, path + "." + key)? },
+            "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint" => { check_kind(doc, value, .Bool, path + "." + key)? },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+fn check_schema(doc: &json.Doc, node: i32, path: string) -> Result<(), string> {
+    if doc.kind(node) == .Bool { return .Ok(()) }
+    check_kind(doc, node, .Object, path)?
+    mut members := doc.members(node)
+    while true {
+        (key, value) := match members.next() { .Some(member) => member, .None => { break } }
+        field := path + "." + key
+        match key {
+            "type" => {
+                match doc.as_str(value).unwrap_or_default() {
+                    "array" | "boolean" | "integer" | "null" | "number" | "object" | "string" => {},
+                    _ => { return .Err(field + " must be one supported type name") },
+                }
+            },
+            "properties" => {
+                check_kind(doc, value, .Object, field)?
+                mut properties := doc.members(value)
+                while true {
+                    (property, spec) := match properties.next() { .Some(member) => member, .None => { break } }
+                    check_schema(doc, spec, field + "." + property)?
+                }
+            },
+            "required" => {
+                check_kind(doc, value, .Array, field)?
+                mut required := map.Map<string, bool>::new()
+                for item in doc.children(value) {
+                    name := match doc.as_str(item) { .Some(name) => name, .None => { return .Err(field + " entries must be strings") } }
+                    if required.contains(name) { return .Err(field + " repeats " + name) }
+                    required.put(name, true)
+                }
+            },
+            "additionalProperties" | "items" | "not" => { check_schema(doc, value, field)? },
+            "enum" => {
+                check_kind(doc, value, .Array, field)?
+                if doc.count(value) == 0 { return .Err(field + " must contain at least one value") }
+            },
+            "minItems" | "maxItems" | "minLength" | "maxLength" => {
+                if doc.as_i64(value).unwrap_or(-1) < 0 { return .Err(field + " must be a nonnegative signed 64-bit integer") }
+            },
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                number := match doc.as_f64(value) { .Some(number) => number, .None => { return .Err(field + " must be a finite number") } }
+                if !number.is_finite() { return .Err(field + " must be a finite number") }
+            },
+            "title" | "description" | "$comment" => { check_kind(doc, value, .String, field)? },
+            "deprecated" | "readOnly" | "writeOnly" => { check_kind(doc, value, .Bool, field)? },
+            "examples" => { check_kind(doc, value, .Array, field)? },
+            "default" => {},
+            "$schema" => {
+                if doc.as_str(value).unwrap_or_default() != "https://json-schema.org/draft/2020-12/schema" {
+                    return .Err(field + " must identify JSON Schema 2020-12")
+                }
+            },
+            _ => { return .Err(field + " is an unsupported schema keyword") },
+        }
+    }
+    .Ok(())
+}
 
 pub fn schema(catalog: &json.Doc, name: string) -> i32 {
     tools := catalog.field(catalog.root, "tools")
