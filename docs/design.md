@@ -189,14 +189,14 @@ val står i storm-vulkan `records.ddr` (256): vertexformaten, `Blend` och
 `DisplayEncoding`/`FrameViewport`, descriptor-orden och vad ett
 swapchain-tal betyder Storm.
 
-Lagren i storm-vulkan (4 766 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-29 med `wc -l` per fil (`surface.ddr` på 19 rader kom med RHI-delningen `09f37a2` och räknades inte in i den första summan):
+Lagren i storm-vulkan (4 841 rader + 4 863 genererade i `shader.ddr`), räknade 2026-11-29 med `wc -l` per fil (`surface.ddr` på 19 rader kom med RHI-delningen `09f37a2`; de 75 raderna sedan `dc61f82` är Dunder 1.0-migrationen `76ee3a2`/`d00a16e`, staging-buffer-fabriken `8a69b7f` och ibl-fixen `e161670`):
 
 | Lager | Moduler | Rader |
 |---|---|---|
 | FFI-bindings | `sdl.ddr` (Storms enda handskrivna FFI; Vulkan ligger i `storm-vk`), `surface.ddr` (en yta från en värd, §2.2) | 293 |
-| Storms värden ovanpå registret | `records.ddr` | 242 |
-| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 220 |
-| Orkestrering | `vulkan.ddr`, `state.ddr` | 997 |
+| Storms värden ovanpå registret | `records.ddr` | 256 |
+| Backend-tjänster | `device.ddr`, `pipeline.ddr`, `shadow.ddr`, `depth.ddr`, `texture.ddr`, `headless.ddr`, `ibl.ddr`, `ui.ddr`, `post.ddr` | 3 253 |
+| Orkestrering | `vulkan.ddr`, `state.ddr` | 1 039 |
 
 `ui.ddr` och `post.ddr` räknades förut som "app-nära kod". De är inte det:
 var och en skapar Vulkan-resurser (`VkImage`, `VkPipeline`,
@@ -206,18 +206,18 @@ och storm-metal har samma två moduler som backend-tjänster (`ui.ddr`,
 kontraktet, som anropar `ui_atlas`/`ui_draw`/`post_process` och inte vet att
 modulerna finns.
 
-Lagren i storm-metal (3 183 rader + inbäddad `shaders/storm.metal` via `@embed_file`; `shader.ddr` är `@embed_file`-raden), räknade 2026-11-29:
+Lagren i storm-metal (3 240 rader + inbäddad `shaders/storm.metal` via `@embed_file`; `shader.ddr` är `@embed_file`-raden), räknade 2026-11-29 (de 57 raderna sedan `4e67dcc` är en enda commit, Dunder 1.0-migrationen `76ee3a2`):
 
 | Lager | Moduler | Rader |
 |---|---|---|
-| Runtingen | `objc.ddr` | 730 |
+| Runtingen | `objc.ddr` | 737 |
 | Ramverkens värden | `enums.ddr`, `records.ddr` | 208 |
-| Fönstret och input | `appkit.ddr` | 523 |
-| Vad enheten gör, hur ett pass öppnas | `device.ddr`, `pass.ddr` | 387 |
+| Fönstret och input | `appkit.ddr` | 570 |
+| Vad enheten gör, hur ett pass öppnas | `device.ddr`, `pass.ddr` | 390 |
 | Backend-tjänster | `ibl.ddr`, `ui.ddr`, `capture.ddr`, `texture.ddr` | 453 |
 | Orkestrering | `metal.ddr` | 881 |
 
-`objc.ddr` var 280 rader när den räknades 2026-11-26 och är 730 nu
+`objc.ddr` var 280 rader när den räknades 2026-11-26 och är 737 nu
 (`9fa699c`, Mickes omskrivning): selektorer och klasser förregistreras,
 C-poster skickas per värde och bindningar batchas — det är runtingen som
 växte, inte en ny uppgift som lagts i fel lager.
