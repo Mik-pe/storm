@@ -653,14 +653,19 @@ Regler som gör att flytten inte blir något att "komma ihåg":
   behöver `state.Renderer` för `create(&mut r)`, och `state` behöver posten.
 - **Storleken pinnas där den står en gång:** `owned_records_keep_their_size`
   i `tests/suite.ddr` (`Depth` 24, `Atlas` 136, `Shadow` 120, `Environment`
-  960, `Material` 152, `Stage` 96, `Capture` 56, `Renderer` 5 880 byte — alla
-  mätta, ingen räknad: en storlek gissad i huvudet var fel två gånger av tre,
-  och testet var rött tills den var mätt; `Renderer` var 6 240 på `e264590`
-  och 5 984 omedelbart före `66d248d`, som bytte den gissade `rest: [u64; 128]`
-  i `Properties` mot registrets 824 byte). Registret allokerar `size_of(state.Renderer)`
-  exakt — posten nås bara som `&mut Renderer` genom `ref_at`, så typen håller
-  varje skrivning inom den och ingen marginal behövs — så nästa kluster som
-  flyttar ändrar det talet i testet: medvetet, inte genom att någon glömmer.
+  960, `Material` 152, `Stage` 96, `Capture` 56 — alla mätta, ingen räknad:
+  en storlek gissad i huvudet var fel två gånger av tre, och testet var rött
+  tills den var mätt; `Renderer` var 6 240 på `e264590` och 5 984 omedelbart
+  före `66d248d`, som bytte den gissade `rest: [u64; 128]` i `Properties` mot
+  registrets 824 byte). **`Renderer` själv pinnas inte** (taget bort
+  2026-11-29, efter 11 committer som bara uppdaterade talet): registret
+  allokerar den med `size_of(state.Renderer)` — samma uttryck som pinnen — så
+  assertionen jämför kompilatorn med sig själv och kan bara rapportera att ett
+  fält flyttade, aldrig att ett är fel. Mätt: ett nytt `u32`-fält landar i
+  postens slutfyllning och pinnen ser det inte ens. De sju klusterposterna är
+  C-ABI:n mot gcc och är det som ändras när ett kluster flyttar.
+  Posten nås bara som `&mut Renderer` genom `ref_at`, så typen håller varje
+  skrivning inom den och ingen marginal behövs.
 - **Läsningarna utanför är gränsen, inte skälet.** Ett kluster med noll
   namn utanför (ui, ibl) flyttas rakt av med en sök-och-ersätt i en fil; ett
   vars handtag binds av andra moduler (shadow: `shadowSet`,

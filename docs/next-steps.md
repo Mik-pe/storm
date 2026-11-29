@@ -1060,7 +1060,7 @@ per draw (`last_light` och `scene_globals_bound` är borta; 48 → 46 fält).
 Tre signaturer slanknar: `shadow_begin()`, `sky(&ivp)`, `mesh(…)` utan
 `&Sky`. Bevis: fyra captures (spel, studio, Fox, `--eye 7 3 6`) byte-identiska
 mot en worktree-byggnation av `f706dbe`; rot 59, render 21, vulkan 30 tester
-gröna; `size_of(Renderer)` 5 736 → 5 880 (+144, pinnad). Nästa:
+gröna; `size_of(Renderer)` 5 736 → 5 880 (+144). Nästa:
 kamerapositionen och skuggflaggan (`params.w`) in i hooken/`r.sky` ur
 mesh-pushen, sedan ljusarrayen.
 
