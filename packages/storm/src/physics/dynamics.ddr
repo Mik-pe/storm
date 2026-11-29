@@ -494,10 +494,20 @@ struct CachedPoint {
 
 struct CachedPair { normal: core.Vec3, points: [CachedPoint; 4], count: i32 }
 struct Velocity { linear: core.Vec3, angular: core.Vec3 }
+struct PairVelocity { a: Velocity, b: Velocity }
+
+// The angular part of J and its inertia-weighted response, in A-to-B order.
+struct Jacobian {
+    angular_a: core.Vec3,
+    angular_b: core.Vec3,
+    weighted_a: core.Vec3,
+    weighted_b: core.Vec3,
+}
 
 struct ConstraintPoint {
-    arms: [core.Vec3; 2],
-    normal_arms: [core.Vec3; 2],
+    normal: Jacobian,
+    tangent_u: Jacobian,
+    tangent_v: Jacobian,
     local_a: core.Vec3,
     local_b: core.Vec3,
     tangent_mass: core.Vec3,
@@ -514,14 +524,13 @@ struct Constraint {
     normal: core.Vec3,
     tangents: [core.Vec3; 2],
     inverse_mass: [f32; 2],
-    inertia: [Tensor; 2],
+    rotating: [bool; 2],
     friction: f32,
     block: block.Block,
     points: [ConstraintPoint; 4],
     count: i32,
 }
 
-// Locked pairs have one Jacobian regardless of contact-point position.
 struct LinearConstraint {
     ids: [i32; 2],
     inverse_mass: [f32; 2],
@@ -561,58 +570,95 @@ fn tangents(n: core.Vec3) -> [core.Vec3; 2] {
     [cross, core.cross(n, cross)]
 }
 
-fn angular_term(m: &Tensor, arm: core.Vec3, left: core.Vec3, right: core.Vec3) -> f32 {
-    if !m.active { return 0.0 }
-    core.dot(core.cross(arm, left), tensor_mul(m, core.cross(arm, right)))
+fn jacobian(arm_a: core.Vec3, arm_b: core.Vec3, inertia: &[Tensor; 2], direction: core.Vec3) -> Jacobian {
+    angular_a := if inertia[0].active { core.cross(arm_a, direction) } else { zero() }
+    angular_b := if inertia[1].active { core.cross(arm_b, direction) } else { zero() }
+    Jacobian {
+        angular_a: angular_a, angular_b: angular_b,
+        weighted_a: tensor_mul(&inertia[0], angular_a), weighted_b: tensor_mul(&inertia[1], angular_b)
+    }
 }
 
-fn effective_mass(c: &Constraint, arms: &[core.Vec3; 2], left: core.Vec3, right: core.Vec3) -> f32 {
-    (c.inverse_mass[0] + c.inverse_mass[1]) * core.dot(left, right) +
-    angular_term(&c.inertia[0], arms[0], left, right) + angular_term(&c.inertia[1], arms[1], left, right)
+fn effective_mass(translational: f32, left: &Jacobian, right: &Jacobian) -> f32 {
+    translational + core.dot(left.angular_a, right.weighted_a) + core.dot(left.angular_b, right.weighted_b)
 }
 
-fn contact_velocity(b: &Body, arm: core.Vec3, inertia: &Tensor) -> core.Vec3 {
-    if !inertia.active { return b.linear.velocity }
-    core.add(b.linear.velocity, core.cross(b.angular_velocity, arm))
+fn read_pair(c: &Constraint, a: &Body, b: &Body) -> PairVelocity {
+    PairVelocity {
+        a: Velocity { linear: a.linear.velocity, angular: if c.rotating[0] { a.angular_velocity } else { zero() } },
+        b: Velocity { linear: b.linear.velocity, angular: if c.rotating[1] { b.angular_velocity } else { zero() } },
+    }
 }
 
-fn relative_velocity(c: &Constraint, arms: &[core.Vec3; 2], bodies: &[]Body) -> core.Vec3 {
-    core.sub(contact_velocity(&bodies[c.ids[1]], arms[1], &c.inertia[1]),
-        contact_velocity(&bodies[c.ids[0]], arms[0], &c.inertia[0]))
+fn write_pair(c: &Constraint, pair: &PairVelocity, bodies: &mut []Body) {
+    if c.inverse_mass[0] > 0.0 {
+        a := &mut bodies[c.ids[0]]
+        a.linear.velocity = pair.a.linear
+        if c.rotating[0] { a.angular_velocity = pair.a.angular }
+    }
+    if c.inverse_mass[1] > 0.0 {
+        b := &mut bodies[c.ids[1]]
+        b.linear.velocity = pair.b.linear
+        if c.rotating[1] { b.angular_velocity = pair.b.angular }
+    }
+}
+
+fn linear_speed(v: &PairVelocity, axis: core.Vec3) -> f32 {
+    (v.b.linear.x - v.a.linear.x) * axis.x +
+    (v.b.linear.y - v.a.linear.y) * axis.y +
+    (v.b.linear.z - v.a.linear.z) * axis.z
+}
+
+fn contact_speed(row: &Jacobian, v: &PairVelocity, linear: f32) -> f32 {
+    // Accumulate before narrowing so opposing angular projections can cancel accurately.
+    a := f64(row.angular_a.x) * f64(v.a.angular.x) + f64(row.angular_a.y) * f64(v.a.angular.y) +
+    f64(row.angular_a.z) * f64(v.a.angular.z)
+    b := f64(row.angular_b.x) * f64(v.b.angular.x) + f64(row.angular_b.y) * f64(v.b.angular.y) +
+    f64(row.angular_b.z) * f64(v.b.angular.z)
+    f32(f64(linear) + (b - a))
+}
+
+fn zero_jacobian() -> Jacobian {
+    z := zero()
+    Jacobian { angular_a: z, angular_b: z, weighted_a: z, weighted_b: z }
 }
 
 fn empty_point() -> ConstraintPoint {
+    axis := zero_jacobian()
     ConstraintPoint {
-        arms: [zero(); 2], normal_arms: [zero(); 2], local_a: zero(), local_b: zero(),
+        normal: axis, tangent_u: axis, tangent_v: axis, local_a: zero(), local_b: zero(),
         tangent_mass: zero(), target_speed: 0.0, push_speed: 0.0, normal_impulse: 0.0,
         tangent_impulse: core.vec2(0.0, 0.0), push_impulse: 0.0, speculative: false
     }
 }
 
-fn make_point(c: &Constraint, bodies: &[]Body, basis_a: &[core.Vec3; 3], basis_b: &[core.Vec3; 3],
-    contact: &ContactPoint, dt: f32) -> ConstraintPoint {
-    a := &bodies[c.ids[0]]
-    b := &bodies[c.ids[1]]
-    arms: [core.Vec3; 2] = [core.sub(contact.position, a.linear.position), core.sub(contact.position, b.linear.position)]
-    translational_mass := 1.0 / (c.inverse_mass[0] + c.inverse_mass[1])
+fn make_point(c: &Constraint, a: &Body, b: &Body, basis_a: &[core.Vec3; 3], basis_b: &[core.Vec3; 3],
+    inertia: &[Tensor; 2], contact: &ContactPoint, dt: f32) -> ConstraintPoint {
+    arm_a := core.sub(contact.position, a.linear.position)
+    arm_b := core.sub(contact.position, b.linear.position)
+    normal := jacobian(arm_a, arm_b, inertia, c.normal)
+    speculative := contact.depth < -0.00005
+    friction := !speculative && c.friction > 0.0
+    u := if friction { jacobian(arm_a, arm_b, inertia, c.tangents[0]) } else { zero_jacobian() }
+    v := if friction { jacobian(arm_a, arm_b, inertia, c.tangents[1]) } else { zero_jacobian() }
+    inverse_mass := c.inverse_mass[0] + c.inverse_mass[1]
+    translational_mass := 1.0 / inverse_mass
     mut tangent_mass := core.vec3(translational_mass, 0.0, translational_mass)
-    if c.inertia[0].active || c.inertia[1].active {
-        u := c.tangents[0]
-        v := c.tangents[1]
-        uu := effective_mass(c, &arms, u, u)
-        vv := effective_mass(c, &arms, v, v)
-        uv := effective_mass(c, &arms, u, v)
+    if friction && (c.rotating[0] || c.rotating[1]) {
+        uu := effective_mass(inverse_mass * core.dot(c.tangents[0], c.tangents[0]), &u, &u)
+        vv := effective_mass(inverse_mass * core.dot(c.tangents[1], c.tangents[1]), &v, &v)
+        uv := effective_mass(inverse_mass * core.dot(c.tangents[0], c.tangents[1]), &u, &v)
         determinant := uu * vv - uv * uv
         tangent_mass = if determinant > 0.0 { core.vec3(vv / determinant, -uv / determinant, uu / determinant) } else { zero() }
     }
-    speed := core.dot(relative_velocity(c, &arms, bodies), c.normal)
+    velocity := read_pair(c, a, b)
+    speed := contact_speed(&normal, &velocity, linear_speed(&velocity, c.normal))
     restitution := clamp(max(a.linear.restitution, b.linear.restitution), 0.0, 1.0)
-    speculative := contact.depth < -0.00005
     target := if speculative { contact.depth / dt } else if speed < -0.6 { -restitution * speed } else { 0.0 }
-    push := min(max(contact.depth - PENETRATION_SLOP, 0.0) * (0.25 / dt), 4.0)
+    push := min(max(contact.depth - 0.001, 0.0) * (0.25 / dt), 4.0)
     ConstraintPoint {
-        arms: arms, normal_arms: [core.cross(arms[0], c.normal), core.cross(arms[1], c.normal)],
-        local_a: local_components(basis_a, arms[0]), local_b: local_components(basis_b, arms[1]),
+        normal: normal, tangent_u: u, tangent_v: v,
+        local_a: local_components(basis_a, arm_a), local_b: local_components(basis_b, arm_b),
         tangent_mass: tangent_mass, target_speed: target, push_speed: push,
         normal_impulse: 0.0, tangent_impulse: core.vec2(0.0, 0.0), push_impulse: 0.0, speculative: speculative
     }
@@ -656,38 +702,57 @@ fn tangent_impulse(c: &Constraint, scalar: core.Vec2) -> core.Vec3 {
     core.add(core.scale(c.tangents[0], scalar.x), core.scale(c.tangents[1], scalar.y))
 }
 
-fn apply(c: &Constraint, bodies: &mut []Body, arms: &[core.Vec3; 2], impulse: core.Vec3) {
-    for j in 0..2 {
-        if c.inverse_mass[j] <= 0.0 { continue }
-        b := &mut bodies[c.ids[j]]
-        kick := if j == 0 { core.scale(impulse, -1.0) } else { impulse }
-        b.linear.velocity = core.add(b.linear.velocity, core.scale(kick, c.inverse_mass[j]))
-        if c.inertia[j].active {
-            b.angular_velocity = core.add(b.angular_velocity, tensor_mul(&c.inertia[j], core.cross(arms[j], kick)))
+fn apply_impulse(c: &Constraint, pair: &mut PairVelocity, force: core.Vec3, spin_a: core.Vec3, spin_b: core.Vec3) {
+    wa := c.inverse_mass[0]
+    wb := c.inverse_mass[1]
+    if wa > 0.0 {
+        pair.a.linear.x -= wa * force.x
+        pair.a.linear.y -= wa * force.y
+        pair.a.linear.z -= wa * force.z
+        if c.rotating[0] {
+            pair.a.angular.x -= spin_a.x
+            pair.a.angular.y -= spin_a.y
+            pair.a.angular.z -= spin_a.z
+        }
+    }
+    if wb > 0.0 {
+        pair.b.linear.x += wb * force.x
+        pair.b.linear.y += wb * force.y
+        pair.b.linear.z += wb * force.z
+        if c.rotating[1] {
+            pair.b.angular.x += spin_b.x
+            pair.b.angular.y += spin_b.y
+            pair.b.angular.z += spin_b.z
         }
     }
 }
 
+fn combine_axes(u: core.Vec3, v: core.Vec3, impulse: core.Vec2) -> core.Vec3 {
+    core.Vec3 { x: u.x * impulse.x + v.x * impulse.y, y: u.y * impulse.x + v.y * impulse.y, z: u.z * impulse.x + v.z * impulse.y }
+}
+
 fn warm_start(c: &Constraint, bodies: &mut []Body) {
+    mut pair := read_pair(c, &bodies[c.ids[0]], &bodies[c.ids[1]])
     for i in 0..c.count {
         p := &c.points[i]
         if p.normal_impulse == 0.0 { continue }
-        impulse := core.add(core.scale(c.normal, p.normal_impulse), tangent_impulse(c, p.tangent_impulse))
-        apply(c, &mut bodies, &p.arms, impulse)
+        force := core.add(core.scale(c.normal, p.normal_impulse), tangent_impulse(c, p.tangent_impulse))
+        spin_a := core.add(core.scale(p.normal.weighted_a, p.normal_impulse),
+            combine_axes(p.tangent_u.weighted_a, p.tangent_v.weighted_a, p.tangent_impulse))
+        spin_b := core.add(core.scale(p.normal.weighted_b, p.normal_impulse),
+            combine_axes(p.tangent_u.weighted_b, p.tangent_v.weighted_b, p.tangent_impulse))
+        apply_impulse(c, &mut pair, force, spin_a, spin_b)
     }
+    write_pair(c, &pair, &mut bodies)
 }
 
 fn normal_gram(c: &Constraint) -> block.Block {
     mut values: [f64; 16] = [0.0; 16]
     for i in 0..c.count {
         for j in 0..i + 1 {
-            mut value := c.inverse_mass[0] + c.inverse_mass[1]
-            for body in 0..2 {
-                if !c.inertia[body].active { continue }
-                a := c.points[i].normal_arms[body]
-                b := c.points[j].normal_arms[body]
-                value += core.dot(a, tensor_mul(&c.inertia[body], b))
-            }
+            a := &c.points[i].normal
+            b := &c.points[j].normal
+            value := effective_mass(c.inverse_mass[0] + c.inverse_mass[1], a, b)
             values[i * 4 + j] = f64(value)
             values[j * 4 + i] = f64(value)
         }
@@ -695,92 +760,109 @@ fn normal_gram(c: &Constraint) -> block.Block {
     block.prepare(&values, c.count)
 }
 
-struct Push { linear: core.Vec3, angular: [core.Vec3; 2] }
-
-fn normal_push(c: &Constraint, old: &[f32; 4], next: &[f32; 4]) -> Push {
-    mut force: f32 = 0.0
-    mut torque: [core.Vec3; 2] = [zero(); 2]
+fn apply_normal(c: &Constraint, pair: &mut PairVelocity, old: &[f32; 4], next: &[f32; 4]) {
+    mut total: f32 = 0.0
+    mut spin_a := zero()
+    mut spin_b := zero()
     for i in 0..c.count {
         difference := next[i] - old[i]
-        force += difference
-        for body in 0..2 {
-            if c.inertia[body].active {
-                axis := c.points[i].normal_arms[body]
-                torque[body] = core.add(torque[body], core.scale(axis, difference))
-            }
-        }
+        total += difference
+        n := &c.points[i].normal
+        spin_a.x += n.weighted_a.x * difference
+        spin_a.y += n.weighted_a.y * difference
+        spin_a.z += n.weighted_a.z * difference
+        spin_b.x += n.weighted_b.x * difference
+        spin_b.y += n.weighted_b.y * difference
+        spin_b.z += n.weighted_b.z * difference
     }
-    Push { linear: core.scale(c.normal, force), angular: torque }
+    axis := c.normal
+    force := core.Vec3 { x: axis.x * total, y: axis.y * total, z: axis.z * total }
+    apply_impulse(c, &mut pair, force, spin_a, spin_b)
 }
 
 fn solve_velocities(c: &mut Constraint, bodies: &mut []Body) -> bool {
+    mut pair := read_pair(&c, &bodies[c.ids[0]], &bodies[c.ids[1]])
+    linear := linear_speed(&pair, c.normal)
     mut old: [f32; 4] = [0.0; 4]
     mut wanted: [f32; 4] = [0.0; 4]
     for i in 0..c.count {
         p := &c.points[i]
         old[i] = p.normal_impulse
-        wanted[i] = p.target_speed - core.dot(relative_velocity(c, &p.arms, bodies), c.normal)
+        wanted[i] = p.target_speed - contact_speed(&p.normal, &pair, linear)
     }
     next := block.impulses(&c.block, c.count, &old, &wanted)
     mut changed := next != old
-    if changed {
-        push := normal_push(c, &old, &next)
-        for j in 0..2 {
-            if c.inverse_mass[j] <= 0.0 { continue }
-            body := &mut bodies[c.ids[j]]
-            direction: f32 = if j == 0 { -1.0 } else { 1.0 }
-            body.linear.velocity = core.add(body.linear.velocity, core.scale(push.linear, direction * c.inverse_mass[j]))
-            if c.inertia[j].active {
-                body.angular_velocity = core.add(body.angular_velocity, core.scale(tensor_mul(&c.inertia[j], push.angular[j]), direction))
-            }
-        }
-    }
+    if changed { apply_normal(&c, &mut pair, &old, &next) }
     for i in 0..c.count {
         c.points[i].normal_impulse = next[i]
-        point := &c.points[i]
-        if point.speculative || c.friction == 0.0 { continue }
-        sliding := relative_velocity(c, &point.arms, bodies)
-        speed_u := core.dot(sliding, c.tangents[0])
-        speed_v := core.dot(sliding, c.tangents[1])
-        m := point.tangent_mass
-        wanted := core.vec2(point.tangent_impulse.x - m.x * speed_u - m.y * speed_v,
-            point.tangent_impulse.y - m.y * speed_u - m.z * speed_v)
-        limited := friction_cone(wanted, c.friction * next[i])
-        change := core.vec2(limited.x - point.tangent_impulse.x, limited.y - point.tangent_impulse.y)
+        p := &c.points[i]
+        if p.speculative || c.friction == 0.0 { continue }
+        before := p.tangent_impulse
+        limit := c.friction * next[i]
+        if limit == 0.0 && before.x == 0.0 && before.y == 0.0 { continue }
+        u := c.tangents[0]
+        v := c.tangents[1]
+        difference := core.Vec3 {
+            x: pair.b.linear.x - pair.a.linear.x,
+            y: pair.b.linear.y - pair.a.linear.y,
+            z: pair.b.linear.z - pair.a.linear.z
+        }
+        u_linear := difference.x * u.x + difference.y * u.y + difference.z * u.z
+        v_linear := difference.x * v.x + difference.y * v.y + difference.z * v.z
+        speed_u := contact_speed(&p.tangent_u, &pair, u_linear)
+        speed_v := contact_speed(&p.tangent_v, &pair, v_linear)
+        m := p.tangent_mass
+        wanted := core.Vec2 {
+            x: before.x - m.x * speed_u - m.y * speed_v,
+            y: before.y - m.y * speed_u - m.z * speed_v
+        }
+        limited := friction_cone(wanted, limit)
+        change := core.Vec2 { x: limited.x - before.x, y: limited.y - before.y }
         if change.x != 0.0 || change.y != 0.0 {
-            apply(c, &mut bodies, &point.arms, tangent_impulse(c, change))
+            ua := p.tangent_u.weighted_a
+            va := p.tangent_v.weighted_a
+            ub := p.tangent_u.weighted_b
+            vb := p.tangent_v.weighted_b
+            force := core.Vec3 {
+                x: u.x * change.x + v.x * change.y,
+                y: u.y * change.x + v.y * change.y,
+                z: u.z * change.x + v.z * change.y
+            }
+            spin_a := core.Vec3 {
+                x: ua.x * change.x + va.x * change.y,
+                y: ua.y * change.x + va.y * change.y,
+                z: ua.z * change.x + va.z * change.y
+            }
+            spin_b := core.Vec3 {
+                x: ub.x * change.x + vb.x * change.y,
+                y: ub.y * change.x + vb.y * change.y,
+                z: ub.z * change.x + vb.z * change.y
+            }
+            apply_impulse(&c, &mut pair, force, spin_a, spin_b)
             changed = true
         }
         c.points[i].tangent_impulse = limited
     }
+    if changed { write_pair(&c, &pair, &mut bodies) }
     changed
 }
 
 fn solve_positions(c: &mut Constraint, corrections: &mut []Velocity) -> bool {
+    mut pair := PairVelocity { a: corrections[c.ids[0]], b: corrections[c.ids[1]] }
+    linear := linear_speed(&pair, c.normal)
     mut old: [f32; 4] = [0.0; 4]
     mut wanted: [f32; 4] = [0.0; 4]
     for i in 0..c.count {
-        point := &c.points[i]
-        a := &corrections[c.ids[0]]
-        b := &corrections[c.ids[1]]
-        va := core.add(a.linear, core.cross(a.angular, point.arms[0]))
-        vb := core.add(b.linear, core.cross(b.angular, point.arms[1]))
-        old[i] = point.push_impulse
-        wanted[i] = point.push_speed - core.dot(core.sub(vb, va), c.normal)
+        p := &c.points[i]
+        old[i] = p.push_impulse
+        wanted[i] = p.push_speed - contact_speed(&p.normal, &pair, linear)
     }
     next := block.impulses(&c.block, c.count, &old, &wanted)
     if next == old { return false }
-    push := normal_push(c, &old, &next)
+    apply_normal(&c, &mut pair, &old, &next)
     for i in 0..c.count { c.points[i].push_impulse = next[i] }
-    for j in 0..2 {
-        if c.inverse_mass[j] <= 0.0 { continue }
-        target := &mut corrections[c.ids[j]]
-        direction: f32 = if j == 0 { -1.0 } else { 1.0 }
-        target.linear = core.add(target.linear, core.scale(push.linear, direction * c.inverse_mass[j]))
-        if c.inertia[j].active {
-            target.angular = core.add(target.angular, core.scale(tensor_mul(&c.inertia[j], push.angular[j]), direction))
-        }
-    }
+    corrections[c.ids[0]] = pair.a
+    corrections[c.ids[1]] = pair.b
     true
 }
 
@@ -942,15 +1024,16 @@ impl Solver {
         }
         basis_a := axes(ba)
         basis_b := axes(bb)
+        inertia: [Tensor; 2] = [inverse_inertia(ba, &basis_a), inverse_inertia(bb, &basis_b)]
         mut c := Constraint {
             ids: [a, b], normal: manifold.normal, tangents: tangents(manifold.normal),
-            inverse_mass: [wa, wb], inertia: [inverse_inertia(ba, &basis_a), inverse_inertia(bb, &basis_b)],
+            inverse_mass: [wa, wb], rotating: [inertia[0].active, inertia[1].active],
             friction: friction,
             block: block.Block { matrix: [0.0; 16], lower: [0.0; 64], regularization: 0.0 },
             points: [empty_point(); 4], count: manifold.count
         }
         for i in 0..c.count {
-            c.points[i] = make_point(&c, bodies, &basis_a, &basis_b, &manifold.points[i], self.dt)
+            c.points[i] = make_point(&c, ba, bb, &basis_a, &basis_b, &inertia, &manifold.points[i], self.dt)
             if c.points[i].push_speed > 0.0 { self.has_penetration = true }
         }
         c.block = normal_gram(&c)
