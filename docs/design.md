@@ -306,9 +306,18 @@ med elva argument och `controls.draw` (tretton) var en adapter från
 hade ingen implementatör och ingen anropare utöver sitt eget test. Båda är
 borta; `Hud` har ett fält, `interaction: view.State`, och `draw_hud` är
 obligatorisk i traiten som `graph` och `update` (en default som ingen
-överskrider är död kod). `ui.widgets.State` (`button`/`slider`/`row`) lever
-vidare i `storm-ui` med egna tester; `widgets.Pointer` är `Frame`-kontraktets
-pekare. Tre captures byte-identiska (spel, Fox, studio: 0 av 1 024 000).
+överskrider är död kod). Den omedelbara widget-formen — `ui.widgets.State`
+med `button`/`slider`/`row`, `Theme`, `theme()` och `hit` — var samma erans
+form: en andra implementation av knapp, slider och rad bredvid `view.ddr`,
+som inte gör något vyn inte gör (vyn bygger på samma `interaction.Capture`
+och `interaction.slide`/`fraction`, och mäter träffar med
+`layout.Rect::contains` i stället för en egen `hit`). Den hade noll
+produktionsanropare och fyra tester som bara bevisade kopian; borta, med
+sina tester. Kvar i `widgets.ddr` är det kontraktet äger: `widgets.Pointer`
+(`Frame`-kontraktets pekare) och `decimal2` (vyns sliderformat). Beviset
+som bara kopian hade — en slider med tomt intervall håller knappen på
+spårets start och avger inget — bor nu i `tests/view.ddr`. Tre captures
+byte-identiska (spel, Fox, studio: 0 av 1 024 000), storm-ui 35 → 32 egna tester.
 
 En vy kan infoga en klippt, skrollad eller modal undervy. Klippytorna
 skärs samman när vyn byggs. Ritning och pekarträffar läser samma
