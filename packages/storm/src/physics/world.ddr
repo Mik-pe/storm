@@ -1,0 +1,771 @@
+import ..physics
+import ..math as core
+import ..math.quat
+import .broadphase
+import .dynamics
+import .sweep
+import std.array
+import std.math as _
+
+const CONTACT_MARGIN: f32 = 0.002
+const SLEEP_SECONDS: f32 = 0.5
+const SLEEP_LINEAR_SQUARED: f32 = 0.0025
+const SLEEP_ANGULAR_SQUARED: f32 = 0.0064
+const MAX_IMPACTS: i32 = 16
+
+@derive(Eq)
+pub struct BodyId { index: i32, generation: i64 }
+pub struct Stats { candidates: i32, contacts: i32, awake: i32, sleeping: i32 }
+pub struct RayHit { body: BodyId, fraction: f32, point: core.Vec3, normal: core.Vec3, started_overlapping: bool }
+
+enum Continuous { Automatic, Enabled, Disabled }
+
+struct Slot {
+    generation: i64, occupied: bool, active: i32, quiet: f32, continuous: Continuous,
+    bounds: dynamics.Bounds, links: []i32, proxies: []ProxyLink, proxy_dirty: bool, swept: bool, queried: i64, visited: i64,
+}
+
+struct Link { a: i32, b: i32, at_a: i32, at_b: i32, seen: i64 }
+struct ProxyLink { other: i32, peer: i32 }
+struct Constraint { a: i32, b: i32, manifold: dynamics.Manifold }
+struct Impact { a: i32, b: i32, hit: sweep.Hit }
+
+pub opaque struct World {
+    gravity: core.Vec3,
+    bodies: []dynamics.Body,
+    slots: []Slot,
+    free: []i32,
+    awake: []i32,
+    count: i32,
+    dynamic: i32,
+    sleep_enabled: bool,
+    tree: broadphase.Tree,
+    solver: dynamics.Solver,
+    impact_solver: dynamics.Solver,
+    links: []Link,
+    free_links: []i32,
+    hits: []i32,
+    constraints: []Constraint,
+    search: []i32,
+    sleep_queue: []i32,
+    frame: i64,
+}
+
+fn zero() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+
+fn finite(v: core.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn same(a: core.Vec3, b: core.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+fn normalized(q: quat.Quat) -> Option<quat.Quat> {
+    length := quat.dot(q, q)
+    if !length.is_finite() || length <= 0.0 { return .None }
+    .Some(quat.normalize(q))
+}
+
+fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn component_min(a: core.Vec3, b: core.Vec3) -> core.Vec3 { core.vec3(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)) }
+
+fn component_max(a: core.Vec3, b: core.Vec3) -> core.Vec3 { core.vec3(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)) }
+
+fn padded(b: dynamics.Bounds) -> dynamics.Bounds {
+    margin := core.vec3(CONTACT_MARGIN, CONTACT_MARGIN, CONTACT_MARGIN)
+    dynamics.Bounds { lo: core.sub(b.lo, margin), hi: core.add(b.hi, margin) }
+}
+
+fn dynamic_body(world: &World, index: i32) -> bool { world.bodies[index].linear.inverse_mass > 0.0 }
+
+fn activate(world: &mut World, index: i32) {
+    if world.slots[index].active >= 0 { return }
+    world.slots[index].active = world.awake.len
+    world.slots[index].quiet = 0.0
+    world.awake.push(index)
+}
+
+fn deactivate(world: &mut World, index: i32) {
+    active := world.slots[index].active
+    if active < 0 { return }
+    _ := array.swap_remove(&mut world.awake, active)
+    if active < world.awake.len { world.slots[world.awake[active]].active = active }
+    world.slots[index].active = -1
+}
+
+fn neighbor(link: &Link, index: i32) -> i32 { if link.a == index { link.b } else { link.a } }
+
+fn wake_island(world: &mut World, start: i32) {
+    if !dynamic_body(world, start) { return }
+    world.slots[start].quiet = 0.0
+    if world.slots[start].active >= 0 { return }
+    first := world.awake.len
+    activate(&mut world, start)
+    mut cursor := first
+    while cursor < world.awake.len {
+        index := world.awake[cursor]
+        cursor += 1
+        for i in 0..world.slots[index].links.len {
+            other := neighbor(&world.links[world.slots[index].links[i]], index)
+            if dynamic_body(world, other) { activate(&mut world, other) }
+        }
+    }
+}
+
+fn touch(world: &mut World, a: i32, b: i32) {
+    // Many independent bodies may rest on one surface. Search the smaller endpoint.
+    side := if world.slots[a].links.len <= world.slots[b].links.len { a } else { b }
+    other := if side == a { b } else { a }
+    for i in 0..world.slots[side].links.len {
+        id := world.slots[side].links[i]
+        if neighbor(&world.links[id], side) == other {
+            world.links[id].seen = world.frame
+            return
+        }
+    }
+    link := Link { a: a, b: b, at_a: world.slots[a].links.len, at_b: world.slots[b].links.len, seen: world.frame }
+    mut id := world.links.len
+    if world.free_links.len > 0 {
+        id = world.free_links.pop()
+        world.links[id] = link
+    } else {
+        world.links.push(link)
+    }
+    world.slots[a].links.push(id)
+    world.slots[b].links.push(id)
+}
+
+fn detach_contact(world: &mut World, body: i32, at: i32) {
+    _ := array.swap_remove(&mut world.slots[body].links, at)
+    if at >= world.slots[body].links.len { return }
+    moved := world.slots[body].links[at]
+    if world.links[moved].a == body { world.links[moved].at_a = at }
+    else { world.links[moved].at_b = at }
+}
+
+fn unlink(world: &mut World, id: i32) {
+    link := world.links[id]
+    detach_contact(&mut world, link.a, link.at_a)
+    detach_contact(&mut world, link.b, link.at_b)
+    world.free_links.push(id)
+}
+
+fn invalidate_contacts(world: &mut World, index: i32) {
+    while world.slots[index].links.len > 0 {
+        edge := world.slots[index].links[0]
+        other := neighbor(&world.links[edge], index)
+        wake_island(&mut world, other)
+        if dynamic_body(world, other) {
+            world.bodies[other].linear.grounded = false
+            world.bodies[other].linear.platform = -1
+        }
+        unlink(&mut world, edge)
+    }
+    world.solver.clear_body(index)
+}
+
+fn detach_proxies(world: &mut World, index: i32) {
+    while world.slots[index].proxies.len > 0 {
+        link := world.slots[index].proxies.pop()
+        _ := array.swap_remove(&mut world.slots[link.other].proxies, link.peer)
+        if link.peer < world.slots[link.other].proxies.len {
+            moved := world.slots[link.other].proxies[link.peer]
+            world.slots[moved.other].proxies[moved.peer].peer = link.peer
+        }
+    }
+}
+
+fn refresh_proxies(world: &mut World, index: i32) {
+    detach_proxies(&mut world, index)
+    world.tree.query_proxy(index, &mut world.hits)
+    for j in 0..world.hits.len {
+        other := world.hits[j]
+        if !dynamic_body(world, index) && !dynamic_body(world, other) { continue }
+        at := world.slots[index].proxies.len
+        peer := world.slots[other].proxies.len
+        world.slots[index].proxies.push(ProxyLink { other: other, peer: peer })
+        world.slots[other].proxies.push(ProxyLink { other: index, peer: at })
+    }
+    world.slots[index].proxy_dirty = false
+}
+
+fn update_proxy(world: &mut World, index: i32, bounds: dynamics.Bounds, forward: core.Vec3) -> bool {
+    expanded := padded(bounds)
+    match world.tree.update_tracked(index, expanded.lo, expanded.hi, forward) {
+        .Invalid => false,
+        .Contained => true,
+        .Moved => {
+            world.slots[index].proxy_dirty = true
+            true
+        },
+    }
+}
+
+fn exact_bounds(world: &mut World, index: i32) {
+    bounds := dynamics.bounds(&world.bodies[index])
+    before := world.slots[index].bounds
+    if world.slots[index].swept || !same(before.lo, bounds.lo) || !same(before.hi, bounds.hi) {
+        // Forecast only translates the fat proxy. A recorded collision always uses exact bounds.
+        seconds := 0.35 + f32(index % 11) * 0.018
+        forward := core.scale(world.bodies[index].linear.velocity, seconds)
+        if update_proxy(&mut world, index, bounds, forward) {
+            world.slots[index].bounds = bounds
+        }
+        world.slots[index].swept = false
+    }
+    if world.slots[index].proxy_dirty { refresh_proxies(&mut world, index) }
+}
+
+fn bounding_overlap(a: dynamics.Bounds, b: dynamics.Bounds) -> bool {
+    a.lo.x <= b.hi.x && a.hi.x >= b.lo.x && a.lo.y <= b.hi.y && a.hi.y >= b.lo.y && a.lo.z <= b.hi.z && a.hi.z >= b.lo.z
+}
+
+fn contact_point(manifold: &dynamics.Manifold) -> dynamics.ContactPoint {
+    mut point := manifold.points[0]
+    for i in 1..manifold.count {
+        if manifold.points[i].depth > point.depth { point = manifold.points[i] }
+    }
+    point
+}
+
+// True one-way platforms remain available in the legacy array solver.
+// Through World, authored one-way boxes accept support from their local +Y face.
+fn allowed(world: &World, a: i32, b: i32, normal: core.Vec3) -> bool {
+    if !dynamic_body(world, a) && world.bodies[a].linear.one_way {
+        up := quat.rotate(world.bodies[a].orientation, core.vec3(0.0, 1.0, 0.0))
+        return core.dot(normal, up) > 0.5 && core.dot(core.sub(world.bodies[b].linear.velocity, world.bodies[a].linear.velocity), up) <= 0.15
+    }
+    if !dynamic_body(world, b) && world.bodies[b].linear.one_way {
+        up := quat.rotate(world.bodies[b].orientation, core.vec3(0.0, 1.0, 0.0))
+        return core.dot(normal, up) < -0.5 && core.dot(core.sub(world.bodies[a].linear.velocity, world.bodies[b].linear.velocity), up) <= 0.15
+    }
+    true
+}
+
+fn mark_grounded(world: &mut World, a: i32, b: i32, normal: core.Vec3, point: core.Vec3, up: core.Vec3) {
+    support := core.dot(normal, up)
+    relative := core.sub(world.bodies[b].linear.velocity, world.bodies[a].linear.velocity)
+    if core.dot(relative, normal) > 0.15 { return }
+    if support < -0.5 && dynamic_body(world, a) {
+        world.bodies[a].linear.grounded = true
+        if world.bodies[b].linear.one_way {
+            world.bodies[a].linear.platform = b
+            world.bodies[a].linear.landing_point = point
+        }
+    }
+    if support > 0.5 && dynamic_body(world, b) {
+        world.bodies[b].linear.grounded = true
+        if world.bodies[a].linear.one_way {
+            world.bodies[b].linear.platform = a
+            world.bodies[b].linear.landing_point = point
+        }
+    }
+}
+
+fn up_axis(gravity: core.Vec3) -> core.Vec3 {
+    if core.dot(gravity, gravity) == 0.0 { return core.vec3(0.0, 1.0, 0.0) }
+    core.normalize(core.scale(gravity, -1.0))
+}
+
+fn refresh_support_at(world: &mut World, index: i32) {
+    bounds := padded(world.slots[index].bounds)
+    up := up_axis(world.gravity)
+    for i in 0..world.slots[index].proxies.len {
+        other := world.slots[index].proxies[i].other
+        if !bounding_overlap(bounds, world.slots[other].bounds) { continue }
+        match dynamics.contact_with_margin(&world.bodies[index], &world.bodies[other], CONTACT_MARGIN) {
+            .Some(hit) => {
+                if !allowed(world, index, other, hit.normal) { continue }
+                if dynamic_body(world, other) { wake_island(&mut world, other) }
+                touch(&mut world, index, other)
+                mark_grounded(&mut world, index, other, hit.normal, contact_point(&hit).position, up)
+            },
+            .None => {},
+        }
+    }
+}
+
+fn spawn_body(world: &mut World, move mut body: dynamics.Body) -> BodyId {
+    half := body.linear.half_extents
+    if body.linear.shape == .Sphere && (half.x != half.y || half.x != half.z) {
+        return BodyId { index: -1, generation: 0 }
+    }
+    bounds := dynamics.bounds(&body)
+    if !finite(bounds.lo) || !finite(bounds.hi) || !finite(body.linear.velocity) || !finite(half) ||
+    half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 || !body.linear.inverse_mass.is_finite() ||
+    body.linear.inverse_mass < 0.0 || !body.linear.friction.is_finite() || !body.linear.restitution.is_finite() {
+        return BodyId { index: -1, generation: 0 }
+    }
+    body.linear.grounded = false
+    body.linear.platform = -1
+    mut index := world.slots.len
+    mut generation: i64 = 0
+    if world.free.len > 0 {
+        index = world.free.pop()
+        generation = world.slots[index].generation
+    }
+    expanded := padded(bounds)
+    if !world.tree.insert(index, expanded.lo, expanded.hi) {
+        if index < world.slots.len { world.free.push(index) }
+        return BodyId { index: -1, generation: 0 }
+    }
+    slot := Slot {
+        generation: generation, occupied: true, active: -1, quiet: 0.0, continuous: .Automatic,
+        bounds: bounds, links: [], proxies: [], proxy_dirty: false, swept: false, queried: 0, visited: 0
+    }
+    if index == world.slots.len {
+        world.slots.push(move slot)
+        world.bodies.push(move body)
+    } else {
+        world.slots[index] = move slot
+        world.bodies[index] = move body
+    }
+    world.count += 1
+    if dynamic_body(world, index) {
+        world.dynamic += 1
+        activate(&mut world, index)
+    }
+    refresh_proxies(&mut world, index)
+    refresh_support_at(&mut world, index)
+    BodyId { index: index, generation: generation }
+}
+
+fn move_body(world: &mut World, index: i32, position: core.Vec3, orientation: quat.Quat) -> bool {
+    mut body := world.bodies[index].clone()
+    body.linear.position = position
+    body.orientation = orientation
+    bounds := dynamics.bounds(&body)
+    if !update_proxy(&mut world, index, bounds, zero()) { return false }
+    wake_island(&mut world, index)
+    invalidate_contacts(&mut world, index)
+    body.linear.grounded = false
+    body.linear.platform = -1
+    world.bodies[index] = move body
+    world.slots[index].bounds = bounds
+    if world.slots[index].proxy_dirty { refresh_proxies(&mut world, index) }
+    refresh_support_at(&mut world, index)
+    true
+}
+
+fn motion(world: &World, i: i32, dt: f32) -> core.Vec3 {
+    if world.slots[i].active < 0 { return zero() }
+    core.scale(world.bodies[i].linear.velocity, dt)
+}
+
+fn fast(world: &World, i: i32, dt: f32) -> bool {
+    if world.slots[i].active < 0 || world.slots[i].continuous == .Disabled { return false }
+    v := motion(world, i, dt)
+    travel_squared := core.dot(v, v)
+    if world.slots[i].continuous == .Enabled { return travel_squared > 0.0 }
+    h := world.bodies[i].linear.half_extents
+    threshold := min(h.x, min(h.y, h.z)) * 0.5
+    travel_squared > threshold * threshold
+}
+
+fn swept(bounds: dynamics.Bounds, delta: core.Vec3) -> dynamics.Bounds {
+    dynamics.Bounds {
+        lo: component_min(bounds.lo, core.add(bounds.lo, delta)),
+        hi: component_max(bounds.hi, core.add(bounds.hi, delta))
+    }
+}
+
+fn prepare_sweeps(world: &mut World, dt: f32) {
+    for k in 0..world.awake.len {
+        i := world.awake[k]
+        bounds := swept(dynamics.bounds(&world.bodies[i]), motion(world, i, dt))
+        if update_proxy(&mut world, i, bounds, zero()) { world.slots[i].swept = true }
+    }
+}
+
+fn preferred(hit: &Impact, best: &Impact) -> bool {
+    if hit.hit.fraction != best.hit.fraction { return hit.hit.fraction < best.hit.fraction }
+    hit.a < best.a || (hit.a == best.a && hit.b < best.b)
+}
+
+fn earliest(world: &mut World, dt: f32) -> Option<Impact> {
+    mut best: Option<Impact> = .None
+    for k in 0..world.awake.len {
+        i := world.awake[k]
+        if !fast(world, i, dt) { continue }
+        bounds := swept(dynamics.bounds(&world.bodies[i]), motion(world, i, dt))
+        world.tree.query(bounds.lo, bounds.hi, &mut world.hits)
+        for j in 0..world.hits.len {
+            other := world.hits[j]
+            if i == other || (other < i && fast(world, other, dt)) { continue }
+            a := if i < other { i } else { other }
+            b := if i < other { other } else { i }
+            da := motion(world, a, dt)
+            db := motion(world, b, dt)
+            match sweep.cast_oriented(&world.bodies[a].linear, world.bodies[a].orientation, da,
+                &world.bodies[b].linear, world.bodies[b].orientation, db) {
+                .None => {},
+                .Some(hit) => {
+                    approach := core.dot(core.sub(db, da), hit.normal)
+                    if approach >= -0.000001 || !allowed(world, a, b, hit.normal) { continue }
+                    candidate := Impact { a: a, b: b, hit: hit }
+                    better := match best { .None => true, .Some(current) => preferred(&candidate, &current) }
+                    if better { best = .Some(candidate) }
+                },
+            }
+        }
+    }
+    best
+}
+
+fn integrate_poses(world: &mut World, dt: f32) {
+    for i in 0..world.awake.len { dynamics.integrate_pose(&mut world.bodies[world.awake[i]], dt) }
+}
+
+fn resolve_impact(world: &mut World, impact: &Impact, dt: f32) {
+    a := impact.a
+    b := impact.b
+    if dynamic_body(world, a) && world.slots[a].active < 0 { wake_island(&mut world, a) }
+    if dynamic_body(world, b) && world.slots[b].active < 0 { wake_island(&mut world, b) }
+    hit := &impact.hit
+    point := dynamics.ContactPoint { position: hit.point, depth: 0.0 }
+    manifold := dynamics.contact(&world.bodies[a], &world.bodies[b]).unwrap_or(dynamics.Manifold {
+        normal: hit.normal, points: [point; 4], count: 1,
+    })
+    world.impact_solver.clear_body(a)
+    world.impact_solver.begin(dt)
+    world.impact_solver.add(&world.bodies, a, b, &manifold)
+    world.impact_solver.solve(&mut world.bodies)
+    touch(&mut world, a, b)
+    mark_grounded(&mut world, a, b, manifold.normal, contact_point(&manifold).position, up_axis(world.gravity))
+}
+
+fn apply_forces(world: &mut World, dt: f32) {
+    for k in 0..world.awake.len {
+        i := world.awake[k]
+        dynamics.integrate_velocity(&mut world.bodies[i], world.gravity, dt)
+    }
+}
+
+fn continuous_motion(world: &World, dt: f32) -> bool {
+    for i in 0..world.awake.len {
+        if fast(world, world.awake[i], dt) { return true }
+    }
+    false
+}
+
+fn update_bounds(world: &mut World) {
+    for i in 0..world.awake.len { exact_bounds(&mut world, world.awake[i]) }
+}
+
+fn integrate_swept(world: &mut World, dt: f32) {
+    mut remaining := dt
+    for _ in 0..MAX_IMPACTS {
+        if remaining <= dt * 0.000001 { break }
+        prepare_sweeps(&mut world, remaining)
+        match earliest(&mut world, remaining) {
+            .None => { integrate_poses(&mut world, remaining); break },
+            .Some(hit) => {
+                advance := remaining * hit.hit.fraction
+                integrate_poses(&mut world, advance)
+                remaining -= advance
+                resolve_impact(&mut world, &hit, dt)
+            },
+        }
+    }
+}
+
+fn gather(world: &mut World) -> i32 {
+    world.constraints.clear()
+    mut candidates := 0
+    mut cursor := 0
+    while cursor < world.awake.len {
+        i := world.awake[cursor]
+        cursor += 1
+        world.slots[i].queried = world.frame
+        world.bodies[i].linear.grounded = false
+        world.bodies[i].linear.platform = -1
+        bounds := padded(world.slots[i].bounds)
+        for j in 0..world.slots[i].proxies.len {
+            other := world.slots[i].proxies[j].other
+            if world.slots[other].queried == world.frame || !bounding_overlap(bounds, world.slots[other].bounds) { continue }
+            a := if i < other { i } else { other }
+            b := if i < other { other } else { i }
+            candidates += 1
+            match dynamics.contact_with_margin(&world.bodies[a], &world.bodies[b], CONTACT_MARGIN) {
+                .None => {},
+                .Some(hit) => {
+                    if !allowed(world, a, b, hit.normal) { continue }
+                    if dynamic_body(world, other) && world.slots[other].active < 0 {
+                        point := contact_point(&hit)
+                        delta := core.sub(world.bodies[b].linear.velocity, world.bodies[a].linear.velocity)
+                        if point.depth < 0.0 && core.dot(delta, hit.normal) >= 0.0 { continue }
+                        wake_island(&mut world, other)
+                    }
+                    touch(&mut world, a, b)
+                    world.constraints.push(Constraint { a: a, b: b, manifold: hit })
+                },
+            }
+        }
+    }
+    candidates
+}
+
+fn order_constraints(a: &Constraint, b: &Constraint) -> Ordering {
+    if a.a < b.a || (a.a == b.a && a.b < b.b) { return .Less }
+    if a.a == b.a && a.b == b.b { return .Equal }
+    .Greater
+}
+
+fn settle(world: &mut World, dt: f32) {
+    weightless := core.dot(world.gravity, world.gravity) == 0.0
+    for k in 0..world.awake.len {
+        i := world.awake[k]
+        mut n := 0
+        while n < world.slots[i].links.len {
+            link := world.slots[i].links[n]
+            if world.links[link].seen != world.frame { unlink(&mut world, link) } else { n += 1 }
+        }
+        if !world.sleep_enabled { continue }
+        b := &world.bodies[i]
+        v := b.linear.velocity
+        angular := b.angular_velocity
+        if (weightless || b.linear.grounded) && core.dot(v, v) <= SLEEP_LINEAR_SQUARED &&
+        core.dot(angular, angular) <= SLEEP_ANGULAR_SQUARED {
+            world.slots[i].quiet += dt
+        } else {
+            world.slots[i].quiet = 0.0
+        }
+    }
+
+    if !world.sleep_enabled { return }
+    world.sleep_queue.clear()
+    for k in 0..world.awake.len {
+        seed := world.awake[k]
+        if world.slots[seed].visited == world.frame || world.slots[seed].quiet < SLEEP_SECONDS { continue }
+        world.search.clear()
+        world.search.push(seed)
+        world.slots[seed].visited = world.frame
+        mut cursor := 0
+        mut quiet := true
+        while cursor < world.search.len {
+            index := world.search[cursor]
+            cursor += 1
+            if world.slots[index].quiet < SLEEP_SECONDS { quiet = false }
+            for i in 0..world.slots[index].links.len {
+                other := neighbor(&world.links[world.slots[index].links[i]], index)
+                if !dynamic_body(world, other) || world.slots[other].visited == world.frame { continue }
+                world.slots[other].visited = world.frame
+                world.search.push(other)
+            }
+        }
+        if quiet {
+            for i in 0..world.search.len { world.sleep_queue.push(world.search[i]) }
+        }
+    }
+    for i in 0..world.sleep_queue.len {
+        index := world.sleep_queue[i]
+        world.bodies[index].linear.velocity = zero()
+        world.bodies[index].angular_velocity = zero()
+        deactivate(&mut world, index)
+    }
+}
+
+impl World {
+    pub fn new(gravity: core.Vec3) -> Self {
+        Self {
+            gravity: if finite(gravity) { gravity } else { zero() }, bodies: [], slots: [], free: [], awake: [],
+            count: 0, dynamic: 0, sleep_enabled: true, tree: broadphase.Tree::new(), solver: dynamics.Solver::new(), impact_solver: dynamics.Solver::new(),
+            links: [], free_links: [], hits: [], constraints: [], search: [], sleep_queue: [], frame: 0
+        }
+    }
+
+    pub fn len(&self) -> i32 { self.count }
+
+    pub fn contains(&self, body: BodyId) -> bool {
+        i := body.index
+        i >= 0 && i < self.slots.len && self.slots[i].occupied && self.slots[i].generation == body.generation
+    }
+
+    pub fn spawn(&mut self, move body: physics.Body) -> BodyId {
+        mut rigid := dynamics.Body::new(move body)
+        rigid.lock_rotation(true)
+        spawn_body(&mut self, move rigid)
+    }
+
+    pub fn spawn_rigid(&mut self, move body: physics.Body, orientation: quat.Quat) -> BodyId {
+        mut rigid := dynamics.Body::new(move body)
+        match normalized(orientation) {
+            .Some(q) => { rigid.orientation = q },
+            .None => { return BodyId { index: -1, generation: 0 } },
+        }
+        rigid.lock_rotation(false)
+        spawn_body(&mut self, move rigid)
+    }
+
+    pub fn remove(&mut self, body: BodyId) -> bool {
+        if !self.contains(body) { return false }
+        index := body.index
+        invalidate_contacts(&mut self, index)
+        deactivate(&mut self, index)
+        if dynamic_body(self, index) { self.dynamic -= 1 }
+        detach_proxies(&mut self, index)
+        _ := self.tree.remove(index)
+        self.slots[index].occupied = false
+        self.slots[index].generation += 1
+        self.free.push(index)
+        self.count -= 1
+        true
+    }
+
+    pub fn body(&self, id: BodyId) -> Option<physics.Body> {
+        if !self.contains(id) { return .None }
+        .Some(self.bodies[id.index].linear.clone())
+    }
+
+    pub fn orientation(&self, id: BodyId) -> Option<quat.Quat> {
+        if !self.contains(id) { return .None }
+        .Some(self.bodies[id.index].orientation)
+    }
+
+    pub fn angular_velocity(&self, id: BodyId) -> Option<core.Vec3> {
+        if !self.contains(id) { return .None }
+        .Some(self.bodies[id.index].angular_velocity)
+    }
+
+    pub fn sleeping(&self, id: BodyId) -> bool {
+        self.contains(id) && dynamic_body(self, id.index) && self.slots[id.index].active < 0
+    }
+
+    pub fn set_sleep_enabled(&mut self, enabled: bool) {
+        if self.sleep_enabled == enabled { return }
+        self.sleep_enabled = enabled
+        if enabled { return }
+        for i in 0..self.slots.len {
+            if !self.slots[i].occupied || !dynamic_body(self, i) { continue }
+            activate(&mut self, i)
+            self.slots[i].quiet = 0.0
+        }
+    }
+
+    pub fn set_gravity(&mut self, gravity: core.Vec3) -> bool {
+        if !finite(gravity) { return false }
+        if same(self.gravity, gravity) { return true }
+        self.gravity = gravity
+        for i in 0..self.slots.len {
+            if !self.slots[i].occupied || !dynamic_body(self, i) { continue }
+            self.bodies[i].linear.grounded = false
+            self.bodies[i].linear.platform = -1
+            activate(&mut self, i)
+            self.slots[i].quiet = 0.0
+        }
+        true
+    }
+
+    pub fn set_position(&mut self, id: BodyId, position: core.Vec3) -> bool {
+        if !self.contains(id) || !finite(position) { return false }
+        if same(self.bodies[id.index].linear.position, position) { return true }
+        move_body(&mut self, id.index, position, self.bodies[id.index].orientation)
+    }
+
+    pub fn set_orientation(&mut self, id: BodyId, orientation: quat.Quat) -> bool {
+        if !self.contains(id) { return false }
+        match normalized(orientation) {
+            .None => false,
+            .Some(q) => move_body(&mut self, id.index, self.bodies[id.index].linear.position, q),
+        }
+    }
+
+    pub fn set_velocity(&mut self, id: BodyId, velocity: core.Vec3) -> bool {
+        if !self.contains(id) || !finite(velocity) || !dynamic_body(self, id.index) { return false }
+        if same(self.bodies[id.index].linear.velocity, velocity) { return true }
+        wake_island(&mut self, id.index)
+        self.bodies[id.index].linear.velocity = velocity
+        true
+    }
+
+    pub fn set_angular_velocity(&mut self, id: BodyId, velocity: core.Vec3) -> bool {
+        if !self.contains(id) || !core.dot(velocity, velocity).is_finite() || !dynamic_body(self, id.index) || self.bodies[id.index].rotation_locked { return false }
+        if same(self.bodies[id.index].angular_velocity, velocity) { return true }
+        wake_island(&mut self, id.index)
+        self.bodies[id.index].angular_velocity = velocity
+        true
+    }
+
+    pub fn impulse(&mut self, id: BodyId, kick: core.Vec3) -> bool {
+        if !self.contains(id) || !finite(kick) || !dynamic_body(self, id.index) { return false }
+        if same(kick, zero()) { return true }
+        mut next := self.bodies[id.index].linear.clone()
+        physics.impulse(&mut next, kick)
+        if !finite(next.velocity) { return false }
+        wake_island(&mut self, id.index)
+        self.bodies[id.index].linear.velocity = next.velocity
+        true
+    }
+
+    pub fn impulse_at(&mut self, id: BodyId, kick: core.Vec3, point: core.Vec3) -> bool {
+        if !self.contains(id) || !finite(kick) || !finite(point) || !dynamic_body(self, id.index) { return false }
+        if same(kick, zero()) { return true }
+        mut next := self.bodies[id.index].clone()
+        dynamics.impulse_at(&mut next, kick, point)
+        if !finite(next.linear.velocity) || !core.dot(next.angular_velocity, next.angular_velocity).is_finite() { return false }
+        wake_island(&mut self, id.index)
+        self.bodies[id.index] = move next
+        true
+    }
+
+    pub fn set_continuous(&mut self, id: BodyId, enabled: bool) -> bool {
+        if !self.contains(id) || !dynamic_body(self, id.index) { return false }
+        self.slots[id.index].continuous = if enabled { .Enabled } else { .Disabled }
+        true
+    }
+
+    pub fn raycast(&self, origin: core.Vec3, motion: core.Vec3) -> Option<RayHit> {
+        if !finite(origin) || !finite(motion) { return .None }
+        end := core.add(origin, motion)
+        mut ids: []i32 = []
+        self.tree.query(component_min(origin, end), component_max(origin, end), &mut ids)
+        mut nearest: Option<RayHit> = .None
+        mut fraction: f32 = 2.0
+        for i in 0..ids.len {
+            index := ids[i]
+            match sweep.ray_oriented(origin, motion, &self.bodies[index].linear, self.bodies[index].orientation) {
+                .Some(hit) => {
+                    if hit.fraction >= fraction { continue }
+                    fraction = hit.fraction
+                    nearest = .Some(RayHit {
+                        body: BodyId { index: index, generation: self.slots[index].generation },
+                        fraction: hit.fraction, point: hit.point, normal: hit.normal, started_overlapping: hit.started_overlapping
+                    })
+                },
+                .None => {},
+            }
+        }
+        nearest
+    }
+
+    pub fn step(&mut self, dt: f32) -> Stats {
+        if !dt.is_finite() || dt <= 0.0 || self.awake.len == 0 {
+            return Stats { candidates: 0, contacts: 0, awake: self.awake.len, sleeping: self.dynamic - self.awake.len }
+        }
+        self.frame += 1
+        apply_forces(&mut self, dt)
+        candidates := gather(&mut self)
+        self.solver.begin(dt)
+        if self.constraints.len > 1 { array.sort_by(&mut self.constraints, &order_constraints) }
+        for i in 0..self.constraints.len {
+            pair := &self.constraints[i]
+            self.solver.add(&self.bodies, pair.a, pair.b, &pair.manifold)
+        }
+        self.solver.solve(&mut self.bodies)
+        if self.constraints.len > 0 {
+            up := up_axis(self.gravity)
+            for i in 0..self.constraints.len {
+                pair := self.constraints[i]
+                point := contact_point(&pair.manifold)
+                mark_grounded(&mut self, pair.a, pair.b, pair.manifold.normal, point.position, up)
+            }
+        }
+        // Resolve existing support before any pose advances, then handle new impacts
+        // in time order. A projectile does not change how the resting stack is solved.
+        if continuous_motion(self, dt) { integrate_swept(&mut self, dt) }
+        else { integrate_poses(&mut self, dt) }
+        update_bounds(&mut self)
+        settle(&mut self, dt)
+        Stats { candidates: candidates, contacts: self.constraints.len, awake: self.awake.len, sleeping: self.dynamic - self.awake.len }
+    }
+}

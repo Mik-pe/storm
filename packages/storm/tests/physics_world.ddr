@@ -1,0 +1,229 @@
+import ..src.math as math
+import ..src.math.quat
+import ..src.physics
+import ..src.physics.world
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.vec3(x, y, z) }
+
+fn floor(w: &mut world.World) -> world.BodyId {
+    w.spawn(physics.box_body(at(0.0, -0.5, 0.0), at(20.0, 0.5, 20.0), 0.0))
+}
+
+fn cube(w: &mut world.World, x: f32, y: f32) -> world.BodyId {
+    w.spawn(physics.box_body(at(x, y, 0.0), at(0.5, 0.5, 0.5), 1.0))
+}
+
+@test fn stale_handles_and_invalid_updates_preserve_body_and_tree() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    old := cube(&mut w, 0.0, 0.0)
+    assert(w.remove(old))
+    new := cube(&mut w, 4.0, 0.0)
+    assert(old.index == new.index && old.generation != new.generation)
+    assert(!w.contains(old) && w.body(old).is_none() && !w.remove(old))
+    assert(!w.impulse(old, at(20.0, 0.0, 0.0)) && !w.set_position(old, at(9.0, 0.0, 0.0)))
+    nan := f32.from_bits(0x7fc00000)
+    assert(!w.set_position(new, at(nan, 0.0, 0.0)) && !w.set_velocity(new, at(nan, 0.0, 0.0)))
+    assert(!w.set_gravity(at(0.0, nan, 0.0)))
+    assert(!w.set_orientation(new, quat.make(0.0, 0.0, 0.0, 0.0)))
+    mut bad := physics.sphere(at(1.0, 0.0, 0.0), 0.5, 1.0)
+    bad.inverse_mass = -1.0
+    invalid := w.spawn(move bad)
+    assert(!w.contains(invalid) && w.len() == 1)
+    mut malformed_sphere := physics.sphere(at(0.0, 0.0, 0.0), 2.0, 1.0)
+    malformed_sphere.half_extents.y = 0.1
+    invalid_locked := w.spawn(malformed_sphere.clone())
+    invalid_rigid := w.spawn_rigid(move malformed_sphere, quat.identity())
+    assert(!w.contains(invalid_locked) && !w.contains(invalid_rigid))
+    assert(w.len() == 1)
+    _ := w.step(nan)
+    _ := w.step(-1.0)
+    assert(w.body(new).unwrap().position.x == 4.0)
+    hit := w.raycast(at(0.0, 0.0, 0.0), at(8.0, 0.0, 0.0)).unwrap()
+    assert(hit.body == new && (hit.fraction - 0.4375).abs() < 0.00001)
+}
+
+@test fn a_resting_stack_keeps_its_height_and_wakes_as_an_island() {
+    mut w := world.World::new(at(0.0, -9.81, 0.0))
+    base := floor(&mut w)
+    mut stack: []world.BodyId = []
+    for i in 0..8 { stack.push(cube(&mut w, 0.0, f32(i) + 0.5)) }
+    bystander := cube(&mut w, 4.0, 0.5)
+    assert(w.body(stack[0]).unwrap().grounded)
+    for _ in 0..600 { _ := w.step(1.0 / 60.0) }
+    for i in 0..stack.len {
+        b := w.body(stack[i]).unwrap()
+        assert((b.position.y - (f32(i) + 0.5)).abs() < 0.05)
+        assert(b.position.x.abs() < 0.05 && b.position.z.abs() < 0.05)
+        assert(w.sleeping(stack[i]))
+    }
+    assert(w.sleeping(bystander))
+    st := w.step(1.0 / 60.0)
+    assert(st.candidates == 0 && st.awake == 0 && st.sleeping == 9)
+    assert(w.impulse(stack[7], at(0.5, 0.0, 0.0)))
+    for id in stack { assert(!w.sleeping(id)) }
+    assert(w.sleeping(bystander))
+    assert(w.remove(base))
+    assert(!w.sleeping(bystander))
+    before := w.body(bystander).unwrap().position.y
+    _ := w.step(1.0 / 60.0)
+    assert(w.body(bystander).unwrap().position.y < before)
+}
+
+@test fn moving_a_support_and_changing_gravity_wake_sleepers() {
+    mut w := world.World::new(at(0.0, -9.81, 0.0))
+    base := floor(&mut w)
+    box := cube(&mut w, 0.0, 0.5)
+    for _ in 0..100 { _ := w.step(1.0 / 60.0) }
+    assert(w.sleeping(box))
+    assert(w.set_position(base, at(50.0, -0.5, 0.0)))
+    assert(!w.sleeping(box) && !w.body(box).unwrap().grounded)
+    _ := w.step(1.0 / 60.0)
+    assert(w.body(box).unwrap().position.y < 0.5)
+
+    assert(w.set_gravity(at(0.0, 0.0, 0.0)))
+    assert(w.set_velocity(box, at(0.0, 0.0, 0.0)))
+    for _ in 0..40 { _ := w.step(1.0 / 60.0) }
+    assert(w.sleeping(box))
+    assert(w.set_gravity(at(9.81, 0.0, 0.0)) && !w.sleeping(box))
+    _ := w.step(1.0 / 60.0)
+    assert(w.body(box).unwrap().position.x > 0.0)
+}
+
+@test fn an_off_center_impulse_updates_angular_velocity_and_normalized_orientation() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    box := w.spawn_rigid(physics.box_body(at(0.0, 0.0, 0.0), at(0.5, 0.5, 0.5), 2.0), quat.identity())
+    assert(w.impulse_at(box, at(2.0, 0.0, 0.0), at(0.0, 0.5, 0.0)))
+    assert((w.body(box).unwrap().velocity.x - 1.0).abs() < 0.00001)
+    assert((w.angular_velocity(box).unwrap().z + 3.0).abs() < 0.0001)
+    _ := w.step(1.0 / 60.0)
+    orientation := w.orientation(box).unwrap()
+    assert(orientation.z < -0.02 && (quat.dot(orientation, orientation) - 1.0).abs() < 0.00001)
+}
+
+fn shot(shape: physics.Shape, continuous: bool) -> physics.Body {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    _ := w.spawn(physics.box_body(at(0.0, 0.0, 0.0), at(0.025, 2.0, 2.0), 0.0))
+    moving := if shape == .Sphere { physics.sphere(at(-4.0, 0.0, 0.0), 0.15, 1.0) }
+    else { physics.box_body(at(-4.0, 0.0, 0.0), at(0.15, 0.15, 0.15), 1.0) }
+    projectile := w.spawn(move moving)
+    assert(w.set_continuous(projectile, continuous))
+    assert(w.set_velocity(projectile, at(640.0, 0.0, 0.0)))
+    _ := w.step(1.0 / 60.0)
+    w.body(projectile).unwrap()
+}
+
+@test fn linear_ccd_keeps_fast_spheres_and_boxes_on_the_near_side_of_a_thin_wall() {
+    for shape in [physics.Shape.Sphere, .Box] {
+        continuous := shot(shape, true)
+        discrete := shot(shape, false)
+        assert(continuous.position.x < -0.17 && continuous.position.x > -0.19)
+        assert(continuous.velocity.x.abs() < 0.01)
+        assert(discrete.position.x > 6.0 && discrete.velocity.x == 640.0)
+    }
+}
+
+@test fn nearest_ray_hit_breaks_equal_fractions_by_slot() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    a := w.spawn(physics.sphere(at(4.0, 0.0, 0.0), 1.0, 0.0))
+    b := w.spawn(physics.sphere(at(4.0, 0.0, 0.0), 1.0, 0.0))
+    _ := w.spawn(physics.sphere(at(8.0, 0.0, 0.0), 1.0, 0.0))
+    first := w.raycast(at(0.0, 0.0, 0.0), at(10.0, 0.0, 0.0)).unwrap()
+    assert(first.body == a && (first.point.x - 3.0).abs() < 0.0001 && first.normal.x < -0.99)
+    assert(w.remove(a))
+    assert(w.raycast(at(0.0, 0.0, 0.0), at(10.0, 0.0, 0.0)).unwrap().body == b)
+}
+
+@test fn initial_support_is_independent_of_spawn_order_and_can_be_removed_before_the_first_tick() {
+    for support_first in [false, true] {
+        mut w := world.World::new(at(0.0, -9.81, 0.0))
+        mut base := world.BodyId { index: -1, generation: 0 }
+        if support_first { base = floor(&mut w) }
+        box := cube(&mut w, 0.0, 0.5)
+        if !support_first { base = floor(&mut w) }
+        assert(w.body(box).unwrap().grounded)
+        assert(w.remove(base))
+        assert(!w.body(box).unwrap().grounded)
+    }
+}
+
+@test fn a_slow_body_discovers_a_new_collider_after_leaving_its_old_proxy() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    _ := w.spawn(physics.box_body(at(0.0, 0.0, 0.0), at(0.5, 0.5, 0.5), 0.0))
+    runner := cube(&mut w, -3.0, 0.0)
+    assert(w.set_velocity(runner, at(0.45, 0.0, 0.0)))
+    for _ in 0..360 { _ := w.step(1.0 / 60.0) }
+    final := w.body(runner).unwrap()
+    assert((final.position.x + 1.0).abs() < 0.005)
+    assert(final.velocity.x == 0.0 && w.sleeping(runner))
+}
+
+@test fn overflowing_an_explicit_pose_change_rejects_it_without_moving_the_body() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    huge := f32.from_bits(0x7f7fffff)
+    large := w.spawn(physics.box_body(at(0.0, 0.0, 0.0), at(huge, 1.0, 1.0), 0.0))
+    assert(w.contains(large))
+    assert(!w.set_position(large, at(huge, 0.0, 0.0)))
+    assert(w.body(large).unwrap().position.x == 0.0)
+    hit := w.raycast(at(0.0, 4.0, 0.0), at(0.0, -6.0, 0.0)).unwrap()
+    assert(hit.body == large && (hit.point.y - 1.0).abs() < 0.0001)
+}
+
+@test fn continuous_impacts_consider_both_dynamic_bodies_motion() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    mut ball := physics.sphere(at(-4.0, 0.0, 0.0), 0.15, 1.0)
+    ball.restitution = 1.0
+    ball.velocity.x = 640.0
+    a := w.spawn(ball.clone())
+    ball.position.x = 4.0
+    ball.velocity.x = -640.0
+    b := w.spawn(move ball)
+    _ := w.step(1.0 / 60.0)
+    before := w.body(a).unwrap()
+    after := w.body(b).unwrap()
+    assert(before.position.x < -0.14 && after.position.x > 0.14)
+    assert(before.velocity.x < -639.0 && after.velocity.x > 639.0)
+}
+
+@test fn disabling_sleep_wakes_existing_sleepers_and_enabling_restarts_the_wait() {
+    mut w := world.World::new(at(0.0, -9.81, 0.0))
+    _ := floor(&mut w)
+    id := cube(&mut w, 0.0, 0.5)
+    for _ in 0..40 { _ := w.step(1.0 / 60.0) }
+    assert(w.sleeping(id))
+    w.set_sleep_enabled(false)
+    assert(!w.sleeping(id))
+    for _ in 0..60 { _ := w.step(1.0 / 60.0) }
+    assert(!w.sleeping(id))
+    w.set_sleep_enabled(true)
+    for _ in 0..20 { _ := w.step(1.0 / 60.0) }
+    assert(!w.sleeping(id))
+    for _ in 0..20 { _ := w.step(1.0 / 60.0) }
+    assert(w.sleeping(id))
+}
+
+@test fn continuous_motion_stops_when_a_projectile_starts_slightly_inside_its_obstacle() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    _ := w.spawn(physics.box_body(at(0.0, 0.0, 0.0), at(0.025, 2.0, 2.0), 0.0))
+    mut ball := physics.sphere(at(-0.174, 0.0, 0.0), 0.15, 1.0)
+    ball.velocity.x = 640.0
+    id := w.spawn(move ball)
+    _ := w.step(1.0 / 60.0)
+    stopped := w.body(id).unwrap()
+    assert(stopped.position.x < -0.17 && stopped.velocity.x.abs() < 0.01)
+}
+
+@test fn a_world_one_way_box_allows_ascent_and_supports_descent() {
+    mut w := world.World::new(at(0.0, -9.81, 0.0))
+    mut platform := physics.box_body(at(0.0, 0.0, 0.0), at(2.0, 0.15, 2.0), 0.0)
+    platform.one_way = true
+    slab := w.spawn(move platform)
+    mut ball := physics.sphere(at(0.0, -1.0, 0.0), 0.2, 1.0)
+    ball.velocity.y = 6.0
+    rider := w.spawn(move ball)
+    for _ in 0..35 { _ := w.step(1.0 / 60.0) }
+    assert(w.body(rider).unwrap().position.y > 0.75)
+    for _ in 0..100 { _ := w.step(1.0 / 60.0) }
+    final := w.body(rider).unwrap()
+    assert((final.position.y - 0.35).abs() < 0.005)
+    assert(final.grounded && final.platform == slab.index && w.sleeping(rider))
+}
