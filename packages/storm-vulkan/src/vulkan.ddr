@@ -41,9 +41,9 @@ import .texture as texture
 import .target as render_target
 import .records as records
 
-// A live renderer, by generation: the handle is a plain value the
-// application can copy, and an expired one is refused, never followed.
-pub struct Window { id: i64 }
+// The allocation stays put when its owner is moved through application code.
+@resource(dispose)
+pub opaque struct Window { address: ptr, owns_sdl: bool }
 
 // What one recorded step came to. Private: the trait methods turn these
 // into Result values.
@@ -52,10 +52,9 @@ struct DrawResult { ok: bool, error: string, frames: i64 }
 
 enum Target { Window, Offscreen, Surface(presentation.Native) }
 
-@repr(C)
-struct Registry { active: ptr, generation: i64 }
-
-unsafe fn registry_address() -> ptr { static_bytes("native", 16) }
+// Only our SDL input poller consumes the shared event queue. Offscreen
+// and external hosts never use it.
+unsafe fn sdl_reservation() -> ptr { static_bytes("native", 8) }
 
 @link("c")
 extern "C" {
@@ -100,77 +99,50 @@ unsafe fn initialize(r: &mut state.Renderer, title: string, width: i32, height: 
     ibl.neutral(&mut r)
 }
 
-// The live renderer behind a handle, or null for one that has expired.
-unsafe fn renderer(window: Window) -> ptr {
-    mut reg_owner: u8 = 0
-    active(ffi.from_ptr<Registry>(registry_address()).as_ref(&reg_owner).unwrap(), window)
-}
-
 unsafe fn bootstrap(r: &mut state.Renderer, loader: ptr, windowed: bool) -> bool {
     r.loader = loader
     api.load(&mut r.api, loader, windowed)
 }
 
-unsafe fn open_renderer(registry: &mut Registry, title: string, width: i32, height: i32, target: Target) -> Result<Window, string> {
+unsafe fn open_renderer(title: string, width: i32, height: i32, target: Target) -> Result<Window, string> {
     if width < 1 || width > 8192 || height < 1 || height > 8192 {
         return .Err("window dimensions must be between 1 and 8192")
     }
-    if registry.active != ptr(0) { return .Err("a Storm window is already open") }
-    // The renderer is one C record, allocated by its own size and reached only
-    // as `&mut state.Renderer` through ref_at: the type keeps every write
-    // inside it, so no margin is asked for.
-    address := allocate(1, size_of(state.Renderer))
-    if address == ptr(0) { return .Err("could not allocate Vulkan state") }
-    loader := dl.open(ptr(c"libvulkan.so.1".as_ptr().addr()), 2)
-    if loader == ptr(0) {
-        release(address)
-        return .Err("Vulkan loader is unavailable")
+    owns_sdl := match target { .Window => true, _ => false }
+    if owns_sdl && sys.atomic_cas_i64(sdl_reservation(), 0, 1) != 0 {
+        return .Err("a Storm SDL window is already open")
     }
+    mut owner := Window { address: ptr(0), owns_sdl: owns_sdl }
+    owner.address = allocate(1, size_of(state.Renderer))
+    if owner.address == ptr(0) { return .Err("could not allocate Vulkan state") }
+    loader := dl.open(ptr(c"libvulkan.so.1".as_ptr().addr()), 2)
+    if loader == ptr(0) { return .Err("Vulkan loader is unavailable") }
     present := match target { .Offscreen => false, _ => true }
     mut r_owner: u8 = 0
-    r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()
+    r := ffi.from_ptr_mut<state.Renderer>(owner.address).as_mut(&mut r_owner).unwrap()
     if !bootstrap(&mut r, loader, present) {
-        _ := dl.close(loader)
-        release(address)
         return .Err("Vulkan loader is missing required entry points")
     }
-    mut failed := initialize(&mut r, title, width, height, &target)
+    failed := initialize(&mut r, title, width, height, &target)
     if failed != .Ready {
         failure := device.describe(&r, failed)
-        teardown(&mut r)
-        _ := dl.close(loader)
-        release(address)
         return .Err("Vulkan initialization failed at " + failure)
     }
-    registry.generation = registry.generation + 1
-    registry.active = address
-    .Ok(Window { id: registry.generation })
+    .Ok(move owner)
 }
 
 pub fn open(title: string, width: i32, height: i32) -> Result<Window, string> {
-    unsafe {
-        mut reg_owner: u8 = 0
-        open_renderer(ffi.from_ptr_mut<Registry>(registry_address()).as_mut(&mut reg_owner).unwrap(), title, width, height, .Window)
-    }
+    unsafe { return open_renderer(title, width, height, .Window) }
 }
 
 pub fn open_preview(title: string, width: i32, height: i32) -> Result<Window, string> {
-    unsafe {
-        mut reg_owner: u8 = 0
-        open_renderer(ffi.from_ptr_mut<Registry>(registry_address()).as_mut(&mut reg_owner).unwrap(), title, width, height, .Offscreen)
-    }
+    unsafe { return open_renderer(title, width, height, .Offscreen) }
 }
 
 // The caller owns the native host and supplies input separately.
 pub unsafe fn open_surface(surface: presentation.Native, width: i32, height: i32) -> Result<Window, string> {
     if surface.context == ptr(0) { return .Err("a presentation surface needs a live context") }
-    mut reg_owner: u8 = 0
-    open_renderer(ffi.from_ptr_mut<Registry>(registry_address()).as_mut(&mut reg_owner).unwrap(), "", width, height, .Surface(surface))
-}
-
-unsafe fn active(registry: &Registry, window: Window) -> ptr {
-    if registry.generation != window.id { return ptr(0) }
-    registry.active
+    open_renderer("", width, height, .Surface(surface))
 }
 
 unsafe fn name(r: &state.Renderer) -> string {
@@ -218,11 +190,6 @@ unsafe fn next_frame(r: &mut state.Renderer) -> gfx.Frame {
         resized: r.window.resized != 0,
         input: sdl.input(&r.window),
     }
-}
-
-// An expired handle describes a closed window with no input.
-fn closed_frame() -> gfx.Frame {
-    gfx.Frame { closed: true, width: 0, height: 0, scale: 1.0, time: 0.0, resized: false, input: gfx.Input::empty() }
 }
 
 fn draw_error(frames: i64, move message: string) -> DrawResult {
@@ -666,19 +633,15 @@ fn take_window_text(r: &mut state.Renderer) -> string { sdl.take_text(&mut r.win
 impl gfx.FrameSource for Window {
     fn poll(&mut self) -> gfx.Frame {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return closed_frame() }
             mut r_owner: u8 = 0
-            return next_frame(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
+            return next_frame(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap())
         }
     }
 
     fn take_text(&mut self) -> string {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return "" }
             mut r_owner: u8 = 0
-            return take_window_text(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
+            return take_window_text(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap())
         }
     }
 }
@@ -689,38 +652,29 @@ impl gfx.Device for Window {
 
     fn device_name(&self) -> string {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return "" }
             mut r_owner: u8 = 0
-            return name(ffi.from_ptr<state.Renderer>(address).as_ref(&r_owner).unwrap())
+            return name(ffi.from_ptr<state.Renderer>(self.address).as_ref(&r_owner).unwrap())
         }
     }
 
     fn set_trace(&mut self, enabled: bool) {
         unsafe {
-            address := renderer(self.clone())
-            if address != ptr(0) {
-                mut r_owner: u8 = 0
-                set_trace_at(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), enabled)
-            }
+            mut r_owner: u8 = 0
+            set_trace_at(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), enabled)
         }
     }
 
     fn capture_next(&mut self) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return capture_next_at(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
+            return capture_next_at(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap())
         }
     }
 
     fn read_capture(&mut self) -> Result<gfx.Readback, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            r := ffi.from_ptr<state.Renderer>(address).as_ref(&r_owner).unwrap()
+            r := ffi.from_ptr<state.Renderer>(self.address).as_ref(&r_owner).unwrap()
             if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
             return headless.read(&r)
         }
@@ -728,10 +682,8 @@ impl gfx.Device for Window {
 
     fn build_environment(&mut self, sky: &gfx.Sky) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()
+            r := ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap()
             if state.pass(&r) != .Idle { return .Err("build environment maps outside a frame") }
             failed := ibl.setup(&mut r, &sky.sun, &sky.zenith, &sky.horizon)
             if failed != .Ready {
@@ -743,30 +695,24 @@ impl gfx.Device for Window {
 
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return begin_frame(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), request)
+            return begin_frame(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), request)
         }
     }
 
     // The frame's light, once per frame: every pass below reads it.
     fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return state.set_sky(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), sky)
+            return state.set_sky(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), sky)
         }
     }
 
     // The sun's shadow map, in its own render pass, before begin_pass.
     fn shadow_begin(&mut self) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            if !shadow.begin(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()) {
+            if !shadow.begin(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap()) {
                 return .Err("shadow pass could not start")
             }
             .Ok
@@ -775,94 +721,74 @@ impl gfx.Device for Window {
 
     fn shadow_mesh(&mut self, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            if !shadow.mesh(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), &vertices, &model) { return .Err("shadow mesh rejected") }
+            if !shadow.mesh(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), &vertices, &model) { return .Err("shadow mesh rejected") }
             .Ok
         }
     }
 
     fn shadow_end(&mut self) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            if !shadow.end(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()) { return .Err("shadow pass is not open") }
+            if !shadow.end(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap()) { return .Err("shadow pass is not open") }
             .Ok
         }
     }
 
     fn create_target(&mut self, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            texture.create_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), desc)
+            texture.create_target(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), desc)
         }
     }
 
     fn resize_target(&mut self, handle: gfx.RenderTarget, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            texture.resize_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, desc)
+            texture.resize_target(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, desc)
         }
     }
 
     fn release_target(&mut self, handle: gfx.RenderTarget) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            texture.release_target(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+            texture.release_target(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle)
         }
     }
 
     fn target_texture(&self, handle: gfx.RenderTarget) -> Result<gfx.Texture, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             owner: u8 = 0
-            texture.target_texture(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle)
+            texture.target_texture(ffi.from_ptr<state.Renderer>(self.address).as_ref(&owner).unwrap(), handle)
         }
     }
 
     fn begin_target(&mut self, handle: gfx.RenderTarget, clear: [f32; 4]) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            render_target.begin(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, clear)
+            render_target.begin(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, clear)
         }
     }
 
     fn end_target(&mut self) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            render_target.end(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap())
+            render_target.end(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap())
         }
     }
 
     // Open the main render pass. Call after begin() and after any shadow pass.
     fn begin_scene(&mut self, filtered: bool) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return begun(open_main_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), filtered))
+            return begun(open_main_pass(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), filtered))
         }
     }
 
     fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return drawn(sky_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), &inv_view_projection))
+            return drawn(sky_pass(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), &inv_view_projection))
         }
     }
 
@@ -870,55 +796,43 @@ impl gfx.Device for Window {
 
     fn upload_geometry(&mut self, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            geometry.upload(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), source)
+            geometry.upload(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), source)
         }
     }
 
     fn geometry_live(&self, handle: gfx.GeometryHandle) -> bool {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return false }
             owner: u8 = 0
-            geometry.live(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle)
+            geometry.live(ffi.from_ptr<state.Renderer>(self.address).as_ref(&owner).unwrap(), handle)
         }
     }
 
     fn free_geometry(&mut self, handle: gfx.GeometryHandle) {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return }
             mut owner: u8 = 0
-            geometry.free(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+            geometry.free(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle)
         }
     }
 
     fn draw_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            retained_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle, draw)
+            retained_pass(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, draw)
         }
     }
 
     fn shadow_geometry(&mut self, handle: gfx.GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             owner: u8 = 0
-            shadow.retained(ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap(), handle, model)
+            shadow.retained(ffi.from_ptr<state.Renderer>(self.address).as_ref(&owner).unwrap(), handle, model)
         }
     }
 
     fn draw_mesh(&mut self, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return mesh_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), vertices, draw)
+            return mesh_pass(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), vertices, draw)
         }
     }
 
@@ -930,10 +844,8 @@ impl gfx.Device for Window {
 
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            match texture.upload(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), pixels, width, height, encoding, sampler) {
+            match texture.upload(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), pixels, width, height, encoding, sampler) {
                 .Ok(id) => .Ok(gfx.Texture { id: id }),
                 .Err(message) => .Err(message),
             }
@@ -943,10 +855,8 @@ impl gfx.Device for Window {
     fn replace_texture(&mut self, current: &mut gfx.Texture, desc: &gfx.TextureDesc, pixels: []u8) -> Result<(), string> {
         if current.id != 0 {
             unsafe {
-                address := renderer(self.clone())
-                if address == ptr(0) { return .Err("invalid or expired window handle") }
                 owner: u8 = 0
-                active := ffi.from_ptr<state.Renderer>(address).as_ref(&owner).unwrap()
+                active := ffi.from_ptr<state.Renderer>(self.address).as_ref(&owner).unwrap()
                 if !texture.valid_handle(active, current.id) { return .Err("invalid or expired texture handle") }
             }
         }
@@ -960,37 +870,29 @@ impl gfx.Device for Window {
 
     fn create_pipeline(&mut self, desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            programs.create(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), desc, bundle)
+            programs.create(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), desc, bundle)
         }
     }
 
     fn free_pipeline(&mut self, handle: gfx.Pipeline) {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return }
             mut owner: u8 = 0
-            programs.free(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), handle)
+            programs.free(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle)
         }
     }
 
     fn draw_pipeline(&mut self, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            return programmable_pass(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap(), vertices, draw)
+            return programmable_pass(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), vertices, draw)
         }
     }
 
     fn draw_pipeline_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.PipelineDraw) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut owner: u8 = 0
-            r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap()
+            r := ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap()
             mesh := geometry.get(&r, handle)?
             programs.bind(&mut r, draw)?
             geometry.record(&r, &mesh)
@@ -1000,30 +902,23 @@ impl gfx.Device for Window {
 
     fn free_texture(&mut self, handle: gfx.Texture) {
         unsafe {
-            address := renderer(self.clone())
-            if address != ptr(0) {
-                mut r_owner: u8 = 0
-                texture.free(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), handle.id)
-            }
+            mut r_owner: u8 = 0
+            texture.free(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), handle.id)
         }
     }
 
     fn post_process(&mut self, settings: &gfx.PostProcess) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return post.composite(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), settings)
+            return post.composite(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), settings)
         }
     }
 
     // Upload the packed glyph coverage atlas.
     fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()
+            r := ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap()
             return ui.upload_atlas(&mut r, pixels, width, height)
         }
     }
@@ -1034,19 +929,15 @@ impl gfx.Device for Window {
 
     fn draw_ui(&mut self, vertices: &[]f32, batches: &[]gfx.UiBatch, screen: [f32; 2]) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return ui.draw(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), vertices, batches, screen)
+            return ui.draw(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), vertices, batches, screen)
         }
     }
 
     fn end(&mut self) -> Result<i64, string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            finished := end_frame(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap())
+            finished := end_frame(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap())
             if finished.ok { return .Ok(finished.frames) }
             .Err(finished.error)
         }
@@ -1054,19 +945,13 @@ impl gfx.Device for Window {
 
     fn cancel_frame(&mut self) -> Result<(), string> {
         unsafe {
-            address := renderer(self.clone())
-            if address == ptr(0) { return .Err("invalid or expired window handle") }
             mut r_owner: u8 = 0
-            return discard_frame(ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap(), false)
+            return discard_frame(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut r_owner).unwrap(), false)
         }
     }
 
-    fn close(move self) {
-        unsafe {
-            mut reg_owner: u8 = 0
-            close_window(ffi.from_ptr_mut<Registry>(registry_address()).as_mut(&mut reg_owner).unwrap(), self)
-        }
-    }
+    // Scope exit disposes the consumed owner, including generic Device callers.
+    fn close(move self) {}
 }
 
 impl gfx.Backend for Window {
@@ -1102,15 +987,20 @@ unsafe fn teardown(r: &mut state.Renderer) {
     sdl.close(&mut r.window)
 }
 
-unsafe fn close_window(registry: &mut Registry, window: Window) {
-    address := active(&registry, window)
-    if address != ptr(0) {
-        registry.active = ptr(0)
-        mut r_owner: u8 = 0
-        r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut r_owner).unwrap()
-        loader := r.loader
-        teardown(&mut r)
-        if loader != ptr(0) { _ := dl.close(loader) }
-        release(address)
+impl Window {
+    fn dispose(&mut self) {
+        unsafe {
+            address := replace(&mut self.address, ptr(0))
+            owns_sdl := replace(&mut self.owns_sdl, false)
+            if address != ptr(0) {
+                mut owner: u8 = 0
+                r := ffi.from_ptr_mut<state.Renderer>(address).as_mut(&mut owner).unwrap()
+                loader := r.loader
+                teardown(&mut r)
+                if loader != ptr(0) { _ := dl.close(loader) }
+                release(address)
+            }
+            if owns_sdl { sys.atomic_store_i64(sdl_reservation(), 0) }
+        }
     }
 }

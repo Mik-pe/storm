@@ -40,7 +40,6 @@ fn capture(window: &mut vulkan.Window, path: string, scale: i32) -> Result<(), s
     right.reserve(300048)
     for _ in 0..300000 { right.push(0.0) }
     quad(&mut right, 50.0, 1.0, 0.0)
-    screen: [f32; 2] = [f32(WIDTH), f32(HEIGHT)]
     size := gfx.FrameSize { width: WIDTH, height: HEIGHT, scale: f32(scale) }
     request := gfx.FrameRequest { mesh_bytes: 0, size: .Some(size) }
     window.capture_next()?
@@ -48,13 +47,15 @@ fn capture(window: &mut vulkan.Window, path: string, scale: i32) -> Result<(), s
         .Ready => {},
         .Unavailable => { return .Err("capture target is unavailable") },
     }
+    extent := window.poll()
+    screen: [f32; 2] = [f32(extent.width) / f32(scale), f32(extent.height) / f32(scale)]
     window.begin_pass()?
     window.ui_draw([], screen)?
     window.ui_draw(left, screen)?
     window.ui_draw(right, screen)?
     _ := window.end()?
     window.save_capture(path)?
-    if !verify(path, WIDTH * scale, HEIGHT * scale, scale) { return .Err("an earlier draw or the grown stream is missing in the capture") }
+    if !verify(path, extent.width, extent.height, scale) { return .Err("an earlier draw or the grown stream is missing in the capture") }
     .Ok
 }
 
@@ -143,12 +144,105 @@ fn image_batches(window: &mut vulkan.Window) -> Result<(), string> {
     .Ok
 }
 
+fn open_readback(window: &mut vulkan.Window, bytes: u64) -> Result<(), string> {
+    window.capture_next()?
+    window.begin_with_vertices(bytes)?
+    window.begin_pass()
+}
+
+fn texture_probe(out: &mut []f32) {
+    tile(&mut out, 0.0, 24.0, 0.5, 0.5, &[f32(1.0); 4])
+}
+
+fn draw_image(window: &mut vulkan.Window, vertices: &[]f32, image: gfx.Texture, width: i32) -> Result<(), string> {
+    batches: [gfx.UiBatch; 1] = [gfx.UiBatch { source: .Image(image), first: 0, count: 6 }]
+    window.draw_ui(vertices, &batches, [f32(width), f32(HEIGHT)])
+}
+
+fn image_mesh(image: gfx.Texture) -> gfx.MeshDraw {
+    transform: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0]
+    mut material := gfx.MeshMaterial::new([1.0; 4])
+    material.textures.base = image
+    gfx.MeshDraw::new(transform.clone(), transform, material, gfx.mesh_view([0.0, 0.0, -2.0]))
+}
+
+fn end_image(window: &mut vulkan.Window, expected: i64, width: Option<i32>, red: i32, green: i32, blue: i32) -> Result<(), string> {
+    frames := window.end()?
+    captured := window.read_capture()?
+    if frames != expected || !captured.valid() || captured.width < 24 || captured.height < 24 ||
+        !pixel(&captured, 12, red, green, blue) {
+        return .Err("another device changed the capture or the number of delivered frames")
+    }
+    if width.is_some() && (captured.width != width.unwrap() || captured.height != HEIGHT) {
+        return .Err("another device changed the offscreen capture extent")
+    }
+    .Ok
+}
+
+fn close_device<B: gfx.Device>(move window: B) { window.close() }
+
+fn dropped_texture() -> Result<gfx.Texture, string> {
+    mut preview := vulkan.open_preview("Scoped preview", WIDTH, HEIGHT)?
+    image := preview.create_texture(&gfx.TextureDesc::rgba8(1, 1, .Srgb), [255, 0, 0, 255])?
+    open_readback(&mut preview, 0)?
+    .Ok(image)
+}
+
+fn check_devices(move primary: vulkan.Window, width: Option<i32>) -> Result<(), string> {
+    mut first := move primary
+    other_width := WIDTH + 12
+    mut second := vulkan.open_preview("Independent preview", other_width, HEIGHT)?
+    desc := gfx.TextureDesc::rgba8(1, 1, .Srgb)
+    green := first.create_texture(&desc, [0, 255, 0, 255])?
+    blue := second.create_texture(&desc, [0, 0, 255, 255])?
+    if green.id == blue.id { return .Err("different devices gave a texture the same identity") }
+    first.free_texture(blue)
+    second.free_texture(green)
+    mut ui: []f32 = []
+    texture_probe(&mut ui)
+    mut mesh: []f32 = []
+    gfx.cube(&mut mesh, 0.2)
+    bytes := u64(mesh.len) * 4
+    open_readback(&mut first, bytes)?
+    open_readback(&mut second, bytes)?
+    if first.draw_mesh(&mesh, &image_mesh(blue)).is_ok() || second.draw_mesh(&mesh, &image_mesh(green)).is_ok() ||
+        draw_image(&mut first, &ui, blue, WIDTH).is_ok() || draw_image(&mut second, &ui, green, other_width).is_ok() {
+        return .Err("a renderer accepted a foreign texture")
+    }
+    first.draw_mesh(&mesh, &image_mesh(green))?
+    second.draw_mesh(&mesh, &image_mesh(blue))?
+    draw_image(&mut first, &ui, green, WIDTH)?
+    draw_image(&mut second, &ui, blue, other_width)?
+    end_image(&mut first, 1, width, 0, 255, 0)?
+    draw_without_capture(&mut first)?
+    close_device(move first)
+    end_image(&mut second, 1, .Some(other_width), 0, 0, 255)?
+
+    dropped := dropped_texture()?
+    mut reopened := vulkan.open_preview("Reopened preview", WIDTH, HEIGHT)?
+    reopened_blue := reopened.create_texture(&desc, [0, 0, 255, 255])?
+    open_readback(&mut reopened, 0)?
+    open_readback(&mut second, 0)?
+    if draw_image(&mut reopened, &ui, green, WIDTH).is_ok() || draw_image(&mut reopened, &ui, dropped, WIDTH).is_ok() ||
+        draw_image(&mut second, &ui, reopened_blue, other_width).is_ok() {
+        return .Err("a reopened renderer accepted a foreign or expired texture")
+    }
+    draw_image(&mut reopened, &ui, reopened_blue, WIDTH)?
+    draw_image(&mut second, &ui, blue, other_width)?
+    end_image(&mut reopened, 1, .Some(WIDTH), 0, 0, 255)?
+    end_image(&mut second, 2, .Some(other_width), 0, 0, 255)?
+    .Ok
+}
+
 fn run_offscreen(path: string) -> Result<(), string> {
     mut window := vulkan.open_preview("UI regression", WIDTH, HEIGHT)?
     print("device=" + window.device_name())
     outcome := check_offscreen(&mut window, path)
     window.close()
-    outcome
+    outcome?
+    first := vulkan.open_preview("Primary preview", WIDTH, HEIGHT)?
+    check_devices(move first, .Some(WIDTH))
 }
 
 fn check_cancel(window: &mut vulkan.Window) -> Result<(), string> {
@@ -221,34 +315,56 @@ unsafe fn run_surface(path: string) -> Result<(), string> {
     print("device=" + window.device_name())
     outcome := check_surface(&mut window, path)
     window.close()
+    outcome?
+    other := vulkan.open_surface(sdl.presentation(&host), WIDTH, HEIGHT)?
+    check_devices(move other, .None)?
     sdl.poll(&mut host)
     if host.closed != 0 { return .Err("closing the device closed the host window") }
-    outcome
+    .Ok
+}
+
+fn run_sdl_window() -> Result<(), string> {
+    // Opening fails after reserving the SDL event queue; cleanup must release it.
+    if vulkan.open("\x00", WIDTH, HEIGHT).is_ok() { return .Err("SDL accepted a title containing a null") }
+    first := vulkan.open("Primary SDL window", WIDTH, HEIGHT)?
+    if vulkan.open("Second SDL window", WIDTH, HEIGHT).is_ok() {
+        return .Err("the SDL event queue had two consumers")
+    }
+    check_devices(move first, .None)?
+    {
+        dropped := vulkan.open("Scoped SDL window", WIDTH, HEIGHT)?
+        if dropped.device_name().len == 0 { return .Err("the scoped SDL window did not open") }
+    }
+    reopened := vulkan.open("Reopened SDL window", WIDTH, HEIGHT)?
+    close_device(move reopened)
+    .Ok
 }
 
 fn check_surface(window: &mut vulkan.Window, path: string) -> Result<(), string> {
     draw_without_capture(&mut window)?
     capture(&mut window, path, 1)?
-    check_capture_lifecycle(&mut window, WIDTH)?
+    extent := window.poll()
+    check_capture_lifecycle(&mut window, extent.width)?
     check_cancel(&mut window)?
     preserved := window.read_capture()?
-    if preserved.width != WIDTH || preserved.height != HEIGHT { return .Err("surface cancellation changed the previous capture") }
+    if preserved.width != extent.width || preserved.height != extent.height { return .Err("surface cancellation changed the previous capture") }
     .Ok
 }
 
-fn run(external: bool) -> Result<(), string> {
+fn run(mode: string) -> Result<(), string> {
+    if mode == "--window" { return run_sdl_window() }
     temp := fs.temp_dir("storm-ui-test-")
     if !temp.ok { return .Err("could not create capture directory") }
     defer { _ := fs.remove_all(temp.value) }
     path := temp.value + "/frame.ppm"
-    if external { unsafe { return run_surface(path) } }
+    if mode == "--surface" { unsafe { return run_surface(path) } }
     run_offscreen(path)
 }
 
 fn main() -> i32 {
-    external := sys.arg_count() > 1 && sys.arg(1) == "--surface"
-    match run(external) {
-        .Ok => { print("UI selftest passed for " + (if external { "a host-owned window" } else { "a resizable offscreen target" })); 0 },
+    mode := if sys.arg_count() > 1 { sys.arg(1) } else { "" }
+    match run(mode) {
+        .Ok => { print("UI selftest passed with independent devices"); 0 },
         .Err(reason) => { _ := sys.eprint("UI selftest failed: " + reason); 1 },
     }
 }
