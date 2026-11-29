@@ -38,11 +38,18 @@ struct Recorder {
     filtered: []bool,
     fails: i32,
     refuse_upload_after: i32,
+    retained: bool,
+    geometry_uploads: i32,
+    geometry_handles: []i64,
+    geometry_draws: []i64,
+    geometry_shadows: []i64,
+    frame_mesh_bytes: []u64,
 }
 
 impl Recorder {
     fn new() -> Self {
-        Self { meshes: [], shadows: [], uploads: [], freed: [], skies: 0, lights: [], posts: 0, began: 0, scenes: 0, filtered: [], fails: 0, refuse_upload_after: -1 }
+        Self { meshes: [], shadows: [], uploads: [], freed: [], skies: 0, lights: [], posts: 0, began: 0, scenes: 0, filtered: [], fails: 0, refuse_upload_after: -1,
+            retained: false, geometry_uploads: 0, geometry_handles: [], geometry_draws: [], geometry_shadows: [], frame_mesh_bytes: [] }
     }
     // Refuse while any refusals remain, so a test can make the nth draw fail
     // and see the executor stop there and hand the reason back.
@@ -62,7 +69,36 @@ impl gfx.Device for Recorder {
         .Ok(gfx.Texture { id: i64(self.uploads.len) })
     }
     fn free_texture(&mut self, texture: gfx.Texture) { self.freed.push(texture.id) }
-    fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> { self.began += 1; .Ok(.Ready) }
+    fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
+        self.began += 1
+        self.frame_mesh_bytes.push(request.mesh_bytes)
+        .Ok(.Ready)
+    }
+    fn supports_geometry(&self) -> bool { self.retained }
+    fn upload_geometry(&mut self, source: &gfx.GeometryView) -> Result<gfx.GeometryHandle, string> {
+        gfx.validate_geometry(source)?
+        self.geometry_uploads += 1
+        id := i64(self.geometry_uploads)
+        self.geometry_handles.push(id)
+        .Ok(gfx.GeometryHandle { id: id })
+    }
+    fn geometry_live(&self, handle: gfx.GeometryHandle) -> bool {
+        for id in &self.geometry_handles { if id == handle.id { return true } }
+        false
+    }
+    fn free_geometry(&mut self, handle: gfx.GeometryHandle) {
+        for i in 0..self.geometry_handles.len {
+            if self.geometry_handles[i] == handle.id { self.geometry_handles[i] = 0; return }
+        }
+    }
+    fn draw_geometry(&mut self, handle: gfx.GeometryHandle, draw: &gfx.MeshDraw) -> Result<(), string> {
+        self.geometry_draws.push(handle.id)
+        .Ok
+    }
+    fn shadow_geometry(&mut self, handle: gfx.GeometryHandle, model: &[f32; 16]) -> Result<(), string> {
+        self.geometry_shadows.push(handle.id)
+        .Ok
+    }
     fn set_sky(&mut self, sky: &gfx.Sky) -> Result<(), string> { self.lights.push(sky.sun[0]); .Ok }
     fn shadow_begin(&mut self) -> Result<(), string> { .Ok }
     fn shadow_mesh(&mut self, vertices: &[]f32, model: &[f32; 16]) -> Result<(), string> {
@@ -748,4 +784,85 @@ fn texture_source(path: string, image: Option<i32>, sampler: gfx.Sampler) -> Opt
     assert(device.replace_texture(&mut texture, &desc, data).is_ok())
     assert(texture.id == 2 && device.freed.len == 1 && device.freed[0] == 1)
     assert(gfx.validate_rgba8(2147483647, 2147483647, 4).is_err())
+}
+
+
+@test fn retained_scene_owners_share_uploads_across_frames_passes_and_owner_transfer() {
+    mut renderer := scene_renderer.Renderer::new()
+    mut backend := Recorder::new()
+    backend.retained = true
+    mut world := scenegraph.Graph::new()
+    origin := core.vec3(0.0, 0.0, 0.0)
+    owner := shape(&mut world, .Mesh, origin, 1.0)
+    instance := shape(&mut world, .Mesh, origin, 1.0)
+    primitive := shape(&mut world, .Sphere, origin, 1.0)
+    mut vertices: []f32 = []
+    gfx.cube(&mut vertices, 0.5)
+    bytes := u64(vertices.len) * 4
+    assert(world.set_mesh(owner, vertices.clone()) && world.share_mesh(instance, owner))
+    world.propagate()
+
+    handles := assets.retain_scene_geometry(&mut backend, &mut world).unwrap()
+    assert(handles.len == 1)
+    assert(assets.retain_scene_geometry(&mut backend, &mut world).unwrap().len == 0)
+    handle := handles[0]
+    frame := gfx.Frame { closed: false, width: 1, height: 1, scale: 1.0, time: 0.0, resized: false, input: gfx.Input::empty() }
+    camera := view(core.identity(), &gfx.mesh_view([0.0, 5.0, 10.0]))
+    finish := gfx.PostProcess { antialias: false, strength: 0.0 }
+    for _ in 0..2 {
+        _ := renderer.draw_scene(&mut backend, &world, &frame, &camera, true, &finish).unwrap()
+        _ := backend.end().unwrap()
+    }
+    assert(backend.geometry_uploads == 4)
+    assert(backend.frame_mesh_bytes == [u64(0), u64(0)])
+    assert(backend.meshes.len == 0 && backend.shadows.len == 0)
+    assert(backend.geometry_draws.len == 6 && backend.geometry_shadows == backend.geometry_draws)
+    mut shared := 0
+    for id in &backend.geometry_draws { if id == handle.id { shared += 1 } }
+    assert(shared == 4)
+
+    removed := world.take_node(owner).unwrap()
+    world.propagate()
+    after := world.drawables(origin)
+    assert(after.len == 2)
+    for draw in &after {
+        if draw.shape == .Mesh { assert(world.static_mesh_geometry(draw.mesh_index) == .Some(handle)) }
+    }
+    _ := world.restore_node(move removed)
+    assert(world.set_mesh(instance, move vertices))
+    assert(world.destroy(primitive))
+    world.propagate()
+
+    // The component follows the original stream to the surviving owner and
+    // leaves the replacement stream transient until it is explicitly retained.
+    _ := renderer.draw_scene(&mut backend, &world, &frame, &camera, true, &finish).unwrap()
+    _ := backend.end().unwrap()
+    assert(backend.frame_mesh_bytes[2] == bytes * 2)
+    assert(backend.meshes.len == 1 && backend.shadows.len == 1)
+    assert(backend.geometry_draws.len == 7 && backend.geometry_shadows.len == 7)
+    assert(backend.geometry_draws[6] == handle.id)
+
+    backend.free_geometry(handle)
+    _ := renderer.draw_scene(&mut backend, &world, &frame, &camera, true, &finish).unwrap()
+    _ := backend.end().unwrap()
+    assert(backend.frame_mesh_bytes[3] == bytes * 4)
+    assert(backend.geometry_draws.len == 7)
+    renderer.release_geometry(&mut backend)
+    for id in &backend.geometry_handles { assert(id == 0) }
+}
+
+@test fn failed_geometry_hydration_rolls_back_without_changing_scene_bindings() {
+    mut backend := Recorder::new()
+    backend.retained = true
+    mut world := scenegraph.Graph::new()
+    origin := core.vec3(0.0, 0.0, 0.0)
+    good := shape(&mut world, .Mesh, origin, 1.0)
+    bad := shape(&mut world, .Mesh, origin, 1.0)
+    mut vertices: []f32 = []
+    gfx.cube(&mut vertices, 0.5)
+    assert(world.set_mesh(good, move vertices))
+    assert(world.set_mesh(bad, [0.0]))
+    assert(assets.retain_scene_geometry(&mut backend, &mut world).is_err())
+    assert(backend.geometry_uploads == 1 && backend.geometry_handles == [i64(0)])
+    assert(!world.has_mesh_geometry())
 }

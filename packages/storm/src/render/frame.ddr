@@ -3,6 +3,7 @@
 import ..render as graph
 import ..math as core
 import gfx
+import std.array as array
 import ..scene as scenegraph
 
 // A surface is transparent when its base colour has alpha. Opaque items rely
@@ -57,23 +58,40 @@ fn mesh_draw(item: &scenegraph.Drawable, settings: &View, shadows_on: bool) -> g
 // frame storage, shared by the shadow and colour passes.
 pub struct FrameGeometry {
     posed: []scenegraph.Mesh,
+    resident: []Option<gfx.GeometryHandle>,
     solids: []scenegraph.Drawable,
     glass: []scenegraph.Drawable,
 }
 
 impl FrameGeometry {
-    pub fn new() -> Self { Self { posed: [], solids: [], glass: [] } }
+    pub fn new() -> Self { Self { posed: [], resident: [], solids: [], glass: [] } }
     pub fn mesh(&self, world: &scenegraph.Graph, index: i32) -> &scenegraph.Mesh from (self, world) {
         static_meshes := world.static_meshes()
         if index < static_meshes.len { return &static_meshes[index] }
         &self.posed[index - static_meshes.len]
     }
+    fn mesh_geometry(&self, index: i32) -> Option<gfx.GeometryHandle> {
+        if index >= 0 && index < self.resident.len { self.resident[index] } else { .None }
+    }
+
+    fn resolve_geometry<B: gfx.Device>(&mut self, window: &B, world: &scenegraph.Graph) {
+        if !world.has_mesh_geometry() || !window.supports_geometry() { return }
+        array.resize(&mut self.resident, world.static_meshes().len, .None)
+        for i in 0..self.resident.len {
+            match world.static_mesh_geometry(i) {
+                .Some(handle) => { if window.geometry_live(handle) { self.resident[i] = .Some(handle) } },
+                .None => {},
+            }
+        }
+    }
+
     pub fn solids(&self) -> &[]scenegraph.Drawable { &self.solids }
     pub fn glass(&self) -> &[]scenegraph.Drawable { &self.glass }
 }
 
 pub fn gather(frame: &mut FrameGeometry, world: &scenegraph.Graph, eye: core.Vec3) {
     world.skin_streams(&mut frame.posed)
+    frame.resident.clear()
     frame.solids.clear()
     frame.glass.clear()
     for item in world.drawables(eye) {
@@ -110,14 +128,7 @@ impl Primitives {
         for i in 0..3 {
             live := match self.handles[i] { .Some(handle) => window.geometry_live(handle), .None => false }
             if !live {
-                source := gfx.index_triangles(&self.streams[i])?
-                raw := &self.streams[i]
-                uploaded := if gfx.geometry_bytes(&source) < u64(raw.len) * 4 {
-                    window.upload_geometry(&source.view())?
-                } else {
-                    window.upload_geometry(&gfx.geometry_view(raw, &[]))?
-                }
-                self.handles[i] = .Some(uploaded)
+                self.handles[i] = .Some(gfx.retain_triangles(&mut window, &self.streams[i])?)
             }
         }
         .Ok
@@ -154,7 +165,10 @@ fn record_items<B: gfx.Device>(window: &mut B, world: &scenegraph.Graph, frame: 
     for item in items {
         primitive := match item.shape {
             .Mesh => {
-                record_mesh(&mut window, &frame.mesh(world, item.mesh_index).vertices, item, view, shadows, pass)?
+                match frame.mesh_geometry(item.mesh_index) {
+                    .Some(handle) => { record_geometry(&mut window, handle, item, view, shadows, pass)? },
+                    .None => { record_mesh(&mut window, &frame.mesh(world, item.mesh_index).vertices, item, view, shadows, pass)? },
+                }
                 continue
             },
             .Cube => 0,
@@ -162,13 +176,7 @@ fn record_items<B: gfx.Device>(window: &mut B, world: &scenegraph.Graph, frame: 
             .Sphere => 2,
         }
         match handles[primitive] {
-            .Some(handle) => {
-                if pass == .Shadow {
-                    window.shadow_geometry(handle, &item.model.m)?
-                } else {
-                    window.draw_geometry(handle, &mesh_draw(item, view, shadows))?
-                }
-            },
+            .Some(handle) => { record_geometry(&mut window, handle, item, view, shadows, pass)? },
             .None => {
                 vertices := match item.shape { .Cube => streams.cube, .Plane => streams.plane, _ => streams.sphere }
                 record_mesh(&mut window, vertices, item, view, shadows, pass)?
@@ -178,10 +186,19 @@ fn record_items<B: gfx.Device>(window: &mut B, world: &scenegraph.Graph, frame: 
     .Ok
 }
 
+fn record_geometry<B: gfx.Device>(window: &mut B, handle: gfx.GeometryHandle, item: &scenegraph.Drawable,
+    view: &View, shadows: bool, pass: graph.PassKind) -> Result<(), string> {
+    if pass == .Shadow { return window.shadow_geometry(handle, &item.model.m) }
+    window.draw_geometry(handle, &mesh_draw(item, view, shadows))
+}
+
 pub fn vertex_bytes(items: &[]scenegraph.Drawable, world: &scenegraph.Graph, frame: &FrameGeometry, cube: i32, plane: i32, sphere: i32) -> u64 {
     mut total: u64 = 0
     for item in items {
-        count := match item.shape { .Mesh => frame.mesh(world, item.mesh_index).vertices.len, .Cube => cube, .Plane => plane, .Sphere => sphere }
+        count := match item.shape {
+            .Mesh => if frame.mesh_geometry(item.mesh_index).is_some() { 0 } else { frame.mesh(world, item.mesh_index).vertices.len },
+            .Cube => cube, .Plane => plane, .Sphere => sphere,
+        }
         total += u64(count) * 4
     }
     total
@@ -258,6 +275,7 @@ impl Renderer {
         }
 
         self.primitives.prepare(&mut window)?
+        self.geometry.resolve_geometry(&window, world)
         counts := self.primitives.transient_counts()
         solids := vertex_bytes(&self.geometry.solids, world, &self.geometry, counts[0], counts[1], counts[2])
         glass := vertex_bytes(&self.geometry.glass, world, &self.geometry, counts[0], counts[1], counts[2])

@@ -186,6 +186,7 @@ pub opaque struct DetachedNode {
     textures: Option<TextureRefs>,
     mesh: Option<Mesh>,
     mesh_source: Option<ecs.Entity>,
+    resident_mesh: Option<gfx.GeometryHandle>,
     skin: Option<skinning.Skin>,
 }
 
@@ -197,6 +198,7 @@ pub struct Graph {
     names: ecs.Pool<Name>,
     meshes: ecs.Pool<Mesh>,
     instances: ecs.Pool<ecs.Entity>,
+    resident_meshes: ecs.Pool<gfx.GeometryHandle>,
     skins: ecs.Pool<skinning.Skin>,
     mesh_revision: i64,
     tree_revision: i64,
@@ -240,6 +242,7 @@ impl Graph {
             names: ecs.Pool<Name>::new(),
             meshes: ecs.Pool<Mesh>::new(),
             instances: ecs.Pool<ecs.Entity>::new(),
+            resident_meshes: ecs.Pool<gfx.GeometryHandle>::new(),
             skins: ecs.Pool<skinning.Skin>::new(),
             mesh_revision: 0,
             tree_revision: 0,
@@ -340,9 +343,11 @@ impl Graph {
     fn detach_mesh(&mut self, entity: ecs.Entity) {
         _ := self.skins.remove(entity)
         if self.instances.remove(entity).is_some() { return }
+        resident := self.resident_meshes.remove(entity)
         next := match self.mesh_instance(entity) { .Some(instance) => instance, .None => { return } }
         vertices := replace(&mut self.meshes.get_mut(entity).vertices, [])
         self.meshes.get_mut(next).vertices = vertices
+        match resident { .Some(handle) => { _ := self.resident_meshes.insert(next, handle) }, .None => {} }
         _ := self.instances.remove(next)
         for i in 0..self.instances.len() {
             if self.instances.at(i).index == entity.index {
@@ -383,6 +388,24 @@ impl Graph {
         self.mesh_revision += 1
         _ := self.meshes.insert(entity, Mesh { shape: .Mesh, vertices: vertices })
         true
+    }
+
+    // The caller owns the handle and uploads the same immutable vertex data.
+    pub fn bind_mesh_geometry(&mut self, entity: ecs.Entity, handle: gfx.GeometryHandle) -> bool {
+        owner := self.mesh_owner(entity)
+        if handle.id <= 0 || !self.meshes.contains(owner) || self.meshes.get(owner).shape != .Mesh ||
+            self.meshes.get(owner).vertices.len == 0 { return false }
+        self.resident_meshes.insert(owner, handle) >= 0
+    }
+
+    pub fn has_mesh_geometry(&self) -> bool { self.resident_meshes.len() > 0 }
+
+    pub fn static_mesh_entities(&self) -> &[]ecs.Entity from self { self.meshes.entities() }
+
+    pub fn static_mesh_geometry(&self, index: i32) -> Option<gfx.GeometryHandle> {
+        if index < 0 || index >= self.meshes.len() { return .None }
+        entity := self.meshes.entities()[index]
+        if self.resident_meshes.contains(entity) { .Some(self.resident_meshes.get(entity).clone()) } else { .None }
     }
 
     pub fn geometry_revision(&self) -> i64 { self.mesh_revision }
@@ -657,6 +680,7 @@ impl Graph {
         children := self.unparent_children(entity)
         owner := self.mesh_owner(entity)
         mesh_source := if owner.index == entity.index { self.mesh_instance(entity) } else { .Some(owner) }
+        resident := if self.resident_meshes.contains(owner) { .Some(self.resident_meshes.get(owner).clone()) } else { Option<gfx.GeometryHandle>.None }
         skin := self.skins.remove(entity)
         mut mesh: Option<Mesh> = .None
         if self.meshes.contains(entity) {
@@ -674,7 +698,7 @@ impl Graph {
             parent: self.parents.remove(entity), children: move children,
             name: self.names.remove(entity), material: self.materials.remove(entity),
             camera: self.cameras.remove(entity), textures: self.texture_refs.remove(entity),
-            mesh: move mesh, mesh_source: mesh_source, skin: move skin,
+            mesh: move mesh, mesh_source: mesh_source, resident_mesh: resident, skin: move skin,
         })
     }
 
@@ -701,6 +725,7 @@ impl Graph {
                 source := node.mesh_source.unwrap_or(entity)
                 if !self.matches_mesh(source, &value) || !self.share_mesh(entity, source) {
                     _ := self.meshes.insert(entity, move value)
+                    match node.resident_mesh { .Some(handle) => { _ := self.bind_mesh_geometry(entity, handle) }, .None => {} }
                     self.mesh_revision += 1
                 }
             },
