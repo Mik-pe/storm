@@ -1675,3 +1675,15 @@ fn main() -> i32 {
 ```
 
 Workaround är att läsa `state.loader` före `teardown` och låta funktionen returnera `()`. Den varianten går grönt med `dunder run`. Låneanalysen bör spåra vilken pekare som härleds från lånet. `flush` läser adressen till en lokal kopia inom anropet, medan `teardown` returnerar pekarvärdet som redan fanns i fältet.
+
+**144. Returanalysen antar att `while true` kan falla igenom.** Dunder 1.0.0 på arm64-macOS ger `error[E3002]: function can finish without returning a value` vid `value`, trots att loopkroppen alltid returnerar.
+
+```dunder
+fn value() -> i32 {
+    while true { return 7 }
+}
+
+fn main() -> i32 { value() - 7 }
+```
+
+Ett avslutande `7` efter loopen ger utgång 0. Storms glyfpackning har ett explicit stoppvillkor och returnerar basstorlekens atlas efter loopen. Dunder bör använda det konstanta villkoret och loopens möjliga `break`-vägar när den bedömer om en returtyp kan falla igenom.

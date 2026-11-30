@@ -2,6 +2,7 @@
 capability stdio, filesystem
 
 import .app.args
+import .app.font as font_atlas
 import .math as core
 import .time as clock
 import gfx
@@ -14,8 +15,6 @@ import .text
 import .ui
 import .ui.view as ui_view
 import .ui.widgets as widgets
-
-const GLYPHS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;!?/-+()[]%&*#@=<>_|~ –·•… åäö ÅÄÖ éÉ ²³"
 
 pub fn shadow_view(sun: core.Vec3, center: core.Vec3, radius: f32) -> core.Mat4 {
     scene_renderer.shadow_view(sun, center, radius)
@@ -81,6 +80,8 @@ pub trait Project {
     fn fixed_update(&mut self, input: &gfx.Input) {}
     fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> Output
     fn labels(&self) -> []string { [] }
+    // Preferred atlas resolution in logical points, independent of HUD layout.
+    fn font_raster_size(&self) -> f32 { ui.RASTER_SIZE }
     fn reload(&mut self, now: f64) -> Result<bool, string> { .Ok(false) }
     fn restart(&mut self) {}
     fn wants_hud(&self) -> bool { false }
@@ -210,6 +211,7 @@ pub trait Workspace {
     fn capture_path(&self) -> string { "" }
     fn captured(&mut self, result: Result<(), string>) {}
     fn labels(&self) -> []string { [] }
+    fn font_raster_size(&self) -> f32 { ui.RASTER_SIZE }
     fn graph(&self) -> &scenegraph.Graph from self
     fn output(&mut self, frame: &gfx.Frame, dt: f64) -> Output
     fn wants_close(&self, keys: &gfx.Input) -> bool { false }
@@ -321,15 +323,9 @@ fn drive_port<B: gfx.Device, H, P: Project, W: Workspace>(move mut window: B, mo
     move result
 }
 
-fn load_atlas<B: gfx.Device>(window: &mut B, font: string, density: f32, game_labels: &[]string, studio_labels: &[]string) -> Result<text.Atlas, string> {
-    face := text.load_face(font, ui.RASTER_SIZE * density)
-    if !face.ok { return .Err("font missing: " + face.error) }
-    mut atlas := text.Atlas::new(1024, 1024)
-    if !atlas.add_text(&face, GLYPHS) { return .Err("could not pack UI glyphs") }
-    for label in game_labels {
-        if !atlas.add_text(&face, label) { return .Err("could not pack scene glyphs") }
-    }
-    for label in studio_labels { _ := atlas.add_text(&face, label) }
+fn load_atlas<B: gfx.Device>(window: &mut B, font: string, wanted: f32, baseline: f32,
+    game_labels: &[]string, studio_labels: &[]string) -> Result<text.Atlas, string> {
+    atlas := font_atlas.pack(font, wanted, baseline, game_labels, studio_labels)?
     window.ui_atlas(atlas.copy_pixels(), atlas.size(), atlas.size())?
     .Ok(move atlas)
 }
@@ -404,6 +400,7 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
     needs_font := has_tools || hud == .Text
     // Rasterize at display density so the point-based layout stays fixed.
     mut density := if size.scale.is_finite() && size.scale > 0.0 { size.scale } else { 1.0 }
+    mut loaded_raster: f32 = 0.0
     font := if needs_font { text.find_font(args.value(argv, "--font")) } else { "" }
     if needs_font && font.len == 0 { return .Err("no UI font found; pass --font <path>") }
     mut atlas: Option<text.Atlas> = if hud == .Graphics && !needs_font { .Some(text.Atlas::new(0, 0)) } else { .None }
@@ -460,11 +457,18 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
         if scene_reloaded { transport.reset() }
         density_changed := frame.scale.is_finite() && frame.scale > 0.0 && density != frame.scale
         if density_changed { density = frame.scale }
-        if needs_font && (atlas.is_none() || scene_reloaded || labels_changed || density_changed) {
-            labels := if game_hud { project.labels() } else { [] }
-            tool_labels := if has_tools { workspace.labels() } else { [] }
-            fresh := load_atlas(&mut window, font, density, &labels, &tool_labels)?
-            atlas = .Some(move fresh)
+        if needs_font {
+            baseline := font_atlas.raster_pixels(ui.RASTER_SIZE, density)
+            game_pixels := if hud == .Text { font_atlas.raster_pixels(project.font_raster_size(), density) } else { baseline }
+            tool_pixels := if has_tools { font_atlas.raster_pixels(workspace.font_raster_size(), density) } else { baseline }
+            wanted := if game_pixels > tool_pixels { game_pixels } else { tool_pixels }
+            if atlas.is_none() || scene_reloaded || labels_changed || density_changed || loaded_raster != wanted {
+                labels := if game_hud { project.labels() } else { [] }
+                tool_labels := if has_tools { workspace.labels() } else { [] }
+                fresh := load_atlas(&mut window, font, wanted, baseline, &labels, &tool_labels)?
+                atlas = .Some(move fresh)
+                loaded_raster = wanted
+            }
         }
 
         mut tool_capture := if has_tools { workspace.capture_path() } else { "" }
