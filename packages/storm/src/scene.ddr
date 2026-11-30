@@ -19,6 +19,7 @@ import .ecs
 import .scene.skinning
 import gfx
 import std.array as array
+import std.hash as hash
 import std.math as _
 
 pub struct LocalTransform {
@@ -62,6 +63,29 @@ pub fn valid_collider(collider: Collider) -> bool {
 
 pub struct Camera { fov: f32, near_clip: f32, far_clip: f32 }
 
+// A regular world-space lattice. The origin is the centre of the first probe.
+pub struct ProbeVolume {
+    origin: core.Vec3,
+    spacing: f32,
+    counts: [i32; 3],
+}
+
+impl ProbeVolume {
+    pub fn valid(&self) -> bool {
+        radius := 2.0 * self.spacing
+        square := radius * radius
+        if !(self.spacing > 0.0 && square > 0.0 && square.is_finite()) { return false }
+        starts := [self.origin.x, self.origin.y, self.origin.z]
+        for i in 0..3 {
+            count := self.counts[i]
+            if count < 2 || count > 32 { return false }
+            last := starts[i] + f32(count - 1) * self.spacing
+            if !last.is_finite() || !(last - self.spacing < last && starts[i] < starts[i] + self.spacing) { return false }
+        }
+        self.counts[0] * self.counts[1] * self.counts[2] <= 4096
+    }
+}
+
 pub struct Lighting {
     sun: [f32; 4],
     sun_color: [f32; 4],
@@ -98,6 +122,7 @@ pub enum Shape { Cube = 0, Plane = 1, Mesh = 2, Sphere = 3 }
 pub struct Mesh {
     shape: Shape,
     vertices: []f32,
+    signature: u64,
 }
 
 pub enum MaterialField { BaseR = 0, BaseG = 1, BaseB = 2, BaseA = 3, Metallic = 4, Roughness = 5, Emissive = 6 }
@@ -217,6 +242,7 @@ pub opaque struct DetachedNode {
 
 pub opaque struct Graph {
     source_version: DocumentVersion,
+    indirect: Option<ProbeVolume>,
     allocator: ecs.EntityAllocator,
     locals: ecs.Pool<LocalTransform>,
     parents: ecs.Pool<Parent>,
@@ -265,7 +291,7 @@ impl Graph {
 
     pub fn with_document_version(version: DocumentVersion) -> Self {
         Self {
-            source_version: version,
+            source_version: version, indirect: .None,
             allocator: ecs.EntityAllocator::new(),
             locals: ecs.Pool<LocalTransform>::new(),
             parents: ecs.Pool<Parent>::new(),
@@ -288,7 +314,15 @@ impl Graph {
 
     // New metadata requires version two. An undone edit restores the source format.
     pub fn document_version(&self) -> DocumentVersion {
-        if self.roles.len() > 0 || self.colliders.len() > 0 { .Current } else { self.source_version }
+        if self.indirect.is_some() || self.roles.len() > 0 || self.colliders.len() > 0 { .Current } else { self.source_version }
+    }
+
+    pub fn indirect_volume(&self) -> Option<ProbeVolume> { self.indirect.clone() }
+
+    pub fn set_indirect_volume(&mut self, volume: Option<ProbeVolume>) -> bool {
+        match volume { .Some(value) => { if !value.valid() { return false } }, .None => {} }
+        self.indirect = volume
+        true
     }
 
     pub fn len(&self) -> i32 { self.locals.len() }
@@ -410,6 +444,8 @@ impl Graph {
         resident := self.resident_meshes.remove(entity)
         next := match self.mesh_instance(entity) { .Some(instance) => instance, .None => { return } }
         vertices := replace(&mut self.meshes.get_mut(entity).vertices, [])
+        signature := self.meshes.get(entity).signature
+        self.meshes.get_mut(next).signature = signature
         self.meshes.get_mut(next).vertices = vertices
         match resident { .Some(handle) => { _ := self.resident_meshes.insert(next, handle) }, .None => {} }
         _ := self.instances.remove(next)
@@ -427,7 +463,7 @@ impl Graph {
         owner := self.mesh_owner(source)
         if self.mesh_owner(dest).index == owner.index { return true }
         self.detach_mesh(dest)
-        _ := self.meshes.insert(dest, Mesh { shape: .Mesh, vertices: [] })
+        _ := self.meshes.insert(dest, Mesh { shape: .Mesh, vertices: [], signature: 0 })
         _ := self.instances.insert(dest, owner)
         self.mesh_revision += 1
         true
@@ -442,7 +478,7 @@ impl Graph {
             self.meshes.get_mut(entity).shape = shape
             return true
         }
-        self.meshes.insert(entity, Mesh { shape: shape, vertices: [] }) >= 0
+        self.meshes.insert(entity, Mesh { shape: shape, vertices: [], signature: 0 }) >= 0
     }
 
     // Attach loaded geometry; the node becomes Shape.Mesh.
@@ -450,7 +486,9 @@ impl Graph {
         if !self.is_alive(entity) { return false }
         self.detach_mesh(entity)
         self.mesh_revision += 1
-        _ := self.meshes.insert(entity, Mesh { shape: .Mesh, vertices: vertices })
+        mut key := hash.Hasher::new()
+        for value in &vertices { key.write_i64(i64(value.to_bits())) }
+        _ := self.meshes.insert(entity, Mesh { shape: .Mesh, vertices: vertices, signature: key.finish() })
         true
     }
 
@@ -473,6 +511,15 @@ impl Graph {
     }
 
     pub fn geometry_revision(&self) -> i64 { self.mesh_revision }
+
+    // Includes immutable source geometry and skin weights across graph clones and scene switches.
+    pub fn mesh_signature(&self, entity: ecs.Entity) -> u64 {
+        owner := self.mesh_owner(entity)
+        if !self.meshes.contains(owner) { return 0 }
+        source := self.meshes.get(owner).signature
+        if self.skins.contains(entity) { hash.combine(source, self.skins.get(entity).signature) } else { source }
+    }
+
     pub fn bind_skin(&mut self, entity: ecs.Entity, move palette: []ecs.Entity, move weights: []core.Influence,
         move indices: []i32) -> bool {
         if !self.meshes.contains(entity) || self.meshes.get(entity).shape != .Mesh { return false }
@@ -500,16 +547,20 @@ impl Graph {
         self.write_poses(&mut meshes, 0)
     }
 
+    pub fn skin_joint_matrix(&self, joint: ecs.Entity) -> core.Mat4 {
+        if self.worlds.contains(joint) { self.world(joint).matrix.clone() } else { core.identity() }
+    }
+
     fn write_poses(&self, meshes: &mut []Mesh, offset: i32) {
         count := offset + self.skins.len()
         if meshes.len > count { meshes.truncate(count) }
-        while meshes.len < count { meshes.push(Mesh { shape: .Mesh, vertices: [] }) }
+        while meshes.len < count { meshes.push(Mesh { shape: .Mesh, vertices: [], signature: 0 }) }
         for i in 0..self.skins.len() {
             entity := self.skins.entities()[i]
             skin := self.skins.at(i)
             mut palette: []core.Mat4 = []
             for joint in skin.palette {
-                palette.push(if self.worlds.contains(joint) { self.world(joint).matrix.clone() } else { core.identity() })
+                palette.push(self.skin_joint_matrix(joint))
             }
             rest := &self.meshes.get(self.mesh_owner(entity)).vertices
             stream := &mut meshes[offset + i].vertices
@@ -754,10 +805,11 @@ impl Graph {
         skin := self.skins.remove(entity)
         mut mesh: Option<Mesh> = .None
         if self.meshes.contains(entity) {
+            signature := self.meshes.get(owner).signature
             vertices := if mesh_source.is_some() { self.meshes.get(owner).vertices.clone() } else { [] }
             self.detach_mesh(entity)
             mut removed := self.meshes.remove(entity).unwrap()
-            if mesh_source.is_some() { removed.vertices = move vertices }
+            if mesh_source.is_some() { removed.vertices = move vertices; removed.signature = signature }
             mesh = .Some(move removed)
             self.mesh_revision += 1
         }
