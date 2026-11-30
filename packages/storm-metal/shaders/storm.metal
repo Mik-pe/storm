@@ -279,36 +279,170 @@ float probe_visibility(texture2d<float, access::read> atlas, int2 texel, float3 
     return visible * visible * visible;
 }
 
+int3 probe_corner(int i) {
+    return int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+}
+
+float probe_trilinear(int3 corner, float3 fraction) {
+    float3 tri = mix(1.0 - fraction, fraction, float3(corner));
+    return tri.x * tri.y * tri.z;
+}
+
+float probe_weight(int3 corner, float3 toward, float3 fraction, float3 normal) {
+    float facing = dot(normal, toward) / max(length(toward), 0.0001);
+    return probe_trilinear(corner, fraction) * smoothstep(-0.2, 0.1, facing);
+}
+
+uint probe_read_word(texture2d<float, access::read> atlas, uint2 texel) {
+    uint4 b = uint4(atlas.read(texel) * 255.0 + 0.5);
+    return b.r | (b.g << 8) | (b.b << 16) | (b.a << 24);
+}
+
+uint2 probe_texel(uint index, uint width) {
+    return uint2(index % width, index / width);
+}
+
+uint probe_word(texture2d<float, access::read> atlas, uint index, uint width) {
+    return probe_read_word(atlas, probe_texel(index, width));
+}
+
+uint probe_record_word(texture2d<float, access::read> atlas, uint2 origin, uint offset, uint width) {
+    uint x = origin.x + offset;
+    uint row = uint(x >= width);
+    return probe_read_word(atlas, uint2(x - row * width, origin.y + row));
+}
+
+float3 probe_point(texture2d<float, access::read> atlas, uint2 origin, uint offset, uint width) {
+    return as_type<float3>(uint3(probe_record_word(atlas, origin, offset, width),
+        probe_record_word(atlas, origin, offset + 1, width), probe_record_word(atlas, origin, offset + 2, width)));
+}
+
+// A double-sided segment / triangle test. Comparing barycentric numerators
+// avoids division and tolerates round-off at the shared edge of two triangles.
+bool crosses_triangle(float3 direction, float3 determinant_axis, float3 u_axis, float3 v_axis, float t_numerator) {
+    float determinant = dot(determinant_axis, direction);
+    float side = determinant < 0.0 ? -1.0 : 1.0;
+    float t = side * t_numerator;
+    float span = abs(determinant);
+    float epsilon = span * 0.00001;
+    if (t <= epsilon || t >= span - epsilon) { return false; }
+    float u = side * dot(u_axis, direction);
+    float v = side * dot(v_axis, direction);
+    return u >= -epsilon && v >= -epsilon && u + v <= span + epsilon;
+}
+
+// A complete cell contains every triangle whose bounds overlap a possible
+// receiver-to-probe segment. The mask records the corners reachable by a ray.
+uint reachable_probes(texture2d<float, access::read> atlas, uint2 size, uint start, int3 cage, int3 first,
+    float3 grid, float3 fraction, float3 n_geo, thread float& coverage) {
+    coverage = 1.0;
+    uint width = size.x;
+    uint end = width * size.y;
+    uint count = uint(cage.x * cage.y * cage.z);
+    uint data_start = start + 1 + 2 * count;
+    if (data_start > end || probe_word(atlas, start, width) != 0x4c4c4543u) { return 0u; }
+
+    int3 cell = min(first, cage - 1);
+    uint cell_index = uint(cell.x + cage.x * (cell.y + cage.y * cell.z));
+    uint header = start + 1 + 2 * cell_index;
+    uint packed = probe_word(atlas, header, width);
+    uint entries = packed >> 24;
+    uint list = packed & 0x00ffffffu;
+    if (entries == 255u) { coverage = 0.0; return 0xffu; }
+    if (entries > 32u || (entries > 0u && (list < data_start || list > end - entries))) { return 0u; }
+    uint corners = probe_word(atlas, header + 1, width) & 255u;
+    if (corners != 255u) {
+        // Adjacent cells share these corner values. Blending from them
+        // matches at a face or edge, including next to an overflowing cell.
+        float3 within = clamp(float3(first - cell) + fraction, 0.0, 1.0);
+        float strength = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            if ((corners & (1u << i)) != 0u) {
+                strength += probe_trilinear(probe_corner(i), within);
+            }
+        }
+        coverage = smoothstep(0.0, 1.0, strength);
+    }
+    if (entries == 0u || coverage == 0.0) { return 0xffu; }
+
+    float3 biased = grid + n_geo * 0.0005;
+    float3 first_direction = float3(first) - biased;
+    uint visible = 0u;
+    for (int i = 0; i < 8; ++i) {
+        int3 corner = probe_corner(i);
+        if (probe_weight(corner, float3(first + corner) - grid, fraction, n_geo) > 0.0) {
+            visible |= 1u << i;
+        }
+    }
+    for (uint j = 0u; j < entries && visible != 0u; ++j) {
+        uint index = probe_word(atlas, list + j, width);
+        if (index < data_start || index > end - 9u) { return 0u; }
+        uint2 record = probe_texel(index, width);
+        float3 a = probe_point(atlas, record, 0, width);
+        float3 ab = probe_point(atlas, record, 3, width) - a;
+        float3 ac = probe_point(atlas, record, 6, width) - a;
+        float3 from_a = biased - a;
+        float3 determinant_axis = cross(ac, ab);
+        float3 u_axis = cross(ac, from_a);
+        float3 v_axis = cross(from_a, ab);
+        float t_numerator = dot(ac, v_axis);
+        for (uint pending = visible; pending != 0u; pending &= pending - 1u) {
+            int i = 31 - int(clz(pending & (0u - pending)));
+            uint bit = 1u << i;
+            float3 direction = first_direction + float3(probe_corner(i));
+            if (crosses_triangle(direction, determinant_axis, u_axis, v_axis, t_numerator)) {
+                visible &= ~bit;
+            }
+        }
+    }
+    return visible;
+}
+
 float3 probe_irradiance(texture2d<float, access::read> atlas, constant MeshPush& push,
     float3 world_pos, float3 normal, float3 n_geo) {
     float3 grid = (world_pos - push.probe_origin.xyz) / push.probe_origin.w;
     float3 counts = push.probe_counts.xyz;
-    float3 lookup = clamp(grid, float3(0.0), counts - 1.0);
-    float outside = length(grid - lookup);
+    float3 bounded = clamp(grid, float3(0.0), counts - 1.0);
+    float outside = length(grid - bounded);
     float influence = 1.0 - smoothstep(0.0, 0.5, outside);
     if (influence <= 0.0) { return float3(0.0); }
 
-    if (float(atlas.get_width()) != 6.0 * counts.x || float(atlas.get_height()) != 2.0 * counts.y * counts.z) {
+    uint2 size = uint2(atlas.get_width(), atlas.get_height());
+    float probe_rows = 2.0 * counts.y * counts.z;
+    if (float(size.x) != 6.0 * counts.x || float(size.y) < probe_rows) {
         return float3(0.0);
     }
+    bool has_cells = float(size.y) > probe_rows;
+    // Sample the cage slightly above the surface. The actual receiver still
+    // determines facing, occlusion and the fade at the volume boundary.
+    float3 lookup = has_cells ? clamp(grid + 0.10 * n_geo, float3(0.0), counts - 1.0) : bounded;
     int3 first = int3(floor(lookup));
     float3 fraction = lookup - float3(first);
+    uint visible = 0xffu;
+    float coverage = 0.0;
+    if (has_cells) {
+        if (any(counts < float3(2.0))) { return float3(0.0); }
+        visible = reachable_probes(atlas, size, uint(float(size.x) * probe_rows), int3(counts) - 1,
+                                   first, grid, fraction, n_geo, coverage);
+        if (visible == 0u && coverage == 1.0) { return float3(0.0); }
+    }
     float3 n2 = normal * normal;
     float3 irradiance = float3(0.0);
     float support = 0.0;
     for (int i = 0; i < 8; ++i) {
-        int3 corner = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
-        float3 tri = mix(1.0 - fraction, fraction, float3(corner));
-        float weight = tri.x * tri.y * tri.z;
-        if (weight <= 0.0) { continue; }
+        bool reachable = (visible & (1u << i)) != 0u;
+        if (!reachable && coverage == 1.0) { continue; }
+        int3 corner = probe_corner(i);
         int3 cell = first + corner;
         float3 toward = float3(cell) - grid;
-        float facing = dot(n_geo, toward) / max(length(toward), 0.0001);
-        weight *= smoothstep(-0.2, 0.1, facing);
+        float weight = probe_weight(corner, toward, fraction, n_geo);
         if (weight <= 0.0) { continue; }
         int2 texel = int2(6 * cell.x, 2 * (cell.y + int(counts.y) * cell.z));
-        weight *= probe_visibility(atlas, texel, -toward + 0.04 * n_geo);
-        if (weight <= 0.0) { continue; }
+        if (coverage < 1.0) {
+            float moments = probe_visibility(atlas, texel, -toward + 0.04 * n_geo);
+            weight *= mix(moments, float(reachable), coverage);
+            if (weight <= 0.0) { continue; }
+        }
         int3 col = probe_columns(texel.x, normal);
         float3 e = n2.x * axial_irradiance(atlas, int2(col.x, texel.y)) +
                    n2.y * axial_irradiance(atlas, int2(col.y, texel.y)) +

@@ -2,6 +2,7 @@ import .gfx
 import .shaders
 import .conformance.advanced
 import .conformance.array_length
+import std.bytes
 
 const EDGE: i32 = 64
 
@@ -156,7 +157,7 @@ pub fn lighting<B: gfx.Device>(device: &mut B) -> Result<(), string> {
     require(blue[2] > blue[0] + 45, "the blue environment did not replace the red one")
 }
 
-fn probe_atlas<B: gfx.Device>(device: &mut B, right: [u8; 4], moments: [u8; 4]) -> Result<gfx.Texture, string> {
+fn probe_pixels(right: [u8; 4], moments: [u8; 4]) -> []u8 {
     red: [u8; 4] = [255, 0, 0, 128]
     green: [u8; 4] = [0, 255, 0, 128]
     mut pixels: []u8 = []
@@ -174,10 +175,47 @@ fn probe_atlas<B: gfx.Device>(device: &mut B, right: [u8; 4], moments: [u8; 4]) 
             for byte in distance { pixels.push(byte) }
         }
     }
-    mut desc := gfx.TextureDesc::rgba8(12, 8, .Linear)
+    pixels
+}
+
+fn upload_probes<B: gfx.Device>(device: &mut B, move pixels: []u8) -> Result<gfx.Texture, string> {
+    mut desc := gfx.TextureDesc::rgba8(12, pixels.len / 48, .Linear)
     desc.sampler.mag = .Nearest
     desc.sampler.min = .Nearest
     device.create_texture(&desc, move pixels)
+}
+
+fn probe_atlas<B: gfx.Device>(device: &mut B, right: [u8; 4], moments: [u8; 4]) -> Result<gfx.Texture, string> {
+    upload_probes(&mut device, probe_pixels(right, moments))
+}
+
+fn probe_vertices(out: &mut []u8, y0: f32, y1: f32) {
+    a: [f32; 3] = [0.5, y0, -1.0]
+    b: [f32; 3] = [0.5, y1, -1.0]
+    c: [f32; 3] = [0.5, y1, 2.0]
+    d: [f32; 3] = [0.5, y0, 2.0]
+    for point in [a, b, c, a, c, d] {
+        for field in point { bytes.append_le(&mut out, i64(field.to_bits()), 4) }
+    }
+}
+
+fn probe_partition(passage: bool) -> []u8 {
+    mut pixels := probe_pixels([0, 0, 255, 128], [255, 255, 0, 0])
+    start := pixels.len / 4
+    count := if passage { 4 } else { 2 }
+    list := start + 3
+    bytes.append_le(&mut pixels, 0x4c4c_4543, 4)
+    bytes.append_le(&mut pixels, i64(list + count * 0x0100_0000), 4)
+    bytes.append_le(&mut pixels, 255, 4)
+    for triangle in 0..count { bytes.append_le(&mut pixels, i64(list + count + 9 * triangle), 4) }
+    if passage {
+        probe_vertices(&mut pixels, -1.0, 0.25)
+        probe_vertices(&mut pixels, 0.75, 2.0)
+    } else {
+        probe_vertices(&mut pixels, -1.0, 2.0)
+    }
+    while pixels.len % 48 != 0 { pixels.push(0) }
+    pixels
 }
 
 fn capture_probes<B: gfx.Device>(device: &mut B, vertices: &[]f32, volume: &gfx.IrradianceVolume) -> Result<gfx.Readback, string> {
@@ -187,6 +225,34 @@ fn capture_probes<B: gfx.Device>(device: &mut B, vertices: &[]f32, volume: &gfx.
     draw.view.indirect = volume.clone()
     device.draw_mesh(vertices, &draw)?
     preview_image(&mut device)
+}
+
+fn probe_partition_check<B: gfx.Device>(device: &mut B, vertices: &[]f32, volume: &gfx.IrradianceVolume, ramp: &gfx.Readback) -> Result<(), string> {
+    wall := upload_probes(&mut device, probe_partition(false))?
+    defer { device.free_texture(wall) }
+    passage := upload_probes(&mut device, probe_partition(true))?
+    defer { device.free_texture(passage) }
+    mut layout := volume.clone()
+    layout.atlas = wall
+    closed := capture_probes(&mut device, vertices, &layout)?
+    middle := closed.width / 2
+    left := middle - closed.width / 8
+    right := middle + closed.width / 8
+    for y in closed.height / 2 - 1..closed.height / 2 + 2 {
+        require(dominates(&closed, left, y, 0) && channel(&closed, left, y, 2) == 0 &&
+            dominates(&closed, right, y, 2) && channel(&closed, right, y, 0) == 0,
+            "probe interpolation crossed the diagonal of an opaque partition")?
+    }
+    layout.atlas = passage
+    open := capture_probes(&mut device, vertices, &layout)?
+    y := open.height / 2
+    for x in [left, right] {
+        for c in 0..3 {
+            require((channel(&open, x, y, c) - channel(ramp, x, y, c)).abs() <= 1,
+                "the probe visibility test blocked an open passage")?
+        }
+    }
+    .Ok
 }
 
 // Exercise the stock mesh shader on an unlit receiver before building an environment.
@@ -216,6 +282,7 @@ pub fn probe_lighting<B: gfx.Device>(device: &mut B) -> Result<(), string> {
     require(dominates(&ramp, x - offset, y, 0) && dominates(&ramp, x + offset, y, 2) &&
         (channel(&ramp, x, y, 0) - channel(&ramp, x, y, 2)).abs() < 12 && channel(&ramp, x, y, 0) > 60,
         "probe irradiance did not interpolate between the red and blue probes")?
+    probe_partition_check(&mut device, &vertices, &volume, &ramp)?
 
     unlit := capture_probes(&mut device, &vertices, &gfx.no_irradiance())?
     for c in 0..3 { require(channel(&unlit, x, y, c) == 0, "disabled probes lit an unlit mesh")? }
