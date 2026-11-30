@@ -461,7 +461,13 @@ impl Hit {
 }
 struct Interval { near: f32, far: f32 }
 enum RayPurpose { Probe, From(i32, i32, bool) }
-struct TraceFilter { instance: i32, triangle: i32, any: bool, near: f32, facing: f32 }
+struct TraceFilter { instance: i32, triangle: i32, any: bool }
+struct VisibleFilter { near: f32 }
+
+trait RayQuery {
+    fn leaf(&self, mesh: &Mesh, ray: &Ray, slot: i32, range: [i32; 2], mirrored: bool, hit: &mut Hit);
+    fn stop_at_first_hit(&self) -> bool;
+}
 
 struct DirectionSample {
     direction: core.Vec3,
@@ -646,34 +652,62 @@ fn children(tree: &Hierarchy, left: i32, right: i32, ray: &Ray, limit: f32) -> V
     else { VisitOrder { near: right, far: left, near_distance: b, far_distance: a } }
 }
 
+fn wins_tie(slot: i32, triangle: i32, hit: &Hit) -> bool {
+    hit.instance >= 0 && (slot < hit.instance || (slot == hit.instance && triangle < hit.triangle))
+}
+
+impl RayQuery for TraceFilter {
+    fn leaf(&self, mesh: &Mesh, ray: &Ray, slot: i32, range: [i32; 2], _mirrored: bool, hit: &mut Hit) {
+        excluded := if slot == self.instance { self.triangle } else { -1 }
+        for i in range[0]..range[1] {
+            triangle := mesh.hierarchy.order[i]
+            if triangle == excluded { continue }
+            distance := intersection(&mesh.triangles[triangle], ray, hit.distance)
+            // Coincident geometry resolves by slot and source triangle,
+            // independent of tree order after unrelated instances move.
+            if distance < hit.distance || (distance == hit.distance && wins_tie(slot, triangle, hit)) {
+                hit.distance = distance
+                hit.instance = slot
+                hit.triangle = triangle
+                if self.any { return }
+            }
+        }
+    }
+
+    fn stop_at_first_hit(&self) -> bool { self.any }
+}
+
+impl RayQuery for VisibleFilter {
+    fn leaf(&self, mesh: &Mesh, ray: &Ray, slot: i32, range: [i32; 2], mirrored: bool, hit: &mut Hit) {
+        // A mirrored model reverses raster winding, even when its shading
+        // normal is kept in the original hemisphere.
+        facing: f32 = if mirrored { -1.0 } else { 1.0 }
+        for i in range[0]..range[1] {
+            triangle := mesh.hierarchy.order[i]
+            surface := &mesh.triangles[triangle]
+            distance := intersection(surface, ray, hit.distance)
+            if distance == RAY_LIMIT || distance < self.near { continue }
+            if distance < hit.distance || hit.instance < 0 || wins_tie(slot, triangle, hit) {
+                if facing * core.dot(surface.normal, ray.direction) >= 0.0 { continue }
+                hit.distance = distance
+                hit.instance = slot
+                hit.triangle = triangle
+            }
+        }
+    }
+
+    fn stop_at_first_hit(&self) -> bool { false }
+}
+
 impl Mesh {
-    fn visit(&self, index: i32, ray: &Ray, slot: i32, filter: &TraceFilter, hit: &mut Hit) {
+    fn visit<Q: RayQuery>(&self, index: i32, ray: &Ray, slot: i32, filter: &Q, mirrored: bool, hit: &mut Hit) {
         match self.hierarchy.nodes[index].node {
-            .Leaf(first, last) => {
-                excluded := if slot == filter.instance { filter.triangle } else { -1 }
-                for i in first..last {
-                    triangle := self.hierarchy.order[i]
-                    if triangle == excluded { continue }
-                    distance := intersection(&self.triangles[triangle], ray, hit.distance)
-                    // Coincident geometry resolves by slot and source triangle,
-                    // independent of tree order after unrelated instances move.
-                    if distance == RAY_LIMIT { continue }
-                    if distance < hit.distance || hit.instance < 0 || slot < hit.instance ||
-                        (slot == hit.instance && triangle < hit.triangle) {
-                        if filter.facing != 0.0 && (distance < filter.near ||
-                            filter.facing * core.dot(self.triangles[triangle].normal, ray.direction) >= 0.0) { continue }
-                        hit.distance = distance
-                        hit.instance = slot
-                        hit.triangle = triangle
-                        if filter.any { return }
-                    }
-                }
-            },
+            .Leaf(first, last) => filter.leaf(self, ray, slot, [first, last], mirrored, &mut hit),
             .Branch(left, right) => {
                 order := children(&self.hierarchy, left, right, ray, hit.distance)
-                if reaches_hit(order.near_distance, hit.distance) { self.visit(order.near, ray, slot, filter, &mut hit) }
-                if filter.any && hit.instance >= 0 { return }
-                if reaches_hit(order.far_distance, hit.distance) { self.visit(order.far, ray, slot, filter, &mut hit) }
+                if reaches_hit(order.near_distance, hit.distance) { self.visit(order.near, ray, slot, filter, mirrored, &mut hit) }
+                if filter.stop_at_first_hit() && hit.instance >= 0 { return }
+                if reaches_hit(order.far_distance, hit.distance) { self.visit(order.far, ray, slot, filter, mirrored, &mut hit) }
             },
         }
     }
@@ -761,13 +795,13 @@ impl World {
 
     fn trace(&self, ray: &Ray, purpose: RayPurpose) -> Hit {
         filter := match purpose {
-            .Probe => TraceFilter { instance: -1, triangle: -1, any: false, near: 0.0, facing: 0.0 },
-            .From(slot, triangle, any) => TraceFilter { instance: slot, triangle: triangle, any: any, near: 0.0, facing: 0.0 },
+            .Probe => TraceFilter { instance: -1, triangle: -1, any: false },
+            .From(slot, triangle, any) => TraceFilter { instance: slot, triangle: triangle, any: any },
         }
         self.trace_range(ray, &filter, RAY_LIMIT)
     }
 
-    fn trace_range(&self, ray: &Ray, filter: &TraceFilter, far: f32) -> Hit {
+    fn trace_range<Q: RayQuery>(&self, ray: &Ray, filter: &Q, far: f32) -> Hit {
         mut hit := Hit { distance: far, instance: -1, triangle: -1 }
         if self.hierarchy.nodes.len > 0 && reaches_hit(box_entry(&self.hierarchy.nodes[0].bounds, ray, far), far) {
             self.visit(0, ray, filter, &mut hit)
@@ -775,25 +809,25 @@ impl World {
         hit
     }
 
-    fn visit(&self, index: i32, ray: &Ray, filter: &TraceFilter, hit: &mut Hit) {
+    fn visit<Q: RayQuery>(&self, index: i32, ray: &Ray, filter: &Q, hit: &mut Hit) {
         match self.hierarchy.nodes[index].node {
             .Leaf(first, last) => {
                 for i in first..last {
                     slot := self.hierarchy.order[i]
                     self.visit_instance(slot, ray, filter, &mut hit)
-                    if filter.any && hit.instance >= 0 { return }
+                    if filter.stop_at_first_hit() && hit.instance >= 0 { return }
                 }
             },
             .Branch(left, right) => {
                 order := children(&self.hierarchy, left, right, ray, hit.distance)
                 if reaches_hit(order.near_distance, hit.distance) { self.visit(order.near, ray, filter, &mut hit) }
-                if filter.any && hit.instance >= 0 { return }
+                if filter.stop_at_first_hit() && hit.instance >= 0 { return }
                 if reaches_hit(order.far_distance, hit.distance) { self.visit(order.far, ray, filter, &mut hit) }
             },
         }
     }
 
-    fn visit_instance(&self, slot: i32, world_ray: &Ray, filter: &TraceFilter, hit: &mut Hit) {
+    fn visit_instance<Q: RayQuery>(&self, slot: i32, world_ray: &Ray, filter: &Q, hit: &mut Hit) {
         instance := &self.instances[slot]
         match &instance.bounds {
             .Some(bounds) => { if !reaches_hit(box_entry(bounds, world_ray, hit.distance), hit.distance) { return } },
@@ -803,23 +837,17 @@ impl World {
             .Empty => {},
             .Translated(offset) => {
                 local := Ray { origin: core.sub(world_ray.origin, offset), direction: world_ray.direction, inverse: world_ray.inverse }
-                self.meshes[instance.mesh].visit(0, &local, slot, filter, &mut hit)
+                self.meshes[instance.mesh].visit(0, &local, slot, filter, false, &mut hit)
             },
             .Affine(inverse) => {
                 relative := core.sub(world_ray.origin, translation(&instance.model))
                 local := ray(linear(&inverse.rows, relative), linear(&inverse.rows, world_ray.direction))
                 mesh := &self.meshes[instance.mesh]
                 if reaches_hit(box_entry(&mesh.hierarchy.nodes[0].bounds, &local, hit.distance), hit.distance) {
-                    if filter.facing != 0.0 && inverse.mirrored {
-                        // A mirrored model reverses raster winding, even when
-                        // its shading normal is kept in the original hemisphere.
-                        mut local_filter := filter.clone()
-                        local_filter.facing = -filter.facing
-                        mesh.visit(0, &local, slot, &local_filter, &mut hit)
-                    } else { mesh.visit(0, &local, slot, filter, &mut hit) }
+                    mesh.visit(0, &local, slot, filter, inverse.mirrored, &mut hit)
                 }
             },
-            .Baked(mesh) => { mesh.visit(0, world_ray, slot, filter, &mut hit) },
+            .Baked(mesh) => { mesh.visit(0, world_ray, slot, filter, false, &mut hit) },
         }
     }
 
@@ -903,7 +931,7 @@ impl World {
     // Clip distances are parameters along the same ray as the returned hit.
     pub fn cast_visible(&self, origin: core.Vec3, direction: core.Vec3, near: f32, far: f32) -> Option<Hit> {
         if near < 0.0 || far < near || !near.is_finite() || !far.is_finite() { return .None }
-        filter := TraceFilter { instance: -1, triangle: -1, any: false, near: near, facing: 1.0 }
+        filter := VisibleFilter { near: near }
         hit := self.trace_range(&ray(origin, direction), &filter, far)
         if hit.instance >= 0 { .Some(hit) } else { .None }
     }
