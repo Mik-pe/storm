@@ -1,0 +1,263 @@
+// Run `dunder run tools/bench-indirect.ddr` from the repository root.
+// The clock covers CPU frame preparation, including the construction of any
+// atlas bytes and a CPU copy into the mock device. Scene edits, atlas checks
+// and native GPU work are untimed.
+capability stdio, unsafe
+
+import gfx
+import std.array
+import std.time
+import storm.app
+import storm.ecs
+import storm.input
+import storm.math as math
+import storm.render.frame as render
+import storm.scene
+import storm.scene.codec
+
+const SCENE: string = @embed_file("examples/lighting/indirect.storm.json")
+const PROBES: i32 = 400
+const CLOCK: time.MonotonicClock = .Raw
+const WARMUP: i32 = 5
+const SAMPLES: i32 = 31
+
+enum Case { Disabled, Cold, Unchanged, Emission, SunColor, SunDirection, Geometry }
+
+struct AtlasDevice {
+    enabled: bool,
+    live: [i64; 2],
+    uploads: i64,
+    pixels: []u8,
+}
+
+impl gfx.Device for AtlasDevice {
+    fn features(&self) -> gfx.Features {
+        mut result := gfx.basic_features()
+        result.irradiance = self.enabled
+        result
+    }
+
+    fn device_name(&self) -> string { "CPU atlas" }
+
+    fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        assert(self.enabled && width * height == PROBES * 12 && pixels.len == width * height * 4)
+        assert(encoding == .Linear && sampler.mag == .Nearest && sampler.min == .Nearest)
+        slot := if self.live[0] == 0 { 0 } else { 1 }
+        assert(self.live[slot] == 0)
+        self.uploads += 1
+        self.live[slot] = self.uploads
+        self.pixels = pixels.clone()
+        .Ok(gfx.Texture { id: self.uploads })
+    }
+
+    fn free_texture(&mut self, texture: gfx.Texture) {
+        assert(self.texture_live(texture))
+        slot := if self.live[0] == texture.id { 0 } else { 1 }
+        self.live[slot] = 0
+    }
+
+    fn texture_live(&self, texture: gfx.Texture) -> bool {
+        texture.id != 0 && (texture.id == self.live[0] || texture.id == self.live[1])
+    }
+
+    fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> { .Err("frame recording is outside this benchmark") }
+    fn begin_scene(&mut self, filtered: bool) -> Result<(), string> { .Err("frame recording is outside this benchmark") }
+    fn sky(&mut self, inverse_view_projection: &[f32; 16]) -> Result<(), string> { .Err("frame recording is outside this benchmark") }
+    fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> { .Err("frame recording is outside this benchmark") }
+    fn end(&mut self) -> Result<i64, string> { .Err("frame recording is outside this benchmark") }
+    fn close(move self) { assert(self.live == [0; 2]) }
+}
+
+fn node(graph: &scene.Graph, name: string) -> Option<ecs.Entity> {
+    for id in graph.nodes() {
+        if graph.name(id) == name { return .Some(id) }
+    }
+    .None
+}
+
+fn sky(light: &scene.Lighting) -> gfx.Sky {
+    mut result := gfx.no_sky()
+    sun := math.normalize(math.vec3(light.sun[0], light.sun[1], light.sun[2]))
+    result.sun = [sun.x, sun.y, sun.z, light.sun[3]]
+    result.sun_color = light.sun_color.clone()
+    result.diffuse_fill = light.diffuse_fill
+    result.zenith = light.zenith.clone()
+    result.horizon = light.horizon.clone()
+    result
+}
+
+fn checksum(pixels: &[]u8) -> i64 {
+    mut hash: i64 = 17
+    for value in pixels { hash = (16777619 * hash + i64(value)) % 4294967291 }
+    hash
+}
+
+fn verify_cold(graph: &scene.Graph, output: &app.Output, pixels: &[]u8) {
+    mut device := AtlasDevice { enabled: true, live: [0; 2], uploads: 0, pixels: [] }
+    mut renderer := render.Renderer::new()
+    _ := renderer.prepare_view(&mut device, graph, &output.view, false, &output.finish).unwrap()
+    assert(device.uploads == 1 && device.pixels.len == pixels.len)
+    for byte in 0..pixels.len { assert(device.pixels[byte] == pixels[byte]) }
+    renderer.release_geometry(&mut device)
+    device.close()
+}
+
+struct Sample { ns: i64, uploads: i64 }
+
+fn measure(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &scene.Graph, output: &app.Output) -> Sample {
+    before := device.uploads
+    start := CLOCK.now_ns()
+    result := renderer.prepare_view(&mut device, graph, &output.view, false, &output.finish)
+    end := CLOCK.now_ns()
+    assert(result.unwrap() > 0 && start >= 0 && end >= start)
+    Sample { ns: end - start, uploads: device.uploads - before }
+}
+
+struct Convergence { ns: i64, frames: i32 }
+
+fn finish_update(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &scene.Graph, output: &app.Output,
+    frame_times: &mut []i64) -> Convergence {
+    mut total := Convergence { ns: 0, frames: 0 }
+    while total.frames < PROBES {
+        update := measure(&mut renderer, &mut device, graph, output)
+        if update.uploads == 0 { return total }
+        assert(update.uploads == 1)
+        frame_times.push(update.ns)
+        total.ns += update.ns
+        total.frames += 1
+    }
+    total
+}
+
+fn report(label: string, samples: &mut []i64, details: string) {
+    array.sort(&mut samples)
+    median := f64(samples[samples.len / 2]) / 1000.0
+    p95 := f64(samples[(samples.len * 95 + 99) / 100 - 1]) / 1000.0
+    print(label + " median_us=" + median.str() + " p95_us=" + p95.str() + " n=" + samples.len.str() + details)
+}
+
+fn wall_position(graph: &mut scene.Graph, wall: ecs.Entity, x: f32) {
+    assert(graph.set_transform_value(wall, .X, x))
+    graph.propagate()
+}
+
+fn continuous(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &mut scene.Graph, wall: ecs.Entity,
+    wall_x: f32, output: &app.Output) {
+    mut samples: []i64 = []
+    original := checksum(&device.pixels)
+    mut changed := false
+    for trial in 0..WARMUP + SAMPLES {
+        wall_position(&mut graph, wall, if trial % 2 == 0 { wall_x + 0.45 } else { wall_x })
+        sample := measure(&mut renderer, &mut device, &graph, output)
+        assert(sample.uploads == 1)
+        if trial >= WARMUP { samples.push(sample.ns) }
+        if !changed { changed = checksum(&device.pixels) != original }
+    }
+    assert(changed)
+    mut settling: []i64 = []
+    final := finish_update(&mut renderer, &mut device, &graph, output, &mut settling)
+    assert(final.frames > 0 && final.frames < PROBES)
+    verify_cold(&graph, output, &device.pixels)
+    report("geometry_continuous", &mut samples, " settle_frames_after_motion=" + final.frames.str())
+}
+
+fn benchmark(label: string, kind: Case) {
+    mut document := codec.decode(SCENE).unwrap()
+    graph := &mut document.graph
+    volume := graph.indirect_volume().unwrap()
+    assert(volume.counts[0] * volume.counts[1] * volume.counts[2] == PROBES)
+    camera_id := document.camera.unwrap()
+    lens := graph.camera(camera_id).unwrap()
+    camera := input.Camera::from_transform(&graph.world(camera_id).matrix, lens.fov, lens.near_clip, lens.far_clip)
+    original_sky := sky(&document.sky.unwrap())
+    direction := math.normalize(math.vec3(0.58, 1.0, -0.28))
+    panel := node(&graph, "Färgpanel").unwrap()
+    wall := node(&graph, "Skiljevägg").unwrap()
+    wall_x := graph.transform_value(wall, .X)
+    emissive := graph.material_value(panel, .Emissive)
+    mut output := app.Output::new(&camera, 16.0 / 9.0, original_sky.clone())
+    mut device := AtlasDevice { enabled: kind != .Disabled, live: [0; 2], uploads: 0, pixels: [] }
+    mut renderer := render.Renderer::new()
+    mut original_hash: i64 = 0
+    mut changed_hash: i64 = 0
+    if kind != .Cold {
+        _ := renderer.prepare_view(&mut device, &graph, &output.view, false, &output.finish).unwrap()
+        assert(device.uploads == if kind == .Disabled { 0 } else { 1 })
+        original_hash = checksum(&device.pixels)
+    }
+
+    mut samples: []i64 = []
+    samples.reserve(SAMPLES)
+    mut remaining_frame_samples: []i64 = []
+    mut convergence_samples: []i64 = []
+    mut updates_per_pose := 0
+    for trial in 0..WARMUP + SAMPLES {
+        alternate := trial % 2 == 0
+        output.view.sky = original_sky.clone()
+        match kind {
+            .Cold => {
+                renderer.release_geometry(&mut device)
+                renderer = render.Renderer::new()
+            },
+            .Emission => { assert(graph.set_material_value(panel, .Emissive, if alternate { 1.5 } else { emissive })) },
+            .SunColor => { if alternate { output.view.sky.sun_color = [0.26, 0.58, 1.0, 1.0] } },
+            .SunDirection => { if alternate { output.view.sky.sun = [direction.x, direction.y, direction.z, original_sky.sun[3]] } },
+            .Geometry => {
+                wall_position(&mut graph, wall, if alternate { wall_x + 0.45 } else { wall_x })
+            },
+            .Disabled | .Unchanged => {},
+        }
+
+        sample := measure(&mut renderer, &mut device, &graph, &output)
+        refreshes := kind != .Disabled && kind != .Unchanged
+        assert(sample.uploads == if refreshes { 1 } else { 0 })
+        if kind == .Geometry {
+            mut in_flight: []i64 = []
+            completion := finish_update(&mut renderer, &mut device, &graph, &output, &mut in_flight)
+            assert(completion.frames > 0 && completion.frames < PROBES)
+            if trial == 0 { updates_per_pose = completion.frames + 1 }
+            assert(updates_per_pose == completion.frames + 1)
+            if trial >= WARMUP {
+                for frame_time in in_flight { remaining_frame_samples.push(frame_time) }
+                convergence_samples.push(sample.ns + completion.ns)
+            }
+        }
+        if refreshes {
+            hash := checksum(&device.pixels)
+            if kind == .Cold {
+                if trial == 0 { original_hash = hash }
+                assert(hash == original_hash)
+            } else if alternate {
+                if trial == 0 {
+                    verify_cold(&graph, &output, &device.pixels)
+                    changed_hash = hash
+                }
+                assert(hash == changed_hash && hash != original_hash)
+            } else {
+                assert(hash == original_hash)
+            }
+        }
+        if trial >= WARMUP { samples.push(sample.ns) }
+    }
+    report(label, &mut samples, " uploads=" + device.uploads.str() +
+        " original_hash=" + original_hash.str() + " changed_hash=" + changed_hash.str())
+    if kind == .Geometry {
+        report("geometry_following_frames", &mut remaining_frame_samples, "")
+        report("geometry_converged_cpu_total", &mut convergence_samples, " frames_per_pose=" + updates_per_pose.str())
+        continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output)
+    }
+    renderer.release_geometry(&mut device)
+    device.close()
+}
+
+fn main() {
+    print("scene=examples/lighting/indirect.storm.json probes=" + PROBES.str() + " clock=CLOCK_MONOTONIC_RAW warmup=" +
+        WARMUP.str() + " n=" + SAMPLES.str())
+    benchmark("disabled", .Disabled)
+    benchmark("cold", .Cold)
+    benchmark("unchanged", .Unchanged)
+    benchmark("emission", .Emission)
+    benchmark("sun_color", .SunColor)
+    benchmark("sun_direction", .SunDirection)
+    benchmark("geometry_first_frame", .Geometry)
+}
