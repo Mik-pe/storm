@@ -1,0 +1,291 @@
+import gfx
+import std.text.grapheme
+import storm.app
+import storm.app.args
+import storm.app.watch
+import storm.input
+import storm.math as m
+import storm.particles.effect
+import storm.particles.effect.file as effect_file
+import storm.particles.effect.timeline
+import storm.particles.render as particles
+import storm.scene
+import storm.text
+import storm.ui
+import .preview_hud
+
+const SEEK_TICKS: i64 = 60
+const BURST_SAMPLE_TICKS: i32 = 14
+const NAME_GRAPHEMES: i32 = 100
+const NAME_BYTES: i32 = 512
+const ELLIPSIS: string = "…"
+
+struct Settings { seed: u32, tick: i32, burst: bool }
+
+struct Active { instance: effect.Instance, label: string, trigger_labels: []string, selected: i32 }
+
+pub struct Preview {
+    world: scene.Graph, batch: particles.Renderer, active: Active, settings: Settings,
+    watcher: watch.Watch, click: Option<m.Vec3>, paused: bool, clean: bool,
+}
+
+fn display_name(value: string) -> string {
+    mut end := 0
+    for _ in 0..NAME_GRAPHEMES {
+        if end == value.len { break }
+        next := grapheme.next_boundary(value.as_str(), end)
+        if next > NAME_BYTES { break }
+        end = next
+    }
+    if end == value.len { value.clone() } else { value[0..end].clone() + ELLIPSIS }
+}
+
+fn trigger_labels(instance: &effect.Instance) -> []string {
+    mut labels: []string = []
+    while true {
+        match instance.trigger_name(labels.len) {
+            .Some(name) => { labels.push(display_name(name)) },
+            .None => { break },
+        }
+    }
+    labels
+}
+
+fn seek(active: &mut Active, settings: &Settings) -> Result<(), string> {
+    pulse := if settings.burst { active.instance.trigger_name(0) } else { Option < string > .None }
+    if settings.burst && pulse.is_none() {
+        return .Err("--burst kräver en namngiven trigger i effektens tidslinje")
+    }
+    if !active.instance.seek(settings.seed, settings.tick) {
+        return .Err("kan inte spola till steg " + settings.tick.str())
+    }
+    match pulse {
+        .Some(trigger) => {
+            _ := active.instance.trigger(trigger)
+            for _ in 0..BURST_SAMPLE_TICKS { _ := active.instance.step() }
+        },
+        .None => {},
+    }
+    .Ok
+}
+
+fn prepare(source: string, settings: &Settings) -> Result<Active, string> {
+    asset := effect.decode(source)?
+    instance := asset.instantiate(settings.seed)?
+    labels := trigger_labels(&instance)
+    mut active := Active {
+        instance: move instance, label: display_name(asset.name()),
+        trigger_labels: move labels, selected: 0
+    }
+    seek(&mut active, settings)?
+    .Ok(move active)
+}
+
+impl Active {
+    fn trigger(&self) -> Option<string> { self.instance.trigger_name(self.selected) }
+
+    fn select(&mut self, trigger: string) {
+        mut index := 0
+        while true {
+            match self.instance.trigger_name(index) {
+                .Some(name) => { if name == trigger { self.selected = index; return } },
+                .None => { return },
+            }
+            index += 1
+        }
+    }
+
+    fn cycle(&mut self, keys: &gfx.Input) {
+        if keys.hit(.Left) && self.selected > 0 { self.selected -= 1 }
+        if keys.hit(.Right) && self.selected + 1 < self.trigger_labels.len { self.selected += 1 }
+    }
+}
+
+pub fn new(path: string, seed: u32, tick: i32, burst: bool, clean: bool) -> Result<Preview, string> {
+    source := effect_file.read_source(path)?
+    settings := Settings { seed: seed, tick: tick, burst: burst }
+    active := match prepare(source, &settings) {
+        .Ok(ready) => move ready,
+        .Err(error) => { return .Err("kan inte öppna '" + path + "': " + error) },
+    }
+    .Ok(Preview {
+        world: scene.Graph::new(), batch: particles.Renderer::new(), active: move active,
+        settings: settings, watcher: watch.new(path, source), click: .None, paused: false, clean: clean
+    })
+}
+
+fn camera() -> input.Camera {
+    eye := m.vec3(0.7, 0.9, 10.8)
+    aim := args.look_at(eye, m.vec3(0.0, 0.55, 0.0))
+    mut camera := input.Camera::new(eye)
+    camera.fov = 0.72
+    camera.yaw = aim.yaw
+    camera.pitch = aim.pitch
+    camera
+}
+
+fn projection(camera: &input.Camera, aspect: f32) -> input.FramedProjection {
+    zoom: f32 = if aspect >= 1.38 { 1.0 } else { aspect / 1.38 }
+    camera.framed_projection(aspect, [zoom, zoom], [0.0, 0.0])
+}
+
+fn click_point(frame: &gfx.Frame) -> Option<m.Vec3> {
+    width := f32(frame.width)
+    height := f32(frame.height)
+    x := frame.input.mouse.x
+    y := frame.input.mouse.y
+    if width <= 0.0 || height <= 0.0 || x < 0.0 || x >= width || y < 0.0 || y >= height { return .None }
+    camera := camera()
+    inverse := projection(&camera, width / height).inverse
+    clip := m.vec3(2.0 * x / width - 1.0, 2.0 * y / height - 1.0, 1.0)
+    ray := m.transform_point(&inverse, clip)
+    if !(ray.z < 0.0) { return .None }
+    world := m.add(camera.position, m.scale(ray, -camera.position.z / ray.z))
+    .Some(m.vec3(world.x, world.y, 0.0))
+}
+
+fn sky() -> gfx.Sky {
+    mut sky := gfx.no_sky()
+    sky.zenith = [0.006, 0.009, 0.017, 1.0]
+    sky.horizon = [0.004, 0.006, 0.011, 0.22]
+    sky
+}
+
+impl app.Project for Preview {
+    fn graph(&self) -> &scene.Graph from self { &self.world }
+
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        if keys.hit(.Escape) { return app.Commands::from_action(.Quit) }
+        if keys.hit(.R) { return app.Commands::from_action(.Restart) }
+        if keys.hit(.T) { return app.Commands::from_action(.TogglePause) }
+        if keys.hit(.S) { return app.Commands::from_action(.Step) }
+        app.Commands::from_action(move action)
+    }
+
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        self.active.cycle(&frame.input)
+        self.paused = paused
+        if paused {
+            self.click = .None
+            if frame.input.hit(.Up) { self.seek_by(SEEK_TICKS) }
+            else if frame.input.hit(.Down) { self.seek_by(-SEEK_TICKS) }
+        } else if frame.input.button_hit(.Left) { self.click = click_point(frame) }
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if !self.paused && (self.click.is_some() || keys.hit(.Space)) {
+            match self.active.trigger() {
+                .Some(trigger) => {
+                    match self.click {
+                        .Some(point) => { _ := self.active.instance.trigger_at(trigger, point) },
+                        .None => { _ := self.active.instance.trigger(trigger) },
+                    }
+                },
+                .None => {},
+            }
+        }
+        self.click = .None
+        _ := self.active.instance.step()
+    }
+
+    fn suspend(&mut self) { self.click = .None }
+
+    fn restart(&mut self) {
+        self.click = .None
+        _ := seek(&mut self.active, &self.settings)
+    }
+
+    fn reload(&mut self, now: f64) -> Result<bool, string> {
+        match watch.poll_with(&mut self.watcher, now, "particle effect", effect_file.read_source, &self.settings, prepare)? {
+            .Some(mut fresh) => {
+                match self.active.trigger() {
+                    .Some(name) => { fresh.select(name) },
+                    .None => {},
+                }
+                self.active = move fresh
+                self.click = .None
+                .Ok(true)
+            },
+            .None => .Ok(false),
+        }
+    }
+
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        camera := camera()
+        view := particles.Camera::from_view(&camera)
+        aspect := f32(frame.width) / f32(frame.height)
+        framed := projection(&camera, aspect)
+        self.batch.clear()
+        for p in self.active.instance.system().particles() {
+            look := match self.active.instance.appearance(p.emitter) {
+                .Some(appearance) => appearance,
+                .None => { continue },
+            }
+            sample := look.sample(&p, alpha)
+            self.batch.push(&view, &sample, &look.style)
+        }
+        mut output := app.Output::new(&camera, aspect, sky())
+        output.view.projection = framed.forward
+        output.view.inverse_projection = framed.inverse
+        output.finish = gfx.PostProcess { antialias: true, strength: 0.20 }
+        move output
+    }
+
+    fn hud(&self) -> app.Hud { if self.clean { .Hidden } else { .Text } }
+
+    fn labels(&self) -> []string {
+        mut labels := preview_hud.labels()
+        labels.push(ELLIPSIS.clone())
+        labels
+    }
+
+    fn optional_labels(&self) -> []string {
+        mut labels: []string = [self.active.label.clone()]
+        for label in &self.active.trigger_labels { labels.push(label.clone()) }
+        labels
+    }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        trigger := if self.active.selected < self.active.trigger_labels.len { self.active.trigger_labels[self.active.selected].clone() } else { "" }
+        preview_hud.draw(&mut canvas, atlas, frame, self.active.label.clone(), self.tick(),
+            self.particle_count(), trigger, self.active.trigger_labels.len > 1, watch.failed(&self.watcher))
+    }
+}
+
+impl Preview {
+    pub fn tick(&self) -> i64 { self.active.instance.tick() }
+
+    pub fn particle_count(&self) -> i32 { self.active.instance.system().particles().len }
+
+    pub fn selected_trigger(&self) -> string { self.active.trigger().unwrap_or("") }
+
+    fn seek_by(&mut self, delta: i64) {
+        next := self.tick() + delta
+        limit := i64(timeline.MAX_SEEK_TICKS)
+        target := if next < 0 { i64(0) } else if next > limit { limit } else { next }
+        if target != self.tick() { _ := self.active.instance.seek(self.settings.seed, i32(target)) }
+    }
+}
+
+fn setup<B: gfx.Device>(preview: &mut Preview, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    preview.batch.prepare(&mut device)
+}
+
+fn release<B: gfx.Device>(preview: &mut Preview, device: &mut B) {
+    preview.batch.release(&mut device)
+}
+
+fn bytes(preview: &Preview, size: &gfx.FrameSize, output: &app.Output) -> u64 { preview.batch.mesh_bytes() }
+
+fn record<B: gfx.Device>(preview: &mut Preview, device: &mut B, size: &gfx.FrameSize, output: &app.Output) -> Result<(), string> {
+    preview.batch.draw(&mut device, &output.view.projection)
+}
+
+pub fn lifecycle<B: gfx.Device>() -> app.ProjectLifecycle<B, Preview> {
+    app.ProjectLifecycle<B, Preview> {
+        setup: .Some(setup < B >), switch_scene: .None, release: .Some(release < B >),
+        render: .Some(app.ProjectRender<B, Preview> {
+            mesh_bytes: .Some(bytes), prepare: .None, auxiliary: .None, primary: .Some(record < B >)
+        }),
+    }
+}
