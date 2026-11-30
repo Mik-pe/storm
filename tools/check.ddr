@@ -21,7 +21,8 @@
 // packages/*/examples/, checked by its path. A suite is the root's own and
 // every packages/<name> that has a tests/ directory, each checked with
 // --tests from inside its directory, where the manifest names the test_root.
-// A new tool or package is therefore under the gate the moment it is
+// Standalone projects under examples/ are checked from their own manifest,
+// including their tests. A new tool or package is under the gate when it is
 // written, and this file checks itself. Exit status: 0 all roots check, 1 one
 // did not, 2 the gate could not run (a directory it cannot list, a compiler
 // that did not start).
@@ -64,13 +65,7 @@ import sys
 // is relative to the repo root, which is where the gate is run from.
 const ROOT_DIRS: []string = ["tools", "examples"]
 
-// One root to check. A program's `dir` is "" and `path` the file; a suite's
-// `path` is "" and `dir` the directory its manifest lives in ("." for the
-// root's own).
-struct Root {
-    path: string,
-    dir: string,
-}
+enum Root { File(string), Project(string), Suite(string) }
 
 // The installed compiler: ~/.dunder/bin/dunder when it exists, else whatever
 // PATH names. ~/.dunder/bin is on the interactive shell's PATH only, so a
@@ -178,11 +173,19 @@ fn is_dir(dir: string) -> bool {
     info.ok && info.is_dir
 }
 
-// The names under packages/, or .Err when the directory cannot be listed.
-fn packages() -> Result<[]string, string> {
-    match fs.list_dir("packages") {
-        .Ok(items) => .Ok(items),
-        .Err(e) => .Err("packages: errno " + e.code().str()),
+fn manifests(parent: string) -> Result<[]string, string> {
+    match fs.list_dir(parent.clone()) {
+        .Ok(items) => {
+            mut dirs: []string = []
+            for name in &items {
+                dir := parent + "/" + name
+                file := sys.metadata(dir + "/dunder.toml")
+                if file.ok && file.is_file { dirs.push(move dir) }
+            }
+            array.sort(&mut dirs)
+            .Ok(dirs)
+        },
+        .Err(e) => .Err(parent + ": errno " + e.code().str()),
     }
 }
 
@@ -197,10 +200,10 @@ fn programs() -> Result<[]Root, string> {
             .Err(why) => return .Err(why),
         }
     }
-    list := match packages() { .Ok(items) => items, .Err(why) => return .Err(why) }
+    list := match manifests("packages") { .Ok(items) => items, .Err(why) => return .Err(why) }
     for package in &list {
         for leaf in ["tools", "examples"] {
-            dir := "packages/" + package + "/" + leaf
+            dir := package + "/" + leaf
             if !is_dir(dir) { continue }
             match sources(dir) {
                 .Ok(found) => { for f in &found { paths.push(f.clone()) } },
@@ -210,19 +213,21 @@ fn programs() -> Result<[]Root, string> {
     }
     array.sort(&mut paths)
     mut all: []Root = []
-    for path in &paths { all.push(Root { path: path.clone(), dir: "" }) }
+    for path in &paths { all.push(Root.File(path.clone())) }
+    examples := match manifests("examples") { .Ok(items) => items, .Err(why) => return .Err(why) }
+    for dir in &examples { all.push(Root.Project(dir.clone())) }
     .Ok(all)
 }
 
 // Every suite root: the root's own, then one per package that has a tests/.
 fn suites() -> Result<[]Root, string> {
     if !is_dir("tests") { return .Err("tests: the root suite's directory is missing") }
-    mut all: []Root = [Root { path: "", dir: "." }]
-    list := match packages() { .Ok(items) => items, .Err(why) => return .Err(why) }
-    for package in &list {
-        dir := "packages/" + package
-        if !is_dir(dir + "/tests") { continue }
-        all.push(Root { path: "", dir: dir.clone() })
+    mut all: []Root = [Root.Suite(".")]
+    for parent in ["packages", "examples"] {
+        list := match manifests(parent) { .Ok(items) => items, .Err(why) => return .Err(why) }
+        for dir in &list {
+            if is_dir(dir + "/tests") { all.push(Root.Suite(dir.clone())) }
+        }
     }
     .Ok(all)
 }
@@ -231,9 +236,11 @@ fn suites() -> Result<[]Root, string> {
 // suite, so a failure says which of the two kinds fell. The root's own suite
 // is named by its file, for "." names nothing that reads.
 fn label(root: &Root) -> string {
-    if root.dir == "" { return root.path.clone() }
-    if root.dir == "." { return "tests/suite.ddr --tests" }
-    root.dir + " --tests"
+    match root {
+        .File(path) => path.clone(),
+        .Project(dir) => dir.clone(),
+        .Suite(dir) => if dir == "." { "tests/suite.ddr --tests" } else { dir + " --tests" },
+    }
 }
 
 // The suite file of the suite rooted at `dir`: tests/suite.ddr under it. Every
@@ -308,8 +315,12 @@ fn main() -> i32 {
         // from its own directory, where the manifest names the test_root.
         // --unused-functions on every root: a private function nobody calls is
         // a W1003 the compiler only reports when asked.
-        mut args: []string = ["--tests", "--unused-functions"]
-        if root.dir == "" { args = [root.path.clone(), "--unused-functions".clone()] }
+        dir := match root { .File(_) => ".", .Project(dir) => dir.clone(), .Suite(dir) => dir.clone() }
+        args: []string = match root {
+            .File(path) => [path.clone(), "--unused-functions".clone()],
+            .Project(_) => ["--unused-functions".clone()],
+            .Suite(_) => ["--tests".clone(), "--unused-functions".clone()],
+        }
         // The root's own name goes before the compiler's line, on stderr, so
         // the two read as a pair and the compiler's word stays on stdout.
         _ := sys.eprint("storm: " + label(root))
@@ -318,16 +329,17 @@ fn main() -> i32 {
         mut reasons: []string = []
         // A suite's modules must all be registered before its tests are worth
         // running; a program has no suite, and the check is skipped.
-        if root.dir != "" {
-            match unregistered(root.dir.clone()) {
+        match root {
+            .Suite(suite_dir) => match unregistered(suite_dir.clone()) {
                 .Ok(missing) => {
                     for line in &missing { _ := sys.eprint("storm: " + line) }
                     if missing.len > 0 { reasons.push("a test module is not registered") }
                 },
                 .Err(why) => { _ := sys.eprint("storm: could not read a suite: " + why); return 2 },
-            }
+            },
+            _ => {},
         }
-        checked := check_root(move args, root.dir.clone())
+        checked := check_root(move args, dir.clone())
         if checked.code == 127 {
             _ := sys.eprint("storm: dunder check could not start for " + label(root))
             return 2
