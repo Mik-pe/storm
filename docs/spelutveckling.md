@@ -285,9 +285,11 @@ slutliga ZIP-filen. Om Apple avslår ansökan finns det tidigare arkivet kvar.
 
 ## Nuvarande gränser
 
-Storms publika spelinmatning täcker tangentbord och pekare. Handkontroll
-och ljud ligger utanför de inbyggda spelgränssnitten. Pulse Relay visar
-rytmen visuellt. Arcade levererar filbanor för sex spel och använder
+Storms publika spelinmatning täcker tangentbord och pekare. Pulse Relay
+använder ljudutgångens klocka för att spela toner och bedöma träffar.
+Mixern kan också köras fönsterlöst. [Ljud i ett spel](../packages/storm-audio/README.md)
+
+Arcade levererar filbanor för sex spel och använder
 spelspecifika ruttecken eller scennoder med spelroller. Spelspecifika regler
 som vågor, poäng och kontrollpunkter behöver uttryckas i spelets kod.
 [Indatatyperna](../packages/storm-gfx/src/gfx.ddr) ·

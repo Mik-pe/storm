@@ -222,8 +222,10 @@ Ett spel väljer de moduler det använder ur `storm`. Det behöver också
 `storm-gfx` för grafikgränssnittet när det ritar.
 `storm-metal` och `storm-vulkan` ansluter de inbyggda fönstren.
 `storm-vk` innehåller Vulkans bindningar. `storm-studio` är arbetsytan
-och `storm-mcp` är MCP-protokollet. Dessa sju paket kan testas var
-för sig. [Paketgränserna](docs/design.md#1-paketgränser) · [Egna shaders, compute och flera färgmål](docs/rhi.md)
+och `storm-mcp` är MCP-protokollet. Med `storm-audio` kan spelet ladda WAV, mixa samtidiga
+röster och schemalägga ljud på samplingsnivå. [Spela ljud med Storm Audio](packages/storm-audio/README.md)
+
+Paketen kan testas var för sig. [Paketgränserna](docs/design.md#1-paketgränser) · [Egna shaders, compute och flera färgmål](docs/rhi.md)
 
 Lägg till motorpaketet i spelets `dunder.toml` med en full Git-commit.
 Exemplet använder den verifierade paketversionen. Kör `dunder build`

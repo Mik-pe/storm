@@ -11,6 +11,7 @@ editorns lokala värd.
 | Paket | Ansvar | Direkta Storm-beroenden |
 | --- | --- | --- |
 | [storm](../packages/storm) | Motorn med matematik, ECS, tid, fysik, indata, scen, rendering, tillgångar, text, UI och spelloop | `storm-gfx` |
+| [storm-audio](../packages/storm-audio) | WAV, stereomixer och ljudklocka. Spel använder `audio.Output` och huvudprogrammet väljer ljudutgång | — |
 | [storm-gfx](../packages/storm-gfx) | Grafik- och presentationskontrakt, vertexformat, IBL-beräkningar och läsbara bilder | — |
 | [storm-metal](../packages/storm-metal) | Metal med AppKit på macOS, UIKit på iOS och stöd för värdägda ritytor | `storm-gfx` |
 | [storm-vulkan](../packages/storm-vulkan) | Vulkan med SDL på Linux, NativeActivity på Android och stöd för värdägda ritytor | `storm-gfx`, `storm-vk` |

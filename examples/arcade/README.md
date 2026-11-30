@@ -10,7 +10,8 @@ med `--game` stänger Esc fönstret.
 
 Installera Dunder 1.0.0 eller senare och Git. Det första bygget hämtar de
 låsta beroendena. På macOS används Metal. För Linux behövs en Vulkan-drivrutin
-och SDL 2. Ett synligt Linux-fönster behöver en aktiv Wayland-session.
+och SDL 2. Pulse Relay använder systemets OpenAL på Mac och `libopenal.so.1` på Linux.
+Ett synligt Linux-fönster behöver en aktiv Wayland-session.
 Vill du styra typsnittet kan du ange `--font SÖKVÄG`.
 [Storms systemkrav](../../README.md#kom-igång)
 
@@ -38,7 +39,7 @@ Använd värdet med `--game ID --tick N --capture bild.ppm`.
 | `glider` · **Vindöar** | Flyg genom ringarna i ordning och håll höjd över öar och hav. | W/upp stiger, S/ned dyker och A/D eller vänster/höger bankar. Håll mellanslag för boost. Ringarna fyller på reserven. | 750 |
 | `breakout` · **Prism Breakout** | Rensa alla block innan de tre bollarna tar slut. Förstärkta block kräver två träffar. | A/D eller vänster/höger flyttar paddeln. Mellanslag eller Retur servar. Retur spelar igen efter avslut. | 4050 |
 | `marble` · **Marble** | Rulla genom båda kontrollpunkterna och nå målplattan. Efter ett fall återgår du till senaste kontrollpunkt. | WASD eller piltangenterna lutar underlaget. Håll mellanslag för att bromsa. | 620 |
-| `rhythm` · **Pulse Relay** | Träffa signalerna nära markeringen och bygg en obruten serie för hög poäng. | A/S/D eller vänster/ned/höger träffar motsvarande spår. Mellanslag startar eller spelar igen. Tabb växlar låtsekvens före start och på resultatskärmen. | 1060 |
+| `rhythm` · **Pulse Relay** | Varje spår har en egen ton. Träffa slaget på ljudklockan och bygg en obruten serie för hög poäng. | A/S/D eller vänster/ned/höger träffar motsvarande spår. Mellanslag startar eller spelar igen. Tabb växlar låtsekvens före start och på resultatskärmen. | 1060 |
 | `tactics` · **Prism Reach** | Få tre överlevande i land inom tolv turer. Båtarna har tre handlingar var per tur. Välj en fyr från intilliggande ruta för att ta ombord och välj den egna landningsrutan för att lämna av. | Piltangenterna väljer ruta och Retur agerar. Klick på en ruta agerar direkt. Tabb eller klick på ett båtkort växlar båt. Mellanslag avslutar turen. | 132 |
 | `lander` · **Darkside Berth** | Sätt båda landningsbenen på plattan med låg fart och liten lutning. Hushåll med bränslet. | Mellanslag startar eller försöker igen. A/D eller vänster/höger roterar farkosten. Håll W eller upp för motorkraft. | 475 |
 | `defense` · **Night Orchard** | Behåll skörd genom tre vågor. Plantera bredvid stigen och använd intjänade frön till fler försvar. | E väljer doftfyr och F bromsande snår. Piltangenterna väljer ruta och Retur planterar. Det går också att klicka på växtkort och rutor. Mellanslag startar nästa våg. | 1800 |

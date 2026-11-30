@@ -1,3 +1,8 @@
+capability stdio
+
+import audio
+import sys
+import storm.time
 import .controls
 import storm.app
 import storm.app.canvas
@@ -7,6 +12,7 @@ import storm.ui
 import storm.ui.layout
 import gfx
 
+pub const FRAMES_PER_TICK: i64 = i64(audio.RATE / time.TICK_RATE)
 const STRIKE: f32 = 465.0
 const TRAVEL_TICKS: i32 = 126
 const PERFECT: i32 = 2
@@ -120,14 +126,14 @@ impl Game {
         }
     }
 
-    fn strike(&mut self, lane: i32) {
+    fn strike(&mut self, lane: i32, frame: i64) {
         mut choice := -1
-        mut closest := GOOD + 1
+        mut closest := i64(GOOD) * FRAMES_PER_TICK + 1
         for i in 0..self.chart.notes.len {
             cue := &self.chart.notes[i]
-            if cue.tick > self.tick + GOOD { break }
+            if i64(cue.tick - GOOD) * FRAMES_PER_TICK > frame { break }
             if cue.lane != lane || self.grades[i] != .Waiting { continue }
-            distance := (self.tick - cue.tick).abs()
+            distance := (frame - i64(cue.tick) * FRAMES_PER_TICK).abs()
             if distance < closest { closest = distance; choice = i }
         }
         if choice < 0 {
@@ -135,7 +141,7 @@ impl Game {
             self.chain = 0
             self.flashes[lane] = Flash { grade: .Empty, until: self.tick + 19 }
         } else {
-            self.judge(choice, if closest <= PERFECT { .Perfect } else { .Good })
+            self.judge(choice, if closest <= i64(PERFECT) * FRAMES_PER_TICK { .Perfect } else { .Good })
         }
     }
 
@@ -150,15 +156,20 @@ impl Game {
             if keys.hit(.Space) { self.reset(); self.mode = .Playing }
             return
         }
-        self.tick += 1
+        self.advance_at(i64(self.tick + 1) * FRAMES_PER_TICK, keys)
+    }
+
+    // Both the deterministic replay and the live device use the same score windows.
+    pub fn advance_at(&mut self, frame: i64, keys: &gfx.Input) {
+        self.tick = i32(frame / FRAMES_PER_TICK)
         // Expired notes break the chain before today's simultaneous strikes.
         for i in 0..self.chart.notes.len {
-            if self.chart.notes[i].tick + GOOD >= self.tick { break }
+            if i64(self.chart.notes[i].tick + GOOD) * FRAMES_PER_TICK >= frame { break }
             if self.grades[i] == .Waiting { self.judge(i, .Miss) }
         }
-        if keys.hit(.A) || keys.hit(.Left) { self.strike(0) }
-        if keys.hit(.S) || keys.hit(.Down) { self.strike(1) }
-        if keys.hit(.D) || keys.hit(.Right) { self.strike(2) }
+        if keys.hit(.A) || keys.hit(.Left) { self.strike(0, frame) }
+        if keys.hit(.S) || keys.hit(.Down) { self.strike(1, frame) }
+        if keys.hit(.D) || keys.hit(.Right) { self.strike(2, frame) }
         if self.tick >= self.chart.notes[self.chart.notes.len - 1].tick + 30 { self.mode = .Results }
     }
 }
@@ -286,20 +297,85 @@ fn overlay(game: &Game, viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atla
     }
 }
 
-impl canvas.Game for Game {
+struct Track { mixer: audio.Mixer, tones: []audio.ClipId, started: bool, origin: i64 }
+
+fn tone(hz: f32) -> audio.Clip {
+    mut samples: []audio.Sample = []
+    length := audio.RATE / 10
+    samples.reserve(length)
+    for i in 0..length {
+        attack := f32(i.min(96)) / 96.0
+        decay := f32(length - 1 - i) / f32(length)
+        phase := 6.2831853 * hz * f32(i) / f32(audio.RATE)
+        samples.push(audio.mono(attack * decay * decay * (0.18 * phase.sin() + 0.04 * (phase * 2.0).sin())))
+    }
+    audio.Clip::new(audio.RATE, move samples).unwrap()
+}
+
+impl Track {
+    fn update<D: audio.Output>(&mut self, device: &mut D, game: &mut Game, keys: &gfx.Input, paused: bool) -> Result<(), string> {
+        if game.mode != .Playing {
+            if self.started { device.reset(&mut self.mixer)?; self.started = false }
+            if !paused { game.step(keys) }
+            if game.mode != .Playing { return .Ok }
+        }
+        if !self.started {
+            self.origin = i64(game.tick) * FRAMES_PER_TICK
+            for cue in &game.chart.notes {
+                at := i64(cue.tick) * FRAMES_PER_TICK - self.origin
+                if at >= 0 { _ := self.mixer.schedule(self.tones[cue.lane], at, audio.once())? }
+            }
+            self.started = true
+        }
+        position := device.service(&mut self.mixer, paused)?
+        if !paused { game.advance_at(self.origin + position, keys) }
+        .Ok
+    }
+}
+
+pub struct Player<D: audio.Output> { game: Game, device: Option<D>, track: Track }
+
+pub fn player<D: audio.Output>(move game: Game, open: fn() -> Result<D, string>, audible: bool) -> Player<D> {
+    mut device: Option<D> = .None
+    mut track := Track { mixer: audio.Mixer::new(), tones: [], started: false, origin: 0 }
+    if audible {
+        match open() {
+            .Ok(output) => {
+                device = .Some(move output)
+                for hz in [220.0, 329.63, 440.0] { track.tones.push(track.mixer.add(tone(f32(hz)))) }
+            },
+            .Err(why) => { _ := sys.eprint("Pulse Relay fortsätter utan ljud: " + why) },
+        }
+    }
+    Player<D> { game: move game, device: move device, track: move track }
+}
+
+impl canvas.Game for Player<D> where D: audio.Output {
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        match &mut self.device {
+            .Some(output) => {
+                match self.track.update(&mut output, &mut self.game, &frame.input, paused) {
+                    .Err(why) => { _ := sys.eprint("Pulse Relay fortsätter utan ljud: " + why) },
+                    .Ok => { return },
+                }
+            },
+            .None => { return },
+        }
+        self.device = .None
+    }
     fn canvas_background(&self) -> ui.Color { ui.rgb(0.052, 0.067, 0.105) }
-    fn fixed_update(&mut self, keys: &gfx.Input) { self.step(keys) }
-    fn restart(&mut self) { self.reset() }
+    fn fixed_update(&mut self, keys: &gfx.Input) { if self.device.is_none() { self.game.step(keys) } }
+    fn restart(&mut self) { self.game.reset() }
     fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
     fn hud(&self) -> app.Hud { .Text }
     fn font_raster_size(&self) -> f32 { 46.0 }
     fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
         viewport := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), 960.0, 600.0)
-        header(&self, &viewport, &mut canvas, atlas)
-        guide(&self, &viewport, &mut canvas, atlas)
-        board(&self, &viewport, &mut canvas, atlas)
-        overlay(&self, &viewport, &mut canvas, atlas, frame.paused)
-        hint := if self.mode == .Results { "Space  Replay     Tab  Next chart     Esc  Leave" } else { "Q  Pause     Esc  Leave" }
+        header(&self.game, &viewport, &mut canvas, atlas)
+        guide(&self.game, &viewport, &mut canvas, atlas)
+        board(&self.game, &viewport, &mut canvas, atlas)
+        overlay(&self.game, &viewport, &mut canvas, atlas, frame.paused)
+        hint := if self.game.mode == .Results { "Space  Replay     Tab  Next chart     Esc  Leave" } else { "Q  Pause     Esc  Leave" }
         center(&viewport, &mut canvas, atlas, hint, 480.0, 550.0, 15.0, &quiet())
         .Idle
     }

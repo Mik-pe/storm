@@ -5,10 +5,11 @@ spelroller och kollisionsformer från Studio. Rally, Vindöar och Night
 Orchard kan binda om knappar och spela upp logiska handlingar.
 [Redigera en bana](../examples/arcade/banor.md) · [Spela in en omgång](../examples/arcade/README.md#egna-knappar-och-inspelade-omgångar)
 
-**Ge Pulse Relay en ljudklocka.** Spelet bedömer slag vid 60 Hz och visar
-resultatet visuellt. Spela upp ett kort ljud på en bestämd samplingsposition
-och tidsstämpla knapptrycket så att det kan jämföras med ljudklockan. Mät
-avvikelsen på båda plattformarna, även efter paus och återupptagning.
+**Mät hela signalkedjan i Pulse Relay.** Spelet schemalägger nu tonerna och
+bedömer träffar på samma ljudklocka. Knapptryck får sin tid när spelet
+pollar indata. Mät fördröjningen från fysisk knapp och hörbart slag med
+trådbunden utgång och Bluetooth innan en kalibrering införs.
+[Mixern och ljudklockan](../packages/storm-audio/README.md)
 
 ## Längre kampanjer
 
