@@ -6,6 +6,7 @@ import std.math as _
 
 const RAYS_PER_HIT: i32 = 4
 const GUIDING_PATHS: i32 = 16
+const GUIDING_EMITTERS: i32 = 8
 const PI: f32 = 3.14159265359
 const AZIMUTH: [[f32; 2]; RAYS_PER_HIT] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
 const RADIAL_STRATA: [f32; RAYS_PER_HIT] = [0.0, 2.0, 1.0, 3.0]
@@ -45,8 +46,8 @@ impl Hemisphere {
 // and material. Misses need no storage and volumes with one bounce have no
 // heap allocation for paths.
 struct Path { hit: transport.Hit, index: u16, sun_visible: bool }
-struct GuidingPath { start: core.Vec3, end: core.Vec3, energy: f32 }
-struct Secondary { paths: []Path, sun_direction: Option<core.Vec3>, hit_instances: u64, guide: []GuidingPath }
+struct GuidingPath { start: core.Vec3, end: core.Vec3, energy: f32, source: i32 }
+struct Secondary { paths: []Path, sun_direction: Option<core.Vec3>, hit_instances: u64, guide: []GuidingPath, emitters: []GuidingPath }
 
 pub opaque struct ProbeSamples {
     primary: transport.ProbeSamples,
@@ -74,23 +75,38 @@ fn crosses(path: &GuidingPath, bounds: &Option<transport.Bounds>) -> bool {
     }
 }
 
-// Previously bright second legs can be cut by a moving blocker they never hit.
-pub fn motion_influence(samples: &ProbeSamples, motions: &[]transport.Motion) -> f32 {
+fn endpoint_remains(path: &GuidingPath, bounds: &Option<transport.Bounds>) -> bool {
+    match bounds {
+        .Some(box) => box.contains(path.end),
+        .None => false,
+    }
+}
+
+fn guide_influence(guide: &[]GuidingPath, motions: &[]transport.Motion) -> f32 {
     mut influence: f32 = 0.0
-    match &samples.secondary {
-        .Some(cache) => {
-            for path in &cache.guide {
-                for motion in motions {
-                    if crosses(path, &motion.before) || crosses(path, &motion.after) {
-                        influence += path.energy
-                        break
-                    }
-                }
+    for path in guide {
+        mut weight: f32 = 0.0
+        for motion in motions {
+            if motion.instance == path.source && !endpoint_remains(path, &motion.after) {
+                weight = 1.0
+                break
             }
-        },
-        .None => {},
+            before := crosses(path, &motion.before)
+            after := crosses(path, &motion.after)
+            if before != after { weight = 1.0; break }
+            if before { weight = 0.125 }
+        }
+        influence += weight * path.energy
     }
     influence
+}
+
+// Previously bright paths can lose their source or cross a new blocker.
+pub fn motion_influence(samples: &ProbeSamples, motions: &[]transport.Motion) -> f32 {
+    match &samples.secondary {
+        .Some(cache) => guide_influence(&cache.guide, motions) + guide_influence(&cache.emitters, motions),
+        .None => 0.0,
+    }
 }
 
 fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -> Secondary {
@@ -116,7 +132,7 @@ fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -
             },
         }
     }
-    Secondary { paths: move paths, sun_direction: .None, hit_instances: hit_instances, guide: [] }
+    Secondary { paths: move paths, sun_direction: .None, hit_instances: hit_instances, guide: [], emitters: [] }
 }
 
 fn sample_leg(world: &transport.World, first: &transport.Hit, origin: core.Vec3, direction: core.Vec3) -> Option<transport.Hit> {
@@ -224,8 +240,35 @@ fn refresh_visibility(world: &transport.World, primary: &transport.ProbeSamples,
     }
 }
 
+fn remember(guide: &mut []GuidingPath, segment: GuidingPath, limit: i32, weakest: i32) -> i32 {
+    if guide.len < limit { guide.push(segment) }
+    else { guide[weakest] = segment }
+    mut next := 0
+    for i in 1..guide.len {
+        if guide[i].energy < guide[next].energy { next = i }
+    }
+    next
+}
+
+fn guide_emitters(world: &transport.World, primary: &transport.ProbeSamples, guide: &mut []GuidingPath) {
+    guide.clear()
+    position := world.sample_position(primary)
+    mut weakest := 0
+    for i in 0..primary.ray_count() {
+        hit := match world.sample_hit(primary, i) { .Some(hit) => hit, .None => continue }
+        emission := world.hit_surface(&hit).emission
+        energy := emission.x + emission.y + emission.z
+        if energy > 0.0 && (guide.len < GUIDING_EMITTERS || energy > guide[weakest].energy) {
+            end := world.hit_position(&hit, position, world.sample_direction(primary, i))
+            segment := GuidingPath { start: position, end: end, energy: energy, source: hit.instance_index() }
+            weakest = remember(&mut guide, segment, GUIDING_EMITTERS, weakest)
+        }
+    }
+}
+
 fn shade_secondary(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary, sky: &gfx.Sky, probe: &mut transport.Probe) {
     cache.guide.clear()
+    guide_emitters(world, primary, &mut cache.emitters)
     if cache.paths.len == 0 { return }
     sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
     intensity := if sky.sun[3] > 0.0 { sky.sun[3] } else { 0.0 }
@@ -244,18 +287,16 @@ fn shade_secondary(world: &transport.World, primary: &transport.ProbeSamples, ca
             path := &cache.paths[at]
             arriving := world.hit_radiance(&path.hit, sun, sun_color, path.sun_visible && intensity > 0.0)
             radiance = core.add(radiance, arriving)
-            energy := core.dot(arriving, diffuse)
+            energy := core.dot(arriving, diffuse) * (PI / f32(RAYS_PER_HIT))
             if energy > 0.0 && (cache.guide.len < GUIDING_PATHS || energy > cache.guide[weakest].energy) {
                 origin := world.hit_position(&hit, position, world.sample_direction(primary, first))
                 hemisphere := Hemisphere::new(world.hit_normal(&hit), first)
                 direction := hemisphere.direction(i32(path.index) % RAYS_PER_HIT)
-                segment := GuidingPath { start: origin, end: world.hit_position(&path.hit, origin, direction), energy: energy }
-                if cache.guide.len < GUIDING_PATHS { cache.guide.push(segment) }
-                else { cache.guide[weakest] = segment }
-                weakest = 0
-                for i in 1..cache.guide.len {
-                    if cache.guide[i].energy < cache.guide[weakest].energy { weakest = i }
+                segment := GuidingPath {
+                    start: origin, end: world.hit_position(&path.hit, origin, direction), energy: energy,
+                    source: path.hit.instance_index()
                 }
+                weakest = remember(&mut cache.guide, segment, GUIDING_PATHS, weakest)
             }
             at += 1
         }
