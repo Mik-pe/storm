@@ -1,0 +1,138 @@
+capability stdio, filesystem
+
+import .platformer
+import audio
+import audio.score
+import audio.soundtrack
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.content.file
+import storm.text
+import storm.ui
+import sys
+
+pub fn built_in() -> Result<score.Score, string> {
+    score.read("signal-leap.stormscore", @embed_file("audio/signal-leap.stormscore"))
+}
+
+pub opaque struct Soundscape {
+    bank: soundtrack.Bank, step: soundtrack.Effect, jump: soundtrack.Effect, land: soundtrack.Effect,
+    checkpoint: soundtrack.Effect, victory: soundtrack.Effect, fall: soundtrack.Effect,
+    mooring: soundtrack.Music, breakwater: soundtrack.Music,
+}
+
+const CROSSFADE: i32 = audio.RATE / 3
+
+impl Soundscape {
+    pub fn load(source: &score.Score) -> Result<Self, string> {
+        bank := soundtrack.Bank::from_score(source)?
+        step := bank.effect("step")?
+        jump := bank.effect("jump")?
+        land := bank.effect("land")?
+        checkpoint := bank.effect("checkpoint")?
+        victory := bank.effect("victory")?
+        fall := bank.effect("fall")?
+        mooring := bank.music("mooring")?
+        breakwater := bank.music("breakwater")?
+        .Ok(Self {
+            bank: move bank, step: step, jump: jump, land: land, checkpoint: checkpoint,
+            victory: victory, fall: fall, mooring: mooring, breakwater: breakwater
+        })
+    }
+
+    pub fn enter(&mut self, game: &platformer.Game) -> Result<(), string> {
+        if game.status() != .Running { return self.bank.stop_music(CROSSFADE) }
+        self.bank.background(if game.stage() == 1 { self.mooring } else { self.breakwater }, CROSSFADE)
+    }
+
+    pub fn react(&mut self, game: &platformer.Game, events: &[]platformer.Event) -> Result<(), string> {
+        for event in &events {
+            cue := match event {
+                .Step => self.step, .Jump => self.jump, .Land => self.land,
+                .Checkpoint => self.checkpoint, .Victory => self.victory, .Fall => self.fall,
+            }
+            _ := self.bank.trigger(cue)?
+            if event == .Checkpoint || event == .Victory || event == .Fall { self.enter(game)? }
+        }
+        .Ok
+    }
+
+    pub fn idle(&self) -> bool { self.bank.idle() }
+    pub fn render(&mut self, output: &mut []audio.Sample) { self.bank.render(&mut output) }
+}
+
+struct Live<D: audio.Output> { output: D, sounds: Soundscape }
+impl Live<D> where D: audio.Output {
+    fn service(&mut self, paused: bool) -> Result<i64, string> {
+        self.sounds.bank.service(&mut self.output, paused)
+    }
+    fn restart(&mut self, game: &platformer.Game) -> Result<(), string> {
+        self.sounds.bank.restart(&mut self.output)?
+        self.sounds.enter(game)
+    }
+}
+
+pub struct Player<D: audio.Output> { world: platformer.Game, live: Option<Live<D>> }
+
+pub fn player<D: audio.Output>(move world: platformer.Game, open: fn() -> Result<D, string>, audible: bool,
+    path: string) -> Result<Player<D>, string> {
+    mut live: Option<Live<D>> = .None
+    if audible || path.len > 0 {
+        source := if path.len == 0 { built_in()? } else { score.read(path, file.read_limit(path, i64(score.MAX_BYTES))?)? }
+        mut sounds := Soundscape::load(&source)?
+        if audible {
+            match open() {
+                .Ok(output) => {
+                    sounds.enter(&world)?
+                    live = .Some(Live<D> { output: move output, sounds: move sounds })
+                },
+                .Err(why) => { _ := sys.eprint("Signal Leap fortsätter utan ljud: " + why) },
+            }
+        }
+    }
+    .Ok(Player<D> { world: move world, live: move live })
+}
+
+impl Player<D> where D: audio.Output {
+    fn failed(&mut self, why: string) { _ := sys.eprint("Signal Leap fortsätter utan ljud: " + why); self.live = .None }
+}
+
+impl canvas.Game for Player<D> where D: audio.Output {
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        match &mut self.live {
+            .Some(live) => {
+                match live.service(paused) {
+                    .Err(why) => self.failed(why), .Ok(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        events := self.world.advance(keys)
+        match &mut self.live {
+            .Some(live) => {
+                match live.sounds.react(&self.world, &events) { .Err(why) => self.failed(why), .Ok => {} }
+            },
+            .None => {},
+        }
+    }
+
+    fn restart(&mut self) {
+        self.world.restart()
+        match &mut self.live {
+            .Some(live) => {
+                match live.restart(&self.world) { .Err(why) => self.failed(why), .Ok => {} }
+            },
+            .None => {},
+        }
+    }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { self.world.commands(keys, move action) }
+    fn hud(&self) -> app.Hud { self.world.hud() }
+    fn font_raster_size(&self) -> f32 { self.world.font_raster_size() }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        self.world.draw_hud(&mut canvas, atlas, frame)
+    }
+}

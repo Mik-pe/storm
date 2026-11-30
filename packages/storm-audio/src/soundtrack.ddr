@@ -1,0 +1,98 @@
+import .audio
+import .score
+
+pub opaque struct Effect { index: i32 }
+pub opaque struct Music { index: i32 }
+struct Variants { name: string, clips: []audio.ClipId, next: i32 }
+struct Track { name: string, clip: audio.ClipId }
+struct Playing { track: Music, voice: audio.VoiceId }
+
+pub opaque struct Bank { mixer: audio.Mixer, effects: []Variants, tracks: []Track, playing: Option<Playing> }
+
+impl Bank {
+    pub fn new() -> Self { Self { mixer: audio.Mixer::new(), effects: [], tracks: [], playing: .None } }
+
+    pub fn effect(&self, name: string) -> Result<Effect, string> {
+        for i in 0..self.effects.len { if self.effects[i].name == name { return .Ok(Effect { index: i }) } }
+        .Err("unknown sound effect '" + name + "'")
+    }
+
+    pub fn music(&self, name: string) -> Result<Music, string> {
+        for i in 0..self.tracks.len { if self.tracks[i].name == name { return .Ok(Music { index: i }) } }
+        .Err("unknown music '" + name + "'")
+    }
+
+    // Registering another clip for an effect adds a round-robin variation.
+    pub fn add_effect(&mut self, name: string, move clip: audio.Clip) -> Result<Effect, string> {
+        if name.len == 0 || self.music(name).is_ok() { return .Err("effect needs a name distinct from music") }
+        id := match self.effect(name) {
+            .Ok(existing) => existing,
+            .Err(_) => {
+                self.effects.push(Variants { name: name.clone(), clips: [], next: 0 })
+                Effect { index: self.effects.len - 1 }
+            },
+        }
+        self.effects[id.index].clips.push(self.mixer.add(move clip))
+        .Ok(id)
+    }
+
+    pub fn add_music(&mut self, name: string, move clip: audio.Clip) -> Result<Music, string> {
+        if name.len == 0 || self.music(name).is_ok() || self.effect(name).is_ok() { return .Err("music needs a unique name") }
+        self.tracks.push(Track { name: name.clone(), clip: self.mixer.add(move clip) })
+        .Ok(Music { index: self.tracks.len - 1 })
+    }
+
+    pub fn from_score(source: &score.Score) -> Result<Self, string> {
+        mut bank := Self::new()
+        for i in 0..source.len() {
+            cue := source.cue(i)
+            if cue.mode() == .Loop { _ := bank.add_music(cue.name(), cue.render())? }
+            else { _ := bank.add_effect(cue.name(), cue.render())? }
+        }
+        .Ok(move bank)
+    }
+
+    pub fn trigger(&mut self, id: Effect) -> Result<audio.VoiceId, string> {
+        if id.index < 0 || id.index >= self.effects.len { return .Err("unknown sound effect") }
+        group := &mut self.effects[id.index]
+        voice := self.mixer.play(group.clips[group.next], audio.once())?
+        group.next = (group.next + 1) % group.clips.len
+        .Ok(voice)
+    }
+
+    // Re-requesting the current track preserves its phrase and loop position.
+    pub fn background(&mut self, id: Music, fade_frames: i32) -> Result<(), string> {
+        if id.index < 0 || id.index >= self.tracks.len || fade_frames < 0 { return .Err("invalid music transition") }
+        match self.playing { .Some(p) => { if p.track.index == id.index { return .Ok } }, .None => {} }
+        mut options := audio.once()
+        options.looping = true
+        next := self.mixer.play(self.tracks[id.index].clip, options)?
+        if fade_frames > 0 { _ := self.mixer.fade(next, 0.0, 0); _ := self.mixer.fade(next, 1.0, fade_frames) }
+        self.stop_music(fade_frames)?
+        self.playing = .Some(Playing { track: id, voice: next })
+        .Ok
+    }
+
+    pub fn stop_music(&mut self, fade_frames: i32) -> Result<(), string> {
+        if fade_frames < 0 { return .Err("negative music fade duration") }
+        match replace(&mut self.playing, .None) {
+            .Some(p) => { _ := self.mixer.release(p.voice, fade_frames) }, .None => {},
+        }
+        .Ok
+    }
+
+    pub fn idle(&self) -> bool { self.mixer.idle() }
+
+    pub fn render(&mut self, out: &mut []audio.Sample) { self.mixer.render(&mut out) }
+
+    pub fn service<D: audio.Output>(&mut self, output: &mut D, paused: bool) -> Result<i64, string> {
+        output.service(&mut self.mixer, paused)
+    }
+
+    pub fn restart<D: audio.Output>(&mut self, output: &mut D) -> Result<(), string> {
+        output.reset(&mut self.mixer)?
+        for group in &mut self.effects { group.next = 0 }
+        self.playing = .None
+        .Ok
+    }
+}

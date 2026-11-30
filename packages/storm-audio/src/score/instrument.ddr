@@ -1,0 +1,90 @@
+// Fixed-frequency partials share a sine table. The synthesizer only runs
+// while authoring or loading a score, never on the device's refill path.
+import ..audio
+import std.math
+
+pub enum Instrument { Pluck, Bell, Bass, Pad, Drum, Brush }
+
+pub fn named(name: string) -> Result<Instrument, string> {
+    match name {
+        "pluck" => .Ok(.Pluck), "bell" => .Ok(.Bell), "bass" => .Ok(.Bass),
+        "pad" => .Ok(.Pad), "drum" => .Ok(.Drum), "brush" => .Ok(.Brush),
+        _ => .Err("unknown instrument '" + name + "'"),
+    }
+}
+
+struct Shape { attack: i32, release: i32, decay: f64, sustain: f32 }
+
+fn shape(kind: Instrument) -> Shape {
+    // Attack and release in frames, exponential decay time in seconds.
+    match kind {
+        .Pluck => Shape { attack: 150, release: 4200, decay: 0.19, sustain: 0.05 },
+        .Bell => Shape { attack: 180, release: 18000, decay: 0.30, sustain: 0.05 },
+        .Bass => Shape { attack: 320, release: 2800, decay: 0.20, sustain: 0.48 },
+        .Pad => Shape { attack: 3800, release: 7500, decay: 0.55, sustain: 0.78 },
+        .Drum => Shape { attack: 50, release: 800, decay: 0.035, sustain: 0.0 },
+        .Brush => Shape { attack: 90, release: 950, decay: 0.022, sustain: 0.0 },
+    }
+}
+
+pub struct Note { kind: Instrument, midi: i32, at: i32, held: i32, gain: f32, pan: f32 }
+
+impl Note {
+    pub fn length(&self) -> i32 { self.held + shape(self.kind).release }
+}
+
+const SIZE: i32 = 2048
+
+pub fn sine_table() -> []f32 {
+    mut table: []f32 = []
+    table.reserve(SIZE + 1)
+    for i in 0..SIZE { table.push(f32(math.sin(f64(i) * 6.283185307179586 / f64(SIZE)))) }
+    table.push(0.0)
+    table
+}
+
+fn sine(table: &[]f32, phase: f64) -> f32 {
+    pos := (phase - phase.floor()) * f64(SIZE)
+    i := i32(pos)
+    table[i] + (table[i + 1] - table[i]) * f32(pos - f64(i))
+}
+
+pub fn mix(note: &Note, seed: u32, table: &[]f32, output: &mut []audio.Sample) {
+    env := shape(note.kind)
+    frames := note.length()
+    step := 440.0 * math.pow(2.0, f64(note.midi - 69) / 12.0) / f64(audio.RATE)
+    decay := math.exp(-1.0 / (env.decay * f64(audio.RATE)))
+    left := note.gain * (if note.pan > 0.0 { 1.0 - note.pan } else { 1.0 })
+    right := note.gain * (if note.pan < 0.0 { 1.0 + note.pan } else { 1.0 })
+    mut phase: f64 = 0.0
+    mut transient: f64 = 1.0
+    mut rng := seed.bit_or(1)
+    mut noise: f32 = 0.0
+    mut dest := note.at
+    for i in 0..frames {
+        wave := match note.kind {
+            .Bass => 0.82 * sine(table, phase) + 0.18 * sine(table, phase * 2.0),
+            .Pluck => 0.67 * sine(table, phase) + 0.22 * sine(table, phase * 2.0) + f32(transient) * 0.11 * sine(table, phase * 4.0),
+            .Bell => 0.58 * sine(table, phase) + 0.27 * sine(table, phase * 2.01) + f32(transient) * 0.15 * sine(table, phase * 5.41),
+            .Pad => 0.42 * sine(table, phase) + 0.34 * sine(table, phase * 1.003) + 0.24 * sine(table, phase * 1.997),
+            _ => {
+                rng = rng.bit_xor(rng.shl(13))
+                rng = rng.bit_xor(rng.shr(17))
+                rng = rng.bit_xor(rng.shl(5))
+                white := f32(rng.shr(8)) / 8388608.0 - 1.0
+                noise += 0.32 * (white - noise)
+                if note.kind == .Drum { 0.80 * sine(table, phase) + 0.20 * noise }
+                else { 0.82 * noise + 0.18 * sine(table, phase) }
+            },
+        }
+        attack := f32(i.min(env.attack)) / f32(env.attack)
+        tail := f32((frames - 1 - i).min(env.release)) / f32(env.release)
+        value := wave * attack * tail * tail * (env.sustain + (1.0 - env.sustain) * f32(transient))
+        output[dest].left += value * left
+        output[dest].right += value * right
+        dest += 1
+        if dest == output.len { dest = 0 }
+        phase += if note.kind == .Drum { step * (1.0 + 1.65 * transient * transient) } else { step }
+        transient *= decay
+    }
+}
