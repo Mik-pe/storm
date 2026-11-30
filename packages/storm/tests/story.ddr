@@ -1,0 +1,134 @@
+import ..src.story
+import std.bytes
+
+fn source(name: string, text: string) -> story.Source {
+    story.Source { name: name.clone(), text: text.clone() }
+}
+
+@test fn story_keeps_prose_paragraphs_and_resolves_forward_references_across_files() {
+    opening := source("opening.story",
+        "// Chapter one\r\n\t@ dock.start\r\n = Kväll på kajen\r\nEtt skepp.\r\n// Draft note\r\nLjus över vågorna.\r\n\r\n" +
+        "En väntande vän.\r\n> sea.end | Gå ombord")
+    ending := source("ending.story", "@ sea.end\nPå andra sidan.")
+    graph := story.compile(&[opening, ending]).unwrap()
+    assert(graph.node_count() == 2)
+    first := graph.node(graph.index("dock.start").unwrap())
+    assert(first.title == "Kväll på kajen" && first.paragraphs.len == 2)
+    assert(first.paragraphs[0] == "Ett skepp.\nLjus över vågorna." && first.paragraphs[1] == "En väntande vän.")
+    assert(first.choices[0].label == "Gå ombord")
+    last := graph.node(first.choices[0].target)
+    assert(last.id == "sea.end" && last.title == "sea.end" && last.choices.len == 0)
+    assert(last.paragraphs[0] == "På andra sidan.")
+}
+
+@test fn story_diagnostics_name_the_file_line_and_field() {
+    missing := source("dangling.story", "@ valid\n= Header\n    >  nowhere | Jump\n")
+    error := story.compile(&[missing]).unwrap_err()
+    assert(error.file == "dangling.story" && error.line == 3 && error.column == 8)
+    assert(error.describe() == "dangling.story:3:8: undefined node id 'nowhere'")
+
+    original := source("one.story", "@ valid\n")
+    duplicate := source("two.story", "\n// Repeated\n@ valid")
+    repeated := story.compile(&[original, duplicate]).unwrap_err()
+    assert(repeated.describe() == "two.story:3:3: duplicate node id 'valid'")
+
+    invalid := source("syntax.story", "@ valid\n> valid | Jump | @oops")
+    flag := story.compile(&[invalid]).unwrap_err()
+    assert(flag.describe() == "syntax.story:2:18: expected '?flag' or '+flag'")
+    unicode := source("unicode.story", "@ end\n> end | Över ån | other")
+    assert(story.compile(&[unicode]).unwrap_err().column == 19)
+}
+
+@test fn story_rejects_invalid_declarations_and_impossible_same_choice_flags() {
+    prose := source("no-start", "Prose")
+    assert(story.compile(&[prose]).unwrap_err().describe() == "no-start:1:1: expected a node declaration")
+    node := source("bad-id", "@ ångbåt")
+    assert(story.compile(&[node]).unwrap_err().describe() == "bad-id:1:3: invalid node id")
+    repeat := source("title", "@ dock\n= One\n= Two")
+    assert(story.compile(&[repeat]).unwrap_err().describe() == "title:3:1: duplicate node title")
+    empty := source("empty", "// only a comment")
+    assert(story.compile(&[empty]).unwrap_err().describe() == "empty:1:1: story contains no nodes")
+    contradictory := source("flags", "@ dock\n> dock | Retry | ?lamp | +lamp")
+    assert(story.compile(&[contradictory]).unwrap_err().describe() == "flags:2:26: a choice may use each flag only once")
+}
+
+@test fn story_choices_evaluate_conditions_before_committing_flags_or_position() {
+    input := source("dock", "@ start\n> gate | Enter | ?ticket | ?stamp | +crossed | +met\n> stamp | Ask | +stamp\n" +
+        "@ gate\n> start | Return\n@ stamp\n> start | Return\n")
+    graph := story.compile(&[input]).unwrap()
+    mut state := graph.start("start").unwrap()
+    assert(!state.available(&graph, 0) && state.available(&graph, 1))
+    assert(state.choose(&graph, 0).is_err())
+    assert(!state.flag(&graph, "crossed") && state.position() == graph.index("start").unwrap())
+    assert(state.choose(&graph, 1).is_ok())
+    assert(state.choose(&graph, 0).is_ok())
+    assert(state.set_flag(&graph, "ticket", true).is_ok())
+    assert(state.available(&graph, 0) && !state.available(&graph, 1))
+    assert(state.choose(&graph, 0).is_ok())
+    assert(state.flag(&graph, "crossed") && state.flag(&graph, "met"))
+    assert(state.choose(&graph, 0).is_ok())
+    assert(!state.available(&graph, 0) && !state.available(&graph, 1))
+    assert(state.choose(&graph, -1).is_err() && state.choose(&graph, 8).is_err())
+    assert(state.go(&graph, "undefined").is_err())
+    assert(state.set_flag(&graph, "undefined", true).is_err())
+    assert(state.go(&graph, "gate").is_ok() && state.position() == graph.index("gate").unwrap())
+}
+
+@test fn story_snapshot_restores_stable_ids_after_source_order_changes() {
+    early := "@ early\n> late | Arrive | +visited"
+    late := "@ late\n> early | Review | ?visited | +reviewed"
+    first := story.compile(&[source("early", early), source("late", late)]).unwrap()
+    second := story.compile(&[source("late", late), source("early", early)]).unwrap()
+    mut original := first.start("early").unwrap()
+    assert(original.choose(&first, 0).is_ok())
+    saved := original.snapshot(&first)
+    assert(saved.current == "late" && saved.flags.len == 1 && saved.flags[0] == "visited")
+    assert(!original.belongs_to(&second) && !original.available(&second, 0))
+    assert(original.snapshot(&second).current == "")
+    mut restored := second.restore(&saved).unwrap()
+    assert(restored.position() == second.index("late").unwrap() && restored.belongs_to(&second))
+    assert(restored.flag(&second, "visited") && restored.choose(&second, 0).is_ok())
+    assert(restored.flag(&second, "reviewed"))
+    duplicate := story.Snapshot { current: "late", flags: ["visited", "visited"] }
+    assert(second.restore(&duplicate).unwrap_err() == "duplicate story flag 'visited'")
+    removed := story.Snapshot { current: "late", flags: ["gone"] }
+    assert(second.restore(&removed).unwrap_err() == "unknown story flag 'gone'")
+}
+
+@test fn story_structural_reachability_follows_cycles_and_reports_unreachable_nodes() {
+    input := source("book", "@ start\n> hub | Enter | ?key\n@ hub\n> start | Again\n> end | Finish\n@ end\n@ aside")
+    graph := story.compile(&[input]).unwrap()
+    start := graph.index("start").unwrap()
+    seen := graph.reachable(start).unwrap()
+    assert(seen[start] && seen[graph.index("hub").unwrap()] && seen[graph.index("end").unwrap()])
+    assert(!seen[graph.index("aside").unwrap()])
+    assert(!graph.start("start").unwrap().available(&graph, 0))
+    assert(graph.reachable(-1).is_err() && graph.reachable(4).is_err())
+}
+
+fn chapter(name: string, start: i32, stop: i32, total: i32) -> story.Source {
+    mut text: []u8 = []
+    text.reserve((stop - start) * 86)
+    for i in start..stop {
+        n := i.str()
+        target := ((i + 1) % total).str()
+        bytes.append_utf8(&mut text, "@ node." + n + "\n> node." + target + " | Next | +visited." + n + "\n")
+    }
+    story.Source { name: name.clone(), text: bytes.decode(&text).unwrap() }
+}
+
+@test fn story_compiles_and_executes_a_twenty_thousand_node_cycle_iteratively() {
+    total := 20000
+    sources := [chapter("first", 0, total / 2, total), chapter("second", total / 2, total, total)]
+    graph := story.compile(&sources).unwrap()
+    assert(graph.node_count() == total)
+    mut state := graph.start("node.0").unwrap()
+    for i in 0..total {
+        assert(graph.node(state.position()).id == "node." + i.str())
+        assert(state.choose(&graph, 0).is_ok())
+    }
+    start := graph.index("node.0").unwrap()
+    assert(state.position() == start && !state.available(&graph, 0))
+    assert(state.flag(&graph, "visited.19999"))
+    for accessible in graph.reachable(start).unwrap() { assert(accessible) }
+}

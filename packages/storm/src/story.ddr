@@ -1,0 +1,332 @@
+import std.bytes
+import std.hash
+import std.map
+
+pub struct Source { name: string, text: string }
+
+// Line and column are one-based. Columns count Unicode code points.
+pub struct Error { file: string, line: i32, column: i32, message: string }
+
+impl Error {
+    pub fn describe(&self) -> string {
+        self.file + ":" + self.line.str() + ":" + self.column.str() + ": " + self.message
+    }
+}
+
+// References and conditions are compiled once to indices in this graph.
+pub struct Choice { label: string, target: i32, requires: []i32, sets: []i32 }
+pub struct Node { id: string, title: string, paragraphs: []string, choices: []Choice }
+
+pub opaque struct Graph {
+    nodes: []Node,
+    ids: map.Map<string, i32>,
+    flags: map.Map<string, i32>,
+    layout: u64,
+}
+
+pub opaque struct State { position: i32, flags: []bool, layout: u64 }
+
+// Strings in a snapshot survive reordering nodes and chapters.
+pub struct Snapshot { current: string, flags: []string }
+
+impl Graph {
+    pub fn node_count(&self) -> i32 { self.nodes.len }
+    pub fn index(&self, id: string) -> Option<i32> { self.ids.get(id) }
+    pub fn node(&self, index: i32) -> &Node from self { &self.nodes[index] }
+
+    pub fn start(&self, id: string) -> Result<State, string> {
+        position := match self.index(id) {
+            .Some(index) => index,
+            .None => { return .Err("unknown story node '" + id + "'") },
+        }
+        mut flags: []bool = []
+        flags.reserve(self.flags.len())
+        for _ in 0..self.flags.len() { flags.push(false) }
+        .Ok(State { position: position, flags: move flags, layout: self.layout })
+    }
+
+    pub fn restore(&self, snapshot: &Snapshot) -> Result<State, string> {
+        mut state := self.start(snapshot.current)?
+        for id in &snapshot.flags {
+            index := match self.flags.get(id) {
+                .Some(index) => index,
+                .None => { return .Err("unknown story flag '" + id + "'") },
+            }
+            if state.flags[index] { return .Err("duplicate story flag '" + id + "'") }
+            state.flags[index] = true
+        }
+        .Ok(move state)
+    }
+
+    // Structural reachability ignores choice conditions, which depend on state.
+    pub fn reachable(&self, start: i32) -> Result<[]bool, string> {
+        if start < 0 || start >= self.nodes.len { return .Err("invalid story start index") }
+        mut seen: []bool = []
+        seen.reserve(self.nodes.len)
+        for _ in 0..self.nodes.len { seen.push(false) }
+        mut pending: []i32 = [start]
+        seen[start] = true
+        mut cursor := 0
+        while cursor < pending.len {
+            node := self.node(pending[cursor])
+            cursor += 1
+            for choice in &node.choices {
+                if seen[choice.target] { continue }
+                seen[choice.target] = true
+                pending.push(choice.target)
+            }
+        }
+        .Ok(move seen)
+    }
+}
+
+impl State {
+    pub fn position(&self) -> i32 { self.position }
+
+    pub fn belongs_to(&self, graph: &Graph) -> bool {
+        self.layout == graph.layout && self.flags.len == graph.flags.len() &&
+        self.position >= 0 && self.position < graph.nodes.len
+    }
+
+    pub fn available(&self, graph: &Graph, choice: i32) -> bool {
+        if !self.belongs_to(graph) { return false }
+        choices := &graph.node(self.position).choices
+        if choice < 0 || choice >= choices.len { return false }
+        entry := &choices[choice]
+        for flag in &entry.requires { if !self.flags[flag] { return false } }
+        for flag in &entry.sets { if self.flags[flag] { return false } }
+        true
+    }
+
+    pub fn choose(&mut self, graph: &Graph, choice: i32) -> Result<(), string> {
+        if !self.available(graph, choice) { return .Err("story choice is unavailable") }
+        entry := &graph.node(self.position).choices[choice]
+        for flag in &entry.sets { self.flags[flag] = true }
+        self.position = entry.target
+        .Ok
+    }
+
+    pub fn go(&mut self, graph: &Graph, id: string) -> Result<(), string> {
+        if !self.belongs_to(graph) { return .Err("story state belongs to a different graph") }
+        match graph.index(id) {
+            .Some(index) => { self.position = index; .Ok },
+            .None => .Err("unknown story node '" + id + "'"),
+        }
+    }
+
+    pub fn flag(&self, graph: &Graph, id: string) -> bool {
+        if !self.belongs_to(graph) { return false }
+        match graph.flags.get(id) {
+            .Some(index) => self.flags[index],
+            .None => false,
+        }
+    }
+
+    pub fn set_flag(&mut self, graph: &Graph, id: string, enabled: bool) -> Result<(), string> {
+        if !self.belongs_to(graph) { return .Err("story state belongs to a different graph") }
+        match graph.flags.get(id) {
+            .Some(index) => { self.flags[index] = enabled; .Ok },
+            .None => .Err("unknown story flag '" + id + "'"),
+        }
+    }
+
+    pub fn snapshot(&self, graph: &Graph) -> Snapshot {
+        mut flags: []string = []
+        if !self.belongs_to(graph) { return Snapshot { current: "", flags: move flags } }
+        for i in 0..self.flags.len {
+            if self.flags[i] { flags.push(graph.flags.key_at(i).clone()) }
+        }
+        Snapshot { current: graph.node(self.position).id.clone(), flags: move flags }
+    }
+}
+
+struct Pending { node: i32, choice: i32, source: i32, line: i32, column: i32, target: string }
+struct Compiler {
+    nodes: []Node, ids: map.Map<string, i32>, flags: map.Map<string, i32>, pending: []Pending,
+}
+
+fn diagnostic(file: string, line: i32, column: i32, move message: string) -> Error {
+    Error { file: file.clone(), line: line, column: column, message: move message }
+}
+
+fn space(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+
+fn skip_space(text: &string, start: i32, end: i32) -> i32 {
+    mut at := start
+    while at < end && space(u8(text[at])) { at += 1 }
+    at
+}
+
+fn end_trimmed(text: &string, start: i32, end: i32) -> i32 {
+    mut at := end
+    while at > start && space(u8(text[at - 1])) { at -= 1 }
+    at
+}
+
+fn column(text: &string, start: i32, end: i32) -> i32 {
+    mut result := 1
+    for i in start..end {
+        b := i32(text[i])
+        if b < 128 || b >= 192 { result += 1 }
+    }
+    result
+}
+
+fn separator(text: &string, start: i32, end: i32) -> i32 {
+    mut at := start
+    while at < end && text[at] != b'|' { at += 1 }
+    at
+}
+
+fn identifier(text: &string, start: i32, end: i32) -> bool {
+    if start >= end { return false }
+    for at in start..end {
+        b := text[at]
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' { continue }
+        if at == start || (b != b'-' && b != b'.') { return false }
+    }
+    true
+}
+
+fn finish_paragraph(build: &mut Compiler, current: i32, paragraph: &mut []u8) {
+    if paragraph.len == 0 { return }
+    build.nodes[current].paragraphs.push(bytes.decode(paragraph).unwrap())
+    paragraph.clear()
+}
+
+fn parse_choice(build: &mut Compiler, source: &Source, file: i32, current: i32, line: i32,
+    line_start: i32, start: i32, end: i32) -> Result<(), Error> {
+    text := &source.text
+    target_start := skip_space(text, start, end)
+    target_stop := separator(text, target_start, end)
+    target_end := end_trimmed(text, target_start, target_stop)
+    if !identifier(text, target_start, target_end) {
+        return .Err(diagnostic(source.name, line, target_start - line_start + 1, "invalid choice target id"))
+    }
+    if target_stop == end {
+        return .Err(diagnostic(source.name, line, end - line_start + 1, "expected '|' and a choice label"))
+    }
+    label_start := skip_space(text, target_stop + 1, end)
+    label_stop := separator(text, label_start, end)
+    label_end := end_trimmed(text, label_start, label_stop)
+    if label_start == label_end {
+        return .Err(diagnostic(source.name, line, label_start - line_start + 1, "expected a choice label"))
+    }
+    mut choice := Choice { label: text[label_start..label_end], target: -1, requires: [], sets: [] }
+    mut used := map.Map<i32, bool>::new()
+    mut stop := label_stop
+    while stop < end {
+        at := skip_space(text, stop + 1, end)
+        stop = separator(text, at, end)
+        limit := end_trimmed(text, at, stop)
+        if at == limit || (text[at] != b'?' && text[at] != b'+') || !identifier(text, at + 1, limit) {
+            return .Err(diagnostic(source.name, line, column(text, line_start, at), "expected '?flag' or '+flag'"))
+        }
+        name := text[at + 1..limit]
+        mut flag := build.flags.get(name).unwrap_or(-1)
+        if flag < 0 {
+            flag = build.flags.len()
+            build.flags.put(move name, flag)
+        }
+        if !used.put_new(flag, true) {
+            return .Err(diagnostic(source.name, line, column(text, line_start, at), "a choice may use each flag only once"))
+        }
+        if text[at] == b'?' { choice.requires.push(flag) } else { choice.sets.push(flag) }
+    }
+    build.pending.push(Pending {
+        node: current, choice: build.nodes[current].choices.len, source: file, line: line,
+        column: target_start - line_start + 1, target: text[target_start..target_end]
+    })
+    build.nodes[current].choices.push(move choice)
+    .Ok
+}
+
+fn parse_source(build: &mut Compiler, source: &Source, file: i32) -> Result<(), Error> {
+    text := &source.text
+    mut next := 0
+    mut line := 0
+    mut current := -1
+    mut has_title := false
+    mut paragraph: []u8 = []
+    while next < text.len {
+        line += 1
+        line_start := next
+        while next < text.len && text[next] != b'\n' { next += 1 }
+        at := skip_space(text, line_start, next)
+        end := end_trimmed(text, at, next)
+        if next < text.len { next += 1 }
+        if at == end { finish_paragraph(&mut build, current, &mut paragraph); continue }
+        if end - at >= 2 && text[at] == b'/' && text[at + 1] == b'/' &&
+        (end - at == 2 || space(u8(text[at + 2]))) { continue }
+
+        token := text[at]
+        if token == b'@' {
+            finish_paragraph(&mut build, current, &mut paragraph)
+            id_start := skip_space(text, at + 1, end)
+            if !identifier(text, id_start, end) {
+                return .Err(diagnostic(source.name, line, id_start - line_start + 1, "invalid node id"))
+            }
+            id := text[id_start..end]
+            current = build.nodes.len
+            if !build.ids.put_new(id.clone(), current) {
+                return .Err(diagnostic(source.name, line, id_start - line_start + 1, "duplicate node id '" + id + "'"))
+            }
+            build.nodes.push(Node { id: id.clone(), title: move id, paragraphs: [], choices: [] })
+            has_title = false
+            continue
+        }
+        if current < 0 { return .Err(diagnostic(source.name, line, at - line_start + 1, "expected a node declaration")) }
+        if token == b'=' {
+            finish_paragraph(&mut build, current, &mut paragraph)
+            title := skip_space(text, at + 1, end)
+            if title == end { return .Err(diagnostic(source.name, line, title - line_start + 1, "expected a title")) }
+            if has_title { return .Err(diagnostic(source.name, line, at - line_start + 1, "duplicate node title")) }
+            build.nodes[current].title = text[title..end]
+            has_title = true
+        } else if token == b'>' {
+            finish_paragraph(&mut build, current, &mut paragraph)
+            parse_choice(&mut build, source, file, current, line, line_start, at + 1, end)?
+        } else {
+            if paragraph.len > 0 { paragraph.push(b'\n') }
+            bytes.append_utf8(&mut paragraph, text[at..end])
+        }
+    }
+    finish_paragraph(&mut build, current, &mut paragraph)
+    .Ok
+}
+
+fn layout(build: &Compiler) -> u64 {
+    mut layout := hash.Hasher::new()
+    layout.write_i64(i64(build.nodes.len))
+    for node in &build.nodes {
+        layout.write_i64(i64(node.id.len))
+        layout.write_str(node.id)
+    }
+    layout.write_i64(i64(build.flags.len()))
+    for i in 0..build.flags.len() {
+        name := build.flags.key_at(i)
+        layout.write_i64(i64(name.len))
+        layout.write_str(name)
+    }
+    layout.finish()
+}
+
+// File order defines node indices and the order in which flags are interned.
+// Targets may refer to later nodes in any of the input files.
+pub fn compile(sources: &[]Source) -> Result<Graph, Error> {
+    mut build := Compiler { nodes: [], ids: map.Map<string, i32>::new(), flags: map.Map<string, i32>::new(), pending: [] }
+    for i in 0..sources.len { parse_source(&mut build, &sources[i], i)? }
+    if build.nodes.len == 0 {
+        file := if sources.len == 0 { "<story>" } else { sources[0].name.clone() }
+        return .Err(diagnostic(file, 1, 1, "story contains no nodes"))
+    }
+    for link in &build.pending {
+        target := build.ids.get(link.target).unwrap_or(-1)
+        if target < 0 {
+            return .Err(diagnostic(sources[link.source].name, link.line, link.column, "undefined node id '" + link.target + "'"))
+        }
+        build.nodes[link.node].choices[link.choice].target = target
+    }
+    compiled_layout := layout(&build)
+    .Ok(Graph { nodes: move build.nodes, ids: move build.ids, flags: move build.flags, layout: compiled_layout })
+}
