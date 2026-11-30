@@ -30,6 +30,7 @@ import .gpu_programs
 import vk.enums as enums
 import .headless as headless
 import .ibl as ibl
+import .mesh_uniforms
 import vk.layout as vk
 import .pipeline as pipeline
 import .programs
@@ -90,6 +91,8 @@ unsafe fn initialize(r: &mut state.Renderer, title: string, width: i32, height: 
     if step != .Ready { return step }
     if state.set_sky(&mut r, &gfx.no_sky()).is_err() { return .Shadow }
     step = texture.setup(&mut r)
+    if step != .Ready { return step }
+    step = mesh_uniforms.setup(&mut r)
     if step != .Ready { return step }
     step = pipeline.setup(&mut r)
     if step != .Ready { return step }
@@ -296,7 +299,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     vertex_bytes := request.mesh_bytes
     slot := r.current
     trace_step(&r, "frame " + r.frameIndex.str() + " slot " + slot.str() + " wait fence")
-    // The CPU is about to reuse the mapped mesh, UI and light buffers shared by both slots.
+    // The CPU is about to reuse the mapped buffers shared by both slots.
     for i in 0..state.FRAME_COUNT {
         waited := device.wait_slot(&mut r, i)
         if waited != 0 { return .Err(gpu_error("waiting for the frame fence failed", waited)) }
@@ -369,6 +372,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     }
     // Per-frame cursors: every stream is appended anew, by the frame itself.
     r.vertexCursor = 0
+    mesh_uniforms.reset(&mut r)
     ui.reset(&mut r)
     mut begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo::new()
     begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
@@ -466,7 +470,8 @@ unsafe fn mesh_material(r: &mut state.Renderer, draw: &gfx.MeshDraw) -> Result<(
         return .Err("the frame's material descriptor sets are used up")
     }
     slot := r.current
-    push := draw_data.pack_mesh(draw, textures.normal.id != 0)
+    constants := draw_data.pack_mesh(draw, textures.normal.id != 0)
+    (uniform_set, offset) := mesh_uniforms.write(&mut r, &constants)?
     selected := if state.pass(&r) == .Target {
         if draw.surface == .Blended { r.targets.blended } else { r.targets.opaque }
     } else {
@@ -474,8 +479,9 @@ unsafe fn mesh_material(r: &mut state.Renderer, draw: &gfx.MeshDraw) -> Result<(
     }
     r.api.CmdBindPipeline(r.commands[slot], 0, selected)
     programs.restore_scene(&mut r)
-    r.api.CmdBindDescriptorSets(r.commands[slot], 0, r.pipelineLayout, 1, 1, addr(&material_set), 0, ptr(0))
-    r.api.CmdPushConstants(r.commands[slot], r.pipelineLayout, enums.shader_stage(.VertexFragment), 0, draw_data.MESH_BYTES, addr(&push))
+    sets := [material_set, uniform_set]
+    r.api.CmdBindDescriptorSets(r.commands[slot], enums.pipeline_bind_point(.Graphics), r.pipelineLayout, 1, 2,
+        addr(&sets[0]), 1, addr(&offset))
     .Ok
 }
 
@@ -1102,6 +1108,7 @@ unsafe fn teardown(r: &mut state.Renderer) {
         programs.destroy(&mut r)
         gpu_programs.destroy(&r)
         pipeline.destroy(&mut r)
+        mesh_uniforms.destroy(&mut r)
         ibl.destroy(&mut r)
         geometry.destroy(&mut r)
         buffers.destroy(&mut r)

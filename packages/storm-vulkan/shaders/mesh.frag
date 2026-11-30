@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "display.glsl"
+#include "draw.glsl"
+#include "light.glsl"
 // Cook-Torrance metallic-roughness PBR with split-sum image-based lighting.
 //
 // Lighting comes from three places that all agree on the same sky model:
@@ -11,28 +13,7 @@
 // The environment is rendered once from the sky dome (env.frag), so metals
 // reflect the real sky: a horizon line, a sun highlight and blur that grows
 // with roughness. ACES tonemap, then gamma.
-layout(push_constant, std430) uniform Push {
-    mat4 mvp;
-    mat4 model;
-    vec4 base_color;
-    vec4 params;          // metallic, roughness, emissive, shadows enabled
-    vec4 camera_pos;      // xyz = eye position in world space
-    vec4 emissive_factor; // rgb scales the emissive map, w = its strength
-    vec4 occlusion;       // x = occlusionTexture.strength, y = normalTexture.scale
-    vec4 sightline;       // xyz = eye to subject, w = outer radius at subject
-} push;
-
 layout(set = 0, binding = 0) uniform sampler2D shadow_map;
-// The frame's values, the same block the vertex stage reads: written once
-// per frame, not once per draw.
-layout(set = 0, binding = 1) uniform Light {
-    mat4 light_vp;       // sun view-projection
-    vec4 light_dir_c;    // xyz towards the sun, w = dot(light_origin, dir)
-    vec4 sun_direction;  // xyz towards the sun, w = intensity
-    vec4 sun_color;      // rgb, w = diffuse_fill
-    vec4 zenith;
-    vec4 horizon;
-} light;
 layout(set = 0, binding = 2) uniform samplerCube prefiltered_env;
 layout(set = 0, binding = 3) uniform samplerCube irradiance_map;
 layout(set = 0, binding = 4) uniform sampler2D brdf_lut;
@@ -180,7 +161,7 @@ bool clears_sightline(vec3 offset, vec3 axis, float radius, vec2 pixel) {
 }
 
 void main() {
-    if (clears_sightline(world_position - vertex_camera, push.sightline.xyz, push.sightline.w, gl_FragCoord.xy)) { discard; }
+    if (clears_sightline(world_position - vertex_camera, draw.sightline.xyz, draw.sightline.w, gl_FragCoord.xy)) { discard; }
     vec3 n = normalize(world_normal);
     // The shadow map sees the geometry alone (Filament #7155): its normal-offset
     // bias takes the geometric normal, never the mapped one. A mapped normal

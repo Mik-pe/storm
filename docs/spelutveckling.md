@@ -259,9 +259,9 @@ så att en ny spelversion kan ersätta den förra på disk.
 
 Nattpost och Arcade använder systemets Metal på Mac. På Linux använder
 de glibc. För att öppna ett spelfönster på Linux behövs SDL2
-(`libSDL2-2.0.so.0`), Vulkan (`libvulkan.so.1`) med en drivrutin som
-stöder minst 224 byte push-konstanter och ett typsnitt som DejaVu Sans
-eller Liberation Sans. Nattposts textläge går att spela med `--headless`.
+(`libSDL2-2.0.so.0`), Vulkan (`libvulkan.so.1`) med en fungerande drivrutin
+och ett typsnitt som DejaVu Sans eller Liberation Sans. Nattposts textläge
+går att spela med `--headless`.
 
 ### Publicera en nedladdningsbar Mac-app
 
