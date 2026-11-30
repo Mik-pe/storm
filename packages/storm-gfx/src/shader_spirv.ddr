@@ -3,9 +3,9 @@
 import std.array as array
 import std.map as map
 
-pub struct Binding { slot: i32, kind: i32, read: bool, write: bool, min_bytes: i32 }
+pub struct Binding { slot: i32, kind: i32, read: bool, write: bool, declared_bytes: i32, min_bytes: i32 }
+pub struct Interface { bindings: []Binding, attributes: []Attribute, colors: i32, packed_arrays: bool }
 pub struct Attribute { location: i32, components: i32 }
-pub struct Interface { bindings: []Binding, attributes: []Attribute, colors: i32 }
 
 struct Decoration {
     seen: u32,
@@ -146,53 +146,111 @@ fn float_components(words: &[]u32, index: &Index, id: u32) -> Result<i32, string
     .Err("shader color and vertex components must be 32-bit floats")
 }
 
-fn member_size(words: &[]u32, index: &Index, id: u32, field: &Decoration, depth: i32) -> Result<i64, string> {
+// The authored extent is what SPIR-V reflection reports. The minimum
+// binding includes physical vector/array storage and the block's tail padding.
+struct Layout {
+    declared_bytes: i64,
+    bind_bytes: i64,
+    alignment: i64,
+    packed: bool,
+    packed_arrays: bool,
+}
+
+fn aligned(bytes: i64, alignment: i64) -> i64 {
+    ((bytes + alignment - 1) / alignment) * alignment
+}
+
+fn stride_alignment(stride: i64) -> i64 {
+    if stride % 16 == 0 { return 16 }
+    if stride % 8 == 0 { return 8 }
+    4
+}
+
+fn value_layout(bytes: i64, alignment: i64) -> Layout {
+    Layout { declared_bytes: bytes, bind_bytes: bytes, alignment: alignment, packed: false, packed_arrays: false }
+}
+
+fn member_layout(words: &[]u32, index: &Index, id: u32, field: &Decoration, room: i64, runtime: bool, depth: i32) -> Result<Layout, string> {
     if depth > 32 { return .Err("shader block nesting is too deep") }
     at := definition(words, index, id)?
     op := opcode(words, at)
     n := count(words, at)
     scalar := scalar_size(words, at)
-    if scalar > 0 { return .Ok(i64(scalar)) }
+    if scalar > 0 { return .Ok(value_layout(i64(scalar), i64(scalar))) }
     if op == 23 && n == 4 && words[at + 3] >= 2 && words[at + 3] <= 4 {
         element := definition(words, index, words[at + 2])?
         size := scalar_size(words, element)
-        if size > 0 { return .Ok(i64(size) * i64(words[at + 3])) }
+        if size > 0 {
+            bytes := i64(size) * i64(words[at + 3])
+            alignment: i64 = if bytes == 12 { 16 } else { bytes }
+            packed := room < alignment || i64(field.offset) % alignment != 0
+            return .Ok(Layout { declared_bytes: bytes, bind_bytes: if packed { bytes } else { alignment },
+                alignment: if packed { i64(size) } else { alignment }, packed: packed, packed_arrays: false })
+        }
     }
     if op == 24 && n == 4 && field.matrix_stride > 0 && words[at + 3] >= 2 && words[at + 3] <= 4 {
         column := definition(words, index, words[at + 2])?
         columns := i64(words[at + 3])
         if opcode(words, column) != 23 || count(words, column) != 4 { return .Err("invalid shader matrix type") }
-        _ := float_components(words, index, words[at + 2])?
-        items := if field.row_major { i64(words[column + 3]) } else { columns }
-        return .Ok(i64(field.matrix_stride) * items)
+        rows := i64(float_components(words, index, words[at + 2])?)
+        items := if field.row_major { rows } else { columns }
+        lanes := if field.row_major { columns } else { rows }
+        stride := i64(field.matrix_stride)
+        if stride < lanes * 4 || stride % 4 != 0 { return .Err("shader matrix stride is smaller than its vector") }
+        return .Ok(value_layout(stride * items, stride_alignment(stride)))
     }
     if (op == 28 && n == 4) || (op == 29 && n == 3) {
-        stride := index.decorations[i32(id)].stride
-        if stride <= 0 { return .Err("shader array has no storage stride") }
-        element := member_size(words, index, words[at + 2], field, depth + 1)?
-        if element <= 0 || element > i64(stride) { return .Err("shader array stride is smaller than its element") }
-        if op == 29 { return .Ok(0) }
-        len := literal(words, index, words[at + 3])?
-        return .Ok(i64(stride) * len)
+        stride := i64(index.decorations[i32(id)].stride)
+        if stride <= 0 || stride % 4 != 0 { return .Err("shader array has no valid storage stride") }
+        mut stored := field.clone()
+        stored.offset = 0
+        element := member_layout(words, index, words[at + 2], &stored, stride, false, depth + 1)?
+        if element.declared_bytes <= 0 || element.bind_bytes > stride { return .Err("shader array stride is smaller than its element") }
+        if op == 29 && !runtime { return .Err("runtime array must end a storage buffer block") }
+        items := if op == 29 { i64(1) } else { literal(words, index, words[at + 3])? }
+        element_type := definition(words, index, words[at + 2])?
+        element_op := opcode(words, element_type)
+        // Primitive arrays can widen their vector lanes to the recorded stride.
+        // Struct and nested-array elements carry the alignment of their fields.
+        alignment := if element_op == 30 || element_op == 28 { element.alignment } else { stride_alignment(stride).max(element.alignment) }
+        return .Ok(Layout { declared_bytes: if op == 29 { 0 } else { stride * items }, bind_bytes: stride * items,
+            alignment: alignment, packed: element.packed,
+            packed_arrays: element.packed_arrays || (element_op == 30 && element.packed && element.bind_bytes < stride) })
     }
-    if op == 30 { return block_size(words, index, id, depth + 1) }
+    if op == 30 { return block_layout(words, index, id, false, depth + 1) }
     .Err("unsupported shader block member type")
 }
 
-fn block_size(words: &[]u32, index: &Index, id: u32, depth: i32) -> Result<i64, string> {
+fn block_layout(words: &[]u32, index: &Index, id: u32, runtime: bool, depth: i32) -> Result<Layout, string> {
     if depth > 32 { return .Err("shader block nesting is too deep") }
     at := definition(words, index, id)?
     if opcode(words, at) != 30 { return .Err("shader block must be a struct") }
-    mut extent: i64 = 0
-    for member in 0..count(words, at) - 2 {
+    members := count(words, at) - 2
+    mut result := value_layout(0, 1)
+    for member in 0..members {
         field := index.members.get_or(member_key(i32(id), member), no_decoration())
         if field.offset < 0 { return .Err("shader block member has no offset") }
-        size := member_size(words, index, words[at + member + 2], &field, depth + 1)?
-        if size > 2147483647 { return .Err("shader block size is out of range") }
-        extent = extent.max(i64(field.offset) + size)
+        offset := i64(field.offset)
+        last := member == members - 1
+        next := if last { i64(2147483647) } else {
+            i64(index.members.get_or(member_key(i32(id), member + 1), no_decoration()).offset)
+        }
+        if next < offset { return .Err("shader block member offsets are not ordered") }
+        layout := member_layout(words, index, words[at + member + 2], &field, next - offset, runtime && last, depth + 1)?
+        if layout.bind_bytes > 2147483647 || layout.declared_bytes > 2147483647 {
+            return .Err("shader block size is out of range")
+        }
+        result.declared_bytes = result.declared_bytes.max(offset + layout.declared_bytes)
+        result.bind_bytes = result.bind_bytes.max(offset + layout.bind_bytes)
+        result.alignment = result.alignment.max(layout.alignment)
+        result.packed = result.packed || layout.packed
+        result.packed_arrays = result.packed_arrays || layout.packed_arrays
     }
-    if extent > 2147483647 { return .Err("shader block size is out of range") }
-    .Ok(extent)
+    result.bind_bytes = aligned(result.bind_bytes, result.alignment)
+    if result.bind_bytes > 2147483647 || result.declared_bytes > 2147483647 {
+        return .Err("shader block size is out of range")
+    }
+    .Ok(result)
 }
 
 fn sampled(words: &[]u32, index: &Index, id: u32) -> Result<(), string> {
@@ -219,27 +277,29 @@ fn buffer_access(words: &[]u32, index: &Index, id: u32, declared: &Decoration) -
     .Ok([read && !declared.nonreadable, write && !declared.nonwritable])
 }
 
-fn binding(words: &[]u32, index: &Index, value_id: u32, storage: u32, target: u32, mode: u32) -> Result<Binding, string> {
+fn binding(words: &[]u32, index: &Index, value_id: u32, storage: u32, target: u32, mode: u32) -> Result<(Binding, bool), string> {
     decorated := &index.decorations[i32(value_id)]
     if decorated.descriptor_set != 0 || decorated.slot < 0 || decorated.slot >= 16 {
         return .Err("shader resources must use set 0 bindings 0..15")
     }
     if storage == 0 {
         sampled(words, index, target)?
-        return .Ok(Binding { slot: decorated.slot, kind: 3, read: true, write: false, min_bytes: 0 })
+        return .Ok((Binding { slot: decorated.slot, kind: 3, read: true, write: false, declared_bytes: 0, min_bytes: 0 }, false))
     }
     _ := definition(words, index, target)?
     record := &index.decorations[i32(target)]
     is_storage := (storage == 2 && record.buffer_block && !record.block) || (storage == 12 && record.block && !record.buffer_block)
     if !is_storage && !(storage == 2 && record.block && !record.buffer_block) { return .Err("shader buffer must declare a block type") }
-    size := block_size(words, index, target, 0)?
+    layout := block_layout(words, index, target, is_storage, 0)?
     if is_storage {
         access := buffer_access(words, index, target, decorated)?
         if (!access[0] && !access[1]) || (mode != 5 && access[1]) { return .Err("invalid storage buffer access for shader stage") }
-        return .Ok(Binding { slot: decorated.slot, kind: 2, read: access[0], write: access[1], min_bytes: i32(size) })
+        return .Ok((Binding { slot: decorated.slot, kind: 2, read: access[0], write: access[1],
+            declared_bytes: i32(layout.declared_bytes), min_bytes: i32(layout.bind_bytes) }, layout.packed_arrays))
     }
-    if size == 0 { return .Err("uniform shader block must contain data") }
-    .Ok(Binding { slot: decorated.slot, kind: 1, read: true, write: false, min_bytes: i32(size) })
+    if layout.bind_bytes == 0 { return .Err("uniform shader block must contain data") }
+    .Ok((Binding { slot: decorated.slot, kind: 1, read: true, write: false,
+        declared_bytes: i32(layout.declared_bytes), min_bytes: i32(layout.bind_bytes) }, layout.packed_arrays))
 }
 
 pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
@@ -248,6 +308,7 @@ pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
     mut attributes: [i32; 16] = [0; 16]
     mut colors: [bool; 4] = [false; 4]
     mut color_count := 0
+    mut packed_arrays := false
     for id in 1..index.definitions.len {
         at := index.definitions[id]
         if at < 0 || opcode(words, at) != 59 { continue }
@@ -266,7 +327,8 @@ pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
         }
         target := words[pointer + 3]
         if is_binding {
-            found := binding(words, &index, u32(id), storage, target, mode)?
+            (found, guarded) := binding(words, &index, u32(id), storage, target, mode)?
+            packed_arrays = packed_arrays || guarded
             if bindings[found.slot].is_some() { return .Err("duplicate shader binding") }
             bindings[found.slot] = .Some(found)
         } else {
@@ -284,7 +346,7 @@ pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
         }
     }
     for i in 0..color_count { if !colors[i] { return .Err("shader color locations must be consecutive starting at 0") } }
-    mut result := Interface { bindings: [], attributes: [], colors: color_count }
+    mut result := Interface { bindings: [], attributes: [], colors: color_count, packed_arrays: packed_arrays }
     for value in bindings { match value { .Some(found) => { result.bindings.push(found) }, .None => {} } }
     for i in 0..attributes.len {
         if attributes[i] > 0 { result.attributes.push(Attribute { location: i, components: attributes[i] }) }

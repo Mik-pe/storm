@@ -1,0 +1,69 @@
+import ..gfx
+import ..shaders
+import std.bytes
+
+fn required(ok: bool, message: string) -> Result<(), string> {
+    if !ok { return .Err(message.clone()) }
+    .Ok
+}
+
+fn raw_words(words: &[]i32) -> []u8 {
+    mut data: []u8 = []
+    for value in words { bytes.append_le(&mut data, i64(value), 4) }
+    data
+}
+
+fn entries(changed: bool) -> []u8 {
+    mut data: []u8 = []
+    for row in 0..4 {
+        for field in 0..8 {
+            mut value := f32(10 * row + field)
+            if changed && row == 1 && field == 3 { value = 30.0 }
+            bytes.append_le(&mut data, i64(value.to_bits()), 4)
+        }
+    }
+    data
+}
+
+pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    image: []u8 = @embed_bytes("tests/shaders/packed-layout.stormshader")
+    program := shaders.decode_compute(&image)?
+    pipeline := device.create_compute_pipeline(&program)?
+    defer { _ := device.release_compute_pipeline(pipeline) }
+
+    parameters := raw_words(&[3, 0, 0, 0, 7, 0, 0, 0])
+    tail := raw_words(&[20, 0, 0, 0, 1, 5, 0, 0])
+    storage := gfx.storage_buffer()
+    uniform := gfx.uniform_buffer()
+    records := device.create_buffer(&gfx.BufferDesc { size: 128, usage: storage }, &entries(false))?
+    defer { _ := device.release_buffer(records) }
+    values := device.create_buffer(&gfx.BufferDesc { size: 32, usage: uniform }, &parameters)?
+    defer { _ := device.release_buffer(values) }
+    samples := device.create_buffer(&gfx.BufferDesc { size: 32, usage: storage }, &tail)?
+    defer { _ := device.release_buffer(samples) }
+    empty: []u8 = []
+    report := device.create_buffer(&gfx.BufferDesc { size: 16, usage: storage }, &raw_words(&[0, 0, 0, 0]))?
+    defer { _ := device.release_buffer(report) }
+    short_uniform := device.create_buffer(&gfx.BufferDesc { size: 20, usage: uniform }, &empty)?
+    defer { _ := device.release_buffer(short_uniform) }
+    short_tail := device.create_buffer(&gfx.BufferDesc { size: 16, usage: storage }, &empty)?
+    defer { _ := device.release_buffer(short_tail) }
+
+    device.begin()?
+    groups: [i32; 3] = [1, 1, 1]
+    mut bindings: []gfx.Binding = [gfx.bind_buffer(0, records), gfx.bind_buffer(1, short_uniform),
+        gfx.bind_buffer(2, samples), gfx.bind_buffer(3, report)]
+    required(device.dispatch(pipeline, groups, &bindings).is_err(), "short uniform block was accepted")?
+    bindings[1] = gfx.bind_buffer(1, values)
+    bindings[2] = gfx.bind_buffer(2, short_tail)
+    required(device.dispatch(pipeline, groups, &bindings).is_err(), "short trailing runtime array was accepted")?
+    bindings[2] = gfx.bind_buffer(2, samples)
+    device.dispatch(pipeline, groups, &bindings)?
+    _ := device.end()?
+
+    actual := device.read_buffer(records)?
+    required(actual == entries(true), "packed array write hit the wrong element or neighbor")?
+    result := device.read_buffer(report)?
+    expected := raw_words(&[f32(13.0).to_bits(), f32(23.0).to_bits(), f32(28.0).to_bits(), 0])
+    required(result == expected, "packed array reads or padded buffer offsets differed")
+}

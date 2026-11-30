@@ -8,6 +8,7 @@ import std.fs as fs
 import std.json as json
 import std.path as path
 import std.process as process
+import std.text as text
 import sys
 
 struct Stage { code: []u8, source: string }
@@ -16,6 +17,17 @@ fn run(tool: string, move arguments: []string) -> Result<string, string> {
     proc := process.run(tool, move arguments)
     if !proc.ok || proc.code != 0 { return .Err(tool + " failed\n" + proc.stdout_text() + proc.stderr_text()) }
     .Ok(proc.stdout_text())
+}
+
+fn cross(move arguments: []string) -> Result<string, string> {
+    override := process.env("STORM_SPIRV_CROSS").unwrap_or_default()
+    if override.len > 0 { return run(override, move arguments) }
+    home_dir := process.env("HOME").unwrap_or_default()
+    if home_dir.len > 0 {
+        cached := path.join(home_dir, ".cache/storm/spirv-cross/78b75e2d99ccf038fd525ba1effad3ebe7b6aeb4/spirv-cross")
+        if sys.metadata(cached).is_file { return run(cached, move arguments) }
+    }
+    run("spirv-cross", move arguments)
 }
 
 fn compile(file: string, kind: string, include_dir: string, output: string, defines: []string) -> Result<(), string> {
@@ -29,7 +41,7 @@ fn compile(file: string, kind: string, include_dir: string, output: string, defi
 }
 
 fn interface(file: string, vertex: bool) -> Result<string, string> {
-    text := run("spirv-cross", [file.clone(), "--reflect"])?
+    text := cross([file.clone(), "--reflect"])?
     doc := json.Doc::parse_text(text)
     if !doc.ok { return .Err("invalid shader reflection") }
     for (key, _) in doc.members(doc.root) {
@@ -81,7 +93,7 @@ fn interface(file: string, vertex: bool) -> Result<string, string> {
 fn stage(file: string, translated: string, kind: string, entry: string) -> Result<Stage, string> {
     result := sys.read_u8(file)
     if !result.ok { return .Err("cannot read " + file) }
-    source := run("spirv-cross", [translated.clone(), "--msl", "--msl-version", "20100",
+    source := cross([translated.clone(), "--msl", "--msl-version", "20100",
         "--rename-entry-point", "main", entry.clone(), kind.clone()])?
     .Ok(Stage { code: result.value, source: move source })
 }
@@ -136,14 +148,41 @@ fn compile_pair(vert: string, frag: string, dir: string) -> Result<[]u8, string>
     .Ok(move result)
 }
 
+// Some translator versions emit a native array whose element got smaller
+// when a three-lane vector was packed. Test the compiler only when this shader
+// actually needs the fix. Use identical translation options for both stages.
+fn verify_packed_arrays(dir: string) -> Result<(), string> {
+    input := path.join(dir, "packed-array.comp")
+    file := path.join(dir, "packed-array.spv")
+    probe := """
+        #version 450
+        layout(local_size_x=1) in;
+        struct ProbeEntry { vec3 direction; float gain; float seed; };
+        layout(set=0,binding=0,std430) buffer Probe { ProbeEntry items[]; } probe;
+        void main() { probe.items[2].seed = probe.items[1].gain; }
+        """
+    if !sys.write_text(input, probe).ok { return .Err("cannot write the shader layout compiler probe") }
+    compile(input, "comp", dir, file, [])?
+    native := portable_msl(file, "comp", "storm_compute")?
+    if !text.find(native, "spvPaddedArrayElement<ProbeEntry, 32> items").is_some() {
+        return .Err("spirv-cross does not preserve shader packed struct array stride; use a fixed compiler with STORM_SPIRV_CROSS")
+    }
+    .Ok
+}
+
+fn portable_msl(file: string, mode: string, entry: string) -> Result<string, string> {
+    cross([file.clone(), "--msl", "--msl-version", "20100", "--msl-decoration-binding",
+        "--rename-entry-point", "main", entry.clone(), mode.clone()])
+}
+
 fn portable_stage(input: string, mode: string, entry: string, stage: profile.Stage, dir: string) -> Result<(Stage, profile.Interface), string> {
     file := path.join(dir, mode + ".spv")
     compile(input, mode, path.dirname(input), file, [])?
-    reflection := profile.reflect(run("spirv-cross", [file.clone(), "--reflect"])?, stage)?
+    mut reflection := profile.reflect(cross([file.clone(), "--reflect"])?, stage)?
     code := sys.read_u8(file)
     if !code.ok { return .Err("cannot read " + file) }
-    source := run("spirv-cross", [file, "--msl", "--msl-version", "20100", "--msl-decoration-binding",
-        "--rename-entry-point", "main", entry.clone(), mode.clone()])?
+    if profile.portable_sizes(&code.value, stage, &mut reflection)? { verify_packed_arrays(dir)? }
+    source := portable_msl(file, mode, entry)?
     .Ok((Stage { code: code.value, source: move source }, move reflection))
 }
 
