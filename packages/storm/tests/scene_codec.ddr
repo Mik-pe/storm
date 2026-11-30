@@ -11,6 +11,7 @@ import std.text as text
 import sys
 
 const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
+const HEADER_V2: string = "{\"format\":\"storm.scene\",\"version\":2,\"nodes\":"
 
 @test fn scene_document_round_trips_hierarchy_and_render_components() {
     mut graph := scene.Graph::new()
@@ -85,7 +86,7 @@ const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
 
 @test fn scene_document_rejects_invalid_schema_and_references() {
     assert(codec.decode(HEADER + "[]").is_err())
-    assert(codec.decode("{\"format\":\"storm.scene\",\"version\":2,\"nodes\":[]}").is_err())
+    assert(codec.decode("{\"format\":\"storm.scene\",\"version\":3,\"nodes\":[]}").is_err())
     assert(codec.decode("{\"version\":1,\"nodes\":[]}").is_err())
     assert(codec.decode(HEADER + "{}}").is_err())
     assert(codec.decode(HEADER + "[{\"name\":\"a\",\"name\":\"b\"}]}").is_err())
@@ -115,6 +116,89 @@ const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
     assert(codec.decode(HEADER + "[{\"shape\":\"mesh\",\"mesh\":{\"source\":1}},{\"shape\":\"mesh\",\"mesh\":{\"source\":0}}]}").is_err())
 }
 
+@test fn version_two_round_trips_roles_and_colliders_independently_of_render_shapes() {
+    original := HEADER_V2 + "[{\"name\":\"Editable label\",\"role\":\"game.Solid_box-42\",\"collider\":{\"shape\":\"box\",\"half_extents\":[1,2,3]}}," +
+    "{\"parent\":0,\"shape\":\"plane\",\"collider\":{\"shape\":\"sphere\",\"radius\":0.001}},{\"role\":\"game.start\"}]}"
+    loaded := codec.decode(original).unwrap()
+    encoded := codec.encode(&loaded).unwrap()
+    reopened := codec.decode(encoded).unwrap()
+    assert(reopened.graph.document_version() == .Current && codec.encode(&reopened).unwrap() == encoded)
+    box := reopened.graph.find("Editable label").unwrap()
+    assert(reopened.graph.role(box).unwrap() == "game.Solid_box-42" && reopened.graph.shape(box).is_none())
+    match reopened.graph.collider(box).unwrap() {
+        .Box(half) => { assert(half.x == 1.0 && half.y == 2.0 && half.z == 3.0) },
+        .Sphere(_) => { assert(false) },
+    }
+    for node in reopened.graph.nodes() {
+        if reopened.graph.parent_of(node).is_some() {
+            assert(reopened.graph.shape(node).unwrap() == .Plane && reopened.graph.role(node).is_none())
+            match reopened.graph.collider(node).unwrap() {
+                .Sphere(radius) => { assert(radius == 0.001) },
+                .Box(_) => { assert(false) },
+            }
+        } else if node.index != box.index {
+            assert(reopened.graph.role(node).unwrap() == "game.start" && reopened.graph.collider(node).is_none())
+        }
+    }
+}
+
+@test fn version_two_refuses_invalid_roles_and_collider_payloads() {
+    for node in [
+        "{\"role\":null}",
+        "{\"role\":\"\"}",
+        "{\"role\":\"a b\"}",
+        "{\"role\":\"a/b\"}",
+        "{\"role\":\"a\\u0000b\"}",
+        "{\"role\":\"a\",\"role\":\"b\"}",
+        "{\"collider\":null}",
+        "{\"collider\":{\"shape\":\"sphere\"}}",
+        "{\"collider\":{\"shape\":\"sphere\",\"radius\":-1}}",
+        "{\"collider\":{\"shape\":\"sphere\",\"radius\":1e100}}",
+        "{\"collider\":{\"shape\":\"sphere\",\"radius\":1,\"half_extents\":[1,2,3]}}",
+        "{\"collider\":{\"shape\":\"box\"}}",
+        "{\"collider\":{\"shape\":\"box\",\"half_extents\":[1,2]}}",
+        "{\"collider\":{\"shape\":\"box\",\"half_extents\":[1,2,0]}}",
+        "{\"collider\":{\"shape\":\"box\",\"half_extents\":[1,2,false]}}",
+        "{\"collider\":{\"shape\":\"box\",\"half_extents\":[1,2,3],\"radius\":1}}",
+    ] { assert(codec.decode(HEADER_V2 + "[" + node + "]}").is_err()) }
+    mut longest := ""
+    for _ in 0..scene.ROLE_MAX_BYTES { longest += "a" }
+    assert(scene.valid_role(longest) && !scene.valid_role(longest + "a"))
+    assert(codec.decode(HEADER + "[{\"role\":\"game.start\"}]}").is_err())
+    assert(codec.decode(HEADER + "[{\"collider\":{\"shape\":\"sphere\",\"radius\":1}}]}").is_err())
+}
+
+@test fn collider_dimensions_round_trip_at_both_f32_limits() {
+    mut graph := scene.Graph::new()
+    node := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    assert(graph.set_collider(node, .Some(.Box(core.vec3(f32.from_bits(1), f32.from_bits(0x7f7fffff), 0.5)))))
+    document := codec.Document { graph: move graph, sky: .None, camera: .None }
+    reopened := codec.decode(codec.encode(&document).unwrap()).unwrap()
+    match reopened.graph.collider(reopened.graph.nodes()[0]).unwrap() {
+        .Box(half) => { assert(half.x.to_bits() == 1 && half.y.to_bits() == 0x7f7fffff && half.z == 0.5) },
+        .Sphere(_) => { assert(false) },
+    }
+}
+
+@test fn a_legacy_scene_keeps_its_format_until_metadata_is_present_and_v2_stays_v2() {
+    mut legacy := codec.decode(HEADER + "[{\"name\":\"Relay test\",\"shape\":\"sphere\"}]}").unwrap()
+    node := legacy.graph.nodes()[0]
+    assert(legacy.graph.document_version() == .Legacy)
+    assert(legacy.graph.role(node).is_none() && legacy.graph.collider(node).is_none())
+    pristine := codec.encode(&legacy).unwrap()
+    assert(codec.decode(pristine).unwrap().graph.document_version() == .Legacy)
+
+    assert(legacy.graph.set_role(node, .Some("game.relay")))
+    assert(legacy.graph.set_role(node, .None))
+    assert(codec.encode(&legacy).unwrap() == pristine)
+    assert(legacy.graph.set_collider(node, .Some(.Sphere(0.7))))
+    assert(legacy.graph.document_version() == .Current)
+    mut migrated := codec.decode(codec.encode(&legacy).unwrap()).unwrap()
+    assert(migrated.graph.document_version() == .Current)
+    assert(migrated.graph.set_collider(migrated.graph.nodes()[0], .None))
+    assert(codec.decode(codec.encode(&migrated).unwrap()).unwrap().graph.document_version() == .Current)
+}
+
 @test fn scene_file_rebases_external_assets_when_saving_to_another_directory() {
     root := fs.temp_dir("storm-document-")
     assert(root.ok)
@@ -132,6 +216,7 @@ const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
     written := file.read_source(destination).unwrap()
     assert(text.contains(written, "../textures/stone.png"))
     reopened := file.load(destination).unwrap()
+    assert(reopened.graph.document_version() == .Legacy)
     new_nodes := reopened.graph.nodes()
     assert(reopened.graph.texture_sources().get(new_nodes[0]).base.clone().unwrap().path == absolute.path)
 }

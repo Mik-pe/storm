@@ -1,4 +1,7 @@
 import ..src.scene as scene
+import ..src.scene.collision
+import ..src.math.quat
+import ..src.physics.world
 import gfx
 
 // Option<enum> has no Eq in Dunder; pattern-match instead.
@@ -171,10 +174,15 @@ import ..src.math as core
     assert(g.transform_value(e, .Y) == 2.0)
     assert(g.transform_value(e, .ScaleX) == 1.0)
     assert(g.set_transform_value(e, .Y, 7.0))
+    assert(g.set_transform_value(e, .RotationX, -0.375))
     assert(g.set_transform_value(e, .Rotation, 0.5))
+    assert(g.set_transform_value(e, .RotationZ, 0.125))
     assert(g.set_transform_value(e, .ScaleZ, 0.05))
     assert(g.local(e).position.y == 7.0)
-    assert(g.local(e).rotation_y == 0.5)
+    assert(g.local(e).rotation_x == -0.375 && g.local(e).rotation_y == 0.5 && g.local(e).rotation_z == 0.125)
+    assert(g.transform_value(e, .RotationX) == -0.375)
+    assert(g.transform_value(e, .Rotation) == 0.5)
+    assert(g.transform_value(e, .RotationZ) == 0.125)
     assert(g.local(e).scale.z == 0.05)
 }
 
@@ -498,6 +506,105 @@ import .scene_animation as _
     }
     assert(worst < 0.44)
     assert(worst > 0.43)
+}
+
+@test fn roles_and_colliders_survive_detach_restore_and_entity_reuse() {
+    mut graph := scene.Graph::new()
+    origin := core.vec3(0.0, 0.0, 0.0)
+    node := graph.create_root(origin)
+    assert(graph.set_name(node, "Display name"))
+    assert(graph.set_role(node, .Some("game.Relay_1-special")))
+    assert(!graph.set_role(node, .Some("invalid role")))
+    assert(graph.set_collider(node, .Some(.Sphere(0.75))))
+    assert(!graph.set_collider(node, .Some(.Sphere(f32.from_bits(0x7f800000)))))
+    assert(graph.set_shape(node, .Plane))
+    assert(graph.remove_shape(node))
+
+    saved := graph.take_node(node).unwrap()
+    assert(graph.role(node).is_none() && graph.collider(node).is_none())
+    restored := graph.restore_node(move saved)
+    assert(restored.index == node.index && restored.generation == node.generation)
+    assert(graph.name(node) == "Display name" && graph.role(node).unwrap() == "game.Relay_1-special")
+    match graph.collider(node).unwrap() {
+        .Sphere(radius) => { assert(radius == 0.75) },
+        .Box(_) => { assert(false) },
+    }
+    again := graph.take_node(node).unwrap()
+    graph.discard_node(move again)
+    reused := graph.create_root(origin)
+    assert(reused.index == node.index && reused.generation != node.generation)
+    assert(graph.role(reused).is_none() && graph.collider(reused).is_none())
+    assert(!graph.set_role(node, .None) && !graph.set_collider(node, .None))
+
+    assert(graph.set_role(reused, .Some("game.Wall")))
+    assert(graph.set_collider(reused, .Some(.Box(core.vec3(1.0, 2.0, 3.0)))))
+    assert(graph.destroy(reused))
+    assert(graph.role(reused).is_none() && graph.collider(reused).is_none())
+}
+
+@test fn an_authored_box_uses_the_world_axes_even_under_a_mirrored_parent() {
+    mut graph := scene.Graph::new()
+    parent := graph.create_root(core.vec3(2.0, 3.0, 4.0))
+    graph.set_rotation(parent, 1.5707963)
+    graph.set_scale(parent, core.vec3(-2.0, 3.0, 4.0))
+    node := graph.create_child(parent, core.vec3(1.0, 2.0, 3.0))
+    collider := scene.Collider.Box(core.vec3(0.5, 0.25, 2.0))
+    assert(graph.set_collider(node, .Some(collider)))
+    graph.propagate()
+
+    matrix := graph.world(node).matrix.clone()
+    baked := collision.static_body(collider, &matrix).unwrap()
+    center := baked.body.position
+    assert(core.length(core.sub(center, core.vec3(14.0, 9.0, 6.0))) < 0.00001)
+    assert(core.length(core.sub(baked.body.half_extents, core.vec3(1.0, 0.75, 8.0))) < 0.00001)
+    assert(baked.body.inverse_mass == 0.0)
+    axes := quat.basis(baked.orientation)
+    assert(core.length(core.sub(axes[0], core.vec3(0.0, 0.0, -1.0))) < 0.00001)
+    assert(core.length(core.sub(axes[1], core.vec3(0.0, 1.0, 0.0))) < 0.00001)
+    assert(core.length(core.sub(axes[2], core.vec3(1.0, 0.0, 0.0))) < 0.00001)
+    mut physics := world.World::new(core.vec3(0.0, -9.8, 0.0))
+    id := physics.spawn_rigid(baked.body, baked.orientation)
+    assert(physics.contains(id))
+    ray := physics.raycast(core.vec3(14.0, 15.0, 6.0), core.vec3(0.0, -10.0, 0.0)).unwrap()
+    assert(ray.body.index == id.index && (ray.point.y - 9.75).abs() < 0.00001)
+
+    detached := graph.take_node(parent).unwrap()
+    graph.propagate()
+    for i in 0..16 { assert((graph.world(node).matrix.m[i] - matrix.m[i]).abs() < 0.00001) }
+    assert(graph.collider(node).is_some())
+    _ := graph.restore_node(move detached)
+    graph.propagate()
+    for i in 0..16 { assert((graph.world(node).matrix.m[i] - matrix.m[i]).abs() < 0.00001) }
+}
+
+@test fn collider_derivation_rejects_nonrigid_and_unrepresentable_shapes() {
+    mut graph := scene.Graph::new()
+    root := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    child := graph.create_child(root, core.vec3(0.0, 0.0, 0.0))
+    sphere := scene.Collider.Sphere(0.00002)
+    box := scene.Collider.Box(core.vec3(1.0, 1.0, 1.0))
+    graph.set_scale(root, core.vec3(-2.0, 2.0, 2.0))
+    graph.propagate()
+    assert(collision.static_body(sphere, &graph.world(child).matrix).unwrap().body.half_extents.x == 0.00004)
+
+    graph.set_scale(root, core.vec3(2.0, 1.0, 1.0))
+    graph.propagate()
+    assert(collision.static_body(sphere, &graph.world(child).matrix).unwrap_err() == "sphere collider needs uniform world scale")
+    graph.set_rotation(child, 0.4)
+    graph.propagate()
+    assert(collision.static_body(box, &graph.world(child).matrix).unwrap_err() == "world transform is sheared")
+
+    graph.set_scale(root, core.vec3(2.0, 0.0, 2.0))
+    graph.propagate()
+    assert(collision.static_body(box, &graph.world(child).matrix).is_err())
+    graph.set_scale(root, core.vec3(2.0, 2.0, 2.0))
+    graph.propagate()
+    assert(collision.static_body(.Sphere(f32.from_bits(0x7f7fffff)), &graph.world(child).matrix).is_err())
+    assert(collision.static_body(.Sphere(0.0), &graph.world(child).matrix).is_err())
+
+    graph.set_position(root, core.vec3(f32.from_bits(0x7f800000), 0.0, 0.0))
+    graph.propagate()
+    assert(collision.static_body(box, &graph.world(child).matrix).is_err())
 }
 
 import .scene_codec as _

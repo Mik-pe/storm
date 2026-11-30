@@ -31,8 +31,52 @@ pub fn normalize(v: Vec3) -> Vec3 {
 // Column-major 4x4 matrix; m[c*4 + r] is row r of column c (GLSL/OpenGL layout).
 pub struct Mat4 { m: [f32; 16] }
 
+pub struct OrthogonalPose { center: Vec3, scale: Vec3, rigid: Mat4 }
+
+fn column_length(v: Vec3) -> f32 {
+    x := f64(v.x)
+    y := f64(v.y)
+    z := f64(v.z)
+    f32((x * x + y * y + z * z).sqrt())
+}
+
+fn divide(v: Vec3, divisor: f32) -> Vec3 { vec3(v.x / divisor, v.y / divisor, v.z / divisor) }
+
+// A centered box or a camera needs a proper rotation. Preserve the original
+// forward axis and the up plane, absorbing any reflection into the right axis.
+pub fn orthogonal_pose(matrix: &Mat4) -> Result<OrthogonalPose, string> {
+    if matrix.m[3] != 0.0 || matrix.m[7] != 0.0 || matrix.m[11] != 0.0 || matrix.m[15] != 1.0 {
+        return .Err("world transform must be affine")
+    }
+    x := vec3(matrix.m[0], matrix.m[1], matrix.m[2])
+    y := vec3(matrix.m[4], matrix.m[5], matrix.m[6])
+    z := vec3(matrix.m[8], matrix.m[9], matrix.m[10])
+    center := vec3(matrix.m[12], matrix.m[13], matrix.m[14])
+    lengths := vec3(column_length(x), column_length(y), column_length(z))
+    if !center.x.is_finite() || !center.y.is_finite() || !center.z.is_finite() ||
+    !lengths.x.is_finite() || !lengths.y.is_finite() || !lengths.z.is_finite() ||
+    lengths.x <= 0.0 || lengths.y <= 0.0 || lengths.z <= 0.0 {
+        return .Err("world transform must be finite and nondegenerate")
+    }
+    a := divide(x, lengths.x)
+    b := divide(y, lengths.y)
+    c := divide(z, lengths.z)
+    if dot(a, b).abs() > 0.0001 || dot(a, c).abs() > 0.0001 || dot(b, c).abs() > 0.0001 {
+        return .Err("world transform is sheared")
+    }
+    forward := normalize(c)
+    right := normalize(cross(b, forward))
+    up := cross(forward, right)
+    rigid := Mat4 {
+        m: [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0,
+            forward.x, forward.y, forward.z, 0.0, center.x, center.y, center.z, 1.0]
+    }
+    .Ok(OrthogonalPose { center: center, scale: lengths, rigid: rigid })
+}
+
 // A matrix split into what matrix_for builds it from: translation, the
-// graph's (pitch, yaw, roll) in Ry·Rx·Rz order, and the three column lengths.
+// graph's (pitch, yaw, roll) in Ry·Rx·Rz order, and the three column lengths
+// with a reflection stored as a negative X scale.
 // `rotation` is exact for a matrix whose columns are orthogonal (a parent
 // with uniform scale times a TRS child); a non-uniform parent scale under
 // rotation shears the columns, and then the rotation is the renormalised
@@ -40,28 +84,31 @@ pub struct Mat4 { m: [f32; 16] }
 pub struct Trs { position: Vec3, rotation: Vec3, scale: Vec3 }
 
 pub fn decompose(m: &Mat4) -> Trs {
-    cx := length(vec3(m.m[0], m.m[1], m.m[2]))
-    cy := length(vec3(m.m[4], m.m[5], m.m[6]))
-    cz := length(vec3(m.m[8], m.m[9], m.m[10]))
+    x := vec3(m.m[0], m.m[1], m.m[2])
+    y := vec3(m.m[4], m.m[5], m.m[6])
+    z := vec3(m.m[8], m.m[9], m.m[10])
+    cx := column_length(x)
+    cy := column_length(y)
+    cz := column_length(z)
     position := vec3(m.m[12], m.m[13], m.m[14])
-    scale := vec3(cx, cy, cz)
     // The zero matrix has no frame to renormalise (Shepperd reads its zeros
     // as a 180° roll); no scale is no rotation.
     if cx == 0.0 && cy == 0.0 && cz == 0.0 {
-        return Trs { position: position, rotation: vec3(0.0, 0.0, 0.0), scale: scale }
+        return Trs { position: position, rotation: vec3(0.0, 0.0, 0.0), scale: vec3(cx, cy, cz) }
     }
     // Divide each column by its length; a zero column keeps its zeros.
-    sx := if cx > 0.0 { cx } else { 1.0 }
-    sy := if cy > 0.0 { cy } else { 1.0 }
-    sz := if cz > 0.0 { cz } else { 1.0 }
+    a := divide(x, if cx > 0.0 { cx } else { 1.0 })
+    b := divide(y, if cy > 0.0 { cy } else { 1.0 })
+    c := divide(z, if cz > 0.0 { cz } else { 1.0 })
+    sign: f32 = if dot(cross(a, b), c) < 0.0 { -1.0 } else { 1.0 }
     rotation := quat.from_matrix(&Mat4 {
         m: [
-            m.m[0] / sx, m.m[1] / sx, m.m[2] / sx, 0.0,
-            m.m[4] / sy, m.m[5] / sy, m.m[6] / sy, 0.0,
-            m.m[8] / sz, m.m[9] / sz, m.m[10] / sz, 0.0,
+            a.x * sign, a.y * sign, a.z * sign, 0.0,
+            b.x, b.y, b.z, 0.0,
+            c.x, c.y, c.z, 0.0,
             0.0, 0.0, 0.0, 1.0]
     })
-    Trs { position: position, rotation: quat.to_euler(rotation), scale: scale }
+    Trs { position: position, rotation: quat.to_euler(rotation), scale: vec3(cx * sign, cy, cz) }
 }
 
 // Apply an affine model transform to a point (homogeneous w = 1).

@@ -37,6 +37,29 @@ pub struct WorldTransform { matrix: core.Mat4, visible: bool, sightline_occluder
 
 pub struct Name { value: string }
 
+pub const ROLE_MAX_BYTES: i32 = 128
+
+pub enum Collider { Sphere(f32), Box(core.Vec3) }
+
+pub enum DocumentVersion { Legacy, Current }
+
+pub fn valid_role(role: string) -> bool {
+    if role.len == 0 || role.len > ROLE_MAX_BYTES { return false }
+    for byte in role.bytes() {
+        if !((byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') || (byte >= b'0' && byte <= b'9') ||
+            byte == b'-' || byte == b'.' || byte == b'_') { return false }
+    }
+    true
+}
+
+pub fn valid_collider(collider: Collider) -> bool {
+    match collider {
+        .Sphere(radius) => radius.is_finite() && radius > 0.0,
+        .Box(half) => half.x.is_finite() && half.y.is_finite() && half.z.is_finite() &&
+            half.x > 0.0 && half.y > 0.0 && half.z > 0.0,
+    }
+}
+
 pub struct Camera { fov: f32, near_clip: f32, far_clip: f32 }
 
 pub struct Lighting {
@@ -79,7 +102,7 @@ pub struct Mesh {
 
 pub enum MaterialField { BaseR = 0, BaseG = 1, BaseB = 2, BaseA = 3, Metallic = 4, Roughness = 5, Emissive = 6 }
 
-pub enum TransformField { X = 0, Y = 1, Z = 2, Rotation = 3, ScaleX = 4, ScaleY = 5, ScaleZ = 6 }
+pub enum TransformField { X = 0, Y = 1, Z = 2, Rotation = 3, ScaleX = 4, ScaleY = 5, ScaleZ = 6, RotationX = 7, RotationZ = 8 }
 
 // A PBR surface as the mesh shader takes it. Transparent surfaces are drawn
 // in the blended pass, back to front; everything else relies on depth.
@@ -181,6 +204,8 @@ pub opaque struct DetachedNode {
     parent: Option<Parent>,
     children: []DetachedChild,
     name: Option<Name>,
+    role: Option<string>,
+    collider: Option<Collider>,
     material: Option<Material>,
     camera: Option<Camera>,
     textures: Option<TextureRefs>,
@@ -190,12 +215,15 @@ pub opaque struct DetachedNode {
     skin: Option<skinning.Skin>,
 }
 
-pub struct Graph {
+pub opaque struct Graph {
+    source_version: DocumentVersion,
     allocator: ecs.EntityAllocator,
     locals: ecs.Pool<LocalTransform>,
     parents: ecs.Pool<Parent>,
     worlds: ecs.Pool<WorldTransform>,
     names: ecs.Pool<Name>,
+    roles: ecs.Pool<string>,
+    colliders: ecs.Pool<Collider>,
     meshes: ecs.Pool<Mesh>,
     instances: ecs.Pool<ecs.Entity>,
     resident_meshes: ecs.Pool<gfx.GeometryHandle>,
@@ -233,13 +261,18 @@ pub fn matrix_for(local: &LocalTransform) -> core.Mat4 {
 }
 
 impl Graph {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_document_version(.Current) }
+
+    pub fn with_document_version(version: DocumentVersion) -> Self {
         Self {
+            source_version: version,
             allocator: ecs.EntityAllocator::new(),
             locals: ecs.Pool<LocalTransform>::new(),
             parents: ecs.Pool<Parent>::new(),
             worlds: ecs.Pool<WorldTransform>::new(),
             names: ecs.Pool<Name>::new(),
+            roles: ecs.Pool<string>::new(),
+            colliders: ecs.Pool<Collider>::new(),
             meshes: ecs.Pool<Mesh>::new(),
             instances: ecs.Pool<ecs.Entity>::new(),
             resident_meshes: ecs.Pool<gfx.GeometryHandle>::new(),
@@ -251,6 +284,11 @@ impl Graph {
             cameras: ecs.Pool<Camera>::new(),
             texture_refs: ecs.Pool<TextureRefs>::new(),
         }
+    }
+
+    // New metadata requires version two. An undone edit restores the source format.
+    pub fn document_version(&self) -> DocumentVersion {
+        if self.roles.len() > 0 || self.colliders.len() > 0 { .Current } else { self.source_version }
     }
 
     pub fn len(&self) -> i32 { self.locals.len() }
@@ -313,6 +351,32 @@ impl Graph {
     pub fn name(&self, entity: ecs.Entity) -> string {
         if !self.names.contains(entity) { return "" }
         self.names.get(entity).value.clone()
+    }
+
+    pub fn set_role(&mut self, entity: ecs.Entity, move role: Option<string>) -> bool {
+        if !self.is_alive(entity) { return false }
+        match move role {
+            .Some(value) => valid_role(value) && self.roles.insert(entity, move value) >= 0,
+            .None => { _ := self.roles.remove(entity); true },
+        }
+    }
+
+    pub fn role(&self, entity: ecs.Entity) -> Option<string> {
+        if !self.roles.contains(entity) { return .None }
+        .Some(self.roles.get(entity).clone())
+    }
+
+    pub fn set_collider(&mut self, entity: ecs.Entity, collider: Option<Collider>) -> bool {
+        if !self.is_alive(entity) { return false }
+        match collider {
+            .Some(value) => valid_collider(value) && self.colliders.insert(entity, value) >= 0,
+            .None => { _ := self.colliders.remove(entity); true },
+        }
+    }
+
+    pub fn collider(&self, entity: ecs.Entity) -> Option<Collider> {
+        if !self.colliders.contains(entity) { return .None }
+        .Some(self.colliders.get(entity).clone())
     }
 
     // Instances point straight to the owner, even when copied from another instance.
@@ -556,7 +620,9 @@ impl Graph {
             .X => t.position.x,
             .Y => t.position.y,
             .Z => t.position.z,
+            .RotationX => t.rotation_x,
             .Rotation => t.rotation_y,
+            .RotationZ => t.rotation_z,
             .ScaleX => t.scale.x,
             .ScaleY => t.scale.y,
             .ScaleZ => t.scale.z,
@@ -566,13 +632,17 @@ impl Graph {
     pub fn set_transform_value(&mut self, entity: ecs.Entity, field: TransformField, value: f32) -> bool {
         if !self.locals.contains(entity) { return false }
         t := self.locals.get_mut(entity)
-        if field == TransformField.X { t.position.x = value }
-        if field == TransformField.Y { t.position.y = value }
-        if field == TransformField.Z { t.position.z = value }
-        if field == TransformField.Rotation { t.rotation_y = value }
-        if field == TransformField.ScaleX { t.scale.x = value }
-        if field == TransformField.ScaleY { t.scale.y = value }
-        if field == TransformField.ScaleZ { t.scale.z = value }
+        match field {
+            .X => { t.position.x = value },
+            .Y => { t.position.y = value },
+            .Z => { t.position.z = value },
+            .RotationX => { t.rotation_x = value },
+            .Rotation => { t.rotation_y = value },
+            .RotationZ => { t.rotation_z = value },
+            .ScaleX => { t.scale.x = value },
+            .ScaleY => { t.scale.y = value },
+            .ScaleZ => { t.scale.z = value },
+        }
         true
     }
 
@@ -696,7 +766,8 @@ impl Graph {
         .Some(DetachedNode {
             entity: entity, local: self.locals.remove(entity).unwrap(),
             parent: self.parents.remove(entity), children: move children,
-            name: self.names.remove(entity), material: self.materials.remove(entity),
+            name: self.names.remove(entity), role: self.roles.remove(entity), collider: self.colliders.remove(entity),
+            material: self.materials.remove(entity),
             camera: self.cameras.remove(entity), textures: self.texture_refs.remove(entity),
             mesh: move mesh, mesh_source: mesh_source, resident_mesh: resident, skin: move skin,
         })
@@ -717,6 +788,8 @@ impl Graph {
             }
         }
         match move node.name { .Some(value) => { _ := self.names.insert(entity, move value) }, .None => {} }
+        match move node.role { .Some(value) => { _ := self.roles.insert(entity, move value) }, .None => {} }
+        match move node.collider { .Some(value) => { _ := self.colliders.insert(entity, value) }, .None => {} }
         match move node.material { .Some(value) => { _ := self.materials.insert(entity, move value) }, .None => {} }
         match move node.camera { .Some(value) => { _ := self.cameras.insert(entity, move value) }, .None => {} }
         match move node.textures { .Some(value) => { _ := self.texture_refs.insert(entity, move value) }, .None => {} }
@@ -748,6 +821,8 @@ impl Graph {
         _ := self.unparent_children(entity)
         _ := self.parents.remove(entity)
         _ := self.names.remove(entity)
+        _ := self.roles.remove(entity)
+        _ := self.colliders.remove(entity)
         _ := self.remove_shape(entity)
         _ := self.materials.remove(entity)
         _ := self.cameras.remove(entity)

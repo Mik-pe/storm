@@ -225,15 +225,22 @@ Vallmos steg och tass-IK i Blomsterskogen.
 
 ### 3.1. Scenfiler och redigeringskommandon
 
-`storm.scene.codec` kodar en `Document` som JSON med formatnamn
-`storm.scene` och version 1. Dokumentet innehåller grafen och kan bära
-himmel och en aktiv kameranod. Noder lagrar lokal position, rotation
-i radianer och skala, namn, synlighet, föräldrarelation, material och
-geometri. Delade meshes, skinning och kameraprojektion kan följa med.
-Filens
-nodindex tilldelas nya entitetshandtag vid laddning. Ett tomt dokument
-är `{"format":"storm.scene","version":1,"nodes":[]}`. Filstorleken är
-begränsad till 16 MiB.
+`storm.scene.codec` skriver JSON med formatnamnet `storm.scene`.
+Nya dokument har version 2. Version 1 kan fortfarande öppnas och sparas
+med sin tidigare version så länge grafen saknar de nya egenskaperna.
+Dokumentet innehåller grafen och kan bära himmel och en aktiv kameranod.
+Noder lagrar lokal position, rotation i radianer, skala, namn, synlighet,
+föräldrarelation, material och geometri. Delade meshar, skinning och
+kameraprojektion kan följa med. Nodindex får nya entitetshandtag vid
+laddning. Storleksgränsen är 16 MiB.
+
+En nod kan ha en spelägd `role` och en lokal `collider`. Rollen är en
+identifierare som spelet tolkar vid laddning. En kollisionssfär har
+`radius` och en låda har tre `half_extents`. Formen kan redigeras och
+sparas oberoende av vilken geometri som ritas. `storm.scene.collision`
+omvandlar formen och nodens världstransform till en statisk fysikkropp.
+En sfär kräver likformig världsskala. En låda kan ha olika skalor längs sina
+axlar. En skjuvad form ger ett laddningsfel.
 
 `codec.encode` och `codec.decode` arbetar med text och kan användas utan
 filsystem och GPU. `scene.file.load` läser en fil och löser relativa

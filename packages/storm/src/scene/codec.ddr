@@ -9,7 +9,8 @@ import std.text as text
 import std.wire as wire
 
 const FORMAT: string = "storm.scene"
-const VERSION: i64 = 1
+const LEGACY_VERSION: i64 = 1
+const CURRENT_VERSION: i64 = 2
 pub const MAX_BYTES: i32 = 16777216
 const MAX_VERTICES: i32 = MAX_BYTES / 4 * 3 / i32(gfx.VERTEX_BYTES)
 
@@ -177,6 +178,20 @@ fn read_vertices(doc: &json.Doc, node: i32) -> Result<[]f32, string> {
     .Ok(vertices)
 }
 
+fn read_collider(doc: &json.Doc, node: i32) -> Result<scene.Collider, string> {
+    match doc.get_str(node, "shape").unwrap_or_default() {
+        "sphere" => {
+            fields(doc, node, ["shape", "radius"])?
+            .Ok(.Sphere(scalar(doc, doc.field(node, "radius"), "collider radius")?))
+        },
+        "box" => {
+            fields(doc, node, ["shape", "half_extents"])?
+            .Ok(.Box(vector(doc, node, "half_extents", core.vec3(0.0, 0.0, 0.0))?))
+        },
+        _ => .Err("collider shape must be sphere or box"),
+    }
+}
+
 fn read_node(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: i32) -> Result<i32, string> {
     rotation := vector(doc, node, "rotation", core.vec3(0.0, 0.0, 0.0))?
     graph.set_angles(entity, rotation.x, rotation.y, rotation.z)
@@ -188,6 +203,17 @@ fn read_node(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: 
             .Some(name) => { _ := graph.set_name(entity, move name) },
             .None => { return .Err("name requires a string") },
         }
+    }
+    role := doc.field(node, "role")
+    collider := doc.field(node, "collider")
+    if graph.document_version() == .Legacy && (role >= 0 || collider >= 0) {
+        return .Err("role and collider require Storm scene version 2")
+    }
+    if role >= 0 && !graph.set_role(entity, .Some(doc.as_str(role).unwrap_or_default())) {
+        return .Err("role requires 1 to " + scene.ROLE_MAX_BYTES.str() + " ASCII letters, digits, dots, underscores or hyphens")
+    }
+    if collider >= 0 && !graph.set_collider(entity, .Some(read_collider(doc, collider)?)) {
+        return .Err("collider dimensions must be finite and positive")
     }
     lens := doc.field(node, "camera")
     if lens >= 0 {
@@ -258,17 +284,20 @@ pub fn decode(source: string) -> Result<Document, string> {
     root := doc.root
     fields(&doc, root, ["format", "version", "nodes", "sky", "camera"])?
     if doc.get_str(root, "format").unwrap_or_default() != FORMAT { return .Err("expected format '" + FORMAT + "'") }
-    if doc.get_i64(root, "version").unwrap_or(0) != VERSION { return .Err("unsupported Storm scene version") }
+    wire_version := doc.get_i64(root, "version").unwrap_or(0)
+    version := if wire_version == LEGACY_VERSION { scene.DocumentVersion.Legacy }
+    else if wire_version == CURRENT_VERSION { scene.DocumentVersion.Current }
+    else { return .Err("unsupported Storm scene version") }
     nodes := doc.field(root, "nodes")
     if doc.kind(nodes) != .Array { return .Err("nodes must be an array") }
-    mut graph := scene.Graph::new()
+    mut graph := scene.Graph::with_document_version(version)
     mut entities: []ecs.Entity = []
     mut mesh_sources: []i32 = []
     mut skins: []i32 = []
     mut node_children := doc.children(nodes)
     while true {
         node := match node_children.next() { .Some(value) => value, .None => { break } }
-        fields(&doc, node, ["parent", "name", "position", "rotation", "scale", "visible", "sightline_occluder", "shape", "mesh", "material", "camera", "skin"])?
+        fields(&doc, node, ["parent", "name", "role", "collider", "position", "rotation", "scale", "visible", "sightline_occluder", "shape", "mesh", "material", "camera", "skin"])?
         position := vector(&doc, node, "position", core.vec3(0.0, 0.0, 0.0))?
         parent := doc.field(node, "parent")
         entity := if parent < 0 { graph.create_root(position) }
@@ -491,6 +520,17 @@ fn write_skin(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids:
     .Ok
 }
 
+fn write_collider(w: &mut json.Writer, collider: scene.Collider) {
+    w.key("collider")
+    w.object()
+    w.key("shape")
+    match collider {
+        .Sphere(radius) => { w.string("sphere"); write_number(&mut w, "radius", radius) },
+        .Box(half) => { w.string("box"); write_vector(&mut w, "half_extents", half) },
+    }
+    w.end()
+}
+
 fn write_node(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids: &[]i32, paths: &SavePaths) -> Result<(), string> {
     w.object()
     match graph.parent_of(entity) {
@@ -500,6 +540,14 @@ fn write_node(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids:
     if graph.names().contains(entity) {
         w.key("name")
         w.string(graph.names().get(entity).value)
+    }
+    match graph.role(entity) {
+        .Some(role) => { w.key("role"); w.string(role) },
+        .None => {},
+    }
+    match graph.collider(entity) {
+        .Some(collider) => write_collider(&mut w, collider),
+        .None => {},
     }
     local := graph.local(entity)
     write_vector(&mut w, "position", local.position)
@@ -544,7 +592,7 @@ fn encode_graph(graph: &scene.Graph, sky: &Option<scene.Lighting>, camera: Optio
     w.key("format")
     w.string(FORMAT)
     w.key("version")
-    w.integer(VERSION)
+    w.integer(if graph.document_version() == .Legacy { LEGACY_VERSION } else { CURRENT_VERSION })
     match sky {
         .Some(value) => write_sky(&mut w, &value),
         .None => {},
