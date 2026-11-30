@@ -20,13 +20,16 @@ import storm.ui.widgets as widgets
 pub const BAR: f32 = arrange.BAR
 pub const FOOT: f32 = arrange.FOOT
 
-enum Section { Transform, Surface, Rendering }
+enum Section { Transform, Surface, Rendering, Gameplay }
 enum PaneWidth { Hierarchy, Inspector }
 enum Setting { Glass, Shadows, Effects, Antialias }
+enum ColliderShape { None, Sphere, Box }
+enum ColliderDimension { Radius, HalfX, HalfY, HalfZ }
 struct Reveal { node: ecs.Entity, children: bool }
 enum Action {
     Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity), Rename(ecs.Entity),
     Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
+    Role(ecs.Entity), ClearRole(ecs.Entity), Collider(ecs.Entity, ColliderShape), Dimension(ecs.Entity, ColliderDimension),
     Setting(Setting), Panel(arrange.Panel), Section(Section), Focus, Play, Search, ClearSearch, Undo, Redo,
     Workspace(bool), Theme(preferences.Theme), Density(preferences.Density),
     PaneVisibility(PaneWidth), Width(PaneWidth), ResetWorkspace,
@@ -38,7 +41,7 @@ pub struct State {
     focus: bool,
     play_requested: bool,
     compact_panel: arrange.Panel,
-    inspector_sections: [bool; 3],
+    inspector_sections: [bool; 4],
     workspace: preferences.Settings,
     settings_open: bool,
     settings_scroll: layout.Scroll,
@@ -59,7 +62,7 @@ pub struct State {
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
     State { controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
-        inspector_sections: [true, true, false], workspace: preferences.defaults(), settings_open: false,
+        inspector_sections: [true, true, false, false], workspace: preferences.defaults(), settings_open: false,
         settings_scroll: layout.Scroll::new(), settings_notice: "",
         tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true,
         history: commands.History::new(), dragging: false, labels_changed: false }
@@ -401,6 +404,70 @@ fn slider(out: &mut view.View<Action>, bounds: layout.Rect, key: view.Key,
     out.exact_slider(bounds, key, label, view.Slider { value: value, lo: lo, hi: hi }, move action)
 }
 
+fn transform(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scene.Graph, node: ecs.Entity, row: f32) {
+    axes := [scene.TransformField.X, .Y, .Z, .RotationX, .Rotation, .RotationZ, .ScaleX, .ScaleY, .ScaleZ]
+    labels := ["Position X", "Position Y", "Position Z", "Pitch (rad)", "Yaw (rad)", "Roll (rad)", "Scale X", "Scale Y", "Scale Z"]
+    largest := f32.from_bits(0x7f7fffff)
+    for i in 0..axes.len {
+        low: f32 = if i < 3 { -50.0 } else if i < 6 { -3.1415927 } else { 0.05 }
+        high: f32 = if i < 3 { 50.0 } else if i < 6 { 3.1415927 } else { 8.0 }
+        model := view.Slider { value: graph.transform_value(node, axes[i]), lo: low, hi: high }
+        out.exact_slider_range(stack.next(row), view.key(i64(20 + i), entity_id(node)), labels[i], model,
+            -largest, largest, .Transform(node, axes[i]))
+    }
+}
+
+fn collider_shape(collider: Option<scene.Collider>) -> ColliderShape {
+    match collider { .None => .None, .Some(.Sphere(_)) => .Sphere, .Some(.Box(_)) => .Box }
+}
+
+fn role_input(value: string) -> bool { value.len == 0 || scene.valid_role(value) }
+
+fn dimension_field(out: &mut view.View<Action>, row: layout.Rect, node: ecs.Entity, group: i64,
+    label: string, dimension: ColliderDimension, value: f32) {
+    label_w := row.w * 0.38
+    out.label(layout.rect(row.x, row.y, label_w, row.h), label, .Quiet, .Start)
+    out.input_field(layout.rect(row.x + label_w, row.y, row.w - label_w, row.h),
+        view.key(group, entity_id(node)), value.str(), label,
+        .Number(f32.from_bits(1), f32.from_bits(0x7f7fffff)), .Dimension(node, dimension))
+}
+
+fn gameplay(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scene.Graph, node: ecs.Entity, style: &theme.Theme) {
+    id := entity_id(node)
+    field_h := style.metrics.field_height
+    role := graph.role(node)
+    row := stack.next(field_h)
+    label_w := row.w * 0.27
+    clear_w := if role.is_some() { 59.0 } else { 0.0 }
+    out.label(layout.rect(row.x, row.y, label_w, row.h), "Game role", .Quiet, .Start)
+    out.input_field(layout.rect(row.x + label_w, row.y, row.w - label_w - clear_w, row.h),
+        view.key(32, id), role.clone().unwrap_or_default(), "None", .ValidatedText(scene.ROLE_MAX_BYTES, role_input), .Role(node))
+    if role.is_some() {
+        out.button(layout.rect(row.x + row.w - 54.0, row.y, 54.0, row.h), view.key(33, id), "Clear", .Outline, .ClearRole(node))
+    }
+    out.label(stack.next(style.metrics.row_height - 4.0), "Local collider", .Quiet, .Start)
+    choices := [ColliderShape.None, .Sphere, .Box]
+    labels := ["None", "Sphere", "Box"]
+    mut tabs := layout.Stack::new(stack.next(style.metrics.tab_height), .Row, 4.0)
+    width := (row.w - 8.0) / 3.0
+    collider := graph.collider(node)
+    kind := collider_shape(collider)
+    for i in 0..choices.len {
+        out.tab(tabs.next(width), view.key(34 + i64(i), id), labels[i], kind == choices[i], .Collider(node, choices[i]))
+    }
+    match collider {
+        .None => {},
+        .Some(.Sphere(radius)) => {
+            dimension_field(&mut out, stack.next(field_h), node, 37, "Radius", .Radius, radius)
+        },
+        .Some(.Box(half)) => {
+            dimension_field(&mut out, stack.next(field_h), node, 37, "Half extent X", .HalfX, half.x)
+            dimension_field(&mut out, stack.next(field_h), node, 38, "Half extent Y", .HalfY, half.y)
+            dimension_field(&mut out, stack.next(field_h), node, 39, "Half extent Z", .HalfZ, half.z)
+        },
+    }
+}
+
 fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, panel: &layout.Rect,
     pointer: &widgets.Pointer, frame: &Frame, style: &theme.Theme) {
     if panel.h < 40.0 { return }
@@ -419,15 +486,12 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
             view.key(30, id), graph.name(node), "Object name", 128, .Rename(node))
         controls.toggle(stack.next(row_height), view.key(4, id), "Visible", graph.local(node).visible, .Visibility(node))
         _ := stack.next(3.0)
+        if disclose(&mut controls, stack.next(row_height + 2.0), .Gameplay, "Gameplay", state, style) {
+            gameplay(&mut controls, &mut stack, graph, node, style)
+        }
+        _ := stack.next(3.0)
         if disclose(&mut controls, stack.next(row_height + 2.0), .Transform, "Transform", state, style) {
-            axes := [scene.TransformField.X, .Y, .Z, .Rotation, .ScaleX, .ScaleY, .ScaleZ]
-            names := ["Position X", "Position Y", "Position Z", "Yaw (rad)", "Scale X", "Scale Y", "Scale Z"]
-            for i in 0..axes.len {
-                low: f32 = if i < 3 { -20.0 } else if i == 3 { -3.14159 } else { 0.05 }
-                high: f32 = if i < 3 { 20.0 } else if i == 3 { 3.14159 } else { 8.0 }
-                slider(&mut controls, stack.next(row_height - 2.0), view.key(i64(20 + i), id), names[i],
-                    graph.transform_value(node, axes[i]), low, high, .Transform(node, axes[i]))
-            }
+            transform(&mut controls, &mut stack, graph, node, row_height - 2.0)
         }
         if graph.has_material(node) {
             _ := stack.next(3.0)
@@ -460,7 +524,7 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
     if !state.settings_open {
         state.inspector_scroll.wheel(&visible, pointer.x, pointer.y, frame.wheel, row_height)
         group := focused_group(state)
-        if frame.vertical != 0 && (group == 4 || group == 5 || (group >= 10 && group <= 31)) {
+        if frame.vertical != 0 && (group == 4 || group == 5 || (group >= 10 && group <= 39)) {
             state.inspector_scroll.offset += f32(frame.vertical) * row_height
         }
     }
@@ -646,12 +710,25 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
         .Delete(entity) => { _ := remove(&mut state, &mut graph, entity) },
         .Visibility(entity) => {
             if graph.is_alive(entity) {
-                patch := commands.Patch {
-                    name: .None, material: .None, position: .None, rotation: .None, scale: .None,
-                    visible: .Some(!graph.local(entity).visible),
-                }
+                mut patch := commands.Patch::new()
+                patch.visible = .Some(!graph.local(entity).visible)
                 _ := edit(&mut state, &mut graph, entity, &patch)
             }
+        },
+        .ClearRole(entity) => {
+            mut patch := commands.Patch::new()
+            patch.role = .Some(.None)
+            _ := edit(&mut state, &mut graph, entity, &patch)
+        },
+        .Collider(entity, shape) => {
+            if collider_shape(graph.collider(entity)) == shape { return }
+            mut patch := commands.Patch::new()
+            patch.collider = .Some(match shape {
+                .None => .None,
+                .Sphere => .Some(scene.Collider.Sphere(0.5)),
+                .Box => .Some(scene.Collider.Box(core.vec3(0.5, 0.5, 0.5))),
+            })
+            _ := edit(&mut state, &mut graph, entity, &patch)
         },
         .Undo => { _ := undo(&mut state, &mut graph) },
         .Redo => { _ := redo(&mut state, &mut graph) },
@@ -667,7 +744,7 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
             state.compact_panel = if state.compact_panel == panel { arrange.Panel.Closed } else { panel }
             if state.compact_panel == .Scene { state.controls.set_focus(search_key()) }
             if state.compact_panel == .Inspector {
-                section := if graph.is_alive(state.selected) { Section.Transform } else { Section.Rendering }
+                section := if graph.is_alive(state.selected) { Section.Gameplay } else { Section.Rendering }
                 state.controls.set_focus(view.key(31, i64(i32(section))))
             }
         },
@@ -724,8 +801,26 @@ fn commit_text(state: &mut State, graph: &mut scene.Graph, action: Action, value
     match action {
         .Search => { _ := search(&mut state, value) },
         .Rename(entity) => {
-            patch := commands.Patch { name: .Some(value.clone()), material: .None, position: .None,
-                rotation: .None, scale: .None, visible: .None }
+            mut patch := commands.Patch::new()
+            patch.name = .Some(value.clone())
+            _ := edit(&mut state, &mut graph, entity, &patch)
+        },
+        .Role(entity) => {
+            mut patch := commands.Patch::new()
+            patch.role = .Some(if value.len == 0 { .None } else { .Some(value.clone()) })
+            _ := edit(&mut state, &mut graph, entity, &patch)
+        },
+        .Dimension(entity, dimension) => {
+            number := match field.number(value) { .Some(number) => number, .None => { return } }
+            collider := match (graph.collider(entity), dimension) {
+                (.Some(.Sphere(_)), .Radius) => scene.Collider.Sphere(number),
+                (.Some(.Box(half)), .HalfX) => scene.Collider.Box(core.vec3(number, half.y, half.z)),
+                (.Some(.Box(half)), .HalfY) => scene.Collider.Box(core.vec3(half.x, number, half.z)),
+                (.Some(.Box(half)), .HalfZ) => scene.Collider.Box(core.vec3(half.x, half.y, number)),
+                _ => { return },
+            }
+            mut patch := commands.Patch::new()
+            patch.collider = .Some(.Some(collider))
             _ := edit(&mut state, &mut graph, entity, &patch)
         },
         _ => {

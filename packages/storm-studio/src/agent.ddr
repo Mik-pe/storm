@@ -19,14 +19,21 @@ import sys
 const VECTOR: string = r#"""{"type":"array","items":{"type":"number","minimum":-100000,"maximum":100000},"minItems":3,"maxItems":3}"""#
 const CHANNEL: string = r#"""{"type":"number","minimum":0,"maximum":1}"""#
 const OBJECT_ID: string = r#"""{"type":"string","minLength":1,"description":"Object ID from editor_inspect or editor_create, in index:generation form."}"""#
+const COLLIDER: string = r#"""
+{"description":"Local collider dimensions in scene units. Pass null to clear.","oneOf":[
+  {"type":"null"},
+  {"type":"object","properties":{"shape":{"enum":["sphere"]},"radius":{"type":"number","exclusiveMinimum":0}},"required":["shape","radius"],"additionalProperties":false},
+  {"type":"object","properties":{"shape":{"enum":["box"]},"halfExtents":{"type":"array","items":{"type":"number","exclusiveMinimum":0},"minItems":3,"maxItems":3}},"required":["shape","halfExtents"],"additionalProperties":false}
+]}
+"""#
 
 const TOOLS: string = r#"""
 {"tools":[
-  {"name":"editor_inspect","description":"Read the live scene hierarchy, selection, local transforms and materials in the open Studio window.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"editor_inspect","description":"Read the live scene hierarchy, selection, local transforms, materials, gameplay roles and colliders in the open Studio window.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
   {"name":"editor_search","description":"Filter the visible scene tree by name. Pass an empty query to clear the filter.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}},
   {"name":"editor_select","description":"Reveal and select an object in the live scene tree and Inspector.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID},"required":["id"],"additionalProperties":false}},
   {"name":"editor_create","description":"Create and select a new primitive or empty group. Position is local to the optional parent.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"shape":{"type":"string","enum":["cube","sphere","plane","group"]},"parent":OBJECT_ID,"position":VECTOR3},"required":["name","shape"],"additionalProperties":false}},
-  {"name":"editor_edit","description":"Atomically patch only the supplied fields on a live object. Rotation is X, Y, Z in radians. Material colors are linear.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID,"name":{"type":"string","minLength":1},"position":VECTOR3,"rotation":VECTOR3,"scale":VECTOR3,"visible":{"type":"boolean"},"material":{"type":"object","properties":{"red":CHANNEL,"green":CHANNEL,"blue":CHANNEL,"opacity":CHANNEL,"metallic":CHANNEL,"roughness":CHANNEL,"emission":{"type":"number","minimum":0,"maximum":4}},"additionalProperties":false}},"required":["id"],"additionalProperties":false}},
+  {"name":"editor_edit","description":"Atomically patch only the supplied fields on a live object. Rotation is X, Y, Z in radians. Material colors are linear.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID,"name":{"type":"string","minLength":1},"position":VECTOR3,"rotation":VECTOR3,"scale":VECTOR3,"visible":{"type":"boolean"},"material":{"type":"object","properties":{"red":CHANNEL,"green":CHANNEL,"blue":CHANNEL,"opacity":CHANNEL,"metallic":CHANNEL,"roughness":CHANNEL,"emission":{"type":"number","minimum":0,"maximum":4}},"additionalProperties":false},"role":{"description":"Game role identifier using ASCII letters, digits, periods, underscores or hyphens. Pass null to clear.","oneOf":[{"type":"string","minLength":1,"maxLength":ROLE_LIMIT},{"type":"null"}]},"collider":COLLIDER_SCHEMA},"required":["id"],"additionalProperties":false}},
   {"name":"editor_delete","description":"Delete one object. Its children remain in the scene as roots.","inputSchema":{"type":"object","properties":{"id":OBJECT_ID},"required":["id"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
   {"name":"editor_undo","description":"Undo the latest scene edit in the live Studio session.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
   {"name":"editor_redo","description":"Redo the last undone scene edit in the live Studio session.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
@@ -37,7 +44,9 @@ const TOOLS: string = r#"""
 """#
 
 pub fn catalog() -> string {
-    text.replace(text.replace(text.replace(TOOLS, "OBJECT_ID", OBJECT_ID), "VECTOR3", VECTOR), "CHANNEL", CHANNEL)
+    fields := text.replace(text.replace(text.replace(TOOLS, "OBJECT_ID", OBJECT_ID), "VECTOR3", VECTOR), "CHANNEL", CHANNEL)
+    with_role := text.replace(fields, "ROLE_LIMIT", scene.ROLE_MAX_BYTES.str())
+    text.replace(with_role, "COLLIDER_SCHEMA", COLLIDER)
 }
 
 const GENERATIONS: i64 = 2147483648
@@ -75,6 +84,16 @@ fn material(doc: &json.Doc, node: i32) -> Option<commands.MaterialPatch> {
     })
 }
 
+fn collider_patch(doc: &json.Doc, node: i32) -> Option<Option<scene.Collider>> {
+    if node < 0 { return .None }
+    shape := match doc.get_str(node, "shape").unwrap_or_default() {
+        "sphere" => Option<scene.Collider>.Some(.Sphere(decimal(doc, node, "radius").unwrap())),
+        "box" => .Some(.Box(vector(doc, doc.field(node, "halfExtents")).unwrap())),
+        _ => .None,
+    }
+    .Some(shape)
+}
+
 fn write_vec(writer: &mut json.Writer, key: string, v: core.Vec3) {
     writer.key(key)
     writer.array()
@@ -96,6 +115,18 @@ fn write_surface(w: &mut json.Writer, graph: &scene.Graph, node: ecs.Entity) {
     w.key("metallic"); w.decimal(f64(surface.metallic))
     w.key("roughness"); w.decimal(f64(surface.roughness))
     w.key("emission"); w.decimal(f64(surface.emissive))
+    w.end()
+}
+
+fn write_collider(w: &mut json.Writer, collider: Option<scene.Collider>) {
+    w.key("collider")
+    if collider.is_none() { w.null(); return }
+    w.object()
+    w.key("shape")
+    match collider.unwrap() {
+        .Sphere(radius) => { w.string("sphere"); w.key("radius"); w.decimal(f64(radius)) },
+        .Box(half) => { w.string("box"); write_vec(&mut w, "halfExtents", half) },
+    }
     w.end()
 }
 
@@ -123,6 +154,9 @@ fn snapshot(state: &editor.State, graph: &scene.Graph, epoch: i64) -> Result<str
         write_vec(&mut w, "scale", transform.scale)
         w.key("visible"); w.boolean(transform.visible)
         write_surface(&mut w, graph, node)
+        w.key("role")
+        match graph.role(node) { .Some(role) => { w.string(role) }, .None => { w.null() } }
+        write_collider(&mut w, graph.collider(node))
         w.end()
     }
     w.end()
@@ -166,11 +200,14 @@ fn dispatch(state: &mut editor.State, graph: &mut scene.Graph, epoch: i64, name:
             editor.remove(&mut state, &mut graph, item)?
             return .Ok("{\"removed\":" + json.quote(wire_id(item, epoch)) + "}")
         } else {
+            role := doc.field(args, "role")
             patch := commands.Patch {
                 name: doc.get_str(args, "name"),
                 position: vector(doc, doc.field(args, "position")), rotation: vector(doc, doc.field(args, "rotation")),
                 scale: vector(doc, doc.field(args, "scale")), visible: doc.get_bool(args, "visible"),
-                material: material(doc, doc.field(args, "material"))
+                material: material(doc, doc.field(args, "material")),
+                role: if role >= 0 { .Some(doc.as_str(role)) } else { .None },
+                collider: collider_patch(doc, doc.field(args, "collider")),
             }
             editor.edit(&mut state, &mut graph, item, &patch)?
         }

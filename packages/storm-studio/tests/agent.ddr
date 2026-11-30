@@ -59,3 +59,65 @@ import sys
     stale := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
     assert(stale.ok && !stale.get_bool(stale.root, "ok").unwrap())
 }
+
+fn exchange(host: &mut agent.Session, state: &mut editor.State, graph: &mut scene.Graph, queue: string,
+    name: string, arguments: string) -> json.Doc {
+    body := "{\"name\":" + json.quote(name) + ",\"arguments\":" + arguments + "}"
+    assert(fs.write_private_text_atomic(queue + "/request.json", body).is_ok())
+    assert(agent.poll(&mut host, &mut state, &mut graph, host.next_poll).is_none())
+    reply := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
+    assert(reply.ok)
+    reply
+}
+
+fn succeeded(reply: &json.Doc) -> bool { reply.get_bool(reply.root, "ok").unwrap() }
+
+@test fn editor_gameplay_patches_validate_atomically_and_round_trip_through_inspection() {
+    root := fs.temp_dir("storm-gameplay-test-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    mut session := mailbox.open(root.value + "/studio.json").unwrap()
+    defer { mailbox.close(&mut session) }
+    queue := session.directory + "/request-test"
+    assert(sys.mkdir(queue).ok)
+    mut host := agent.session(session.directory)
+    mut graph := scene.Graph::new()
+    object := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    _ := graph.set_name(object, "Group")
+    mut state := editor.new(object, true, true, false)
+
+    for invalid in [
+        r#"""{"id":"0:0","name":"Changed","role":"actor player","collider":{"shape":"sphere","radius":1}}"""#,
+        r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"sphere","radius":1e100}}"""#,
+        r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"box","halfExtents":[1,0,3]}}"""#,
+        r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"sphere","radius":1,"halfExtents":[1,2,3]}}"""#,
+        r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"box"}}"""#,
+    ] {
+        assert(!succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", invalid)))
+        assert(graph.name(object) == "Group" && graph.role(object).is_none() && graph.collider(object).is_none())
+        assert(!state.history.can_undo())
+    }
+    edit := r#"""{"id":"0:0","role":"actor.player","collider":{"shape":"box","halfExtents":[1,2,3]}}"""#
+    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", edit)))
+    name_only := r#"""{"id":"0:0","name":"Actor"}"""#
+    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", name_only)))
+    inspected := exchange(&mut host, &mut state, &mut graph, queue, "editor_inspect", "{}")
+    row := inspected.at(inspected.field(inspected.field(inspected.root, "result"), "nodes"), 0)
+    assert(inspected.get_str(row, "name") == .Some("Actor") && inspected.get_str(row, "role") == .Some("actor.player"))
+    collider := inspected.field(row, "collider")
+    half := inspected.field(collider, "halfExtents")
+    assert(inspected.get_str(collider, "shape") == .Some("box") && inspected.as_f64(inspected.at(half, 2)) == .Some(3.0))
+
+    clear := r#"""{"id":"0:0","role":null,"collider":null}"""#
+    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", clear)))
+    assert(graph.role(object).is_none() && graph.collider(object).is_none())
+    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_undo", "{}")))
+    assert(graph.role(object) == .Some("actor.player") && graph.collider(object).is_some())
+    sphere := r#"""{"id":"0:0","collider":{"shape":"sphere","radius":0}}"""#
+    assert(!succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", sphere)))
+    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_redo", "{}")))
+    inspected_clear := exchange(&mut host, &mut state, &mut graph, queue, "editor_inspect", "{}")
+    cleared := inspected_clear.at(inspected_clear.field(inspected_clear.field(inspected_clear.root, "result"), "nodes"), 0)
+    assert(inspected_clear.kind(inspected_clear.field(cleared, "role")) == .Null)
+    assert(inspected_clear.kind(inspected_clear.field(cleared, "collider")) == .Null)
+}
