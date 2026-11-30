@@ -1,0 +1,288 @@
+import ..gfx
+import ..shaders
+import std.bytes
+
+const EDGE: i32 = 64
+
+struct Workload {
+    target: gfx.RenderTarget,
+    compute: gfx.ComputePipeline,
+    copy: gfx.RasterPipeline,
+    draw: gfx.RasterDraw,
+    storage: gfx.Buffer,
+    parameters: gfx.Buffer,
+    short_parameters: gfx.Buffer,
+    index: gfx.Buffer,
+    ramp: gfx.Texture,
+    channels: gfx.Texture,
+}
+
+fn require(ok: bool, why: string) -> Result<(), string> {
+    if ok { .Ok } else { .Err(why.clone()) }
+}
+
+fn append_word(data: &mut []u8, word: i32) {
+    for i in 0..4 { data.push(u8(word.shr(8 * i).bit_and(255))) }
+}
+
+fn vertex_data() -> []u8 {
+    mut data: []u8 = []
+    for vertex in 0..8 {
+        corner := vertex % 4
+        right := corner == 1 || corner == 2
+        top := corner >= 2
+        x: f32 = if right { 1.0 } else { -1.0 }
+        y: f32 = if top { 1.0 } else { -1.0 }
+        u: f32 = if right { 0.75 } else { 0.25 }
+        gain: f32 = if vertex < 4 { 0.5 } else { 0.75 }
+        values: [f32; 6] = [99.0, x, y, u, 0.5, gain]
+        for value in values { append_word(&mut data, value.to_bits()) }
+    }
+    data
+}
+
+fn index_data() -> []u8 {
+    mut data: []u8 = []
+    for index in [999, 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7] { append_word(&mut data, index) }
+    data
+}
+
+fn parameter_data() -> []u8 {
+    mut data: []u8 = []
+    for _ in 0..16 { append_word(&mut data, 0) }
+    factors: [f32; 4] = [0.5, 0.25, 0.75, 0.5]
+    for factor in factors { append_word(&mut data, factor.to_bits()) }
+    data
+}
+
+fn encode_mixed() -> []gfx.Encoding { [gfx.Encoding.Srgb, gfx.Encoding.Linear] }
+
+fn workload<B: gfx.Device>(device: &mut B) -> Result<Workload, string> {
+    compute_bytes: []u8 = @embed_bytes("tests/shaders/resources-compute.stormshader")
+    raster_bytes: []u8 = @embed_bytes("tests/shaders/resources-raster.stormshader")
+    copy_bytes: []u8 = @embed_bytes("tests/shaders/resolve.stormshader")
+    task := shaders.decode_compute(&compute_bytes)?
+    paint := shaders.decode_graphics(&raster_bytes)?
+    resolve := shaders.decode_graphics(&copy_bytes)?
+
+    state := gfx.PipelineDesc { depth: .Write, cull: .None, surface: .Opaque }
+    attributes: []gfx.VertexAttribute = [
+        gfx.VertexAttribute { location: 1, offset: 4, components: 2 },
+        gfx.VertexAttribute { location: 4, offset: 12, components: 2 },
+        gfx.VertexAttribute { location: 9, offset: 20, components: 1 },
+    ]
+    mut raster := gfx.RasterDesc { state: state, vertices: gfx.VertexLayout { stride: 16, attributes: attributes },
+        outputs: .Attachments(encode_mixed()) }
+    require(device.create_raster_pipeline(&raster, &paint).is_err(), "the device accepted an attribute beyond its vertex stride")?
+    raster.vertices.stride = 24
+    pipeline := device.create_raster_pipeline(&raster, &paint)?
+    copy_desc := gfx.RasterDesc { state: gfx.PipelineDesc { depth: .Off, cull: .None, surface: .Opaque },
+        vertices: gfx.VertexLayout { stride: 0, attributes: [] }, outputs: .Scene }
+    copy := device.create_raster_pipeline(&copy_desc, &resolve)?
+    compute := device.create_compute_pipeline(&task)?
+    color_desc := gfx.ColorTargetDesc { width: 32, height: 24, colors: encode_mixed() }
+    target := device.create_color_target(&color_desc)?
+    require(device.color_texture(target, 0).is_err() && device.color_texture(target, 1).is_err(),
+        "a new color attachment was sampleable before its first write")?
+
+    vertices := vertex_data()
+    indices := index_data()
+    params := parameter_data()
+    empty: []u8 = []
+    buffers := gfx.BufferDesc { size: 128, usage: gfx.storage_buffer() }
+    storage := device.create_buffer(&buffers, &empty)?
+    vert_desc := gfx.BufferDesc { size: vertices.len, usage: gfx.vertex_buffer() }
+    index_desc := gfx.BufferDesc { size: indices.len, usage: gfx.index_buffer() }
+    param_desc := gfx.BufferDesc { size: params.len, usage: gfx.uniform_buffer() }
+    short_desc := gfx.BufferDesc { size: 64, usage: gfx.uniform_buffer() }
+    require(device.create_buffer(&short_desc, &params).is_err(), "a buffer accepted initial bytes beyond its declared size")?
+    vertex := device.create_buffer(&vert_desc, &vertices)?
+    index := device.create_buffer(&index_desc, &indices)?
+    parameters := device.create_buffer(&param_desc, &params)?
+    short_parameters := device.create_buffer(&short_desc, &empty)?
+
+    mut texture_desc := gfx.TextureDesc::rgba8(2, 1, .Linear)
+    texture_desc.sampler = gfx.Sampler { mag: .Nearest, min: .Nearest, mips: .None, wrap: .ClampToEdge }
+    ramp_pixels: []u8 = [128, 0, 239, 255, 192, 0, 239, 255]
+    ramp := device.create_texture(&texture_desc, move ramp_pixels)?
+    texture_desc.extent.width = 1
+    channel_pixels: []u8 = [1, 160, 7, 255]
+    channels := device.create_texture(&texture_desc, move channel_pixels)?
+    bindings := [
+        gfx.bind_buffer(13, parameters), gfx.bind_texture(7, channels),
+        gfx.bind_buffer(11, storage), gfx.bind_texture(2, ramp),
+    ]
+    draw := gfx.RasterDraw { pipeline: pipeline, vertices: vertex, indices: .Some(index), first: 1, count: 6, bindings: move bindings }
+    .Ok(Workload { target: target, compute: compute, copy: copy, draw: move draw, storage: storage,
+        parameters: parameters, short_parameters: short_parameters, index: index, ramp: ramp, channels: channels })
+}
+
+fn start<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    size := gfx.FrameSize { width: EDGE, height: EDGE, scale: 1.0 }
+    request := gfx.FrameRequest { mesh_bytes: 0, size: .Some(size) }
+    match device.start_frame(&request)? {
+        .Ready => device.set_sky(&gfx.no_sky()),
+        .Unavailable => .Err("the advanced conformance frame was unavailable"),
+    }
+}
+
+fn record<B: gfx.Device>(device: &mut B, work: &Workload, abandon: bool) -> Result<(), string> {
+    start(&mut device)?
+    groups: [i32; 3] = [2, 2, 1]
+    compute_bindings := [gfx.bind_buffer(11, work.storage)]
+    if abandon {
+        bad_groups: [i32; 3] = [0, 2, 1]
+        require(device.dispatch(work.compute, bad_groups, &compute_bindings).is_err(), "zero workgroups were accepted")?
+        wrong_usage := [gfx.bind_buffer(11, work.parameters)]
+        require(device.dispatch(work.compute, groups.clone(), &wrong_usage).is_err(), "compute accepted a uniform-only buffer as storage")?
+    }
+    device.dispatch(work.compute, groups.clone(), &compute_bindings)?
+    device.dispatch(work.compute, groups.clone(), &compute_bindings)?
+    clears: [][f32; 4] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+    if abandon {
+        bytes: []u8 = [7, 0, 0, 0]
+        require(device.read_buffer(work.storage).is_err(), "a recording was interrupted for CPU buffer readback")?
+        require(device.write_buffer(work.storage, 0, &bytes).is_err(), "a recording accepted a CPU write to its storage buffer")?
+        incomplete: [][f32; 4] = [[0.0, 0.0, 0.0, 1.0]]
+        require(device.begin_color_target(work.target, &incomplete).is_err(), "an attachment was missing its clear value")?
+    }
+    device.begin_color_target(work.target, &clears)?
+    if abandon {
+        require(device.dispatch(work.compute, groups, &compute_bindings).is_err(), "compute ran inside an open render pass")?
+        inputs := [gfx.bind_texture(1, work.ramp), gfx.bind_texture(8, work.channels)]
+        invalid_outputs := gfx.RasterDraw { pipeline: work.copy, vertices: gfx.Buffer { id: 0 }, indices: .None,
+            first: 0, count: 3, bindings: move inputs }
+        require(device.draw_raster(&invalid_outputs).is_err(), "a scene pipeline was bound to multiple explicit color attachments")?
+        mut invalid := work.draw.clone()
+        invalid.bindings[0] = gfx.bind_buffer(13, work.short_parameters)
+        require(device.draw_raster(&invalid).is_err(), "an undersized parameter buffer was accepted")?
+        invalid.bindings[0] = gfx.bind_buffer(13, work.parameters)
+        invalid.bindings[1] = gfx.bind_texture(2, work.channels)
+        require(device.draw_raster(&invalid).is_err(), "duplicate bindings were accepted")?
+        invalid.bindings[1] = gfx.bind_buffer(7, work.storage)
+        require(device.draw_raster(&invalid).is_err(), "a buffer was bound to a sampled texture slot")?
+        invalid.bindings[1] = gfx.bind_texture(7, work.channels)
+        invalid.count = 15
+        require(device.draw_raster(&invalid).is_err(), "an indexed draw exceeded the index buffer")?
+    }
+    draw_layers(&mut device, &work.draw)?
+    device.end_target()
+}
+
+fn draw_layers<B: gfx.Device>(device: &mut B, near: &gfx.RasterDraw) -> Result<(), string> {
+    // Same coverage, different depth and color. The late draw must lose.
+    device.draw_raster(near)?
+    mut far := near.clone()
+    far.first = near.first + near.count
+    device.draw_raster(&far)
+}
+
+fn record_overwrite<B: gfx.Device>(device: &mut B, work: &Workload) -> Result<(), string> {
+    cached := device.color_texture(work.target, 1)?
+    start(&mut device)?
+    clears: [][f32; 4] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+    device.begin_color_target(work.target, &clears)?
+    mut invalid := work.draw.clone()
+    invalid.bindings[1] = gfx.bind_texture(7, cached)
+    require(device.draw_raster(&invalid).is_err(), "a previously sampled color attachment fed back into its own pass")?
+    draw_layers(&mut device, &work.draw)?
+    device.free_texture(work.ramp)
+    require(device.draw_raster(&work.draw).is_err(), "a released sampled image could be bound again")?
+    device.release_buffer(work.parameters)?
+    device.end_target()
+}
+
+fn attachment_draw<B: gfx.Device>(device: &B, work: &Workload) -> Result<gfx.RasterDraw, string> {
+    display := device.color_texture(work.target, 0)?
+    linear := device.color_texture(work.target, 1)?
+    require(device.color_texture(work.target, 2).is_err(), "an out-of-range color attachment was available")?
+    bindings := [gfx.bind_texture(1, display), gfx.bind_texture(8, linear)]
+    .Ok(gfx.RasterDraw { pipeline: work.copy, vertices: gfx.Buffer { id: 0 }, indices: .None,
+        first: 0, count: 3, bindings: move bindings })
+}
+
+fn expected_pixel(image: &gfx.Readback, x: i32, y: i32, want: &[i32; 3], name: string) -> Result<(), string> {
+    offset := (y * image.width + x) * 4
+    have: [i32; 3] = [i32(image.rgba[offset]), i32(image.rgba[offset + 1]), i32(image.rgba[offset + 2])]
+    for i in 0..3 {
+        if (have[i] - want[i]).abs() > 2 {
+            return .Err(name + " read back RGB " + have[0].str() + "/" + have[1].str() + "/" + have[2].str() +
+                ", expected " + want[0].str() + "/" + want[1].str() + "/" + want[2].str())
+        }
+    }
+    .Ok
+}
+
+fn verify_storage<B: gfx.Device>(device: &mut B, storage: gfx.Buffer, dispatches: i32) -> Result<(), string> {
+    data := device.read_buffer(storage)?
+    require(data.len == 128, "compute changed the size of its storage buffer")?
+    for y in 0..4 {
+        for x in 0..8 {
+            expected := dispatches * (32 + x + 16 * y)
+            require(bytes.u32_le(&data, 4 * (x + 8 * y)) == i64(expected), "storage did not retain the submitted dispatches")?
+        }
+    }
+    .Ok
+}
+
+pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    work := workload(&mut device)?
+    record(&mut device, &work, true)?
+    _ := attachment_draw(&device, &work)?
+    device.cancel_frame()?
+    require(device.color_texture(work.target, 0).is_err() && device.color_texture(work.target, 1).is_err(),
+        "cancelled render target writes were published")?
+    verify_storage(&mut device, work.storage, 0)?
+
+    record(&mut device, &work, false)?
+    same_frame := attachment_draw(&device, &work)?
+    device.begin_scene(false)?
+    device.draw_raster(&same_frame)?
+    _ := device.end()?
+    record_overwrite(&mut device, &work)?
+    device.begin_scene(false)?
+    device.draw_raster(&same_frame)?
+    color_frame := device.end()?
+    device.release_raster_pipeline(work.draw.pipeline)?
+    device.release_buffer(work.draw.vertices)?
+    device.release_buffer(work.index)?
+    device.release_buffer(work.short_parameters)?
+    device.free_texture(work.channels)
+    require(device.read_buffer(work.parameters).is_err(), "a released buffer still accepted readback")?
+
+    verify_storage(&mut device, work.storage, 2)?
+
+    start(&mut device)?
+    require(device.end().is_err(), "an empty frame was submitted")?
+
+    device.capture_next()?
+    start(&mut device)?
+    groups: [i32; 3] = [2, 2, 1]
+    compute_bindings := [gfx.bind_buffer(11, work.storage)]
+    device.dispatch(work.compute, groups, &compute_bindings)?
+    computed := device.end()?
+    require(computed == color_frame + 1, "compute-only submission changed the frame count incorrectly")?
+    device.release_compute_pipeline(work.compute)?
+    require(device.read_capture().is_err(), "compute-only work delivered color readback")?
+    verify_storage(&mut device, work.storage, 3)?
+    device.release_buffer(work.storage)?
+
+    // The color capture requested before the compute-only frame is still armed.
+    start(&mut device)?
+    device.begin_scene(false)?
+    device.draw_raster(&same_frame)?
+    device.release_raster_pipeline(work.copy)?
+    require(device.draw_raster(&same_frame).is_err(), "a released raster pipeline could still record a draw")?
+    _ := device.end()?
+    pixels := device.read_capture()?
+    require(pixels.valid() && pixels.width == EDGE && pixels.height == EDGE, "advanced RHI readback had the wrong extent")?
+    // The resolve magnifies low-channel quantization so using the wrong
+    // format for both the attachment and its sampled view still changes the pixel.
+    display: [i32; 3] = [64, 80, 78]
+    raw: [i32; 3] = [48, 32, 64]
+    expected_pixel(&pixels, 12, 32, &display, "the sRGB attachment")?
+    expected_pixel(&pixels, 52, 32, &raw, "the linear attachment")?
+    device.release_target(work.target)?
+    require(device.color_texture(work.target, 0).is_err() && device.color_texture(work.target, 1).is_err(),
+        "a released target still exposed a sampled attachment")
+}
