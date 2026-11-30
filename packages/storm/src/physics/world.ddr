@@ -100,6 +100,15 @@ fn activate(world: &mut World, index: i32) {
     world.awake.push(index)
 }
 
+fn activate_all(world: &mut World) {
+    if world.awake.len == world.dynamic { return }
+    for i in 0..world.slots.len {
+        if world.slots[i].occupied && world.slots[i].active < 0 && dynamic_body(world, i) {
+            activate(&mut world, i)
+        }
+    }
+}
+
 fn deactivate(world: &mut World, index: i32) {
     active := world.slots[index].active
     if active < 0 { return }
@@ -174,9 +183,11 @@ fn invalidate_contacts(world: &mut World, index: i32) {
             world.bodies[other].linear.grounded = false
             world.bodies[other].linear.platform = -1
         }
+        // Every discrete solver pair is recorded in the contact graph before solving.
+        link := world.links[edge]
+        world.solver.clear_pair(link.a, link.b)
         unlink(&mut world, edge)
     }
-    world.solver.clear_body(index)
 }
 
 fn detach_proxies(world: &mut World, index: i32) {
@@ -534,43 +545,53 @@ fn drifting_pose(test: &SleepTest, body: &dynamics.Body) -> bool {
     drifting(radius_scale * orientation_chord(body.orientation, test.anchor_orientation), radius_scale * test.angular_travel, resolution)
 }
 
+fn integrate_pose(world: &mut World, index: i32, dt: f32, weightless: bool) {
+    body := &mut world.bodies[index]
+    if !world.sleep_enabled || world.slots[index].held_frame == world.frame {
+        dynamics.integrate_pose(&mut body, dt)
+        return
+    }
+    if weightless {
+        // An unconstrained body keeps any imposed translation or spin.
+        if same(body.linear.velocity, zero()) && same(body.angular_velocity, zero()) { world.slots[index].quiet += dt }
+        else { world.slots[index].quiet = 0.0 }
+        dynamics.integrate_pose(&mut body, dt)
+        return
+    }
+    angular_squared := core.dot(body.angular_velocity, body.angular_velocity)
+    // The orientation endpoints alone cannot reveal a full turn.
+    if !body.linear.grounded || !(angular_squared * dt * dt < HALF_TURN_SQUARED) {
+        world.slots[index].quiet = 0.0
+        dynamics.integrate_pose(&mut body, dt)
+        return
+    }
+    test := &mut world.sleep_tests[index]
+    // The contact solver may have corrected the previous sample before this integration.
+    if world.slots[index].quiet == 0.0 || !sample_sleep_pose(&mut test, &body) {
+        world.slots[index].quiet = 0.0
+        test.anchor_position = body.linear.position
+        test.anchor_orientation = body.orientation
+        test.last_position = body.linear.position
+        test.last_orientation = body.orientation
+        test.axis_travel = zero()
+        test.angular_travel = 0.0
+    }
+    dynamics.integrate_pose(&mut body, dt)
+    if sample_sleep_pose(&mut test, &body) { world.slots[index].quiet += dt }
+    else { world.slots[index].quiet = 0.0 }
+}
+
 fn integrate_poses(world: &mut World, dt: f32) {
+    weightless := same(world.gravity, zero())
+    for k in 0..world.awake.len { integrate_pose(&mut world, world.awake[k], dt, weightless) }
+}
+
+fn integrate_discrete(world: &mut World, dt: f32) {
     weightless := same(world.gravity, zero())
     for k in 0..world.awake.len {
         index := world.awake[k]
-        body := &mut world.bodies[index]
-        if !world.sleep_enabled || world.slots[index].held_frame == world.frame {
-            dynamics.integrate_pose(&mut body, dt)
-            continue
-        }
-        if weightless {
-            // An unconstrained body keeps any imposed translation or spin.
-            if same(body.linear.velocity, zero()) && same(body.angular_velocity, zero()) { world.slots[index].quiet += dt }
-            else { world.slots[index].quiet = 0.0 }
-            dynamics.integrate_pose(&mut body, dt)
-            continue
-        }
-        angular_squared := core.dot(body.angular_velocity, body.angular_velocity)
-        // The orientation endpoints alone cannot reveal a full turn.
-        if !body.linear.grounded || !(angular_squared * dt * dt < HALF_TURN_SQUARED) {
-            world.slots[index].quiet = 0.0
-            dynamics.integrate_pose(&mut body, dt)
-            continue
-        }
-        test := &mut world.sleep_tests[index]
-        // The contact solver may have corrected the previous sample before this integration.
-        if world.slots[index].quiet == 0.0 || !sample_sleep_pose(&mut test, &body) {
-            world.slots[index].quiet = 0.0
-            test.anchor_position = body.linear.position
-            test.anchor_orientation = body.orientation
-            test.last_position = body.linear.position
-            test.last_orientation = body.orientation
-            test.axis_travel = zero()
-            test.angular_travel = 0.0
-        }
-        dynamics.integrate_pose(&mut body, dt)
-        if sample_sleep_pose(&mut test, &body) { world.slots[index].quiet += dt }
-        else { world.slots[index].quiet = 0.0 }
+        integrate_pose(&mut world, index, dt, weightless)
+        exact_bounds(&mut world, index)
     }
 }
 
@@ -671,9 +692,10 @@ fn resolve_impacts(world: &mut World, dt: f32) {
 }
 
 fn apply_forces(world: &mut World, dt: f32) {
-    for k in 0..world.awake.len {
-        i := world.awake[k]
-        dynamics.integrate_velocity(&mut world.bodies[i], world.gravity, dt)
+    delta := core.scale(world.gravity, dt)
+    for index in world.awake {
+        body := &mut world.bodies[index]
+        body.linear.velocity = core.add(body.linear.velocity, delta)
     }
 }
 
@@ -715,6 +737,7 @@ fn gather(world: &mut World) -> i32 {
         world.slots[i].queried = world.frame
         world.bodies[i].linear.grounded = false
         world.bodies[i].linear.platform = -1
+        if world.slots[i].proxies.len == 0 { continue }
         bounds := padded(world.slots[i].bounds)
         for j in 0..world.slots[i].proxies.len {
             other := world.slots[i].proxies[j].other
@@ -880,22 +903,18 @@ impl World {
         if self.sleep_enabled == enabled { return }
         self.sleep_enabled = enabled
         if enabled { return }
-        for i in 0..self.slots.len {
-            if !self.slots[i].occupied || !dynamic_body(self, i) { continue }
-            activate(&mut self, i)
-            self.slots[i].quiet = 0.0
-        }
+        activate_all(&mut self)
+        for i in self.awake { self.slots[i].quiet = 0.0 }
     }
 
     pub fn set_gravity(&mut self, gravity: core.Vec3) -> bool {
         if !finite(gravity) { return false }
         if same(self.gravity, gravity) { return true }
         self.gravity = gravity
-        for i in 0..self.slots.len {
-            if !self.slots[i].occupied || !dynamic_body(self, i) { continue }
+        activate_all(&mut self)
+        for i in self.awake {
             self.bodies[i].linear.grounded = false
             self.bodies[i].linear.platform = -1
-            activate(&mut self, i)
             self.slots[i].quiet = 0.0
         }
         true
@@ -1009,9 +1028,10 @@ impl World {
         }
         // Resolve existing support before any pose advances, then handle new impacts
         // in time order. A projectile does not change how the resting stack is solved.
-        if continuous_motion(self, dt) { integrate_swept(&mut self, dt) }
-        else { integrate_poses(&mut self, dt) }
-        update_bounds(&mut self)
+        if continuous_motion(self, dt) {
+            integrate_swept(&mut self, dt)
+            update_bounds(&mut self)
+        } else { integrate_discrete(&mut self, dt) }
         settle(&mut self)
         Stats { candidates: candidates, contacts: self.constraints.len, awake: self.awake.len, sleeping: self.dynamic - self.awake.len }
     }
