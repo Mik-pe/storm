@@ -1,0 +1,225 @@
+import ..math as core
+import std.map as map
+
+fn zero() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+fn square(v: core.Vec3) -> f32 { core.dot(v, v) }
+
+pub struct Vertex {
+    body: i32, group: i32, group_size: i32, certified: bool,
+    parent_row: i32, lower: i32, child: i32, sibling: i32, cost: f32,
+    relative_target: f32, target: f32, load: f32, weighted_center: core.Vec3,
+    position: core.Vec3, vertical_speed: f32, inverse_mass: f32, rooted: bool,
+}
+
+pub struct Row {
+    nodes: [i32; 2], force: core.Vec3, center: core.Vec3, weights: [f32; 4],
+}
+
+pub struct Graph {
+    up: core.Vec3,
+    vertices: []Vertex,
+    rows: []Row,
+    lookup: map.Map<i32, i32>,
+    order: []i32,
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self { up: zero(), vertices: [], rows: [], lookup: map.Map<i32, i32>::new(), order: [] }
+    }
+
+    pub fn clear(&mut self) {
+        self.vertices.clear()
+        self.rows.clear()
+        self.lookup.clear()
+        self.order.clear()
+        self.up = zero()
+    }
+
+    pub fn vertex(&mut self, id: i32, inverse_mass: f32, position: core.Vec3, velocity: core.Vec3) -> i32 {
+        if inverse_mass <= 0.0 { return -1 }
+        match self.lookup.get(id) {
+            .Some(index) => { return index },
+            .None => {},
+        }
+        index := self.vertices.len
+        self.lookup.put(id, index)
+        self.vertices.push(Vertex {
+            body: id, group: index, group_size: 1, certified: true,
+            parent_row: -1, lower: -1, child: -1, sibling: -1, cost: 0.0,
+            relative_target: 0.0, target: 0.0, load: 0.0, weighted_center: zero(),
+            position: position, vertical_speed: core.dot(velocity, self.up), inverse_mass: inverse_mass, rooted: false,
+        })
+        index
+    }
+
+    fn leader(&self, index: i32) -> i32 {
+        mut node := index
+        while self.vertices[node].group != node { node = self.vertices[node].group }
+        node
+    }
+
+    fn connect(&mut self, a: i32, b: i32) {
+        if a < 0 || b < 0 { return }
+        x := self.leader(a)
+        y := self.leader(b)
+        if x == y { return }
+        high := if self.vertices[x].group_size >= self.vertices[y].group_size { x } else { y }
+        low := if high == x { y } else { x }
+        self.vertices[low].group = high
+        self.vertices[high].group_size += self.vertices[low].group_size
+    }
+
+    pub fn certified_vertex(&self, index: i32) -> bool { self.vertices[self.leader(index)].certified }
+
+    fn primary_node(&self, row: i32) -> i32 {
+        nodes := self.rows[row].nodes
+        if nodes[0] >= 0 { nodes[0] } else { nodes[1] }
+    }
+
+    pub fn certified(&self, row: i32) -> bool { self.certified_vertex(self.primary_node(row)) }
+
+    pub fn reject(&mut self, row: i32) {
+        group := self.leader(self.primary_node(row))
+        self.vertices[group].certified = false
+    }
+
+    pub fn attach(&mut self, nodes: [i32; 2], normal: core.Vec3, friction: f32, target: f32, center: core.Vec3) {
+        a := nodes[0]
+        b := nodes[1]
+        self.connect(a, b)
+        row := self.rows.len
+        self.rows.push(Row { nodes: nodes, force: zero(), center: zero(), weights: [0.0; 4] })
+        projection := core.dot(normal, self.up)
+        high := if projection > 0.0 { b } else { a }
+        low := if projection > 0.0 { a } else { b }
+        if high < 0 || projection == 0.0 || target > 0.0 { return }
+        if 1.0 - projection * projection > square(core.scale(normal, friction * projection)) { return }
+        high_position := self.vertices[high].position
+        if low >= 0 && core.dot(core.sub(high_position, self.vertices[low].position), self.up) <= 0.0 { return }
+        offset := core.sub(center, high_position)
+        cost := square(core.sub(offset, core.scale(self.up, core.dot(offset, self.up))))
+        if self.vertices[high].parent_row >= 0 && self.vertices[high].cost <= cost { return }
+        self.vertices[high].parent_row = row
+        self.vertices[high].lower = low
+        self.vertices[high].cost = cost
+        self.vertices[high].relative_target = target / projection.abs()
+    }
+
+    // Static bodies terminate the supports. Dynamic contact edges form the islands.
+    pub fn layout(&mut self) {
+        for i in 0..self.vertices.len {
+            node := &self.vertices[i]
+            if node.parent_row < 0 { continue }
+            low := node.lower
+            if low < 0 { self.order.push(i) }
+            else {
+                self.vertices[i].sibling = self.vertices[low].child
+                self.vertices[low].child = i
+            }
+        }
+        mut head := 0
+        while head < self.order.len {
+            i := self.order[head]
+            head += 1
+            low := self.vertices[i].lower
+            before: f32 = if low < 0 { 0.0 } else { self.vertices[low].target }
+            body := &self.vertices[i]
+            target := before + self.vertices[i].relative_target
+            load := (target - body.vertical_speed) / body.inverse_mass
+            position := body.position
+            self.vertices[i].target = target
+            self.vertices[i].load = load
+            self.vertices[i].weighted_center = core.scale(position, load)
+            self.vertices[i].rooted = true
+            mut child := self.vertices[i].child
+            while child >= 0 {
+                self.order.push(child)
+                child = self.vertices[child].sibling
+            }
+        }
+        for i in 0..self.vertices.len {
+            root := self.leader(i)
+            if !self.vertices[i].rooted || self.vertices[root].group_size <= 1 {
+                self.vertices[root].certified = false
+            }
+        }
+    }
+
+    // Each support supplies its body's change of vertical momentum plus
+    // the load transmitted by its children.
+    pub fn propose(&mut self) {
+        mut tail := self.order.len
+        while tail > 0 {
+            tail -= 1
+            i := self.order[tail]
+            node := &self.vertices[i]
+            row := node.parent_row
+            if !self.certified(row) { continue }
+            lower := node.lower
+            load := node.load
+            if load <= 0.0 { continue }
+            sign: f32 = if self.rows[row].nodes[1] == i { 1.0 } else { -1.0 }
+            self.rows[row].force = core.scale(self.up, load * sign)
+            self.rows[row].center = core.scale(node.weighted_center, 1.0 / load)
+            if lower >= 0 {
+                center := self.vertices[i].weighted_center
+                self.vertices[lower].weighted_center = core.add(self.vertices[lower].weighted_center, center)
+                self.vertices[lower].load += load
+            }
+        }
+    }
+
+    pub fn place(&mut self, row: i32, anchors: &[core.Vec3; 4], count: i32, axes: &[core.Vec3; 2]) {
+        self.rows[row].weights = support_weights(anchors, count, self.rows[row].center, axes)
+    }
+}
+
+fn support_weights(positions: &[core.Vec3; 4], count: i32, center: core.Vec3, axes: &[core.Vec3; 2]) -> [f32; 4] {
+    if count == 1 { return [1.0, 0.0, 0.0, 0.0] }
+    uniform: f32 = 1.0 / f32(count)
+    mut x: [f32; 4] = [0.0; 4]
+    mut y: [f32; 4] = [0.0; 4]
+    mut mx: f32 = 0.0
+    mut my: f32 = 0.0
+    for i in 0..count {
+        offset := core.sub(positions[i], center)
+        x[i] = core.dot(axes[0], offset)
+        y[i] = core.dot(axes[1], offset)
+        mx += x[i] * uniform
+        my += y[i] * uniform
+    }
+    if count == 2 {
+        dx := x[1] - x[0]
+        dy := y[1] - y[0]
+        len := dx * dx + dy * dy
+        value: f32 = if len > 0.0 { -(x[0] * dx + y[0] * dy) / len } else { 0.5 }
+        t: f32 = if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+        return [1.0 - t, t, 0.0, 0.0]
+    }
+    mut xx: f32 = 0.0
+    mut yy: f32 = 0.0
+    mut xy: f32 = 0.0
+    for i in 0..count {
+        x[i] -= mx
+        y[i] -= my
+        xx += x[i] * x[i]
+        yy += y[i] * y[i]
+        xy += x[i] * y[i]
+    }
+    det := xx * yy - xy * xy
+    if det <= 0.0 { return [uniform; 4] }
+    // Solve for minimum-norm weights with unit sum and the proposed center.
+    // Clipped weights are still subject to the solver's residual check.
+    cx := (xy * my - yy * mx) / det
+    cy := (xy * mx - xx * my) / det
+    mut weights: [f32; 4] = [0.0; 4]
+    mut total: f32 = 0.0
+    for i in 0..count {
+        weight := uniform + x[i] * cx + y[i] * cy
+        if weight > 0.0 { weights[i] = weight; total += weight }
+    }
+    if total <= 0.0 { return [uniform; 4] }
+    for i in 0..count { weights[i] /= total }
+    weights
+}
