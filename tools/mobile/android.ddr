@@ -1,0 +1,133 @@
+capability filesystem, process
+
+import std.fs as fs
+import std.parse as parse
+import std.path as path
+import std.process as process
+import std.text as text
+import .common
+import sys
+
+const MIN_SDK: i64 = 26
+const TARGET_SDK: i64 = 36
+const NATIVE_ENTRY: string = "lib/arm64-v8a/libstorm.so"
+const MANIFEST: string = "tools/mobile/AndroidManifest.xml"
+
+fn sdk_root() -> Result<string, string> {
+    home := process.env_or("HOME", "")
+    fallback := path.join(home, if target_is("macos") { "Library/Android/sdk" } else { "Android/Sdk" })
+    configured := process.env_or("ANDROID_HOME", process.env_or("ANDROID_SDK_ROOT", fallback))
+    resolved := fs.realpath(configured)
+    if !resolved.ok || !sys.metadata(resolved.value).is_dir {
+        return .Err("Android SDK not found; set ANDROID_HOME to its directory")
+    }
+    .Ok(resolved.value.clone())
+}
+
+fn version(name: string) -> i64 {
+    parts := text.split(name, ".")
+    if parts.len > 3 { return -1 }
+    mut result: i64 = 0
+    for index in 0..3 {
+        result *= 1000
+        if index >= parts.len { continue }
+        component := parse.integer(parts[index])
+        if !component.ok || component.value < 0 || component.value >= 1000 { return -1 }
+        result += component.value
+    }
+    result
+}
+
+fn platform(root: string) -> Result<string, string> {
+    directory := path.join(root, "platforms")
+    names := fs.list_dir(directory).unwrap_or_default()
+    mut selected := ""
+    mut newest := TARGET_SDK * 1000000 - 1
+    prefix := "android-"
+    for name in &names {
+        if !text.starts_with(name, prefix) { continue }
+        candidate := path.join(path.join(directory, name), "android.jar")
+        number := version(name[prefix.len..name.len])
+        if number <= newest || !sys.metadata(candidate).is_file { continue }
+        newest = number
+        selected = move candidate
+    }
+    if selected == "" { return .Err("install Android SDK Platform " + TARGET_SDK.str() + " or newer") }
+    .Ok(move selected)
+}
+
+fn build_tools(root: string) -> Result<string, string> {
+    directory := path.join(root, "build-tools")
+    names := fs.list_dir(directory).unwrap_or_default()
+    mut selected := ""
+    mut newest: i64 = 35000000 - 1
+    for name in &names {
+        candidate := path.join(directory, name)
+        number := version(name)
+        if number <= newest { continue }
+        if !sys.metadata(path.join(candidate, "aapt2")).is_file || !sys.metadata(path.join(candidate, "zipalign")).is_file || !sys.metadata(path.join(candidate, "apksigner")).is_file { continue }
+        newest = number
+        selected = move candidate
+    }
+    if selected == "" { return .Err("install Android SDK Build-Tools 35 or newer (aapt2, zipalign and apksigner)") }
+    .Ok(move selected)
+}
+
+fn debug_key() -> Result<string, string> {
+    home := process.env_or("HOME", "")
+    if !path.is_absolute(home) { return .Err("set HOME to the user home directory for the Android debug keystore") }
+    directory := path.join(home, ".android")
+    key := path.join(directory, "debug.keystore")
+    if sys.metadata(key).is_file { return .Ok(move key) }
+    stage := common.stage(directory)?
+    defer { _ := fs.remove_all(stage) }
+    pending := path.join(stage, "debug.keystore")
+    java := process.env_or("JAVA_HOME", "")
+    keytool := if java == "" { "keytool" } else { path.join(java, "bin/keytool") }
+    _ := common.command(keytool, ["-genkeypair", "-keystore", pending.clone(), "-storetype", "JKS", "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey", "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"])?
+    _ := common.command("chmod", ["600", pending.clone()])?
+    linked := fs.hard_link(pending, key)
+    if !linked.ok && !sys.metadata(key).is_file { common.status(key, linked)? }
+    .Ok(move key)
+}
+
+fn manifest(project: &common.Project, output: string) -> Result<(), string> {
+    template := sys.read_text(MANIFEST)
+    if !template.ok { return .Err("cannot read " + MANIFEST) }
+    contents := text.replace(text.replace(template.value, "@APPLICATION_ID@", project.bundle_id), "@APPLICATION_LABEL@", project.display)
+    common.status(output, sys.write_text(output, contents))
+}
+
+pub fn package(project: &common.Project) -> Result<string, string> {
+    root := sdk_root()?
+    jar := platform(root)?
+    tools := build_tools(root)?
+    stage := common.stage(project.output)?
+    defer { _ := fs.remove_all(stage) }
+    native := path.join(stage, NATIVE_ENTRY)
+    lib_dir := path.dirname(native)
+    common.status(lib_dir, fs.mkdir_all(lib_dir))?
+    common.build(project, "arm64-android", native, false)?
+    assets := path.join(stage, "assets")
+    common.status(assets, fs.mkdir_all(assets))?
+    common.font_license(path.join(assets, "AtkinsonHyperlegible-LICENSE.txt"))?
+    unaligned := path.join(stage, "unaligned.apk")
+    aligned := path.join(stage, "aligned.apk")
+    pending := path.join(stage, "storm.apk")
+    zipalign := path.join(tools, "zipalign")
+    apksigner := path.join(tools, "apksigner")
+    app_manifest := path.join(stage, "AndroidManifest.xml")
+    manifest(project, app_manifest)?
+    mut args := ["link", "--manifest", app_manifest, "--min-sdk-version", MIN_SDK.str(), "--target-sdk-version", TARGET_SDK.str(), "--version-code", "1", "-A", assets, "-I", jar, "-o", unaligned.clone()]
+    if project.version != "" { args.push("--version-name"); args.push(project.version.clone()) }
+    _ := common.command(path.join(tools, "aapt2"), move args)?
+    _ := common.checked("zip", &process.run_in("zip", ["-q", "-0", unaligned.clone(), NATIVE_ENTRY], stage))?
+    _ := common.command(zipalign, ["-P", "16", "4", unaligned, aligned.clone()])?
+    key := debug_key()?
+    _ := common.command(apksigner, ["sign", "--ks", key, "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android", "--v4-signing-enabled", "false", "--out", pending.clone(), aligned])?
+    _ := common.command(apksigner, ["verify", pending.clone()])?
+    _ := common.command(zipalign, ["-c", "-P", "16", "4", pending.clone()])?
+    output := path.join(project.output, project.name + ".apk")
+    common.status(output, sys.rename(pending, output))?
+    .Ok(move output)
+}

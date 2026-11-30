@@ -1,0 +1,132 @@
+capability filesystem, process, stdio
+
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as process
+import std.text as text
+import std.toml as toml
+import sys
+
+const OUTPUT: string = "build/mobile"
+
+pub struct Project {
+    root: string,
+    output: string,
+    name: string,
+    display: string,
+    version: string,
+    bundle_id: string,
+}
+
+fn letter(byte: u8) -> bool {
+    (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z')
+}
+
+fn letter_or_digit(byte: u8) -> bool {
+    letter(byte) || (byte >= b'0' && byte <= b'9')
+}
+
+fn valid_id(id: string, android: bool) -> bool {
+    parts := text.split(id, ".")
+    if parts.len < 2 { return false }
+    for part in &parts {
+        if part == "" || (android && !letter(part[0])) { return false }
+        separator := if android { b'_' } else { b'-' }
+        for byte in part.bytes() {
+            if !letter_or_digit(byte) && byte != separator { return false }
+        }
+    }
+    true
+}
+
+fn safe_name(name: string) -> bool {
+    if name == "" { return false }
+    for byte in name.bytes() {
+        if !letter_or_digit(byte) && byte != b'_' && byte != b'-' { return false }
+    }
+    true
+}
+
+pub fn load_project(directory: string, id_override: string, android: bool) -> Result<Project, string> {
+    root := fs.realpath(directory)
+    if !root.ok || !sys.metadata(root.value).is_dir { return .Err("invalid project directory: " + directory) }
+    demo := root.value == fs.realpath(".").value
+    manifest := path.join(root.value, "dunder.toml")
+    source := match sys.read_limit(manifest, 4194304) {
+        .Ok(content) => content,
+        .Err(error) => { return .Err(manifest + ": " + error.str()) },
+    }
+    parsed := toml.parse(source)
+    if !parsed.ok { return .Err(manifest + ": " + parsed.error) }
+    doc := json.Doc::parse_text(parsed.json)
+    if !doc.ok { return .Err(manifest + ": " + doc.error) }
+    name := doc.get_str(doc.root, "name").unwrap_or_default()
+    if !safe_name(name) { return .Err(manifest + " requires a name containing only letters, digits, '_' or '-'") }
+    version := doc.get_str(doc.root, "version").unwrap_or_default()
+    app := doc.field(doc.root, "app")
+    mut id := if id_override != "" { id_override.clone() } else { doc.get_str(app, "bundle_id").unwrap_or_default() }
+    if id == "" && demo { id = "se.storm.firstlight" }
+    if id == "" { return .Err(manifest + " requires [app].bundle_id or --bundle-id ID") }
+    if !valid_id(id, android) {
+        platform := if android { "Android application" } else { "iOS bundle" }
+        return .Err("invalid " + platform + " ID in [app].bundle_id or --bundle-id: " + id)
+    }
+    .Ok(Project {
+        root: root.value.clone(), output: if demo { OUTPUT } else { path.join(root.value, OUTPUT) },
+        name: name.clone(), display: if demo { "Storm" } else { name.clone() }, version: move version, bundle_id: move id
+    })
+}
+
+pub fn font_license(destination: string) -> Result<(), string> {
+    license := sys.read_text("packages/storm/fonts/OFL.txt")
+    if !license.ok { return .Err("cannot read the bundled font license") }
+    status(destination, sys.write_text(destination, license.value))
+}
+
+pub fn checked(label: string, result: &process.Output) -> Result<string, string> {
+    if result.succeeded() { return .Ok(text.trim(result.stdout_text())) }
+    for stream in [result.stdout_text(), result.stderr_text()] {
+        if stream != "" { _ := sys.eprint(text.trim(stream)) }
+    }
+    .Err(label + " failed (exit " + result.code.str() + ")")
+}
+
+pub fn command(program: string, move args: []string) -> Result<string, string> {
+    checked(path.basename(program), &process.run(program, move args))
+}
+
+pub fn status(label: string, result: sys.Status) -> Result<(), string> {
+    if result.ok { return .Ok }
+    .Err(label + ": " + sys.IoError::from_code(result.error).str())
+}
+
+pub fn stage(parent: string) -> Result<string, string> {
+    status(parent, fs.mkdir_all(parent))?
+    absolute := fs.realpath(parent)
+    if !absolute.ok { return .Err("cannot resolve " + parent) }
+    command("mktemp", ["-d", path.join(absolute.value, ".storm-mobile.XXXXXXXX")])
+}
+
+pub fn build(project: &Project, target: string, output: string, bundle: bool) -> Result<(), string> {
+    mut args := ["build", "--locked", "--target", target.clone(), "-o", output.clone()]
+    if bundle { args.push("--app") }
+    compiler := process.env_or("DUNDER", "")
+    if compiler != "" {
+        mut executable := compiler.clone()
+        if text.contains(compiler, "/") && !path.is_absolute(compiler) {
+            resolved := fs.realpath(compiler)
+            if !resolved.ok { return .Err("cannot find DUNDER executable " + compiler) }
+            executable = resolved.value.clone()
+        }
+        _ := checked("dunder build for " + target, &process.run_in(executable, move args, project.root))?
+        return .Ok
+    }
+    mut result := process.run_in("dunder", args.clone(), project.root)
+    if result.code == 127 {
+        compiler_home := path.join(process.env_or("HOME", ""), ".dunder/bin/dunder")
+        result = process.run_in(compiler_home, move args, project.root)
+    }
+    _ := checked("dunder build for " + target, &result)?
+    .Ok
+}

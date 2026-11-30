@@ -1,0 +1,172 @@
+capability filesystem, process, unsafe
+
+import std.base64 as base64
+import std.ffi as ffi
+import std.fs as fs
+import std.json as json
+import std.parse as parse
+import std.path as path
+import std.process as process
+import std.text as text
+import std.time as time
+import .common
+import sys
+
+@repr(u32)
+enum RenameFlag { Swap = 2 }
+
+@link("c")
+extern "C" {
+    fn renamex_np(from: * const c_char, to: * const c_char, flag: RenameFlag) -> i32
+}
+
+struct Development {
+    identity: string,
+    app_id: string,
+    team: string,
+}
+
+fn valid_prefix(prefix: string) -> bool {
+    if prefix.len != 10 { return false }
+    for byte in prefix.bytes() {
+        if !((byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9')) { return false }
+    }
+    true
+}
+
+fn identity_hash(selected: string) -> Result<string, string> {
+    found := process.run("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+    if !found.succeeded() { return .Err("cannot read code signing identities from Keychain") }
+    mut matched := ""
+    for line in &text.split(found.stdout_text(), "\n") {
+        columns := text.split(line, "\"")
+        if columns.len < 3 || !text.starts_with(columns[1], "Apple Development: ") { continue }
+        fields := text.split(text.trim(columns[0]), " ")
+        fingerprint := fields[fields.len - 1].clone()
+        if fingerprint != text.upper(selected) && columns[1] != selected { continue }
+        if matched != "" { return .Err("several development identities have that name; use the SHA-1 hash") }
+        matched = fingerprint.clone()
+    }
+    if matched == "" { return .Err("no matching Apple Development signing identity with a private key in Keychain") }
+    .Ok(move matched)
+}
+
+fn plist_value(file: string, key: string, kind: string) -> Result<string, string> {
+    value := process.run("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-expect", kind.clone(), "-o", "-", file.clone()])
+    if !value.succeeded() { return .Err("cannot read " + key + " from " + path.basename(file)) }
+    .Ok(text.trim(value.stdout_text()))
+}
+
+fn profile_contains_identity(profile: string, identity: string, workspace: string) -> Result<(), string> {
+    count := parse.integer(plist_value(profile, "DeveloperCertificates", "array")?)
+    if !count.ok || count.value <= 0 || count.value > 2147483647 { return .Err("invalid list of development certificates in provisioning profile") }
+    file := path.join(workspace, "certificate.der")
+    for index in 0..i32(count.value) {
+        certificate := base64.decode(plist_value(profile, "DeveloperCertificates." + index.str(), "data")?)
+        if !certificate.ok { return .Err("invalid certificate in provisioning profile") }
+        match sys.write_bytes(file, &certificate.value) {
+            .Ok => {},
+            .Err(error) => { return .Err("cannot stage provisioning certificate: " + error.str()) },
+        }
+        digest := common.command("/usr/bin/shasum", ["-a", "1", file.clone()])?
+        if text.upper(text.split(digest, " ")[0]) == identity { return .Ok }
+    }
+    .Err("the selected signing identity is absent from the provisioning profile")
+}
+
+fn provision(file: string, identity: string, bundle: string, workspace: string) -> Result<Development, string> {
+    fingerprint := identity_hash(identity)?
+    profile := path.join(workspace, "profile.plist")
+    decoded := process.run("/usr/bin/security", ["cms", "-D", "-i", file.clone(), "-o", profile.clone()])
+    if !decoded.succeeded() { return .Err("cannot decode the supplied Apple provisioning profile") }
+    expires := plist_value(profile, "ExpirationDate", "date")?
+    if expires <= time.format_rfc3339(time.unix_now_secs()) { return .Err("provisioning profile is expired") }
+    if plist_value(profile, "Platform.0", "string")? != "iOS" { return .Err("an iOS provisioning profile is required") }
+    devices := parse.integer(plist_value(profile, "ProvisionedDevices", "array")?)
+    if !devices.ok || devices.value <= 0 { return .Err("provisioning profile includes no registered devices") }
+    entitlements := process.run("/usr/bin/plutil", ["-extract", "Entitlements", "json", "-o", "-", profile.clone()])
+    if !entitlements.succeeded() { return .Err("cannot read provisioning profile entitlements") }
+    doc := json.Doc::parse_text(entitlements.stdout_text())
+    if !doc.ok || !doc.get_bool(doc.root, "get-task-allow").unwrap_or(false) {
+        return .Err("an iOS development provisioning profile is required")
+    }
+    allowed := doc.get_str(doc.root, "application-identifier").unwrap_or_default()
+    team := doc.get_str(doc.root, "com.apple.developer.team-identifier").unwrap_or_default()
+    prefix := text.split(allowed, ".")[0].clone()
+    if !valid_prefix(prefix) || !valid_prefix(team) || team != plist_value(profile, "TeamIdentifier.0", "string")? {
+        return .Err("provisioning profile team or application identifier is invalid")
+    }
+    app_id := prefix + "." + bundle
+    if allowed != app_id && !(text.ends_with(allowed, ".*") && text.starts_with(app_id, allowed[0..allowed.len - 1])) {
+        return .Err("provisioning profile does not cover " + bundle + "; use --bundle-id for its App ID")
+    }
+    profile_contains_identity(profile, fingerprint, workspace)?
+    .Ok(Development { identity: move fingerprint, app_id: move app_id, team: move team })
+}
+
+fn sign(bundle: string, profile: string, workspace: string, development: &Development) -> Result<(), string> {
+    _ := common.command("/bin/cp", [profile.clone(), path.join(bundle, "embedded.mobileprovision")])?
+    entitlements := path.join(workspace, "entitlements.plist")
+    xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>" +
+    "<key>application-identifier</key><string>" + development.app_id + "</string>" +
+    "<key>com.apple.developer.team-identifier</key><string>" + development.team + "</string>" +
+    "<key>get-task-allow</key><true/></dict></plist>"
+    match sys.write(entitlements, xml) {
+        .Ok => {},
+        .Err(error) => { return .Err("cannot stage entitlements: " + error.str()) },
+    }
+    _ := common.command("/usr/bin/codesign", ["--force", "--sign", development.identity.clone(), "--entitlements", entitlements, "--generate-entitlement-der", "--timestamp=none", bundle.clone()])?
+    .Ok
+}
+
+fn publish(pending: string, output: string) -> Result<(), string> {
+    renamed := sys.rename(pending, output)
+    if renamed.ok { return .Ok }
+    reason := sys.IoError::from_code(renamed.error)
+    if reason != .AlreadyExists && reason != .NotEmpty { return common.status(output, renamed) }
+    if !target_is("macos") { return .Err("iOS packaging requires a Mac with Xcode") }
+    previous := fs.lstat(output).unwrap_or_default()
+    if !previous.is_dir || previous.is_symlink || !sys.metadata(path.join(output, "Info.plist")).is_file {
+        return .Err("expected an app bundle at " + output)
+    }
+    from := ffi.CString::new(pending).unwrap()
+    to := ffi.CString::new(output).unwrap()
+    swapped := unsafe { renamex_np(from.as_c_ptr(), to.as_c_ptr(), .Swap) }
+    if swapped != 0 { return .Err("cannot replace " + output + " atomically") }
+    .Ok
+}
+
+pub fn package(project: &common.Project, destination: string, simulator: bool, identity: string, profile: string) -> Result<string, string> {
+    sdk := if simulator { "iphonesimulator" } else { "iphoneos" }
+    _ := common.command("/usr/bin/xcrun", ["--sdk", sdk, "--show-sdk-path"])?
+    stage := common.stage(destination)?
+    defer { _ := fs.remove_all(stage) }
+    profile_snapshot := path.join(stage, "embedded.mobileprovision")
+    mut signing: Option<Development> = .None
+    if identity != "" {
+        _ := common.command("/bin/cp", [profile.clone(), profile_snapshot.clone()])?
+        signing = .Some(provision(profile_snapshot, identity, project.bundle_id, stage)?)
+    }
+    filename := project.display + ".app"
+    pending := path.join(stage, filename)
+    target := if simulator { "arm64-ios-simulator" } else { "arm64-ios" }
+    common.build(project, target, pending, true)?
+    common.font_license(path.join(pending, "AtkinsonHyperlegible-LICENSE.txt"))?
+    info := path.join(pending, "Info.plist")
+    platform := if simulator { "iPhoneSimulator" } else { "iPhoneOS" }
+    if plist_value(info, "CFBundleSupportedPlatforms.0", "string")? != platform {
+        return .Err("compiler produced an app for another Apple platform")
+    }
+    changed := plist_value(info, "CFBundleIdentifier", "string")? != project.bundle_id
+    if changed { _ := common.command("/usr/bin/plutil", ["-replace", "CFBundleIdentifier", "-string", project.bundle_id.clone(), info])? }
+    match signing {
+        .Some(development) => { sign(pending, profile_snapshot, stage, &development)? },
+        .None => {
+            _ := common.command("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", pending.clone()])?
+        },
+    }
+    _ := common.command("/usr/bin/codesign", ["--verify", "--strict", pending.clone()])?
+    output := path.join(destination, filename)
+    publish(pending, output)?
+    .Ok(move output)
+}
