@@ -1,0 +1,539 @@
+import .math
+import .time
+import std.math as numbers
+
+pub const TICK_SECONDS: f64 = time.TICK_SECONDS
+pub const MAX_CAPACITY: i32 = 1000000
+const INITIAL_RESERVE: i32 = 4096
+
+pub struct Limits { capacity: i32, spawn_budget: i32, event_budget: i32 }
+pub enum SpawnShape { Point, Box, SphereVolume, SphereShell, Ring }
+pub struct Spawn {
+    rate: f32,
+    life_min: f32,
+    life_max: f32,
+    offset: math.Vec3,
+    shape: SpawnShape,
+    spread: math.Vec3,
+    velocity: math.Vec3,
+    velocity_spread: math.Vec3,
+    radial_speed: f32,
+    inherit: f32,
+}
+pub struct Motion { gravity: math.Vec3, drag: f32, vortex: f32, turbulence: f32, frequency: f32 }
+// The normal points into the allowed half-space. Offset is signed distance from the origin.
+pub struct Plane {
+    normal: math.Vec3,
+    offset: f32,
+    restitution: f32,
+    friction: f32,
+    min_impact_speed: f32,
+    kill: bool,
+}
+pub struct Emitter { spawn: Spawn, motion: Motion, collision: Option<Plane> }
+pub struct Source { position: math.Vec3, velocity: math.Vec3, rate_scale: f32 }
+pub struct Field { center: math.Vec3, axis: math.Vec3, wind: math.Vec3, strength: f32 }
+
+@derive(Eq)
+pub struct EmitterId { index: i32 }
+pub enum EventKind { Impact, Death }
+pub struct Event { kind: EventKind, emitter: EmitterId, position: math.Vec3, velocity: math.Vec3 }
+pub struct Particle {
+    emitter: EmitterId,
+    position: math.Vec3,
+    previous_position: math.Vec3,
+    velocity: math.Vec3,
+    age: f32,
+    lifetime: f32,
+    variation: f32,
+    birth_tick: i64,
+}
+pub struct Stats { alive: i32, spawned: i32, dropped_spawns: i64, events: i32, dropped_events: i32 }
+
+struct Route { target: EmitterId, count: i32 }
+struct Routes { entries: []Route, total: i64 }
+struct Random { state: u32 }
+struct EmitterState {
+    definition: Emitter,
+    source: Source,
+    field: Field,
+    credit: f64,
+    pending: i32,
+    impact: Routes,
+    death: Routes,
+}
+
+pub opaque struct System {
+    limits: Limits,
+    clock: time.FixedClock,
+    tick: i64,
+    random: Random,
+    emitters: []EmitterState,
+    particles: []Particle,
+    events: []Event,
+    pending: i32,
+    rejected: i64,
+    stats: Stats,
+}
+
+fn zero() -> math.Vec3 { math.vec3(0.0, 0.0, 0.0) }
+fn finite(v: math.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+fn nonnegative(value: f32) -> bool { value.is_finite() && value >= 0.0 }
+fn extent(v: math.Vec3) -> bool { nonnegative(v.x) && nonnegative(v.y) && nonnegative(v.z) }
+fn unit(value: f32) -> bool { value >= 0.0 && value <= 1.0 }
+fn min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+fn normalized(v: math.Vec3) -> Option<math.Vec3> {
+    if !finite(v) { return .None }
+    x := f64(v.x)
+    y := f64(v.y)
+    z := f64(v.z)
+    length := (x * x + y * y + z * z).sqrt()
+    if length == 0.0 { return .None }
+    .Some(math.vec3(f32(x / length), f32(y / length), f32(z / length)))
+}
+
+pub fn limits(capacity: i32) -> Limits {
+    Limits { capacity: capacity, spawn_budget: capacity, event_budget: capacity }
+}
+
+pub fn emitter() -> Emitter {
+    Emitter {
+        spawn: Spawn {
+            rate: 0.0, life_min: 1.0, life_max: 1.0, offset: zero(), shape: .Box, spread: zero(),
+            velocity: zero(), velocity_spread: zero(), radial_speed: 0.0, inherit: 0.0
+        },
+        motion: Motion { gravity: zero(), drag: 0.0, vortex: 0.0, turbulence: 0.0, frequency: 1.0 },
+        collision: .None,
+    }
+}
+
+pub fn source() -> Source { Source { position: zero(), velocity: zero(), rate_scale: 1.0 } }
+pub fn field() -> Field { Field { center: zero(), axis: math.vec3(0.0, 1.0, 0.0), wind: zero(), strength: 1.0 } }
+
+pub fn validate_limits(bounds: Limits) -> Result<(), string> {
+    if bounds.capacity <= 0 || bounds.capacity > MAX_CAPACITY {
+        return .Err("particle capacity must be between 1 and " + MAX_CAPACITY.str())
+    }
+    if bounds.spawn_budget < 0 || bounds.event_budget < 0 {
+        return .Err("particle spawn and event budgets must be nonnegative")
+    }
+    .Ok
+}
+
+fn prepare_emitter(mut definition: Emitter) -> Result<Emitter, string> {
+    spawn := &definition.spawn
+    if !nonnegative(spawn.rate) || !spawn.life_min.is_finite() || !spawn.life_max.is_finite() ||
+    spawn.life_min <= 0.0 || spawn.life_max < spawn.life_min {
+        return .Err("particle rate or lifetime range is invalid")
+    }
+    if !finite(spawn.offset) || !extent(spawn.spread) || !finite(spawn.velocity) ||
+    !extent(spawn.velocity_spread) || !spawn.radial_speed.is_finite() || !spawn.inherit.is_finite() {
+        return .Err("particle spawn vectors or inheritance are invalid")
+    }
+    motion := &definition.motion
+    if !finite(motion.gravity) || !nonnegative(motion.drag) || !motion.vortex.is_finite() ||
+    !nonnegative(motion.turbulence) || !nonnegative(motion.frequency) {
+        return .Err("particle motion parameters are invalid")
+    }
+    match definition.collision {
+        .None => {},
+        .Some(plane) => {
+            if !plane.offset.is_finite() || !unit(plane.restitution) || !unit(plane.friction) ||
+            !nonnegative(plane.min_impact_speed) {
+                return .Err("particle collision plane parameters are invalid")
+            }
+            match normalized(plane.normal) {
+                .None => { return .Err("particle collision plane needs a finite nonzero normal") },
+                .Some(normal) => {
+                    mut ready := plane
+                    ready.normal = normal
+                    definition.collision = .Some(ready)
+                },
+            }
+        },
+    }
+    .Ok(definition)
+}
+
+pub fn validate_emitter(definition: &Emitter) -> Result<(), string> {
+    _ := prepare_emitter(definition)?
+    .Ok
+}
+
+pub fn validate_source(value: Source) -> bool {
+    finite(value.position) && finite(value.velocity) && nonnegative(value.rate_scale)
+}
+
+fn prepare_field(mut value: Field) -> Option<Field> {
+    if !finite(value.center) || !finite(value.wind) || !nonnegative(value.strength) { return .None }
+    match normalized(value.axis) {
+        .None => .None,
+        .Some(axis) => {
+            value.axis = axis
+            .Some(value)
+        },
+    }
+}
+
+pub fn validate_field(value: Field) -> bool { prepare_field(value).is_some() }
+
+fn rng_seed(seed: u32) -> Random { Random { state: if seed == 0 { 0x6d2b79f5 } else { seed } } }
+
+fn random_unit(rng: &mut Random) -> f32 {
+    mut state := rng.state
+    state = state.bit_xor(state.shl(13))
+    state = state.bit_xor(state.shr(17))
+    state = state.bit_xor(state.shl(5))
+    rng.state = state
+    f32(state.shr(8)) * (1.0 / 16777216.0)
+}
+
+fn sample_box(rng: &mut Random, spread: math.Vec3) -> math.Vec3 {
+    x := spread.x * (2.0 * random_unit(&mut rng) - 1.0)
+    y := spread.y * (2.0 * random_unit(&mut rng) - 1.0)
+    z := spread.z * (2.0 * random_unit(&mut rng) - 1.0)
+    math.vec3(x, y, z)
+}
+
+fn circle(rng: &mut Random) -> math.Vec3 {
+    angle := f64(random_unit(&mut rng)) * (2.0 * numbers.PI)
+    math.vec3(f32(numbers.cos(angle)), 0.0, f32(numbers.sin(angle)))
+}
+
+fn sphere(rng: &mut Random) -> math.Vec3 {
+    equator := circle(&mut rng)
+    y := 2.0 * random_unit(&mut rng) - 1.0
+    width := (1.0 - y * y).sqrt()
+    math.vec3(equator.x * width, y, equator.z * width)
+}
+
+fn sample_shape(rng: &mut Random, shape: SpawnShape, spread: math.Vec3) -> math.Vec3 {
+    point := match shape {
+        .Point => { return zero() },
+        .Box => { return sample_box(&mut rng, spread) },
+        .SphereVolume => {
+            direction := sphere(&mut rng)
+            radius := f32(numbers.pow(f64(random_unit(&mut rng)), 1.0 / 3.0))
+            math.scale(direction, radius)
+        },
+        .SphereShell => sphere(&mut rng),
+        .Ring => circle(&mut rng),
+    }
+    math.vec3(point.x * spread.x, point.y * spread.y, point.z * spread.z)
+}
+
+fn empty_stats() -> Stats { Stats { alive: 0, spawned: 0, dropped_spawns: 0, events: 0, dropped_events: 0 } }
+
+fn keep_above(plane: &Plane, point: math.Vec3) -> math.Vec3 {
+    distance := math.dot(plane.normal, point) - plane.offset
+    if distance < 0.0 { math.sub(point, math.scale(plane.normal, distance)) } else { point }
+}
+
+fn positive_sum(a: i64, b: i64) -> i64 {
+    largest: i64 = 9223372036854775807
+    if b > largest - a { largest } else { a + b }
+}
+
+fn record(events: &mut []Event, stats: &mut Stats, budget: i32, event: Event) {
+    if events.len < budget {
+        events.push(event)
+    } else if stats.dropped_events < 2147483647 {
+        stats.dropped_events += 1
+    }
+}
+
+// Periodic, continuously differentiable wave. The three force components are
+// independent of their own coordinate, giving a divergence-free moving field.
+fn wave(position: f32) -> f32 {
+    if !position.is_finite() { return 0.0 }
+    triangle := 1.0 - 4.0 * (position - position.floor() - 0.5).abs()
+    triangle * (1.5 - 0.5 * triangle * triangle)
+}
+
+fn acceleration(state: &EmitterState, point: math.Vec3, phase: f32) -> math.Vec3 {
+    motion := &state.definition.motion
+    field := &state.field
+    force := math.add(motion.gravity, math.scale(field.wind, field.strength))
+    if field.strength == 0.0 || (motion.vortex == 0.0 && motion.turbulence == 0.0) { return force }
+    delta := math.sub(point, field.center)
+    mut local := zero()
+    if motion.vortex != 0.0 {
+        local = math.scale(math.cross(field.axis, delta), motion.vortex / (1.0 + math.dot(delta, delta)))
+    }
+    if motion.turbulence != 0.0 {
+        frequency := motion.frequency
+        wind := math.vec3(wave(delta.y * frequency + phase * 7.0),
+            wave(delta.z * frequency - phase * 5.0), wave(delta.x * frequency + phase * 9.0))
+        local = math.add(local, math.scale(wind, motion.turbulence))
+    }
+    math.add(force, math.scale(local, field.strength))
+}
+
+// Resolve the swept segment at the plane, then use the remaining time to bounce.
+fn collide(plane: &Plane, particle: &mut Particle, dt: f32, events: &mut []Event, stats: &mut Stats, budget: i32) -> bool {
+    normal := plane.normal
+    end_distance := math.dot(normal, particle.position) - plane.offset
+    if end_distance > 0.0 { return false }
+    normal_speed := math.dot(normal, particle.velocity)
+    if normal_speed >= 0.0 {
+        particle.position = keep_above(plane, particle.position)
+        return false
+    }
+    start_distance := math.dot(normal, particle.previous_position) - plane.offset
+    fraction := if start_distance > 0.0 { start_distance / (start_distance - end_distance) } else { 0.0 }
+    contact := math.add(particle.previous_position, math.scale(particle.velocity, dt * fraction))
+    point := math.sub(contact, math.scale(normal, math.dot(normal, contact) - plane.offset))
+    particle.position = point
+    speed := -normal_speed
+    impact := speed >= plane.min_impact_speed
+    if impact {
+        record(&mut events, &mut stats, budget,
+            Event { kind: .Impact, emitter: particle.emitter, position: point, velocity: particle.velocity })
+    }
+    if plane.kill { return true }
+    tangent := math.sub(particle.velocity, math.scale(normal, normal_speed))
+    bounce := if impact { speed * plane.restitution } else { 0.0 }
+    particle.velocity = math.add(math.scale(tangent, 1.0 - plane.friction), math.scale(normal, bounce))
+    particle.position = keep_above(plane, math.add(point, math.scale(particle.velocity, dt * (1.0 - fraction))))
+    false
+}
+
+fn update(particle: &mut Particle, state: &EmitterState, tick: i64, phase: f32,
+    events: &mut []Event, stats: &mut Stats, budget: i32) -> bool {
+    age := f32(f64(tick - particle.birth_tick) * TICK_SECONDS)
+    expires := age >= particle.lifetime
+    dt := if expires { particle.lifetime - particle.age } else { f32(TICK_SECONDS) }
+    particle.age = if expires { particle.lifetime } else { age }
+    particle.previous_position = particle.position
+    force := acceleration(state, particle.position, phase)
+    decay := 1.0 / (1.0 + state.definition.motion.drag * dt)
+    particle.velocity = math.scale(math.add(particle.velocity, math.scale(force, dt)), decay)
+    particle.position = math.add(particle.position, math.scale(particle.velocity, dt))
+    if !finite(particle.position) || !finite(particle.velocity) { return false }
+    killed := match state.definition.collision {
+        .None => false,
+        .Some(plane) => collide(&plane, &mut particle, dt, &mut events, &mut stats, budget),
+    }
+    dies := expires || killed
+    if dies {
+        record(&mut events, &mut stats, budget, Event {
+            kind: .Death, emitter: particle.emitter,
+            position: particle.position, velocity: particle.velocity
+        })
+    }
+    !dies
+}
+
+fn spawn_many(system: &mut System, id: EmitterId, requested: i64, origin: math.Vec3, inherited: math.Vec3, remaining: &mut i32) {
+    if requested <= 0 { return }
+    available := min(system.limits.capacity - system.particles.len, remaining)
+    count := if requested > i64(available) { available } else { i32(requested) }
+    system.stats.dropped_spawns = positive_sum(system.stats.dropped_spawns, requested - i64(count))
+    if count == 0 { return }
+    remaining -= count
+    definition := system.emitters[id.index].definition
+    spawn := &definition.spawn
+    center := math.add(origin, spawn.offset)
+    base_velocity := math.add(spawn.velocity, math.scale(inherited, spawn.inherit))
+    for _ in 0..count {
+        offset := sample_shape(&mut system.random, spawn.shape, spawn.spread)
+        mut position := math.add(center, offset)
+        mut velocity := math.add(base_velocity, sample_box(&mut system.random, spawn.velocity_spread))
+        if spawn.radial_speed != 0.0 {
+            velocity = math.add(velocity, math.scale(normalized(offset).unwrap_or(zero()), spawn.radial_speed))
+        }
+        lifetime := spawn.life_min + (spawn.life_max - spawn.life_min) * random_unit(&mut system.random)
+        variation := random_unit(&mut system.random)
+        match definition.collision {
+            .None => {},
+            .Some(plane) => { position = keep_above(&plane, position) },
+        }
+        if !finite(position) || !finite(velocity) {
+            system.stats.dropped_spawns = positive_sum(system.stats.dropped_spawns, 1)
+            continue
+        }
+        system.particles.push(Particle {
+            emitter: id, position: position, previous_position: position, velocity: velocity,
+            age: 0.0, lifetime: lifetime, variation: variation, birth_tick: system.tick
+        })
+        system.stats.spawned += 1
+    }
+}
+
+fn rate_request(state: &mut EmitterState) -> i64 {
+    threshold := f64(time.TICK_RATE)
+    credit := state.credit + f64(state.definition.spawn.rate) * f64(state.source.rate_scale)
+    count := (credit / threshold).floor()
+    // Values this large no longer have fractional precision and reporting saturates.
+    if count >= 9223372036854775808.0 {
+        state.credit = 0.0
+        return 9223372036854775807
+    }
+    leftover := credit - count * threshold
+    state.credit = if leftover > 0.0 && leftover < threshold { leftover } else { 0.0 }
+    i64(count)
+}
+
+fn routes(system: &System, id: EmitterId, kind: EventKind) -> &Routes from system {
+    match kind {
+        .Impact => &system.emitters[id.index].impact,
+        .Death => &system.emitters[id.index].death,
+    }
+}
+
+fn add_route(routes: &mut Routes, to: EmitterId, count: i32) {
+    for i in 0..routes.entries.len {
+        if routes.entries[i].target == to {
+            routes.total += i64(count) - i64(routes.entries[i].count)
+            routes.entries[i].count = count
+            return
+        }
+    }
+    routes.entries.push(Route { target: to, count: count })
+    routes.total += i64(count)
+}
+
+fn deliver(system: &mut System, event: Event, remaining: &mut i32) {
+    count := routes(system, event.emitter, event.kind).entries.len
+    mut pending := routes(system, event.emitter, event.kind).total
+    for i in 0..count {
+        // Account for the rest of this event's requests without walking its routes.
+        if remaining == 0 || system.particles.len == system.limits.capacity { break }
+        route := routes(system, event.emitter, event.kind).entries[i]
+        pending -= i64(route.count)
+        spawn_many(&mut system, route.target, i64(route.count), event.position, event.velocity, &mut remaining)
+    }
+    system.stats.dropped_spawns = positive_sum(system.stats.dropped_spawns, pending)
+}
+
+impl System {
+    pub fn new(bounds: Limits, seed: u32) -> Result<Self, string> {
+        validate_limits(bounds)?
+        mut system := Self {
+            limits: bounds, clock: time.FixedClock::new(), tick: 0, random: rng_seed(seed),
+            emitters: [], particles: [], events: [], pending: 0, rejected: 0, stats: empty_stats()
+        }
+        system.particles.reserve(min(bounds.capacity, INITIAL_RESERVE))
+        system.events.reserve(min(min(bounds.capacity * 2, bounds.event_budget), INITIAL_RESERVE))
+        .Ok(move system)
+    }
+
+    pub fn add_emitter(&mut self, definition: Emitter) -> Result<EmitterId, string> {
+        ready := prepare_emitter(definition)?
+        id := EmitterId { index: self.emitters.len }
+        self.emitters.push(EmitterState {
+            definition: ready, source: source(), field: field(),
+            credit: 0.0, pending: 0, impact: Routes { entries: [], total: 0 }, death: Routes { entries: [], total: 0 }
+        })
+        .Ok(id)
+    }
+
+    fn contains(&self, id: EmitterId) -> bool { id.index >= 0 && id.index < self.emitters.len }
+
+    pub fn set_source(&mut self, id: EmitterId, value: Source) -> bool {
+        if !self.contains(id) || !validate_source(value) { return false }
+        self.emitters[id.index].source = value
+        true
+    }
+
+    pub fn set_field(&mut self, id: EmitterId, value: Field) -> bool {
+        if !self.contains(id) { return false }
+        match prepare_field(value) {
+            .None => false,
+            .Some(ready) => {
+                self.emitters[id.index].field = ready
+                true
+            },
+        }
+    }
+
+    // Routes run in insertion order. Re-registering a target updates its count in place.
+    pub fn route(&mut self, from: EmitterId, kind: EventKind, to: EmitterId, count: i32) -> bool {
+        if !self.contains(from) || !self.contains(to) || count <= 0 { return false }
+        match kind {
+            .Impact => add_route(&mut self.emitters[from.index].impact, to, count),
+            .Death => add_route(&mut self.emitters[from.index].death, to, count),
+        }
+        true
+    }
+
+    // Return the count queued for the next tick. Its actual spawn count still depends on capacity.
+    pub fn burst(&mut self, id: EmitterId, count: i32) -> i32 {
+        if count <= 0 || !self.contains(id) { return 0 }
+        accepted := min(count, self.limits.spawn_budget - self.pending)
+        self.emitters[id.index].pending += accepted
+        self.pending += accepted
+        self.rejected = positive_sum(self.rejected, i64(count - accepted))
+        accepted
+    }
+
+    pub fn reset(&mut self, seed: u32) {
+        self.clock = time.FixedClock::new()
+        self.tick = 0
+        self.random = rng_seed(seed)
+        self.particles.clear()
+        self.events.clear()
+        self.pending = 0
+        self.rejected = 0
+        self.stats = empty_stats()
+        for i in 0..self.emitters.len {
+            self.emitters[i].source = source()
+            self.emitters[i].field = field()
+            self.emitters[i].credit = 0.0
+            self.emitters[i].pending = 0
+        }
+    }
+
+    pub fn step(&mut self) {
+        self.tick += 1
+        self.events.clear()
+        self.stats = empty_stats()
+        self.stats.dropped_spawns = self.rejected
+        self.rejected = 0
+        phase := f32(self.tick % 4096) * (1.0 / 4096.0)
+        mut kept := 0
+        for i in 0..self.particles.len {
+            id := self.particles[i].emitter.index
+            if update(&mut self.particles[i], &self.emitters[id], self.tick, phase,
+                &mut self.events, &mut self.stats, self.limits.event_budget) {
+                if kept != i { self.particles[kept] = self.particles[i] }
+                kept += 1
+            }
+        }
+        self.particles.truncate(kept)
+        mut remaining := self.limits.spawn_budget
+        if self.pending > 0 {
+            for i in 0..self.emitters.len {
+                count := self.emitters[i].pending
+                if count == 0 { continue }
+                origin := self.emitters[i].source
+                self.emitters[i].pending = 0
+                spawn_many(&mut self, EmitterId { index: i }, i64(count), origin.position, origin.velocity, &mut remaining)
+            }
+            self.pending = 0
+        }
+        for i in 0..self.events.len {
+            event := self.events[i]
+            deliver(&mut self, event, &mut remaining)
+        }
+        for i in 0..self.emitters.len {
+            count := rate_request(&mut self.emitters[i])
+            origin := self.emitters[i].source
+            spawn_many(&mut self, EmitterId { index: i }, count, origin.position, origin.velocity, &mut remaining)
+        }
+        self.stats.alive = self.particles.len
+        self.stats.events = self.events.len
+    }
+
+    pub fn advance(&mut self, elapsed: f64) -> i32 {
+        steps := self.clock.advance(elapsed)
+        for _ in 0..steps { self.step() }
+        steps
+    }
+
+    pub fn alpha(&self) -> f32 { self.clock.alpha() }
+    pub fn particles(&self) -> &[]Particle from self { &self.particles }
+    pub fn events(&self) -> &[]Event from self { &self.events }
+    pub fn stats(&self) -> Stats { self.stats }
+}

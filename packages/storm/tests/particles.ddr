@@ -1,0 +1,503 @@
+import ..src.math as math
+import ..src.particles as particles
+import std.math as _
+
+const STEP: f64 = particles.TICK_SECONDS
+const SHAPE_SAMPLES: i32 = 4096
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.vec3(x, y, z) }
+
+fn same(a: math.Vec3, b: math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
+
+fn bouncing_plane(kill: bool, minimum: f32) -> particles.Plane {
+    particles.Plane {
+        normal: at(0.0, 1.0, 0.0), offset: 0.0, restitution: 0.5,
+        friction: 0.5, min_impact_speed: minimum, kill: kill,
+    }
+}
+
+fn fountain(seed: u32) -> particles.System {
+    mut system := particles.System::new(particles.limits(256), seed).unwrap()
+    mut emitter := particles.emitter()
+    emitter.spawn.rate = 97.0
+    emitter.spawn.life_min = 0.17
+    emitter.spawn.life_max = 0.61
+    emitter.spawn.spread = at(0.2, 0.08, 0.3)
+    emitter.spawn.offset = at(0.0, 0.2, 0.0)
+    emitter.spawn.velocity = at(0.4, -2.0, 0.1)
+    emitter.spawn.velocity_spread = at(1.8, 0.6, 0.9)
+    emitter.motion.gravity = at(0.0, -4.0, 0.0)
+    emitter.motion.drag = 0.35
+    emitter.motion.turbulence = 0.7
+    emitter.collision = .Some(bouncing_plane(false, 0.2))
+    source := system.add_emitter(move emitter).unwrap()
+    mut splashes := particles.emitter()
+    splashes.spawn.life_min = 0.11
+    splashes.spawn.life_max = 0.23
+    splashes.spawn.inherit = 0.4
+    splashes.spawn.velocity_spread = at(0.4, 0.4, 0.4)
+    child := system.add_emitter(move splashes).unwrap()
+    assert(system.route(source, .Impact, child, 2))
+    system
+}
+
+fn expect_same_state(a: &particles.System, b: &particles.System) {
+    left := a.particles()
+    right := b.particles()
+    assert(left.len == right.len && left.len > 0)
+    for i in 0..left.len {
+        l := &left[i]
+        r := &right[i]
+        assert(l.emitter == r.emitter)
+        assert(same(l.position, r.position) && same(l.previous_position, r.previous_position))
+        assert(same(l.velocity, r.velocity))
+        assert(l.age == r.age && l.lifetime == r.lifetime && l.variation == r.variation)
+    }
+    le := a.events()
+    re := b.events()
+    assert(le.len == re.len)
+    for i in 0..le.len {
+        assert(le[i].kind == re[i].kind && le[i].emitter == re[i].emitter)
+        assert(same(le[i].position, re[i].position) && same(le[i].velocity, re[i].velocity))
+    }
+}
+
+@test fn partitioning_frames_preserves_fixed_step_particles_and_events() {
+    mut coarse := fountain(917)
+    mut uneven := fountain(917)
+    mut other_seed := fountain(918)
+    mut raised := 0
+    for _ in 0..60 {
+        assert(coarse.advance(2.0 * STEP) == 2)
+        assert(uneven.advance(0.5 * STEP) == 0 && near(uneven.alpha(), 0.5))
+        assert(uneven.advance(1.5 * STEP) == 2 && near(uneven.alpha(), 0.0))
+        assert(other_seed.advance(2.0 * STEP) == 2)
+        expect_same_state(&coarse, &uneven)
+        raised += coarse.events().len
+    }
+    assert(raised > 0)
+    assert(!same(coarse.particles()[0].position, other_seed.particles()[0].position))
+}
+
+@test fn integer_millisecond_frame_times_accumulate_a_whole_second() {
+    mut fixed := fountain(917)
+    mut millisecond := fountain(917)
+    for _ in 0..60 { assert(fixed.advance(STEP) == 1) }
+    mut steps := 0
+    for _ in 0..100 {
+        steps += millisecond.advance(0.009)
+        steps += millisecond.advance(0.001)
+    }
+    assert(steps == 60 && near(millisecond.alpha(), 0.0))
+    expect_same_state(&fixed, &millisecond)
+}
+
+@test fn reset_restores_seed_clock_sources_and_fields_but_keeps_emitter_routes() {
+    mut reset := fountain(4)
+    mut fresh := fountain(9)
+    id := particles.EmitterId { index: 0 }
+    assert(reset.set_source(id, particles.Source { position: at(8.0, 0.0, 0.0), velocity: at(0.0, 0.0, 0.0), rate_scale: 2.0 }))
+    mut wind := particles.field()
+    wind.wind = at(19.0, 0.0, 0.0)
+    assert(reset.set_field(id, wind))
+    for _ in 0..14 { reset.step() }
+    assert(reset.advance(0.5 * STEP) == 0)
+    assert(reset.burst(id, 2) == 2 && reset.particles().len > 0)
+    reset.reset(9)
+    assert(reset.alpha() == 0.0 && reset.particles().len == 0 && reset.events().len == 0)
+    assert(reset.stats().spawned == 0 && reset.stats().dropped_spawns == 0)
+    mut impacts := 0
+    for _ in 0..60 {
+        reset.step()
+        fresh.step()
+        expect_same_state(&reset, &fresh)
+        impacts += reset.events().len
+    }
+    assert(impacts > 0)
+}
+
+@test fn invalid_elapsed_preserves_fraction_and_long_stalls_bound_work() {
+    mut system := fountain(42)
+    assert(system.advance(0.25 * STEP) == 0 && near(system.alpha(), 0.25))
+    assert(system.advance(-1.0) == 0)
+    assert(system.advance(f64.from_bits(0x7ff8000000000000)) == 0)
+    assert(near(system.alpha(), 0.25) && system.particles().len == 0)
+    assert(system.advance(3600.0) == 8)
+    assert(near(system.alpha(), 0.25) && system.advance(0.0) == 0)
+    assert(system.advance(STEP) == 1)
+
+    mut near_tick := fountain(43)
+    assert(near_tick.advance(0.01666666665) == 0)
+    assert(near_tick.advance(3600.0) == 8)
+    assert(near_tick.advance(0.001) == 1)
+}
+
+@test fn burst_rate_and_pool_share_limits_and_drop_excess_without_debt() {
+    mut limits := particles.limits(3)
+    limits.spawn_budget = 5
+    mut system := particles.System::new(limits, 77).unwrap()
+    mut direct := particles.emitter()
+    direct.spawn.life_min = f32(2.0 * STEP)
+    direct.spawn.life_max = direct.spawn.life_min
+    burst := system.add_emitter(move direct).unwrap()
+    mut continuous := particles.emitter()
+    continuous.spawn.rate = 600.0
+    rate := system.add_emitter(move continuous).unwrap()
+    assert(system.burst(burst, 2147483647) == 5)
+    assert(system.burst(burst, 1) == 0)
+    assert(system.burst(burst, -1) == 0)
+    system.step()
+    assert(system.stats().alive == 3 && system.stats().spawned == 3)
+    assert(system.stats().dropped_spawns == 2147483655)
+    for particle in system.particles() { assert(particle.emitter == burst) }
+
+    mut paused := particles.source()
+    paused.rate_scale = 0.0
+    assert(system.set_source(rate, paused))
+    system.step()
+    assert(system.stats().alive == 3 && system.stats().spawned == 0)
+    system.step()
+    assert(system.stats().alive == 0 && system.stats().spawned == 0)
+    assert(system.set_source(rate, particles.source()))
+    system.step()
+    assert(system.stats().alive == 3 && system.stats().spawned == 3)
+    assert(system.stats().dropped_spawns == 7)
+}
+
+@test fn impact_and_death_route_by_source_and_only_existing_particles_can_trigger_routes() {
+    mut system := particles.System::new(particles.limits(32), 33).unwrap()
+    grandchild := system.add_emitter(particles.emitter()).unwrap()
+    mut splash_fx := particles.emitter()
+    splash_fx.spawn.life_min = f32(STEP)
+    splash_fx.spawn.life_max = f32(STEP)
+    splash_fx.spawn.inherit = 0.5
+    splash := system.add_emitter(move splash_fx).unwrap()
+    death := system.add_emitter(particles.emitter()).unwrap()
+    mut drop := particles.emitter()
+    drop.spawn.offset = at(2.0, 0.1, -1.0)
+    drop.spawn.velocity = at(0.0, -12.0, 0.0)
+    drop.collision = .Some(bouncing_plane(true, 1.0))
+    source := system.add_emitter(move drop).unwrap()
+    assert(system.route(source, .Impact, splash, 2))
+    assert(system.route(source, .Death, death, 1))
+    assert(system.route(splash, .Death, grandchild, 1))
+
+    assert(system.burst(source, 1) == 1)
+    system.step()
+    assert(system.events().len == 0 && system.particles().len == 1)
+    assert(system.particles()[0].emitter == source && system.particles()[0].age == 0.0)
+    system.step()
+    assert(system.events().len == 2 && system.particles().len == 3)
+    mut impacts := 0
+    mut deaths := 0
+    for event in system.events() {
+        assert(event.emitter == source && event.position.x == 2.0 && near(event.position.y, 0.0) && event.position.z == -1.0)
+        match event.kind {
+            .Impact => { impacts += 1 },
+            .Death => { deaths += 1 },
+        }
+    }
+    assert(impacts == 1 && deaths == 1)
+    mut splashes := 0
+    for particle in system.particles() {
+        assert(particle.age == 0.0 && particle.position.x == 2.0 && near(particle.position.y, 0.0) && particle.position.z == -1.0)
+        if particle.emitter == splash {
+            splashes += 1
+            assert(near(particle.velocity.y, -6.0))
+        } else { assert(particle.emitter == death) }
+    }
+    assert(splashes == 2)
+
+    system.step()
+    assert(system.events().len == 2 && system.particles().len == 3)
+    for event in system.events() { assert(event.emitter == splash && event.kind == .Death) }
+    mut grandchildren := 0
+    for particle in system.particles() {
+        if particle.emitter == grandchild {
+            grandchildren += 1
+            assert(particle.age == 0.0)
+        } else { assert(particle.emitter == death && particle.age > 0.0) }
+    }
+    assert(grandchildren == 2)
+}
+
+@test fn events_over_capacity_are_dropped_without_delaying_culling_or_routes() {
+    mut limits := particles.limits(16)
+    limits.event_budget = 1
+    mut system := particles.System::new(limits, 61).unwrap()
+    mut short := particles.emitter()
+    short.spawn.life_min = f32(STEP)
+    short.spawn.life_max = f32(STEP)
+    source := system.add_emitter(move short).unwrap()
+    child := system.add_emitter(particles.emitter()).unwrap()
+    assert(system.route(source, .Death, child, 2))
+    assert(system.burst(source, 3) == 3)
+    system.step()
+    system.step()
+    assert(system.events().len == 1 && system.stats().dropped_events == 2)
+    assert(system.particles().len == 2)
+    for particle in system.particles() { assert(particle.emitter == child && particle.age == 0.0) }
+    system.step()
+    assert(system.events().len == 0 && system.stats().dropped_events == 0)
+    assert(system.particles().len == 2 && system.stats().spawned == 0)
+}
+
+@test fn a_shared_spawn_budget_services_bursts_then_ordered_events_then_rates() {
+    mut limits := particles.limits(16)
+    limits.spawn_budget = 4
+    mut system := particles.System::new(limits, 826).unwrap()
+    direct := system.add_emitter(particles.emitter()).unwrap()
+    mut expired := particles.emitter()
+    expired.spawn.life_min = f32(STEP)
+    expired.spawn.life_max = f32(STEP)
+    expired.spawn.offset = at(1.0, 0.0, 0.0)
+    mut later := expired.clone()
+    later.spawn.offset = at(2.0, 0.0, 0.0)
+    first := system.add_emitter(move expired).unwrap()
+    second := system.add_emitter(move later).unwrap()
+    child := system.add_emitter(particles.emitter()).unwrap()
+    assert(system.route(first, .Death, child, 4) && system.route(second, .Death, child, 4))
+    mut continuous := particles.emitter()
+    continuous.spawn.rate = 60.0
+    rate := system.add_emitter(move continuous).unwrap()
+    mut paused := particles.source()
+    paused.rate_scale = 0.0
+    assert(system.set_source(rate, paused))
+    assert(system.burst(first, 1) == 1 && system.burst(second, 1) == 1)
+    system.step()
+
+    assert(system.set_source(rate, particles.source()) && system.burst(direct, 3) == 3)
+    system.step()
+    assert(system.events().len == 2 && system.stats().dropped_spawns == 8)
+    live := system.particles()
+    assert(live.len == 4)
+    for i in 0..3 { assert(live[i].emitter == direct) }
+    assert(live[3].emitter == child && live[3].position.x == 1.0)
+    system.step()
+    assert(system.stats().spawned == 1 && system.stats().dropped_spawns == 0)
+    assert(system.particles()[4].emitter == rate)
+}
+
+@test fn fan_out_preserves_route_priority_when_a_count_is_updated() {
+    mut system := particles.System::new(particles.limits(3), 517).unwrap()
+    mut expired := particles.emitter()
+    expired.spawn.life_min = f32(STEP)
+    expired.spawn.life_max = f32(STEP)
+    source := system.add_emitter(move expired).unwrap()
+    second := system.add_emitter(particles.emitter()).unwrap()
+    first := system.add_emitter(particles.emitter()).unwrap()
+    assert(system.route(source, .Death, first, 1))
+    assert(system.route(source, .Death, second, 2))
+    assert(system.route(source, .Death, first, 2))
+    assert(system.burst(source, 1) == 1)
+    system.step()
+    system.step()
+    live := system.particles()
+    assert(live.len == 3 && system.stats().dropped_spawns == 1)
+    assert(live[0].emitter == first && live[1].emitter == first && live[2].emitter == second)
+}
+
+@test fn invalid_derived_spawns_still_use_the_attempt_budget() {
+    mut limits := particles.limits(8)
+    limits.spawn_budget = 2
+    mut system := particles.System::new(limits, 742).unwrap()
+    high := f32.from_bits(0x7f7fffff)
+    mut overflowing := particles.emitter()
+    overflowing.spawn.rate = 120.0
+    overflowing.spawn.offset = at(high, 0.0, 0.0)
+    invalid := system.add_emitter(move overflowing).unwrap()
+    assert(system.set_source(invalid, particles.Source {
+        position: at(high, 0.0, 0.0),
+        velocity: at(0.0, 0.0, 0.0), rate_scale: 1.0
+    }))
+    mut valid := particles.emitter()
+    valid.spawn.rate = 120.0
+    subsequent := system.add_emitter(move valid).unwrap()
+    system.step()
+    assert(system.particles().len == 0 && system.stats().dropped_spawns == 4)
+
+    mut paused := particles.source()
+    paused.rate_scale = 0.0
+    assert(system.set_source(invalid, paused))
+    system.step()
+    assert(system.particles().len == 2 && system.stats().dropped_spawns == 0)
+    for particle in system.particles() { assert(particle.emitter == subsequent) }
+}
+
+@test fn swept_plane_reflects_normal_motion_and_damps_tangential_motion() {
+    mut system := particles.System::new(particles.limits(8), 58).unwrap()
+    mut audible := particles.emitter()
+    audible.spawn.offset = at(0.0, 1.1, 0.0)
+    audible.spawn.velocity = at(4.0, -12.0, 2.0)
+    audible.motion.gravity = at(0.0, -60.0, 0.0)
+    mut raised_plane := bouncing_plane(false, 12.5)
+    raised_plane.normal = at(0.0, 2.0, 0.0)
+    raised_plane.offset = 1.0
+    audible.collision = .Some(raised_plane)
+    mut quiet := audible.clone()
+    raised_plane.min_impact_speed = 14.0
+    quiet.collision = .Some(raised_plane)
+    hit := system.add_emitter(move audible).unwrap()
+    miss := system.add_emitter(move quiet).unwrap()
+    assert(system.burst(hit, 1) == 1 && system.burst(miss, 1) == 1)
+    system.step()
+    system.step()
+
+    assert(system.particles().len == 2 && system.events().len == 1)
+    event := &system.events()[0]
+    assert(event.kind == .Impact && event.emitter == hit)
+    assert(near(event.position.y, 1.0) && near(event.position.x, 4.0 * 0.1 / 13.0))
+    for particle in system.particles() {
+        normal_speed: f32 = if particle.emitter == hit { 6.5 } else { 0.0 }
+        assert(near(particle.velocity.x, 2.0) && near(particle.velocity.y, normal_speed) && near(particle.velocity.z, 1.0))
+        expected_y := 1.0 + normal_speed * (f32(STEP) - 0.1 / 13.0)
+        assert(near(particle.position.y, expected_y) && near(particle.previous_position.y, 1.1))
+    }
+    system.step()
+    assert(system.events().len == 0)
+}
+
+@test fn invalid_emitter_and_parameter_updates_leave_configuration_usable() {
+    assert(particles.System::new(particles.limits(0), 3).is_err())
+    mut system := particles.System::new(particles.limits(8), 3).unwrap()
+    nan := f32.from_bits(0x7fc00000)
+    mut bad := particles.emitter()
+    bad.motion.drag = nan
+    assert(system.add_emitter(move bad).is_err())
+    mut malformed := particles.emitter()
+    mut plane := bouncing_plane(false, 0.0)
+    plane.normal = at(0.0, 0.0, 0.0)
+    malformed.collision = .Some(plane)
+    assert(system.add_emitter(move malformed).is_err())
+    id := system.add_emitter(particles.emitter()).unwrap()
+    assert(id.index == 0)
+    assert(system.set_source(id, particles.Source { position: at(1.0, 2.0, 3.0), velocity: at(0.0, 0.0, 0.0), rate_scale: 1.0 }))
+    assert(!system.set_source(id, particles.Source { position: at(8.0, 8.0, 8.0), velocity: at(0.0, 0.0, nan), rate_scale: 1.0 }))
+    assert(!system.route(id, .Impact, particles.EmitterId { index: 999 }, 3))
+    mut bad_field := particles.field()
+    bad_field.wind = at(nan, 0.0, 0.0)
+    assert(!system.set_field(id, bad_field))
+    assert(system.burst(id, 1) == 1)
+    system.step()
+    system.step()
+    assert(system.particles().len == 1 && same(system.particles()[0].position, at(1.0, 2.0, 3.0)))
+}
+
+@test fn source_parameters_move_new_births_and_field_parameters_act_on_live_particles() {
+    mut system := particles.System::new(particles.limits(8), 3).unwrap()
+    mut definition := particles.emitter()
+    definition.spawn.rate = 30.0
+    definition.spawn.velocity = at(0.0, 0.0, 1.0)
+    definition.spawn.inherit = 0.5
+    id := system.add_emitter(move definition).unwrap()
+    assert(system.set_source(id, particles.Source { position: at(1.0, 2.0, 3.0), velocity: at(2.0, 0.0, 0.0), rate_scale: 1.0 }))
+    assert(system.burst(id, 1) == 1)
+    system.step()
+    assert(system.particles().len == 1)
+    assert(same(system.particles()[0].position, at(1.0, 2.0, 3.0)))
+    assert(same(system.particles()[0].velocity, at(1.0, 0.0, 1.0)))
+
+    assert(system.set_source(id, particles.Source { position: at(8.0, 3.0, -2.0), velocity: at(0.0, 0.0, 4.0), rate_scale: 2.0 }))
+    mut wind := particles.field()
+    wind.wind = at(0.0, 60.0, 0.0)
+    wind.strength = 1.0
+    assert(system.set_field(id, wind))
+    system.step()
+    assert(system.particles().len == 2)
+    for particle in system.particles() {
+        if particle.age == 0.0 {
+            assert(same(particle.position, at(8.0, 3.0, -2.0)))
+            assert(same(particle.velocity, at(0.0, 0.0, 3.0)))
+        } else {
+            assert(same(particle.previous_position, at(1.0, 2.0, 3.0)))
+            assert(particle.position.x > 1.0 && particle.position.x < 2.0)
+            assert(near(particle.velocity.y, 1.0))
+        }
+    }
+}
+
+@test fn vortex_and_drag_apply_tangential_force_around_the_configured_axis() {
+    mut system := particles.System::new(particles.limits(8), 57).unwrap()
+    mut definition := particles.emitter()
+    definition.spawn.offset = at(3.0, 0.0, 0.0)
+    definition.spawn.velocity = at(3.0, 0.0, 0.0)
+    definition.motion.vortex = 15.0
+    definition.motion.drag = 30.0
+    id := system.add_emitter(move definition).unwrap()
+    assert(system.set_field(id, particles.Field {
+        center: at(1.0, 0.0, 0.0), axis: at(0.0, 3.0, 0.0),
+        wind: at(0.0, 0.0, 0.0), strength: 2.0
+    }))
+    assert(system.burst(id, 1) == 1)
+    system.step()
+    system.step()
+    particle := &system.particles()[0]
+    assert(near(particle.velocity.x, 2.0) && near(particle.velocity.y, 0.0))
+    assert(near(particle.velocity.z, -2.0 / 15.0) && particle.position.z < 0.0)
+}
+
+fn shape_particles(shape: particles.SpawnShape, radial_speed: f32, count: i32) -> particles.System {
+    mut system := particles.System::new(particles.limits(count), 4417).unwrap()
+    mut definition := particles.emitter()
+    definition.spawn.shape = shape
+    definition.spawn.offset = at(1.0, 2.0, 3.0)
+    definition.spawn.spread = at(2.0, 3.0, 4.0)
+    definition.spawn.velocity = at(0.0, 1.0, 0.0)
+    definition.spawn.radial_speed = radial_speed
+    id := system.add_emitter(move definition).unwrap()
+    assert(system.burst(id, count) == count)
+    system.step()
+    assert(system.particles().len == count)
+    system
+}
+
+@test fn spawn_shapes_have_the_expected_support_and_second_moments() {
+    for shape in [particles.SpawnShape.Point, .Box, .SphereVolume, .SphereShell, .Ring] {
+        system := shape_particles(shape, 0.0, SHAPE_SAMPLES)
+        mut mean := at(0.0, 0.0, 0.0)
+        mut square := at(0.0, 0.0, 0.0)
+        for particle in system.particles() {
+            offset := math.sub(particle.position, at(1.0, 2.0, 3.0))
+            local := at(offset.x / 2.0, offset.y / 3.0, offset.z / 4.0)
+            r2 := math.dot(local, local)
+            match shape {
+                .Point => assert(r2 == 0.0),
+                .Box => assert(local.x.abs() <= 1.0 && local.y.abs() <= 1.0 && local.z.abs() <= 1.0),
+                .SphereVolume => assert(r2 <= 1.0000003),
+                .SphereShell => assert(near(r2, 1.0)),
+                .Ring => assert(near(r2, 1.0) && local.y == 0.0),
+            }
+            mean = math.add(mean, local)
+            square = math.add(square, at(local.x * local.x, local.y * local.y, local.z * local.z))
+        }
+        mean = math.scale(mean, 1.0 / f32(SHAPE_SAMPLES))
+        square = math.scale(square, 1.0 / f32(SHAPE_SAMPLES))
+        expect := match shape {
+            .Point => at(0.0, 0.0, 0.0),
+            .Box => at(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            .SphereVolume => at(0.2, 0.2, 0.2),
+            .SphereShell => at(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            .Ring => at(0.5, 0.0, 0.5),
+        }
+        assert(math.length(mean) < 0.04)
+        assert(math.length(math.sub(square, expect)) < 0.04)
+    }
+}
+
+@test fn radial_velocity_points_along_the_scaled_spawn_offset_and_can_point_inward() {
+    point := shape_particles(.Point, 2.0, 1)
+    assert(same(point.particles()[0].velocity, at(0.0, 1.0, 0.0)))
+    for speed in [f32(-2.0), f32(2.0)] {
+        system := shape_particles(.SphereShell, speed, 24)
+        for particle in system.particles() {
+            offset := math.sub(particle.position, at(1.0, 2.0, 3.0))
+            radial := math.sub(particle.velocity, at(0.0, 1.0, 0.0))
+            expected := math.scale(offset, speed / math.length(offset))
+            assert(math.length(math.sub(radial, expected)) < 0.0001)
+        }
+    }
+}

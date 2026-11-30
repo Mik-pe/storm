@@ -1,0 +1,99 @@
+capability stdio, unsafe
+
+// Run with `dunder run tools/bench-particles.ddr` from the repository root.
+// The clock surrounds one fixed step. Setup, warmup and verification are untimed.
+
+import storm as math
+import storm.particles
+import std.array as array
+import std.math as _
+import std.time as time
+
+const CLOCK: time.MonotonicClock = .Raw
+const DT: f64 = particles.TICK_SECONDS
+const WARMUP: i32 = 180
+const SAMPLES: i32 = 101
+
+fn fountain(emissions: i32) -> particles.System {
+    mut system := particles.System::new(particles.limits(emissions * 128), 3071).unwrap()
+    mut drops := particles.emitter()
+    drops.spawn.shape = .SphereVolume
+    drops.spawn.rate = 60.0 * f32(emissions)
+    drops.spawn.life_min = 1.25
+    drops.spawn.life_max = 1.75
+    drops.spawn.offset = math.vec3(0.0, 0.15, 0.0)
+    drops.spawn.spread = math.vec3(0.1, 0.03, 0.1)
+    drops.spawn.velocity = math.vec3(0.0, 3.0, 0.0)
+    drops.spawn.velocity_spread = math.vec3(1.4, 2.0, 1.4)
+    drops.spawn.radial_speed = 0.4
+    drops.motion.gravity = math.vec3(0.0, -14.0, 0.0)
+    drops.motion.drag = 0.2
+    drops.motion.turbulence = 0.5
+    drops.collision = .Some(particles.Plane {
+        normal: math.vec3(0.0, 1.0, 0.0), offset: 0.0, restitution: 0.0,
+        friction: 0.0, min_impact_speed: 0.5, kill: true,
+    })
+    source := system.add_emitter(move drops).unwrap()
+
+    mut splashes := particles.emitter()
+    splashes.spawn.life_min = 0.18
+    splashes.spawn.life_max = 0.45
+    splashes.spawn.inherit = 0.15
+    splashes.spawn.velocity = math.vec3(0.0, 1.6, 0.0)
+    splashes.spawn.velocity_spread = math.vec3(1.0, 0.35, 1.0)
+    splashes.motion.gravity = math.vec3(0.0, -3.0, 0.0)
+    splashes.motion.drag = 0.4
+    child := system.add_emitter(move splashes).unwrap()
+    assert(system.route(source, .Impact, child, 2))
+    system
+}
+
+fn checksum(system: &particles.System) -> i64 {
+    mut hash: i64 = 17
+    for particle in system.particles() {
+        hash = (16777619 * hash + i64(particle.emitter.index)) % 4294967291
+        for value in [particle.position.x, particle.position.y, particle.position.z,
+            particle.velocity.x, particle.velocity.y, particle.velocity.z, particle.age, particle.variation] {
+            assert(value.is_finite())
+            bits := i64(value.to_bits()).bit_and(4294967295)
+            hash = (16777619 * hash + bits) % 4294967291
+        }
+    }
+    hash
+}
+
+fn benchmark(emissions: i32) {
+    mut system := fountain(emissions)
+    for _ in 0..WARMUP { assert(system.advance(DT) == 1) }
+
+    mut samples: []i64 = []
+    samples.reserve(SAMPLES)
+    mut spawned := 0
+    mut impacts := 0
+    mut alive := 0
+    for _ in 0..SAMPLES {
+        start := CLOCK.now_ns()
+        steps := system.advance(DT)
+        end := CLOCK.now_ns()
+        assert(steps == 1 && start >= 0 && end >= start)
+        samples.push(end - start)
+        stats := system.stats()
+        assert(stats.alive > 0 && stats.dropped_spawns == 0 && stats.dropped_events == 0)
+        alive += stats.alive
+        spawned += stats.spawned
+        for event in system.events() { if event.kind == .Impact { impacts += 1 } }
+    }
+    assert(impacts > 0 && spawned == emissions * SAMPLES + 2 * impacts)
+    array.sort(&mut samples)
+    median := f64(samples[(SAMPLES - 1) / 2]) / 1000.0
+    p95 := f64(samples[(SAMPLES * 95 + 99) / 100 - 1]) / 1000.0
+    print("drops_per_second=" + (60 * emissions).str() + " alive_mean=" + (f64(alive) / f64(SAMPLES)).str() +
+        " spawned=" + spawned.str() + " impacts=" + impacts.str() + " median_us=" + median.str() +
+        " p95_us=" + p95.str() + " checksum=" + checksum(&system).str())
+}
+
+fn main() {
+    print("clock=CLOCK_MONOTONIC_RAW dt=1/60 warmup=" + WARMUP.str() + " n=" + SAMPLES.str())
+    benchmark(16)
+    benchmark(64)
+}
