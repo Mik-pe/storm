@@ -1,0 +1,94 @@
+import ..editor
+import storm.ecs
+import storm.input
+import storm.math as core
+import storm.render.frame as render
+import storm.scene
+import gfx
+
+struct Ray { eye: core.Vec3, direction: core.Vec3, near: f32, far: f32 }
+struct Nearest { depth: f32, entity: Option<ecs.Entity> }
+
+// The inverse matrix used by the scene's sky already gives world directions.
+// With a forward component of one, the ray parameter measures distance
+// along the camera's forward axis and can be compared to its clip planes.
+fn ray(camera: &input.Camera, inverse: &core.Mat4, frame: &gfx.Frame) -> Ray {
+    x := 2.0 * frame.input.mouse.x / f32(frame.width) - 1.0
+    y := 2.0 * frame.input.mouse.y / f32(frame.height) - 1.0
+    Ray {
+        eye: camera.position,
+        direction: core.transform_point(inverse, core.vec3(x, y, 0.0)),
+        near: camera.near_clip, far: camera.far_clip,
+    }
+}
+
+fn point(vertices: &[]f32, at: i32, model: &core.Mat4) -> core.Vec3 {
+    core.transform_point(model, core.vec3(vertices[at], vertices[at + 1], vertices[at + 2]))
+}
+
+// Möller–Trumbore, with the same back-face culling as the scene mesh pass.
+fn triangle(ray: &Ray, a: core.Vec3, b: core.Vec3, c: core.Vec3, closest: f32) -> Option<f32> {
+    ab := core.sub(b, a)
+    ac := core.sub(c, a)
+    p := core.cross(ray.direction, ac)
+    det := core.dot(ab, p)
+    if !(det > 0.0) { return .None }
+    offset := core.sub(ray.eye, a)
+    u := core.dot(offset, p)
+    if !(u >= 0.0 && u <= det) { return .None }
+    q := core.cross(offset, ab)
+    v := core.dot(ray.direction, q)
+    if !(v >= 0.0 && u + v <= det) { return .None }
+    depth := core.dot(ac, q) / det
+    if depth >= ray.near && depth < closest { return .Some(depth) }
+    .None
+}
+
+fn intersect(nearest: &mut Nearest, ray: &Ray, item: &scene.Drawable, vertices: &[]f32) {
+    stride := gfx.VERTEX_FLOATS
+    for corner in 0..vertices.len / (3 * stride) {
+        at := corner * 3 * stride
+        a := point(vertices, at, &item.model)
+        b := point(vertices, at + stride, &item.model)
+        c := point(vertices, at + 2 * stride, &item.model)
+        match triangle(ray, a, b, c, nearest.depth) {
+            .Some(depth) => { nearest.depth = depth; nearest.entity = .Some(item.entity) },
+            .None => {},
+        }
+    }
+}
+
+fn intersect_items(nearest: &mut Nearest, ray: &Ray, world: &scene.Graph, frame: &render.FrameGeometry,
+    items: &[]scene.Drawable, primitives: &mut [[]f32; 4]) {
+    for item in &items {
+        if item.material.base.a <= 0.0 { continue }
+        if item.shape == .Mesh {
+            intersect(&mut nearest, ray, &item, &frame.mesh(world, item.mesh_index).vertices)
+        } else {
+            index := i32(item.shape)
+            if primitives[index].len == 0 { primitives[index] = render.primitive_vertices(item.shape) }
+            intersect(&mut nearest, ray, &item, &primitives[index])
+        }
+    }
+}
+
+fn hit(world: &scene.Graph, ray: &Ray) -> Option<ecs.Entity> {
+    mut frame := render.FrameGeometry::new()
+    render.gather(&mut frame, world, ray.eye)
+    mut primitives: [[]f32; 4] = [[], [], [], []]
+    mut nearest := Nearest { depth: ray.far, entity: .None }
+    intersect_items(&mut nearest, ray, world, &frame, frame.solids(), &mut primitives)
+    intersect_items(&mut nearest, ray, world, &frame, frame.glass(), &mut primitives)
+    nearest.entity
+}
+
+pub fn apply_click(state: &mut editor.State, world: &scene.Graph, camera: &input.Camera, inverse: &core.Mat4, frame: &gfx.Frame) {
+    keys := &frame.input
+    if !keys.button_hit(.Left) || keys.button_down(.Right) || keys.button_down(.Middle) || frame.closed { return }
+    if frame.width <= 0 || frame.height <= 0 || editor.captures_input(&state) { return }
+    if !editor.in_viewport(&state, keys.mouse.x, keys.mouse.y, f32(frame.width), f32(frame.height)) { return }
+    match hit(world, &ray(camera, inverse, frame)) {
+        .Some(entity) => { _ := editor.select(&mut state, world, entity) },
+        .None => {},
+    }
+}

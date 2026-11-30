@@ -1,0 +1,209 @@
+capability filesystem, process
+
+import std.fs as fs
+import std.json as json
+import std.path as path
+import std.process as process
+import sys
+
+pub enum Theme { Graphite, Paper }
+pub enum Density { Comfortable, Compact }
+
+pub const MIN_HIERARCHY_WIDTH: f32 = 176.0
+pub const MAX_HIERARCHY_WIDTH: f32 = 360.0
+pub const MIN_INSPECTOR_WIDTH: f32 = 216.0
+pub const MAX_INSPECTOR_WIDTH: f32 = 400.0
+
+pub struct Settings {
+    theme: Theme,
+    density: Density,
+    show_hierarchy: bool,
+    show_inspector: bool,
+    hierarchy_width: f32,
+    inspector_width: f32,
+}
+
+const FORMAT: string = "storm.studio.settings"
+const VERSION: i64 = 1
+const MAX_BYTES: i64 = 8192
+const FILENAME: string = "studio-settings.json"
+
+pub fn defaults() -> Settings {
+    Settings {
+        theme: .Graphite, density: .Comfortable, show_hierarchy: true, show_inspector: true,
+        hierarchy_width: 232.0, inspector_width: 284.0,
+    }
+}
+
+fn bounded(value: f64, low: f32, high: f32) -> f32 {
+    if value < f64(low) { return low }
+    if value > f64(high) { return high }
+    f32(value)
+}
+
+pub fn normalize(value: &Settings) -> Settings {
+    mut settings := value.clone()
+    fallback := defaults()
+    settings.hierarchy_width = if value.hierarchy_width.is_finite() {
+        bounded(f64(value.hierarchy_width), MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH)
+    } else { fallback.hierarchy_width }
+    settings.inspector_width = if value.inspector_width.is_finite() {
+        bounded(f64(value.inspector_width), MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH)
+    } else { fallback.inspector_width }
+    settings
+}
+
+pub fn same(a: &Settings, b: &Settings) -> bool {
+    a.theme == b.theme && a.density == b.density && a.show_hierarchy == b.show_hierarchy &&
+    a.show_inspector == b.show_inspector && a.hierarchy_width == b.hierarchy_width && a.inspector_width == b.inspector_width
+}
+
+fn theme_name(theme: Theme) -> string { match theme { .Graphite => "graphite", .Paper => "paper" } }
+fn density_name(density: Density) -> string { match density { .Comfortable => "comfortable", .Compact => "compact" } }
+
+pub fn encode(value: &Settings) -> string {
+    settings := normalize(value)
+    mut out: []u8 = []
+    mut first := true
+    _ := json.begin_obj(&mut out)
+    json.field_str(&mut out, &mut first, "format", FORMAT)
+    json.field_i64(&mut out, &mut first, "version", VERSION)
+    json.field_str(&mut out, &mut first, "theme", theme_name(settings.theme))
+    json.field_str(&mut out, &mut first, "density", density_name(settings.density))
+    json.field_bool(&mut out, &mut first, "show_hierarchy", settings.show_hierarchy)
+    json.field_bool(&mut out, &mut first, "show_inspector", settings.show_inspector)
+    _ := json.field_f64(&mut out, &mut first, "hierarchy_width", f64(settings.hierarchy_width))
+    _ := json.field_f64(&mut out, &mut first, "inspector_width", f64(settings.inspector_width))
+    json.end_obj(&mut out)
+    json.finish_text(&out)
+}
+
+fn validate_fields(doc: &json.Doc) -> Result<(), string> {
+    keys := ["format", "version", "theme", "density", "show_hierarchy", "show_inspector", "hierarchy_width", "inspector_width"]
+    mut seen: [bool; 8] = [false; 8]
+    for field in 0..doc.count(doc.root) {
+        name := doc.key_at(doc.root, field).unwrap_or_default()
+        mut index := 0
+        while index < keys.len && keys[index] != name { index += 1 }
+        if index == keys.len { return .Err("unknown workspace setting '" + name + "'") }
+        if seen[index] { return .Err("duplicate workspace setting '" + name + "'") }
+        seen[index] = true
+    }
+    .Ok
+}
+
+fn flag(doc: &json.Doc, name: string, fallback: bool) -> Result<bool, string> {
+    node := doc.field(doc.root, name)
+    if node < 0 { return .Ok(fallback) }
+    match doc.as_bool(node) { .Some(value) => .Ok(value), .None => .Err(name + " requires a boolean") }
+}
+
+fn width(doc: &json.Doc, name: string, fallback: f32, low: f32, high: f32) -> Result<f32, string> {
+    node := doc.field(doc.root, name)
+    if node < 0 { return .Ok(fallback) }
+    match doc.as_f64(node) {
+        .Some(value) => {
+            if !value.is_finite() { return .Err(name + " requires a finite width") }
+            .Ok(bounded(value, low, high))
+        },
+        .None => .Err(name + " requires a finite width"),
+    }
+}
+
+pub fn decode(source: string) -> Result<Settings, string> {
+    if i64(source.len) > MAX_BYTES { return .Err("workspace settings exceed 8192 bytes") }
+    doc := json.Doc::parse_text(source)
+    if !doc.ok || doc.kind(doc.root) != .Object || doc.get_str(doc.root, "format").unwrap_or_default() != FORMAT {
+        return .Err("expected a Storm Studio settings file")
+    }
+    if doc.get_i64(doc.root, "version").unwrap_or(0) != VERSION { return .Err("unsupported Studio settings version") }
+    validate_fields(&doc)?
+    mut settings := defaults()
+    if doc.field(doc.root, "theme") >= 0 {
+        settings.theme = match doc.get_str(doc.root, "theme").unwrap_or_default() {
+            "graphite" => .Graphite, "paper" => .Paper,
+            _ => { return .Err("theme must be graphite or paper") },
+        }
+    }
+    if doc.field(doc.root, "density") >= 0 {
+        settings.density = match doc.get_str(doc.root, "density").unwrap_or_default() {
+            "comfortable" => .Comfortable, "compact" => .Compact,
+            _ => { return .Err("density must be comfortable or compact") },
+        }
+    }
+    settings.show_hierarchy = flag(&doc, "show_hierarchy", settings.show_hierarchy)?
+    settings.show_inspector = flag(&doc, "show_inspector", settings.show_inspector)?
+    settings.hierarchy_width = width(&doc, "hierarchy_width", settings.hierarchy_width, MIN_HIERARCHY_WIDTH, MAX_HIERARCHY_WIDTH)?
+    settings.inspector_width = width(&doc, "inspector_width", settings.inspector_width, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH)?
+    .Ok(settings)
+}
+
+pub fn default_path() -> Result<string, string> {
+    if target_is("linux") {
+        config := process.env("XDG_CONFIG_HOME").unwrap_or_default()
+        if path.is_absolute(config) { return .Ok(path.join(path.join(config, "storm"), FILENAME)) }
+    }
+    home := process.env("HOME").unwrap_or_default()
+    if !path.is_absolute(home) { return .Err("could not locate the user settings directory") }
+    folder := if target_is("macos") { "Library/Application Support/Storm" } else { ".config/storm" }
+    .Ok(path.join(path.join(home, folder), FILENAME))
+}
+
+fn valid_file(file: string) -> bool {
+    if file.len == 0 { return false }
+    for byte in file.bytes() { if byte == 0 { return false } }
+    true
+}
+
+pub fn load(file: string) -> Result<Settings, string> {
+    if !valid_file(file) { return .Err("invalid Studio settings filename") }
+    prefix := "could not load Studio settings '" + file + "'"
+    match fs.metadata(file) {
+        .Ok(info) => { if !info.is_file { return .Err(prefix + ": expected a file") } },
+        .Err(.NotFound) => { return .Ok(defaults()) },
+        .Err(error) => { return .Err(prefix + ": " + error.message()) },
+    }
+    source := sys.read_limit(file, MAX_BYTES)
+    match source {
+        .Ok(text) => {
+            match decode(text) {
+                .Ok(settings) => .Ok(settings),
+                .Err(reason) => .Err(prefix + ": " + reason),
+            }
+        },
+        .Err(error) => .Err(prefix + ": " + error.message()),
+    }
+}
+
+pub fn save(file: string, value: &Settings) -> Result<(), string> {
+    if !valid_file(file) { return .Err("invalid Studio settings filename") }
+    prefix := "could not save Studio settings '" + file + "': "
+    directory := fs.mkdir_all(path.dirname(file))
+    if !directory.ok { return .Err(prefix + sys.error_message(directory.error)) }
+    match fs.write_private_text_atomic(file, encode(value) + "\n") {
+        .Ok => .Ok,
+        .Err(error) => .Err(prefix + error.message()),
+    }
+}
+
+pub struct Storage { file: string, last: Settings }
+
+impl Storage {
+    pub fn transient() -> Self { Self { file: "", last: defaults() } }
+
+    pub fn open(file: string) -> Result<Self, string> {
+        settings := load(file)?
+        .Ok(Self { file: file.clone(), last: settings })
+    }
+
+    pub fn initial(&self) -> Settings { self.last.clone() }
+
+    pub fn commit(&mut self, value: &Settings) -> Result<bool, string> {
+        if self.file.len == 0 { return .Ok(false) }
+        settings := normalize(value)
+        if same(&self.last, &settings) { return .Ok(false) }
+        self.last = settings
+        save(self.file, &self.last)?
+        .Ok(true)
+    }
+}

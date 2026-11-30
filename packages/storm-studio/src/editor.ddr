@@ -1,30 +1,35 @@
 // Scene authoring UI. A frame describes the views, receives a typed action
 // from the GUI, then applies it to the editor and scene.
 import storm.math as core
+import .editor.arrange
 import .editor.commands
+import .editor.preferences
 import storm.ecs
+import storm.input
 import storm.scene
 import storm.text
 import std.text as strings
 import storm.ui
+import storm.ui.field
+import storm.ui.icons
 import storm.ui.layout as layout
+import storm.ui.theme
 import storm.ui.view as view
 import storm.ui.widgets as widgets
 
-pub const BAR: f32 = 54.0
-pub const FOOT: f32 = 32.0
-const LEFT: f32 = 226.0
-const RIGHT: f32 = 290.0
-const WIDE: f32 = 940.0
-const ROW: f32 = 27.0
+pub const BAR: f32 = arrange.BAR
+pub const FOOT: f32 = arrange.FOOT
 
-enum Panel { Closed, Scene, Inspector }
+enum Section { Transform, Surface, Rendering }
+enum PaneWidth { Hierarchy, Inspector }
 enum Setting { Glass, Shadows, Effects, Antialias }
 struct Reveal { node: ecs.Entity, children: bool }
 enum Action {
-    Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity),
+    Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity), Rename(ecs.Entity),
     Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
-    Setting(Setting), Panel(Panel), Focus, Play, Search, Undo, Redo,
+    Setting(Setting), Panel(arrange.Panel), Section(Section), Focus, Play, Search, ClearSearch, Undo, Redo,
+    Workspace(bool), Theme(preferences.Theme), Density(preferences.Density),
+    PaneVisibility(PaneWidth), Width(PaneWidth), ResetWorkspace,
 }
 
 pub struct State {
@@ -32,7 +37,12 @@ pub struct State {
     selected: ecs.Entity,
     focus: bool,
     play_requested: bool,
-    compact_panel: Panel,
+    compact_panel: arrange.Panel,
+    inspector_sections: [bool; 3],
+    workspace: preferences.Settings,
+    settings_open: bool,
+    settings_scroll: layout.Scroll,
+    settings_notice: string,
     tree_scroll: layout.Scroll,
     query: string,
     folded: []ecs.Entity,
@@ -49,42 +59,55 @@ pub struct State {
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
     State { controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
+        inspector_sections: [true, true, false], workspace: preferences.defaults(), settings_open: false,
+        settings_scroll: layout.Scroll::new(), settings_notice: "",
         tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true,
         history: commands.History::new(), dragging: false, labels_changed: false }
 }
 
 pub struct Frame {
-    w: f32, h: f32, wheel: f32, navigation: view.Navigation,
+    w: f32, h: f32, wheel: f32, vertical: i32, navigation: view.Navigation,
     entry: view.Entry, title: string, fps: f32, passes: i32, device: string, can_play: bool,
 }
 
-struct Dock { toolbar: layout.Rect, footer: layout.Rect, tree: layout.Rect, inspector: layout.Rect, viewport: layout.Rect, compact: bool }
-
-fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
-
-fn dock(focus: bool, panel: Panel, width: f32, height: f32) -> Dock {
-    compact := width < WIDE
-    top := min(height, BAR)
-    footer := min(height - top, FOOT)
-    body := height - top - footer
-    left := if !focus && (!compact || panel == .Scene) { min(LEFT, width * 0.75) } else { 0.0 }
-    right := if !focus && (!compact || panel == .Inspector) { min(RIGHT, width * 0.83) } else { 0.0 }
-    Dock { toolbar: layout.rect(0.0, 0.0, width, top), footer: layout.rect(0.0, height - footer, width, footer),
-        tree: layout.rect(0.0, top, left, body), inspector: layout.rect(width - right, top, right, body),
-        viewport: layout.rect(left, top, width - left - right, body), compact: compact }
+pub fn viewport(state: &State, width: f32, height: f32) -> layout.Rect {
+    arrange.dock(state.focus, state.compact_panel, width, height, &state.workspace).viewport
 }
 
 pub fn in_viewport(state: &State, x: f32, y: f32, width: f32, height: f32) -> bool {
-    dock(state.focus, state.compact_panel, width, height).viewport.contains(x, y)
+    !state.settings_open && viewport(state, width, height).contains(x, y)
+}
+
+// Map the camera's view into the editor aperture in full-frame clip space.
+// A narrow aperture keeps a minimum horizontal field of view for editing.
+pub fn projection(camera: &input.Camera, aperture: &layout.Rect, width: f32, height: f32) -> input.FramedProjection {
+    w: f32 = if width >= 1.0 { width } else { 1.0 }
+    h: f32 = if height >= 1.0 { height } else { 1.0 }
+    area := if aperture.empty() { layout.rect(0.0, 0.0, w, h) } else { aperture.clone() }
+    ratio := area.w / area.h
+    aspect: f32 = if ratio >= 0.86 { ratio } else { 0.86 }
+    sx := area.w / w
+    sy := area.h / h * ratio / aspect
+    tx := (2.0 * area.x + area.w) / w - 1.0
+    ty := (2.0 * area.y + area.h) / h - 1.0
+    camera.framed_projection(aspect, [sx, sy], [tx, ty])
 }
 
 pub fn initial_viewport(width: f32, height: f32) -> layout.Rect {
-    dock(false, .Closed, width, height).viewport
+    arrange.dock(false, .Closed, width, height, &preferences.defaults()).viewport
 }
 
 fn search_key() -> view.Key { view.key(7, 0) }
+fn workspace_key() -> view.Key { view.key(1, 5) }
+fn close_settings_key() -> view.Key { view.key(40, 0) }
 
-pub fn typing(state: &State) -> bool { state.controls.focused(search_key()) }
+pub fn typing(state: &State) -> bool { state.controls.editing() || state.controls.focused(search_key()) }
+
+pub fn draft(state: &State) -> string { state.controls.edit_text() }
+
+pub fn escape_is_handled(state: &State) -> bool { state.settings_open || typing(state) }
+
+pub fn captures_input(state: &State) -> bool { escape_is_handled(state) || state.controls.pointer.key.is_some() }
 
 pub fn search(state: &mut State, query: string) -> Result<(), string> {
     if query.len > 240 { return .Err("Search text is too long") }
@@ -135,14 +158,14 @@ fn tree_rows(state: &State, graph: &scene.Graph) -> []Row {
     rows
 }
 
-fn reveal_row(scroll: &mut layout.Scroll, viewport: &layout.Rect, rows: &[]Row, target: &Reveal) {
+fn reveal_row(scroll: &mut layout.Scroll, viewport: &layout.Rect, rows: &[]Row, target: &Reveal, row_height: f32) {
     for start in 0..rows.len {
         if !same_entity(rows[start].node, target.node) { continue }
         mut end := start + 1
         if target.children {
             while end < rows.len && rows[end].depth > rows[start].depth { end += 1 }
         }
-        scroll.reveal(viewport, f32(end - 1) * ROW, f32(end) * ROW)
+        scroll.reveal(viewport, f32(end - 1) * row_height, f32(end) * row_height)
         return
     }
 }
@@ -152,185 +175,378 @@ fn name(graph: &scene.Graph, entity: ecs.Entity) -> string {
     if label.len > 0 { label } else { "Object " + entity.index.str() }
 }
 
-fn header(out: &mut view.View<Action>, panel: &layout.Rect, title: string, style: &view.Style) {
-    out.fill(panel.clone(), style.panel.clone())
-    out.fill(layout.rect(panel.x, panel.y, panel.w, 39.0), style.fill.clone())
-    out.label(layout.rect(panel.x + 13.0, panel.y, panel.w - 26.0, 39.0), title, .Heading, .Start)
-    out.fill(layout.rect(panel.x, panel.y + 38.0, panel.w, 1.0), style.border.clone())
+fn toolbar_button(out: &mut view.View<Action>, buttons: &mut layout.Stack, bar: &layout.Rect, width: f32,
+    key: view.Key, label: string, icon: icons.Icon, style: view.ButtonStyle, move action: Action) {
+    bounds := buttons.next(width)
+    if bounds.visible_in(bar) { out.button_icon(bounds, key, label, icon, style, move action) }
 }
 
-fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &Dock, frame: &Frame, style: &view.Style) {
-    r := &boxes.toolbar
-    out.fill(r.clone(), style.chrome.clone())
-    out.fill(layout.rect(r.x, r.y + r.h - 1.0, r.w, 1.0), style.border.clone())
-    play_in_bar := frame.can_play && r.w >= 400.0
-    play_width: f32 = if play_in_bar { 72.0 } else { 0.0 }
-    focus_label := if state.focus { "Edit" } else { "Focus" }
-    focus_x := r.w - 86.0 - play_width
-    focus := layout.rect(focus_x, 11.0, 70.0, 32.0)
-    if focus.visible_in(r) { out.button(focus, view.key(1, 1), focus_label, .Outline, .Focus) }
-    if play_in_bar {
-        play := layout.rect(r.w - 80.0, 11.0, 68.0, 32.0)
-        if play.visible_in(r) { out.button(play, view.key(1, 2), "Play", .Primary, .Play) }
+fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, frame: &Frame, style: &theme.Theme) {
+    bar := &boxes.toolbar
+    colors := &style.colors
+    out.fill(bar.clone(), colors.chrome.clone())
+    out.fill(layout.rect(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0), colors.border.clone())
+    text_controls := bar.w >= 640.0
+    workspace_text := bar.w >= 350.0
+    focus_width: f32 = if text_controls { 89.0 } else { 36.0 }
+    workspace_width: f32 = if workspace_text { 120.0 } else { 36.0 }
+    play_width: f32 = if !frame.can_play { 0.0 } else if text_controls { 79.0 } else { 36.0 }
+    gap: f32 = if bar.w < 400.0 { 4.0 } else { 7.0 }
+    right := bar.w - 11.0 - (72.0 + focus_width + workspace_width + play_width +
+        gap * (if frame.can_play { 6.0 } else { 5.0 }))
+    bounds := layout.rect(right, bar.y + 6.0, bar.w - right - 11.0, bar.h - 12.0)
+    mut buttons := layout.Stack::new(bounds, .Row, gap)
+    toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 0), "", .Undo,
+        if state.history.can_undo() { .Outline } else { .Disabled }, .Undo)
+    toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 1), "", .Redo,
+        if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
+    _ := buttons.next(gap)
+    toolbar_button(&mut out, &mut buttons, bar, focus_width, view.key(1, 1),
+        if !text_controls { "" } else if state.focus { "Edit" } else { "Focus" },
+        .Focus, if state.focus { .Selected } else { .Outline }, .Focus)
+    toolbar_button(&mut out, &mut buttons, bar, workspace_width, workspace_key(),
+        if workspace_text { "Workspace" } else { "" }, .Workspace, .Outline, .Workspace(true))
+    if frame.can_play {
+        toolbar_button(&mut out, &mut buttons, bar, play_width, view.key(1, 2),
+            if text_controls { "Play" } else { "" }, .Play, .Primary, .Play)
     }
-    if boxes.compact && !state.focus {
-        mut tabs := layout.Stack::new(layout.rect(41.0, 11.0, focus_x - 48.0, 32.0), .Row, 5.0)
-        left := tabs.next(65.0)
-        right := tabs.next(81.0)
-        stop := layout.rect(0.0, 0.0, focus_x - 4.0, r.h)
-        if left.visible_in(&stop) { out.button(left, view.key(1, 3), "Scene", if state.compact_panel == .Scene { .Selected } else { .Outline }, .Panel(.Scene)) }
-        if right.visible_in(&stop) { out.button(right, view.key(1, 4), "Inspector", if state.compact_panel == .Inspector { .Selected } else { .Outline }, .Panel(.Inspector)) }
-    } else {
-        out.label(layout.rect(45.0, 0.0, 78.0, r.h), "STORM", .Heading, .Start)
-        if focus_x > 190.0 {
-            out.fill(layout.rect(130.0, 13.0, 1.0, 28.0), style.border.clone())
-            out.label(layout.rect(150.0, 0.0, focus_x - 160.0, r.h), "Studio  /  " + frame.title, .Normal, .Start)
+
+    if right >= 38.0 && bar.h >= 24.0 {
+        out.icon(layout.rect(13.0, (bar.h - 24.0) * 0.5, 24.0, 24.0), .Storm, colors.accent.clone())
+    }
+    if right >= 94.0 {
+        out.label(layout.rect(44.0, bar.y, arrange.min(64.0, right - 48.0), bar.h), "Storm", .Heading, .Start)
+    }
+    if !boxes.compact && right >= 175.0 {
+        out.fill(layout.rect(116.0, bar.y + 15.0, 1.0, bar.h - 30.0), colors.border.clone())
+        out.label(layout.rect(132.0, bar.y, right - 145.0, bar.h), frame.title, .Normal, .Start)
+    }
+}
+
+fn navigator(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &Frame, style: &theme.Theme) {
+    if r.empty() { return }
+    out.fill(r.clone(), style.colors.chrome.clone())
+    out.fill(layout.rect(r.x, r.y + r.h - 1.0, r.w, 1.0), style.colors.border.clone())
+    scene := layout.rect(r.x + 8.0, r.y, 82.0, r.h)
+    inspector := layout.rect(r.x + 94.0, r.y, 102.0, r.h)
+    if scene.visible_in(r) { out.tab(scene, view.key(1, 3), "Scene", state.compact_panel == .Scene, .Panel(.Scene)) }
+    if inspector.visible_in(r) { out.tab(inspector, view.key(1, 4), "Inspector", state.compact_panel == .Inspector, .Panel(.Inspector)) }
+    if r.w >= 290.0 {
+        out.label(layout.rect(r.x + 204.0, r.y, r.w - 215.0, r.h), frame.title, .Quiet, .End)
+    }
+}
+
+fn stage(out: &mut view.View<Action>, boxes: &arrange.Dock, state: &State, graph: &scene.Graph, atlas: &text.Atlas,
+    style: &theme.Theme) {
+    body := &boxes.body
+    aperture := &boxes.viewport
+    colors := &style.colors
+    if aperture.empty() { out.fill(body.clone(), colors.root.clone()); return }
+    out.fill(layout.rect(body.x, body.y, body.w, aperture.y - body.y), colors.root.clone())
+    bottom := aperture.y + aperture.h
+    out.fill(layout.rect(body.x, bottom, body.w, body.y + body.h - bottom), colors.root.clone())
+    out.fill(layout.rect(body.x, aperture.y, aperture.x - body.x, aperture.h), colors.root.clone())
+    right := aperture.x + aperture.w
+    out.fill(layout.rect(right, aperture.y, body.x + body.w - right, aperture.h), colors.root.clone())
+    out.fill(layout.rect(aperture.x - 1.0, aperture.y - 1.0, aperture.w + 2.0, 1.0), colors.border.clone())
+    out.fill(layout.rect(aperture.x - 1.0, bottom, aperture.w + 2.0, 1.0), colors.border.clone())
+    out.fill(layout.rect(aperture.x - 1.0, aperture.y, 1.0, aperture.h), colors.border.clone())
+    out.fill(layout.rect(right, aperture.y, 1.0, aperture.h), colors.border.clone())
+    if aperture.w >= 240.0 && aperture.h >= 120.0 {
+        chip := layout.rect(aperture.x + 13.0, aperture.y + 13.0, 112.0, 26.0)
+        out.rounded(chip.clone(), 5.0, colors.chrome.clone())
+        out.icon(layout.rect(chip.x + 7.0, chip.y + 5.0, 16.0, 16.0), .Camera, colors.quiet.clone())
+        out.label(layout.rect(chip.x + 30.0, chip.y, chip.w - 34.0, chip.h), "Perspective", .Quiet, .Start)
+    }
+    if boxes.tree.empty() && boxes.inspector.empty() && aperture.w >= 340.0 && aperture.h >= 120.0 &&
+        graph.is_alive(state.selected) {
+        label := name(graph, state.selected)
+        ink_width := ui.Canvas::text_width(atlas, label, style.type_scale.body / ui.RASTER_SIZE)
+        width := arrange.min(arrange.min(220.0, aperture.w * 0.48), 44.0 + ink_width)
+        selected := layout.rect(right - width - 13.0, aperture.y + 13.0, width, 26.0)
+        out.rounded(selected.clone(), 5.0, colors.chrome.clone())
+        out.icon(layout.rect(selected.x + 8.0, selected.y + 5.0, 16.0, 16.0),
+            object_icon(graph, state.selected), colors.accent.clone())
+        out.label(layout.rect(selected.x + 31.0, selected.y, selected.w - 40.0, selected.h),
+            label, .Normal, .Start)
+    }
+}
+
+fn panel_shell(out: &mut view.View<Action>, panel: &layout.Rect, style: &theme.Theme) {
+    out.rounded(panel.clone(), style.metrics.radius, style.colors.border.clone())
+    out.rounded(panel.inset(1.0, 1.0), style.metrics.radius - 1.0, style.colors.panel.clone())
+}
+
+fn panel_heading(out: &mut view.View<Action>, panel: &layout.Rect, title: string, icon: icons.Icon, style: &theme.Theme) {
+    panel_shell(&mut out, panel, style)
+    out.icon(layout.rect(panel.x + 12.0, panel.y + 12.0, 16.0, 16.0), icon, style.colors.accent.clone())
+    out.label(layout.rect(panel.x + 37.0, panel.y, panel.w - 47.0, 40.0), title, .Heading, .Start)
+    out.fill(layout.rect(panel.x + 1.0, panel.y + 39.0, panel.w - 2.0, 1.0), style.colors.border.clone())
+}
+
+fn object_icon(graph: &scene.Graph, entity: ecs.Entity) -> icons.Icon {
+    if graph.camera(entity).is_some() { .Camera }
+    else if graph.shape(entity).is_some() || graph.has_material(entity) { .Cube }
+    else { .Folder }
+}
+
+fn focused_group(state: &State) -> i64 {
+    match state.controls.focused_key() { .Some(key) => key.group, .None => -1 }
+}
+
+fn navigate_tree(state: &mut State, graph: &scene.Graph, rows: &[]Row, vertical: i32) {
+    group := focused_group(state)
+    if vertical == 0 || rows.len == 0 || (group != 2 && group != 6 && group != 7 && group != 9) { return }
+    mut index := -1
+    for i in 0..rows.len {
+        if same_entity(state.selected, rows[i].node) { index = i; break }
+    }
+    next := if index < 0 { if vertical > 0 { 0 } else { rows.len - 1 } }
+        else { (index + vertical).max(0).min(rows.len - 1) }
+    id := rows[next].node
+    _ := select(&mut state, graph, id)
+    state.controls.set_focus(view.key(2, entity_id(id)))
+}
+
+fn tree(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, panel: &layout.Rect,
+    pointer: &widgets.Pointer, frame: &Frame, style: &theme.Theme) {
+    if panel.h < 40.0 { return }
+    panel_heading(&mut out, panel, "Outliner", .Scene, style)
+    rows := tree_rows(state, graph)
+    total := if state.query.len == 0 { graph.len().str() } else { rows.len.str() + " / " + graph.len().str() }
+    out.label(layout.rect(panel.x + 110.0, panel.y, panel.w - 123.0, 40.0), total, .Quiet, .End)
+    row_height := style.metrics.row_height
+    field_h := style.metrics.field_height
+    clear_width := if state.query.len > 0 { 38.0 } else { 0.0 }
+    field := layout.rect(panel.x + 10.0, panel.y + 49.0, panel.w - 20.0 - clear_width, field_h)
+    if field.visible_in(panel) {
+        out.field(field.clone(), search_key(), state.query, "Search scene", .Search)
+        if state.query.len > 0 {
+            clear := layout.rect(field.x + field.w + 4.0, field.y, 34.0, field.h)
+            out.button_icon(clear, view.key(7, 1), "", .Close, .Outline, .ClearSearch)
         }
     }
-}
-
-fn tree(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, panel: &layout.Rect, pointer: &widgets.Pointer,
-    wheel: f32, style: &view.Style) {
-    if panel.h < 40.0 { return }
-    header(&mut out, panel, "Scene", style)
-    out.fill(layout.rect(panel.x + panel.w - 1.0, panel.y, 1.0, panel.h), style.border.clone())
-    out.label(layout.rect(panel.x + 90.0, panel.y, panel.w - 103.0, 39.0), graph.len().str() + " objects", .Quiet, .End)
-    field := layout.rect(panel.x + 11.0, panel.y + 47.0, panel.w - 22.0, 34.0)
-    if field.visible_in(panel) { out.field(field, search_key(), state.query, "Search scene", .Search) }
-    list := layout.rect(panel.x + 8.0, panel.y + 94.0, panel.w - 16.0, panel.h - 145.0)
-    rows := tree_rows(state, graph)
-    state.tree_scroll.wheel(&list, pointer.x, pointer.y, wheel, ROW)
-    match replace(&mut state.reveal, .None) {
-        .Some(target) => reveal_row(&mut state.tree_scroll, &list, &rows, &target),
-        .None => {},
+    foot_h := style.metrics.control_height
+    footer_y := panel.y + panel.h - foot_h - 9.0
+    list_y := field.y + field.h + 9.0
+    list := layout.rect(panel.x + 7.0, list_y, panel.w - 14.0, footer_y - list_y - 8.0)
+    if !state.settings_open {
+        state.tree_scroll.wheel(&list, pointer.x, pointer.y, frame.wheel, row_height)
+        navigate_tree(&mut state, graph, &rows, frame.vertical)
     }
-    state.tree_scroll.limit(&list, f32(rows.len) * ROW)
+    if !list.empty() {
+        match replace(&mut state.reveal, .None) {
+            .Some(target) => reveal_row(&mut state.tree_scroll, &list, &rows, &target, row_height),
+            .None => {},
+        }
+    }
+    state.tree_scroll.limit(&list, f32(rows.len) * row_height)
     mut items := view.View<Action>::new()
-    if rows.len == 0 && state.query.len > 0 {
-        items.label(layout.rect(list.x + 8.0, list.y, list.w - 16.0, 26.0), "No matching objects", .Quiet, .Start)
+    if rows.len == 0 {
+        out.label(layout.rect(list.x + 8.0, list.y, list.w - 17.0, arrange.min(list.h, row_height)),
+            if state.query.len > 0 { "No matching objects" } else { "No objects" }, .Quiet, .Start)
     }
-    visible := state.tree_scroll.visible_items(&list, rows.len, ROW)
+    visible := state.tree_scroll.visible_items(&list, rows.len, row_height)
     for i in visible.first..visible.end {
-        bounds := layout.rect(list.x, list.y + f32(i) * ROW, list.w, ROW)
+        bounds := layout.rect(list.x, list.y + f32(i) * row_height, list.w, row_height)
         row := &rows[i]
         id := row.node
-        selected := state.selected.index == id.index && state.selected.generation == id.generation
-        inset := min(45.0, f32(row.depth) * 13.0)
-        items.button(bounds, view.key(2, entity_id(id)), "", if selected { .Selected } else { .Row }, .Select(id))
-        indent := bounds.x + 5.0 + inset
-        if row.branch {
-            items.button(layout.rect(indent, bounds.y + 2.0, 20.0, bounds.h - 4.0), view.key(6, entity_id(id)),
-                if row.folded { ">" } else { "v" }, .Row, .Fold(id))
-        } else if graph.shape(id).is_some() {
-            items.rounded(layout.rect(indent + 7.0, bounds.y + (bounds.h - 7.0) * 0.5, 7.0, 7.0), 2.0,
-                if selected { style.accent.clone() } else { style.quiet.clone() })
+        selected := same_entity(state.selected, id)
+        inset := arrange.min(42.0, f32(row.depth) * 12.0)
+        shown := graph.local(id).visible
+        items.button(bounds.clone(), view.key(2, entity_id(id)), "", if selected { .Selected } else { .Row }, .Select(id))
+        if row.depth > 0 {
+            items.fill(layout.rect(bounds.x + 13.0 + inset - 11.0, bounds.y, 1.0, bounds.h), style.colors.border.clone())
         }
-        items.label(layout.rect(indent + 24.0, bounds.y, bounds.w - 36.0 - inset, bounds.h),
-            name(graph, id), if selected { .Normal } else { .Quiet }, .Start)
+        open_x := bounds.x + 4.0 + inset
+        if row.branch {
+            items.button_icon(layout.rect(open_x, bounds.y + 1.0, 20.0, bounds.h - 2.0), view.key(6, entity_id(id)),
+                "", if row.folded { .ChevronRight } else { .ChevronDown }, .Row, .Fold(id))
+        }
+        entity := layout.rect(open_x + 23.0, bounds.y + (bounds.h - 15.0) * 0.5, 15.0, 15.0)
+        items.icon(entity, object_icon(graph, id), if selected { style.colors.accent.clone() } else { style.colors.quiet.clone() })
+        eye := selected || !shown
+        text_x := open_x + 44.0
+        items.label(layout.rect(text_x, bounds.y, bounds.x + bounds.w - text_x - (if eye { 29.0 } else { 8.0 }), bounds.h),
+            name(graph, id), if shown { .Normal } else { .Quiet }, .Start)
+        if eye {
+            items.button_icon(layout.rect(bounds.x + bounds.w - 26.0, bounds.y + 1.0, 24.0, bounds.h - 2.0),
+                view.key(9, entity_id(id)), "", if shown { .Eye } else { .EyeOff }, .Row, .Visibility(id))
+        }
     }
     out.scroll(list, &state.tree_scroll, move items)
-    footer := layout.rect(panel.x + 9.0, panel.y + panel.h - 40.0, panel.w - 18.0, 30.0)
-    mut buttons := layout.Stack::new(footer.clone(), .Row, 6.0)
-    w := (footer.w - 6.0) * 0.5
-    add := buttons.next(w)
-    delete := buttons.next(w)
-    if add.visible_in(panel) { out.button(add, view.key(3, 0), "Add cube", .Outline, .AddCube) }
-    if graph.is_alive(state.selected) && delete.visible_in(panel) {
-        out.button(delete, view.key(3, entity_id(state.selected) + 1), "Delete", .Outline, .Delete(state.selected))
+    footer := layout.rect(panel.x + 9.0, footer_y, panel.w - 18.0, foot_h)
+    if footer.visible_in(panel) && footer_y >= panel.y + 45.0 {
+        out.fill(layout.rect(panel.x + 1.0, footer_y - 5.0, panel.w - 2.0, 1.0), style.colors.border.clone())
+        mut buttons := layout.Stack::new(footer.clone(), .Row, 6.0)
+        width := (footer.w - 6.0) * 0.5
+        add := buttons.next(width)
+        remove := buttons.next(width)
+        out.button_icon(add, view.key(3, 0), if width >= 82.0 { "Cube" } else { "" }, .Add, .Outline, .AddCube)
+        out.button_icon(remove, view.key(3, 1), if width >= 92.0 { "Delete" } else { "" }, .Delete,
+            if graph.is_alive(state.selected) { .Outline } else { .Disabled }, .Delete(state.selected))
     }
 }
 
-fn section(out: &mut view.View<Action>, bounds: &layout.Rect, title: string, style: &view.Style) {
-    out.rounded(bounds.clone(), 6.0, style.fill.clone())
-    out.label(bounds.inset(8.0, 0.0), title, .Normal, .Start)
+fn disclose(out: &mut view.View<Action>, bounds: layout.Rect, section: Section, title: string, state: &State, style: &theme.Theme) -> bool {
+    id := i32(section)
+    open := state.inspector_sections[id]
+    out.rounded(bounds.clone(), style.metrics.small_radius, style.colors.fill.clone())
+    out.disclosure(bounds, view.key(31, i64(id)), title, open, .Section(section))
+    open
 }
 
 fn slider(out: &mut view.View<Action>, bounds: layout.Rect, key: view.Key,
     label: string, value: f32, lo: f32, hi: f32, move action: Action) {
-    out.slider(bounds, key, label, view.Slider { value: value, lo: lo, hi: hi }, move action)
+    out.exact_slider(bounds, key, label, view.Slider { value: value, lo: lo, hi: hi }, move action)
 }
 
 fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, panel: &layout.Rect,
-    pointer: &widgets.Pointer, wheel: f32, style: &view.Style) {
+    pointer: &widgets.Pointer, frame: &Frame, style: &theme.Theme) {
     if panel.h < 40.0 { return }
-    header(&mut out, panel, "Inspector", style)
-    out.fill(layout.rect(panel.x, panel.y, 1.0, panel.h), style.border.clone())
-    visible := layout.rect(panel.x + 10.0, panel.y + 48.0, panel.w - 20.0, panel.h - 58.0)
+    panel_heading(&mut out, panel, "Inspector", .Inspector, style)
+    visible := layout.rect(panel.x + 9.0, panel.y + 49.0, panel.w - 18.0, panel.h - 58.0)
     mut controls := view.View<Action>::new()
-    mut stack := layout.Stack::new(visible.clone(), .Column, 3.0)
+    mut stack := layout.Stack::new(visible.clone(), .Column, 2.0)
     node := state.selected
+    row_height := style.metrics.row_height
     if graph.is_alive(node) {
         id := entity_id(node)
-        section(&mut controls, &stack.next(30.0), name(graph, node), style)
-        if graph.has_material(node) {
-            row := stack.next(27.0)
-            section(&mut controls, &row, "Surface", style)
-            base := graph.material_at(node).base
-            controls.rounded(layout.rect(row.x + row.w - 33.0, row.y + 6.0, 24.0, 15.0), 4.0,
-                ui.linear_rgb(base.r, base.g, base.b))
-            field := [scene.MaterialField.Metallic, .Roughness, .Emissive, .BaseR, .BaseG, .BaseB, .BaseA]
-            labels := ["Metallic", "Roughness", "Emission", "Red", "Green", "Blue", "Opacity"]
-            for i in 0..field.len {
-                slider(&mut controls, stack.next(22.0), view.key(i64(10 + i), id), labels[i],
-                    graph.material_value(node, field[i]), 0.0, if field[i] == .Emissive { 4.0 } else { 1.0 }, .Surface(node, field[i]))
+        heading := stack.next(34.0)
+        controls.icon(layout.rect(heading.x + 6.0, heading.y + 9.0, 16.0, 16.0),
+            object_icon(graph, node), style.colors.accent.clone())
+        controls.edit_field(layout.rect(heading.x + 28.0, heading.y, heading.w - 30.0, heading.h),
+            view.key(30, id), graph.name(node), "Object name", 128, .Rename(node))
+        controls.toggle(stack.next(row_height), view.key(4, id), "Visible", graph.local(node).visible, .Visibility(node))
+        _ := stack.next(3.0)
+        if disclose(&mut controls, stack.next(row_height + 2.0), .Transform, "Transform", state, style) {
+            axes := [scene.TransformField.X, .Y, .Z, .Rotation, .ScaleX, .ScaleY, .ScaleZ]
+            names := ["Position X", "Position Y", "Position Z", "Yaw (rad)", "Scale X", "Scale Y", "Scale Z"]
+            for i in 0..axes.len {
+                low: f32 = if i < 3 { -20.0 } else if i == 3 { -3.14159 } else { 0.05 }
+                high: f32 = if i < 3 { 20.0 } else if i == 3 { 3.14159 } else { 8.0 }
+                slider(&mut controls, stack.next(row_height - 2.0), view.key(i64(20 + i), id), names[i],
+                    graph.transform_value(node, axes[i]), low, high, .Transform(node, axes[i]))
             }
         }
-        section(&mut controls, &stack.next(27.0), "Transform", style)
-        axes := [scene.TransformField.X, .Y, .Z, .Rotation, .ScaleX, .ScaleY, .ScaleZ]
-        names := ["Position X", "Position Y", "Position Z", "Yaw (rad)", "Scale X", "Scale Y", "Scale Z"]
-        for i in 0..axes.len {
-            low: f32 = if i < 3 { -20.0 } else if i == 3 { -3.14159 } else { 0.05 }
-            high: f32 = if i < 3 { 20.0 } else if i == 3 { 3.14159 } else { 8.0 }
-            slider(&mut controls, stack.next(22.0), view.key(i64(20 + i), id), names[i], graph.transform_value(node, axes[i]),
-                low, high, .Transform(node, axes[i]))
+        if graph.has_material(node) {
+            _ := stack.next(3.0)
+            row := stack.next(row_height + 2.0)
+            open := disclose(&mut controls, row.clone(), .Surface, "Material", state, style)
+            base := graph.material_at(node).base
+            controls.rounded(layout.rect(row.x + row.w - 31.0, row.y + (row.h - 14.0) * 0.5, 21.0, 14.0), 3.0,
+                ui.linear_rgb(base.r, base.g, base.b))
+            if open {
+                fields := [scene.MaterialField.Metallic, .Roughness, .Emissive, .BaseR, .BaseG, .BaseB, .BaseA]
+                labels := ["Metallic", "Roughness", "Emission", "Red", "Green", "Blue", "Opacity"]
+                for i in 0..fields.len {
+                    slider(&mut controls, stack.next(row_height - 2.0), view.key(i64(10 + i), id), labels[i],
+                        graph.material_value(node, fields[i]), 0.0, if fields[i] == .Emissive { 4.0 } else { 1.0 }, .Surface(node, fields[i]))
+                }
+            }
         }
-        row := stack.next(22.0)
-        controls.toggle(row, view.key(4, id), "Visible", graph.local(node).visible, .Visibility(node))
     } else {
-        section(&mut controls, &stack.next(30.0), "Select an object", style)
+        controls.label(stack.next(34.0), "Select an object", .Quiet, .Center)
     }
-    section(&mut controls, &stack.next(27.0), "Rendering", style)
-    settings := [Setting.Glass, .Shadows, .Effects, .Antialias]
-    labels := ["Glass", "Shadows", "Color and glow", "Anti-aliasing"]
-    values := [state.glass, state.shadows, state.effects, state.antialias]
-    for i in 0..settings.len {
-        row := stack.next(22.0)
-        controls.toggle(row, view.key(5, i64(i)), labels[i], values[i], .Setting(settings[i]))
+    _ := stack.next(4.0)
+    if disclose(&mut controls, stack.next(row_height + 2.0), .Rendering, "Rendering", state, style) {
+        settings := [Setting.Glass, .Shadows, .Effects, .Antialias]
+        labels := ["Glass", "Shadows", "Color and glow", "Anti-aliasing"]
+        values := [state.glass, state.shadows, state.effects, state.antialias]
+        for i in 0..settings.len {
+            controls.toggle(stack.next(row_height - 2.0), view.key(5, i64(i)), labels[i], values[i], .Setting(settings[i]))
+        }
     }
-    state.inspector_scroll.wheel(&visible, pointer.x, pointer.y, wheel, 27.0)
+    if !state.settings_open {
+        state.inspector_scroll.wheel(&visible, pointer.x, pointer.y, frame.wheel, row_height)
+        group := focused_group(state)
+        if frame.vertical != 0 && (group == 4 || group == 5 || (group >= 10 && group <= 31)) {
+            state.inspector_scroll.offset += f32(frame.vertical) * row_height
+        }
+    }
     state.inspector_scroll.limit(&visible, stack.extent())
     out.scroll(visible, &state.inspector_scroll, move controls)
 }
 
-fn footer(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &Frame, style: &view.Style) {
-    out.fill(r.clone(), style.root.clone())
-    out.fill(layout.rect(r.x, r.y, r.w, 1.0), style.border.clone())
-    play_in_footer := frame.can_play && r.w < 400.0
-    if play_in_footer {
-        play := layout.rect(9.0, r.y + 3.0, 60.0, r.h - 6.0)
-        if play.visible_in(r) { out.button(play, view.key(1, 2), "Play", .Primary, .Play) }
-    }
-    start: f32 = if play_in_footer { 76.0 } else { 9.0 }
-    history_bounds := layout.rect(r.x, r.y, r.w - 112.0, r.h)
-    undo := layout.rect(start, r.y + 3.0, 56.0, r.h - 6.0)
-    redo := layout.rect(start + 60.0, r.y + 3.0, 56.0, r.h - 6.0)
-    if undo.visible_in(&history_bounds) {
-        out.button(undo, view.key(8, 0), "Undo", if state.history.can_undo() { .Outline } else { .Disabled }, .Undo)
-    }
-    if redo.visible_in(&history_bounds) {
-        out.button(redo, view.key(8, 1), "Redo", if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
-    }
-    if r.w > 420.0 {
-        out.label(layout.rect(138.0, r.y, r.w - 262.0, r.h), frame.device + "   /   " + frame.passes.str() + " passes", .Quiet, .Start)
-    }
+fn footer(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &Frame, style: &theme.Theme) {
+    if r.empty() { return }
+    out.fill(r.clone(), style.colors.chrome.clone())
+    out.fill(layout.rect(r.x, r.y, r.w, 1.0), style.colors.border.clone())
+    start_text := if state.settings_notice.len > 0 { state.settings_notice.clone() }
+        else if r.w >= 385.0 { frame.device + "  /  " + frame.passes.str() + " passes" } else { frame.device.clone() }
+    out.label(layout.rect(r.x + 13.0, r.y, r.w - 110.0, r.h), start_text, .Quiet, .Start)
     fps := if frame.fps > 0.0 { i32(frame.fps + 0.5).str() + " FPS" } else { "– FPS" }
-    out.label(layout.rect(r.w - 114.0, r.y, 100.0, r.h), fps, .Quiet, .End)
+    if r.w > 8.0 {
+        number := arrange.min(90.0, r.w - 8.0)
+        out.label(layout.rect(r.x + r.w - number - 6.0, r.y, number, r.h), fps, .Quiet, .End)
+    }
+}
+
+fn preferences_tabs(out: &mut view.View<Action>, row: layout.Rect, label: string, group: i64,
+    first_title: string, second_title: string, first_selected: bool, move first: Action, move second: Action) {
+    label_w := arrange.min(92.0, row.w * 0.26)
+    width := (row.w - label_w - 5.0) * 0.5
+    out.label(layout.rect(row.x, row.y, label_w - 5.0, row.h), label, .Quiet, .Start)
+    out.tab(layout.rect(row.x + label_w, row.y, width, row.h), view.key(41, group), first_title, first_selected, move first)
+    out.tab(layout.rect(row.x + label_w + width + 5.0, row.y, width, row.h), view.key(41, group + 1), second_title, !first_selected, move second)
+}
+
+fn workspace_settings(out: &mut view.View<Action>, state: &mut State, pointer: &widgets.Pointer, frame: &Frame, style: &theme.Theme) {
+    screen := layout.rect(0.0, 0.0, frame.w, frame.h)
+    out.fill(screen.clone(), ui.rgba(0.04, 0.03, 0.025, 0.68))
+    width := arrange.min(460.0, frame.w - 20.0)
+    ideal: f32 = if state.workspace.density == .Compact { 292.0 } else { 322.0 }
+    height := arrange.min(ideal, frame.h - 16.0)
+    bounds := layout.rect((frame.w - width) * 0.5, (frame.h - height) * 0.5, width, height)
+    mut dialog := view.View<Action>::new()
+    panel_shell(&mut dialog, &bounds, style)
+    dialog.icon(layout.rect(bounds.x + 13.0, bounds.y + 13.0, 18.0, 18.0), .Workspace, style.colors.accent.clone())
+    dialog.label(layout.rect(bounds.x + 41.0, bounds.y, bounds.w - 89.0, 44.0), "Workspace", .Heading, .Start)
+    dialog.button_icon(layout.rect(bounds.x + bounds.w - 43.0, bounds.y + 5.0, 34.0, 34.0),
+        close_settings_key(), "", .Close, .Outline, .Workspace(false))
+    dialog.fill(layout.rect(bounds.x + 1.0, bounds.y + 43.0, bounds.w - 2.0, 1.0), style.colors.border.clone())
+    end_y := bounds.y + bounds.h - 47.0
+    area := layout.rect(bounds.x + 15.0, bounds.y + 51.0, bounds.w - 30.0, end_y - bounds.y - 54.0)
+    mut content := view.View<Action>::new()
+    mut rows := layout.Stack::new(area.clone(), .Column, 5.0)
+    row := style.metrics.control_height
+    preferences_tabs(&mut content, rows.next(row), "Theme", 0, "Graphite", "Paper", state.workspace.theme == .Graphite,
+        .Theme(.Graphite), .Theme(.Paper))
+    preferences_tabs(&mut content, rows.next(row), "Density", 2, "Comfortable", "Compact", state.workspace.density == .Comfortable,
+        .Density(.Comfortable), .Density(.Compact))
+    visible := rows.next(row)
+    half := (visible.w - 10.0) * 0.5
+    content.toggle(layout.rect(visible.x, visible.y, half, visible.h), view.key(42, 0), "Outliner", state.workspace.show_hierarchy, .PaneVisibility(.Hierarchy))
+    content.toggle(layout.rect(visible.x + half + 10.0, visible.y, half, visible.h), view.key(42, 1), "Inspector", state.workspace.show_inspector, .PaneVisibility(.Inspector))
+    left := state.workspace.hierarchy_width
+    right := state.workspace.inspector_width
+    content.slider_formatted(rows.next(row - 4.0), view.key(43, 0), "Left width",
+        view.Slider { value: left, lo: preferences.MIN_HIERARCHY_WIDTH, hi: preferences.MAX_HIERARCHY_WIDTH },
+        i32(left + 0.5).str(), .Width(.Hierarchy))
+    content.slider_formatted(rows.next(row - 4.0), view.key(43, 1), "Right width",
+        view.Slider { value: right, lo: preferences.MIN_INSPECTOR_WIDTH, hi: preferences.MAX_INSPECTOR_WIDTH },
+        i32(right + 0.5).str(), .Width(.Inspector))
+    state.settings_scroll.wheel(&area, pointer.x, pointer.y, frame.wheel, row)
+    state.settings_scroll.offset += f32(frame.vertical) * row
+    state.settings_scroll.limit(&area, rows.extent())
+    dialog.scroll(area, &state.settings_scroll, move content)
+    if end_y > bounds.y + 42.0 {
+        dialog.fill(layout.rect(bounds.x + 1.0, end_y, bounds.w - 2.0, 1.0), style.colors.border.clone())
+        dialog.button(layout.rect(bounds.x + bounds.w - 150.0, end_y + 4.0, 136.0, 38.0),
+            view.key(44, 0), "Reset defaults", .Outline, .ResetWorkspace)
+        if state.settings_notice.len > 0 {
+            dialog.label(layout.rect(bounds.x + 15.0, end_y + 1.0, bounds.w - 170.0, 42.0),
+                state.settings_notice, .Quiet, .Start)
+        }
+    }
+    out.modal(bounds, move dialog)
 }
 
 // A remote selection expands its ancestors and reveals exactly the same
 // object the Inspector is showing.
 pub fn select(state: &mut State, graph: &scene.Graph, entity: ecs.Entity) -> Result<(), string> {
     commands.alive(graph, entity)?
+    state.controls.cancel_edit()
     mut parent := graph.parent_of(entity)
     while parent.is_some() {
         node := parent.unwrap()
@@ -368,6 +584,7 @@ pub fn create(state: &mut State, graph: &mut scene.Graph, spec: &commands.NewNod
 pub fn remove(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity) -> Result<(), string> {
     state.dragging = false
     state.history.remove(&mut graph, entity)?
+    state.controls.cancel_edit()
     removed(&mut state, graph)
     state.labels_changed = true
     .Ok
@@ -376,6 +593,7 @@ pub fn remove(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity) ->
 pub fn edit(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity, patch: &commands.Patch) -> Result<(), string> {
     state.dragging = false
     state.history.edit(&mut graph, entity, patch)?
+    state.controls.cancel_edit()
     if patch.name.is_some() { state.labels_changed = true }
     .Ok
 }
@@ -383,6 +601,7 @@ pub fn edit(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity, patc
 pub fn undo(state: &mut State, graph: &mut scene.Graph) -> Result<(), string> {
     state.dragging = false
     if !state.history.undo(&mut graph) { return .Err("There is nothing to undo") }
+    state.controls.cancel_edit()
     removed(&mut state, graph)
     state.labels_changed = true
     .Ok
@@ -391,6 +610,7 @@ pub fn undo(state: &mut State, graph: &mut scene.Graph) -> Result<(), string> {
 pub fn redo(state: &mut State, graph: &mut scene.Graph) -> Result<(), string> {
     state.dragging = false
     if !state.history.redo(&mut graph) { return .Err("There is nothing to redo") }
+    state.controls.cancel_edit()
     removed(&mut state, graph)
     state.labels_changed = true
     .Ok
@@ -400,6 +620,8 @@ pub fn reset_document(state: &mut State, graph: &scene.Graph) {
     first := if graph.len() == 0 { ecs.Entity { index: -1, generation: 0 } } else { graph.nodes()[0] }
     mut fresh := new(first, state.glass, state.shadows, state.effects)
     fresh.antialias = state.antialias
+    fresh.workspace = state.workspace.clone()
+    fresh.settings_notice = state.settings_notice.clone()
     fresh.labels_changed = true
     state = move fresh
 }
@@ -441,7 +663,38 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
                 .Antialias => { state.antialias = !state.antialias },
             }
         },
-        .Panel(panel) => { state.compact_panel = if state.compact_panel == panel { Panel.Closed } else { panel } },
+        .Panel(panel) => {
+            state.compact_panel = if state.compact_panel == panel { arrange.Panel.Closed } else { panel }
+            if state.compact_panel == .Scene { state.controls.set_focus(search_key()) }
+            if state.compact_panel == .Inspector {
+                section := if graph.is_alive(state.selected) { Section.Transform } else { Section.Rendering }
+                state.controls.set_focus(view.key(31, i64(i32(section))))
+            }
+        },
+        .Section(section) => {
+            at := i32(section)
+            state.inspector_sections[at] = !state.inspector_sections[at]
+        },
+        .Workspace(open) => { workspace_open(&mut state, open) },
+        .Theme(variant) => { state.workspace.theme = variant },
+        .Density(density) => { state.workspace.density = density },
+        .PaneVisibility(pane) => {
+            match pane {
+                .Hierarchy => {
+                    state.workspace.show_hierarchy = !state.workspace.show_hierarchy
+                    if !state.workspace.show_hierarchy && state.compact_panel == .Scene { state.compact_panel = .Closed }
+                },
+                .Inspector => {
+                    state.workspace.show_inspector = !state.workspace.show_inspector
+                    if !state.workspace.show_inspector && state.compact_panel == .Inspector { state.compact_panel = .Closed }
+                },
+            }
+        },
+        .ResetWorkspace => { state.workspace = preferences.defaults() },
+        .ClearSearch => {
+            _ := search(&mut state, "")
+            state.controls.set_focus(search_key())
+        },
         .Focus => { state.focus = !state.focus },
         .Play => { state.play_requested = true },
         _ => {},
@@ -456,29 +709,71 @@ fn slide(state: &mut State, graph: &mut scene.Graph, action: Action, value: f32)
         .Transform(entity, field) => {
             state.dragging = state.history.slide(&mut graph, entity, .Transform(field), value, state.dragging)
         },
+        .Width(pane) => {
+            width := f32(i32(value + 0.5))
+            match pane {
+                .Hierarchy => { state.workspace.hierarchy_width = width },
+                .Inspector => { state.workspace.inspector_width = width },
+            }
+        },
         _ => {},
     }
 }
 
+fn commit_text(state: &mut State, graph: &mut scene.Graph, action: Action, value: string) {
+    match action {
+        .Search => { _ := search(&mut state, value) },
+        .Rename(entity) => {
+            patch := commands.Patch { name: .Some(value.clone()), material: .None, position: .None,
+                rotation: .None, scale: .None, visible: .None }
+            _ := edit(&mut state, &mut graph, entity, &patch)
+        },
+        _ => {
+            number := field.number(value)
+            if number.is_some() {
+                state.dragging = false
+                slide(&mut state, &mut graph, action, number.unwrap())
+                state.dragging = false
+            }
+        },
+    }
+}
+
+fn workspace_open(state: &mut State, open: bool) {
+    state.controls.cancel_edit()
+    state.settings_open = open
+    state.settings_scroll.reset()
+    state.controls.set_focus(if open { close_settings_key() } else { workspace_key() })
+}
+
 pub fn draw(state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas, graph: &mut scene.Graph,
     pointer: &widgets.Pointer, frame: &Frame) {
-    style := view.dark()
-    boxes := dock(state.focus, state.compact_panel, frame.w, frame.h)
+    base := if state.workspace.theme == .Graphite { theme.graphite() } else { theme.paper() }
+    style := base.with_density(if state.workspace.density == .Comfortable { .Comfortable } else { .Compact })
+    boxes := arrange.dock(state.focus, state.compact_panel, frame.w, frame.h, &state.workspace)
     mut composition := view.View<Action>::new()
     toolbar(&mut composition, state, &boxes, frame, &style)
-    if boxes.tree.w > 0.0 { tree(&mut composition, &mut state, &graph, &boxes.tree, pointer, frame.wheel, &style) }
-    if boxes.inspector.w > 0.0 { inspector(&mut composition, &mut state, &graph, &boxes.inspector, pointer, frame.wheel, &style) }
+    navigator(&mut composition, state, &boxes.navigator, frame, &style)
+    stage(&mut composition, &boxes, state, &graph, atlas, &style)
+    if boxes.tree.w > 0.0 { tree(&mut composition, &mut state, &graph, &boxes.tree, pointer, frame, &style) }
+    if boxes.inspector.w > 0.0 { inspector(&mut composition, &mut state, &graph, &boxes.inspector, pointer, frame, &style) }
     footer(&mut composition, state, &boxes.footer, frame, &style)
-    event := view.frame(&composition, &mut state.controls, &mut canvas, atlas, pointer, &style, frame.navigation, &frame.entry)
-    if boxes.toolbar.h >= 38.0 && boxes.toolbar.w >= 40.0 {
-        canvas.triangle(27.0, 11.0, 15.0, 29.0, 23.0, 26.0, &style.accent)
-        canvas.triangle(22.0, 40.0, 35.0, 20.0, 25.0, 24.0, &style.accent)
+    if state.settings_open { workspace_settings(&mut composition, &mut state, pointer, frame, &style) }
+    previous := draft(state)
+    closing := state.settings_open && frame.navigation == .Dismiss && !state.controls.editing()
+    event := view.frame_themed(&composition, &mut state.controls, &mut canvas, atlas, pointer, &style, frame.navigation, &frame.entry)
+    current := draft(state)
+    if previous != current {
+        for rune in current.runes() {
+            if atlas.find(i32(rune)) < 0 { state.labels_changed = true; break }
+        }
     }
+    if closing { workspace_open(&mut state, false); return }
     if !pointer.down || pointer.pressed || frame.navigation != .None { state.dragging = false }
     match event {
         .Some(.Press(action)) => { press(&mut state, &mut graph, action) },
         .Some(.Slide(action, value)) => { slide(&mut state, &mut graph, action, value) },
-        .Some(.Text(action, value)) => { match action { .Search => { _ := search(&mut state, value) }, _ => {} } },
+        .Some(.Text(action, value)) => { commit_text(&mut state, &mut graph, action, value) },
         .None => {},
     }
 }
