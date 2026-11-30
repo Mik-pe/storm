@@ -9,6 +9,7 @@ struct Workload {
     target: gfx.RenderTarget,
     compute: gfx.ComputePipeline,
     copy: gfx.RasterPipeline,
+    additive: gfx.RasterPipeline,
     draw: gfx.RasterDraw,
     storage: gfx.Buffer,
     parameters: gfx.Buffer,
@@ -77,6 +78,9 @@ fn workload<B: gfx.Device>(device: &mut B) -> Result<Workload, string> {
     require(device.create_raster_pipeline(&raster, &paint).is_err(), "the device accepted an attribute beyond its vertex stride")?
     raster.vertices.stride = 24
     pipeline := device.create_raster_pipeline(&raster, &paint)?
+    raster.state.surface = .Additive
+    raster.state.depth = .Read
+    additive := device.create_raster_pipeline(&raster, &paint)?
     copy_desc := gfx.RasterDesc { state: gfx.PipelineDesc { depth: .Off, cull: .None, surface: .Opaque },
         vertices: gfx.VertexLayout { stride: 0, attributes: [] }, outputs: .Scene }
     copy := device.create_raster_pipeline(&copy_desc, &resolve)?
@@ -114,7 +118,7 @@ fn workload<B: gfx.Device>(device: &mut B) -> Result<Workload, string> {
         gfx.bind_buffer(11, storage), gfx.bind_texture(2, ramp),
     ]
     draw := gfx.RasterDraw { pipeline: pipeline, vertices: vertex, indices: .Some(index), first: 1, count: 6, bindings: move bindings }
-    .Ok(Workload { target: target, compute: compute, copy: copy, draw: move draw, storage: storage,
+    .Ok(Workload { target: target, compute: compute, copy: copy, additive: additive, draw: move draw, storage: storage,
         parameters: parameters, short_parameters: short_parameters, index: index, ramp: ramp, channels: channels })
 }
 
@@ -202,16 +206,35 @@ fn attachment_draw<B: gfx.Device>(device: &B, target: gfx.RenderTarget, pipeline
         first: 0, count: 3, bindings: move bindings })
 }
 
-fn expected_pixel(image: &gfx.Readback, x: i32, y: i32, want: &[i32; 3], name: string) -> Result<(), string> {
+fn expected_pixel(image: &gfx.Readback, x: i32, y: i32, want: &[]i32, name: string) -> Result<(), string> {
     offset := (y * image.width + x) * 4
-    have: [i32; 3] = [i32(image.rgba[offset]), i32(image.rgba[offset + 1]), i32(image.rgba[offset + 2])]
-    for i in 0..3 {
-        if (have[i] - want[i]).abs() > 2 {
-            return .Err(name + " read back RGB " + have[0].str() + "/" + have[1].str() + "/" + have[2].str() +
-                ", expected " + want[0].str() + "/" + want[1].str() + "/" + want[2].str())
+    for i in 0..want.len {
+        have := i32(image.rgba[offset + i])
+        if (have - want[i]).abs() > 2 {
+            return .Err(name + " read back " + have.str() + " in channel " + i.str() + ", expected " + want[i].str())
         }
     }
     .Ok
+}
+
+fn check_additive<B: gfx.Device>(device: &mut B, work: &Workload) -> Result<(), string> {
+    device.capture_next()?
+    start(&mut device)?
+    clears: [][f32; 4] = [[0.125, 0.125, 0.0, 0.375], [0.125, 0.0, 0.125, 0.625]]
+    device.begin_color_target(work.target, &clears)?
+    mut draw := work.draw.clone()
+    draw.pipeline = work.additive
+    device.draw_raster(&draw)?
+    device.end_target()?
+    resolved := attachment_draw(&device, work.target, work.copy)?
+    device.begin_scene(false)?
+    device.draw_raster(&resolved)?
+    _ := device.end()?
+    image := device.read_capture()?
+    require(image.valid() && image.width == EDGE && image.height == EDGE, "additive readback had the wrong extent")?
+    expected_pixel(&image, 12, 32, &[96, 112, 0, 96], "the additive sRGB attachment")?
+    expected_pixel(&image, 52, 32, &[80, 0, 96, 159], "the additive linear attachment")?
+    device.release_raster_pipeline(work.additive)
 }
 
 fn verify_storage<B: gfx.Device>(device: &mut B, storage: gfx.Buffer, dispatches: i32) -> Result<(), string> {
@@ -275,6 +298,7 @@ pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
     require(device.color_texture(work.target, 0).is_err() && device.color_texture(work.target, 1).is_err(),
         "cancelled render target writes were published")?
     verify_storage(&mut device, work.storage, 0)?
+    check_additive(&mut device, &work)?
 
     record(&mut device, &work, false)?
     same_frame := attachment_draw(&device, work.target, work.copy)?

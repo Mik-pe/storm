@@ -82,6 +82,11 @@ fn prepare<B: gfx.Device>(device: &mut B) -> Result<gfx.Pipeline, string> {
 }
 ```
 
+Med `PipelineDesc.surface = .Additive` adderas källans RGB viktat med
+källans alfa till färgmålet. Målets alfa bevaras. Välj `depth: .Read`
+för ljusspår som skyms av ogenomskinlig geometri och kan lysa genom
+varandra. Samma inställningar gäller för `RasterDesc.state`.
+
 Beskriv ritningen med `PipelineDraw` och skicka den tillsammans med
 en vertexström till `draw_pipeline` eller tillsammans med ett
 geometrihandtag till `draw_pipeline_geometry`. Pipelinen går att
