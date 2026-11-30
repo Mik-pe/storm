@@ -1,0 +1,348 @@
+// Run from the repository root after a native `dunder build`:
+//   dunder run tools/check-indirect-lighting.ddr -- ./build/storm build/qa/lighting
+// Append --visibility-only to compare a binary predating two-bounce lighting.
+capability filesystem, process, stdio
+
+import std.array
+import std.fs
+import std.process
+import storm.ecs
+import storm.math
+import storm.scene
+import storm.scene.codec
+import storm.scene.file
+import sys
+
+const SCENE: string = @embed_file("examples/lighting/indirect.storm.json")
+const RELAY: string = @embed_file("examples/lighting/ljusschakt.storm.json")
+const PPM: string = "P6\n1280 800\n255\n"
+const WIDTH: i32 = 1280
+const PIXEL_BYTES: i32 = WIDTH * 800 * 3
+
+enum Barrier { Thick, Thin, Portal, Removed }
+enum Expect { Protected, RearWall, Passage, EmitterRoom }
+enum Relay { Off, One, Two, BlackCeiling, PanelsOff, Warm, Cool }
+
+struct Shot {
+    name: string,
+    barrier: Barrier,
+    x: f32,
+    yaw: f32,
+    phase: math.Vec3,
+    wall_offscreen: bool,
+}
+
+struct Region {
+    name: string,
+    x: i32, y: i32, width: i32, height: i32,
+    expectation: Expect,
+}
+
+struct Excess {
+    mean: f64,
+    p95: i32,
+    peak: i32,
+}
+
+fn document(shot: &Shot) -> Result<codec.Document, string> {
+    mut doc := codec.decode(SCENE)?
+    graph := &mut doc.graph
+    wall := graph.find("Skiljevägg").unwrap()
+    mut position := graph.local(wall).position
+    mut scale := graph.local(wall).scale
+    position.x = shot.x
+    if shot.barrier != .Thick { scale.x = 0.02 / 1.2 }
+    if shot.yaw != 0.0 {
+        graph.set_angles(wall, 0.0, shot.yaw, 0.0)
+        scale.z /= shot.yaw.cos()
+        // Keep the whole donor on the same side of the angled divider.
+        panel := graph.find("Färgpanel").unwrap()
+        mut panel_position := graph.local(panel).position
+        mut panel_scale := graph.local(panel).scale
+        panel_position.x = -2.05
+        panel_scale.x = 1.9
+        graph.set_position(panel, panel_position)
+        graph.set_scale(panel, panel_scale)
+    }
+    if shot.barrier == .Portal {
+        // Split at z=-1.30 and z=0.85. The sides still reach the ceiling
+        // and rear wall, so the passage is the only change in visibility.
+        rear := graph.create_root(math.vec3(shot.x, position.y, -1.925))
+        _ := graph.set_name(rear, "Bakre skiljevägg")
+        _ := graph.set_shape(rear, .Cube)
+        _ := graph.set_material(rear, graph.material_at(wall).clone())
+        graph.set_scale(rear, math.vec3(scale.x, scale.y, 1.25 / 1.2))
+        position.z = 1.94
+        scale.z = 2.18 / 1.2
+    }
+    graph.set_position(wall, position)
+    graph.set_scale(wall, scale)
+    graph.set_visible(wall, shot.barrier != .Removed)
+    mut volume := graph.indirect_volume().unwrap()
+    volume.origin = math.add(volume.origin, shot.phase)
+    assert(graph.set_indirect_volume(.Some(volume)))
+    if shot.wall_offscreen {
+        // The eye is on the unlit side, 2.5 cm from the divider's plane.
+        // The entire view faces away from the divider toward the ceiling.
+        camera := doc.camera.unwrap()
+        z: f32 = 1.63
+        x := position.x + (0.025 + (z - position.z) * shot.yaw.sin()) / shot.yaw.cos()
+        graph.set_position(camera, math.vec3(x, 1.79, z))
+        graph.set_angles(camera, 1.22, shot.yaw - 1.57079632679, 0.0)
+        _ := graph.set_camera(camera, scene.Camera { fov: 0.58, near_clip: 0.03, far_clip: 50.0 })
+    }
+    graph.propagate()
+    .Ok(move doc)
+}
+
+fn capture(binary: string, path: string) -> Result<[]u8, string> {
+    output := process.run(binary, ["--document", path + ".storm.json", "--capture", path + ".ppm", "--frames", "1", "--no-aa", "--no-post"])
+    if !output.succeeded() {
+        _ := sys.eprint(output.stderr_text())
+        return .Err("capture failed for " + path + " (exit " + output.code.str() + ")")
+    }
+    file := sys.read_u8(path + ".ppm")
+    if !file.ok || file.value.len != PIXEL_BYTES + PPM.len { return .Err("expected a 1280x800 RGB8 capture at " + path + ".ppm") }
+    for i in 0..PPM.len {
+        if file.value[i] != PPM.bytes()[i] { return .Err("unexpected PPM header at " + path + ".ppm") }
+    }
+    .Ok(move file.value)
+}
+
+fn regions(shot: &Shot) -> []Region {
+    if shot.wall_offscreen {
+        expected: Expect = if shot.barrier == .Removed { .Passage } else { .Protected }
+        return [
+            Region { name: "ceiling with wall offscreen", x: 408, y: 93, width: 420, height: 82, expectation: expected },
+            Region { name: "ceiling farther from offscreen wall", x: 508, y: 320, width: 160, height: 100, expectation: expected },
+        ]
+    }
+    right: Expect = if shot.barrier == .Portal { .Passage } else { .Protected }
+    offset := if shot.x > 0.0 { 13 } else { 0 }
+    roof := if shot.barrier == .Thick {
+        Region { name: "ceiling beside divider", x: 630, y: 256, width: 12, height: 8, expectation: .Protected }
+    } else {
+        Region { name: "ceiling beside divider", x: 617 + offset, y: 256, width: 31, height: 29, expectation: right }
+    }
+    mut result := [roof,
+        Region { name: "left sphere", x: 524, y: 449, width: 18, height: 18, expectation: .EmitterRoom },
+        Region { name: "right sphere", x: 686, y: 449, width: 18, height: 18, expectation: right }]
+    if shot.barrier != .Portal {
+        margin := if shot.barrier == .Thick { 626 } else { 617 + offset }
+        result.push(Region { name: "rear wall beside divider", x: margin, y: 310, width: 25, height: 127, expectation: .RearWall })
+        result.push(Region { name: "floor beside divider", x: 628 + offset, y: 505, width: 10, height: 40, expectation: .Protected })
+    }
+    result
+}
+
+// Positive red chroma introduced by the bounce, in 8-bit display steps.
+fn measure(on: &[]u8, off: &[]u8, region: &Region) -> Excess {
+    mut red_excess: []i32 = []
+    mut total: i32 = 0
+    for row in region.y..region.y + region.height {
+        for column in region.x..region.x + region.width {
+            i := PPM.len + 3 * (row * WIDTH + column)
+            r := i32(on[i]) - i32(off[i])
+            g := i32(on[i + 1]) - i32(off[i + 1])
+            b := i32(on[i + 2]) - i32(off[i + 2])
+            chroma := r - if g > b { g } else { b }
+            excess := if chroma > 0 { chroma } else { 0 }
+            red_excess.push(excess)
+            total += excess
+        }
+    }
+    array.sort(&mut red_excess)
+    Excess {
+        mean: f64(total) / f64(red_excess.len),
+        p95: red_excess[(red_excess.len * 95 + 99) / 100 - 1], peak: red_excess[red_excess.len - 1]
+    }
+}
+
+fn check(binary: string, directory: string, shot: &Shot) -> Result<bool, string> {
+    mut doc := document(shot)?
+    path := directory + "/" + shot.name
+    file.save(&doc, path + ".storm.json")?
+    assert(doc.graph.set_indirect_volume(.None))
+    file.save(&doc, path + "-off.storm.json")?
+    on := capture(binary, path)?
+    off := capture(binary, path + "-off")?
+    mut passed := true
+    for region in regions(shot) {
+        result := measure(&on, &off, &region)
+        ok := match region.expectation {
+            .Protected => result.peak <= 1,
+            // Only this strip meets cells that fall back near dense geometry.
+            .RearWall => result.mean < 0.5 && result.peak <= 7,
+            .Passage => result.mean >= 15.0,
+            .EmitterRoom => result.mean >= 70.0,
+        }
+        if !ok { passed = false }
+        print(shot.name + " | " + region.name + " | mean=" + result.mean.str() +
+            " p95=" + result.p95.str() + " max=" + result.peak.str() + if ok { " OK" } else { " FAIL" })
+    }
+    .Ok(passed)
+}
+
+fn check_visibility(binary: string, directory: string) -> Result<bool, string> {
+    zero := math.vec3(0.0, 0.0, 0.0)
+    shots := [
+        Shot { name: "wide", barrier: .Thick, x: 0.0, yaw: 0.0, phase: zero, wall_offscreen: false },
+        Shot { name: "thin-closed", barrier: .Thin, x: 0.0, yaw: 0.0, phase: zero, wall_offscreen: false },
+        Shot { name: "thin-phase", barrier: .Thin, x: 0.0, yaw: 0.0, phase: math.vec3(0.18, 0.0, 0.17), wall_offscreen: false },
+        Shot { name: "thin-phase-negative", barrier: .Thin, x: 0.0, yaw: 0.0, phase: math.vec3(-0.18, 0.0, -0.12), wall_offscreen: false },
+        Shot { name: "thin-shift", barrier: .Thin, x: 0.14, yaw: 0.0, phase: zero, wall_offscreen: false },
+        Shot { name: "thin-open", barrier: .Portal, x: 0.0, yaw: 0.0, phase: zero, wall_offscreen: false },
+        Shot { name: "thin-closed-hidden", barrier: .Thin, x: 0.0, yaw: 0.0, phase: zero, wall_offscreen: true },
+        Shot { name: "thin-no-wall-hidden", barrier: .Removed, x: 0.0, yaw: 0.0, phase: zero, wall_offscreen: true },
+        Shot { name: "thin-rotated-hidden", barrier: .Thin, x: 0.0, yaw: 0.2617993878, phase: zero, wall_offscreen: true },
+        Shot { name: "thin-rotated-open-hidden", barrier: .Removed, x: 0.0, yaw: 0.2617993878, phase: zero, wall_offscreen: true },
+    ]
+    mut passed := true
+    for shot in &shots {
+        if !check(binary, directory, shot)? { passed = false }
+    }
+    .Ok(passed)
+}
+
+fn switch_off(graph: &mut scene.Graph, panel: ecs.Entity) {
+    mut material := graph.material_at(panel).clone()
+    material.emissive_factor[3] = 0.0
+    _ := graph.set_material(panel, move material)
+}
+
+fn relay_document(mode: Relay) -> Result<codec.Document, string> {
+    mut doc := codec.decode(RELAY)?
+    graph := &mut doc.graph
+    match mode {
+        .Off => { assert(graph.set_indirect_lighting(.None)) },
+        .One => {
+            mut light := graph.indirect_lighting().unwrap()
+            light.bounces = .One
+            assert(graph.set_indirect_lighting(.Some(light)))
+        },
+        .BlackCeiling => {
+            ceiling := graph.find("Matt reflektortak").unwrap()
+            mut material := graph.material_at(ceiling).clone()
+            material.base = math.rgba(0.0, 0.0, 0.0, 1.0)
+            _ := graph.set_material(ceiling, move material)
+        },
+        .PanelsOff | .Warm | .Cool => {
+            warm := graph.find("Uppåtriktad bärnstenspanel").unwrap()
+            cool := graph.find("Uppåtriktad isblå panel").unwrap()
+            if mode != .Warm { switch_off(&mut graph, warm) }
+            if mode != .Cool { switch_off(&mut graph, cool) }
+        },
+        .Two => {},
+    }
+    .Ok(move doc)
+}
+
+struct Receiver {
+    rgb: [f64; 3],
+    delta: [f64; 3],
+    peak: i32,
+}
+
+fn relay_receiver(on: &[]u8, off: &[]u8) -> Receiver {
+    mut rgb: [i32; 3] = [0; 3]
+    mut delta: [i32; 3] = [0; 3]
+    mut peak: i32 = 0
+    // Interior of the large porcelain sphere. The emitter and reflector
+    // are outside this rectangle even when the ceiling is very bright.
+    for row in 312..462 {
+        for column in 400..540 {
+            offset := PPM.len + 3 * (row * WIDTH + column)
+            for channel in 0..3 {
+                value := i32(on[offset + channel])
+                change := value - i32(off[offset + channel])
+                rgb[channel] += value
+                delta[channel] += change
+                magnitude := if change < 0 { -change } else { change }
+                if magnitude > peak { peak = magnitude }
+            }
+        }
+    }
+    count: f64 = 140.0 * 150.0
+    Receiver {
+        rgb: [f64(rgb[0]) / count, f64(rgb[1]) / count, f64(rgb[2]) / count],
+        delta: [f64(delta[0]) / count, f64(delta[1]) / count, f64(delta[2]) / count], peak: peak
+    }
+}
+
+fn receiver_edge_peak(image: &[]u8) -> i32 {
+    // Tighter than the brightness rectangle so neither the silhouette
+    // nor the shelf behind the sphere can contribute a legitimate edge.
+    mut peak: i32 = 0
+    for row in 331..441 {
+        for column in 400..540 {
+            offset := PPM.len + 3 * (row * WIDTH + column)
+            for step in [3, 3 * WIDTH] {
+                for channel in 0..3 {
+                    difference := i32(image[offset + channel]) - i32(image[offset + step + channel])
+                    magnitude := if difference < 0 { -difference } else { difference }
+                    if magnitude > peak { peak = magnitude }
+                }
+            }
+        }
+    }
+    peak
+}
+
+fn check_relay(binary: string, directory: string) -> Result<bool, string> {
+    baseline := directory + "/relay-off"
+    doc := relay_document(.Off)?
+    file.save(&doc, baseline + ".storm.json")?
+    off := capture(binary, baseline)?
+    modes: [Relay; 6] = [.One, .Two, .BlackCeiling, .PanelsOff, .Warm, .Cool]
+    names := ["one", "two", "black-ceiling", "panels-off", "warm", "cool"]
+    mut passed := true
+    for i in 0..modes.len {
+        mode := modes[i]
+        name := "relay-" + names[i]
+        path := directory + "/" + name
+        shot := relay_document(mode)?
+        file.save(&shot, path + ".storm.json")?
+        on := capture(binary, path)?
+        result := relay_receiver(&on, &off)
+        rgb := &result.rgb
+        d := &result.delta
+        ok := match mode {
+            .One | .BlackCeiling | .PanelsOff => result.peak <= 1,
+            .Two => d[0] >= 25.0 && d[1] >= 25.0 && d[2] >= 25.0,
+            .Warm => d[0] >= 25.0 && d[0] - d[2] >= 20.0,
+            .Cool => d[2] >= 25.0 && d[2] - d[0] >= 20.0,
+            .Off => false,
+        }
+        if !ok { passed = false }
+        print(name + " | receiver sphere | rgb=" + rgb[0].str() + "/" + rgb[1].str() + "/" + rgb[2].str() +
+            " delta=" + d[0].str() + "/" + d[1].str() + "/" + d[2].str() +
+            " max=" + result.peak.str() + if ok { " OK" } else { " FAIL" })
+        if mode == .Two {
+            edge := receiver_edge_peak(&on)
+            smooth := edge <= 20
+            if !smooth { passed = false }
+            print(name + " | receiver interior | largest adjacent RGB step=" + edge.str() + if smooth { " OK" } else { " FAIL" })
+        }
+    }
+    .Ok(passed)
+}
+
+fn run(binary: string, directory: string, suite: string) -> Result<bool, string> {
+    if suite != "" && suite != "--visibility-only" && suite != "--relay-only" {
+        return .Err("expected --visibility-only or --relay-only")
+    }
+    if !fs.mkdir_all(directory).ok { return .Err("cannot create " + directory) }
+    visibility := if suite == "--relay-only" { true } else { check_visibility(binary, directory)? }
+    relay := if suite == "--visibility-only" { true } else { check_relay(binary, directory)? }
+    .Ok(visibility && relay)
+}
+
+fn main() -> i32 {
+    binary := if sys.arg_count() > 1 { sys.arg(1) } else { "./build/storm" }
+    directory := if sys.arg_count() > 2 { sys.arg(2) } else { "build/qa/lighting" }
+    suite := if sys.arg_count() > 3 { sys.arg(3) } else { "" }
+    match run(binary, directory, suite) {
+        .Ok(passed) => if passed { 0 } else { 1 },
+        .Err(message) => { _ := sys.eprint("indirect lighting: " + message); 2 },
+    }
+}

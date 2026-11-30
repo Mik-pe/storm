@@ -330,61 +330,87 @@ mitt i bildrutan.
 
 ### Indirekt ljus från scenen
 
-En solbelyst yta reflekterar en del av det infallande ljuset i materialets
-färg. En emissiv yta kan vara ljuskälla också när solen är släckt.
-Storm beräknar en diffus studs i ett regelbundet rutnät i världsrymden.
-Samma fält fungerar för spelet, Studio och flera kameravinklar. Formen
-kommer från de ogenomskinliga trianglar som faktiskt ritas, inklusive
-instanser och deformerade meshar. Även ytor utanför bilden deltar.
+En solbelyst yta reflekterar en del av ljuset i materialets färg.
+En emissiv yta kan lysa upp sin omgivning även med solen släckt.
+Storm beräknar diffus ljustransport i ett regelbundet rutnät i
+världsrymden. Spel och Studio använder samma fält. Ogenomskinliga ytor
+utanför kamerans synfält kan både belysa och skärma av ett rum.
 
-I en scenfil av version 2 läggs `indirect` på dokumentets toppnivå.
-`origin` är mitten av den första proben, `spacing` är avståndet mellan två
-prober i scenens enheter och `counts` anger antalet längs X, Y och Z.
-Varje axel tillåter 2–32 prober, sammanlagt högst 4 096. Välj en volym
-kring de ytor som ska ta emot ljus. Ytor som avger och blockerar ljus
-kan ligga utanför den. Från Dunder används `Graph.set_indirect_volume`.
-`.None` eller ett utelämnat JSON-fält stänger av beräkningen.
+I scenformat 2 anger `origin` den första probens mittpunkt, `spacing`
+avståndet mellan prober i scenens enheter och `counts` antalet längs X,
+Y och Z. Varje axel tillåter 2–32 prober, sammanlagt högst 4 096.
+Lägg volymen kring mottagarna. Källor och reflektorer kan ligga utanför.
 
 ```json
 {
   "format": "storm.scene",
   "version": 2,
-  "indirect": {"origin": [-3.15, 0.1, -2.26], "spacing": 0.7, "counts": [10, 5, 8]},
+  "indirect": {"origin": [-2.8, 0.08, -1.6], "spacing": 0.4, "counts": [15, 6, 9], "bounces": 2},
   "nodes": []
 }
 ```
 
-Varje prob skickar 96 strålar mot ett gemensamt träd av omslutande
-lådor. Första träffen ger ytans färg och emission. En stråle mot solen
-avgör om träffen får direktljus. Ett missat prov ger noll lokalt ljus.
-Himmelskartan bidrar fortfarande med sitt eget ljus och sina reflektioner.
-Den indirekta ljuskällans material använder linjära medelvärden från
-texturer för basfärg, metallic och emission. Mönstret på själva ytan
-ritas med texturens fulla detalj.
+Utelämnat `bounces` ger en studs. Med två studsar kan ljus gå från en
+dold panel via en matt reflektor till en yta som saknar fri sikt till
+panelen. I Ljusschaktet lyser två paneler uppåt mot taket. Gör taket
+svart för att bryta den vägen. I Dunder konfigureras båda lägena med
+`Graph.set_indirect_lighting`. `Graph.set_indirect_volume` räcker för
+standardläget och kan också ändra rutnätet i en befintlig volym.
+`.None` eller ett utelämnat `indirect` stänger av beräkningen.
 
-Varje prob lagrar irradians och avståndsstatistik i sex riktningar.
-Materialshadern väger upp till åtta grannar efter position, ytnormal och
-hur långt proberna kunde se. En prob på andra sidan en vägg får därmed
-mindre vikt. Fältet tonar ut över en halv cell vid yttergränsen.
-Tunna kanter kan fortfarande läcka ljus mellan proberna.
+En studs använder 96 primärstrålar per prob. Två studsar använder 256
+primärstrålar och fyra cosinusviktade riktningar vid varje giltig
+första träff. En miss ger noll lokalt ljus.
 
-Första bildrutan får hela fältet. En stilla scen återanvänder både
-atlas och strålträffar när kameran flyttas. Vid materialbyte eller ny
-solfärg räknas träffarnas ljus om. Om solen vrids provas också skuggorna.
-När en mesh eller ett skelett rör sig byggs triangelträdet om och 24
-prober uppdateras per bildruta tills fältet hunnit ikapp. En begärd
-skärmbild färdigställer fältet direkt. Ändringar i ett projekts
-hjälppass efter bildstart kan slå igenom först vid nästa förberedelse.
+Trianglarna för en statisk mesh har ett gemensamt sökträd även när många
+instanser använder meshen. Ett andra träd håller instansernas utsträckning
+i världen. En flytt ändrar instansens transform och det övre trädet.
+En ändrad skelettpose uppdaterar den berörda instansens deformerade mesh.
+Strålarna använder dessa träd för att hitta ytor och pröva fri sikt till
+solen. Reflekterat ljus beror på materialets diffusa andel och emission.
+Ljusberäkningen använder texturernas linjära medelvärden för basfärg,
+metallic och emission. Himmelsljus och spegling beräknas separat.
 
-Kör `dunder run tools/bench-indirect.ddr` för att mäta CPU-förberedelsen.
-Med 400 prober på Apple M5 var medianen 67 ms för den första bilden,
-3 µs för en oförändrad scen och 4,6 ms under kontinuerlig rörelse av
-skiljeväggen. När väggen stannade blev atlasen byteidentisk med en ny
-beräkning efter ytterligare 16 bildrutor. Med stilla geometri,
-skuggor och FXAA i 1280 × 800 tog en färdig ruta i snitt 0,97 ms utan
-GI och 1,08 ms med GI. Värdena är medianer från uppvärmda batchar om
-24 bildrutor på M5, med väntan på grafikenheten vid varje batchslut.
+Varje prob lagrar irradians och avståndsmoment i sex riktningar.
+Vid en mottagande yta vägs upp till åtta prober samman. För glest
+befolkade celler lägger renderaren även in referenser till överlappande
+trianglar i atlasen. Materialshadern kan då pröva segmentet från
+mottagaren till proben mot en faktisk väggkant eller öppning. Täta
+celler med fler än 32 kandidater använder moment. Om tillägget skulle
+överskrida 4 096 texelrader används moment i hela volymen. Fältet tonar
+ut över en halv cell vid yttergränsen. För att undvika synliga steg
+vid gränsen mellan kompletta och överfulla celler interpolerar shadern
+cellhörnens gemensamma täckning. Uppslaget görs en tiondels probavstånd ut
+längs ytnormalen för att behålla stöd på krökta ytor. Segmentet för
+siktprovet börjar fortfarande på mottagarytan.
 
+En ny volym eller ett ändrat studstal ger en komplett atlas på första
+bildrutan. Kamerarörelse återanvänder atlasen. Byten av ytmaterial,
+solfärg och solstyrka använder sparade strålträffar. En vriden sol
+kräver nya skuggprov. När geometri rör sig fördelas uppdateringen av
+proberna över flera bildrutor. En begärd skärmbild färdigställer fältet
+direkt. Ändringar efter att bildrutans hjälppass börjat kan slå igenom
+vid nästa förberedelse.
+
+Med 400 prober kräver en studs ytterligare 16 bildrutor efter sista
+rörelsen. Två studsar kräver 222 med samma strålbudget. I båda fallen
+blir slutatlasen byteidentisk med en ny full beräkning.
+
+I tvåkammarscenen med 34 272 ritade trianglar på Mikparchy tog
+CPU-förberedelsen av en rörlig vägg 113,0 ms i median på `5b8eda3`.
+Med instansträd och cellvis synlighet tog en studs 12,7 ms
+(p95 16,8 ms) och två studsar 17,2 ms (p95 21,8 ms). Varje jämförelse
+omfattade tre växlade serier med 31 rörelserutor. I Ljusschaktet med
+810 prober tog en första komplett tvåstudsatlas 1,52 s på M5.
+Efter rörelse blev den färdig på 449 ytterligare bildrutor.
+
+`dunder run tools/bench-indirect.ddr -- --motion` mäter CPU-tiden när
+en vägg flyttas i det lilla rummet och bland 30 extra meshinstanser.
+`--motion-two` mäter två studsar. Efter ett nativebygge till
+`build/storm` körs bildproven med
+`dunder run tools/check-indirect-lighting.ddr -- ./build/storm build/qa/lighting`.
+
+[Diffus ljustransport och sampling](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/Path_Tracing) ·
 [DDGI och synlighetsviktning](https://jcgt.org/published/0008/02/01/) ·
 [RTXGI-DDGI](https://github.com/NVIDIAGameWorks/RTXGI-DDGI) ·
 [Lumens representation av scenen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)

@@ -137,11 +137,11 @@ den befintliga solen.
 
 Motorn bygger om miljökartorna när ljusproben ändras. De innehåller
 himmel och en markton. Mät kostnaden över tid för en rörlig sol.
-Ljusproberna täcker en diffus studs från solbelysta och emissiva ytor.
-Jämför nästa förändring av synlighetsviktningen vid den tunna takkant
-där tvåkammarprovet fortfarande släpper igenom lite ljus. Lokala
-speglingar kräver en provscen där geometri syns i reflektionen.
-[Tvåkammarprovet](../examples/lighting/indirect.storm.json)
+Mät hur snabbt ett rörligt föremål får rätt tvåstudsljus när bara en
+liten del av en stor probvolym förändras. På täta ytor används ännu
+avståndsmoment för synlighet. Lokala speglingar kräver en provscen där
+geometri syns i reflektionen.
+[Tvåkammarprovet](../examples/lighting/indirect.storm.json) · [Ljusschaktet](../examples/lighting/ljusschakt.storm.json)
 
 ## 8. Input
 

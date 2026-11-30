@@ -368,6 +368,18 @@ Ange `indirect` i ett eget scendokument för att använda samma belysning.
 Tvåkammarprovet visar vad som händer när en vägg skärmar av färgstudsen.
 [Ljusprober i egna scener](docs/design.md#indirekt-ljus-från-scenen) · [Tvåkammarprovet](examples/lighting/indirect.storm.json)
 
+## Ljusschakt
+
+Två dolda paneler lyser uppåt. Ljuset når porslinet först när det
+reflekterats från det matta taket. Byt `indirect.bounces` från `2` till
+`1`, gör taket svart eller släck en panel för att se var färgen kommer ifrån.
+
+```sh
+dunder run -- --document examples/lighting/ljusschakt.storm.json
+```
+
+![Samma porslin i Ljusschaktet med en studs till vänster och två till höger.](docs/ljusschakt.jpg)
+
 ## Spara och redigera en Studio-scen
 
 Bygg programmet och starta en lokal Studio-session. Lägg till
