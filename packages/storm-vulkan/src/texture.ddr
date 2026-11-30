@@ -9,11 +9,13 @@
 // level i-1 into level i for the rest of the chain (the device is asked
 // whether the format can blit and filter; without it the chain is one level).
 //
-// Set 1 binds all five material maps. Sets are immutable within a frame
-// and the cache shares them between draws of the same material.
+// Set 1 binds the five material maps and the irradiance atlas. Sets are
+// immutable within a frame and the cache shares them between draws.
 capability unsafe
 
 import gfx
+import gfx.draw_data
+import gfx.texture_color
 import gfx.texture_ids as ids
 import sys
 import std.ffi as ffi
@@ -30,7 +32,7 @@ import .pipeline
 
 pub const CAPACITY: i32 = 64
 // The bindings of set 1, in the order the mesh shader declares them.
-pub const BINDINGS: i32 = 5
+pub const BINDINGS: i32 = draw_data.MATERIAL_TEXTURES
 // Which binding is the normal map: the one whose "no texture" is a flat
 // normal and not white.
 pub const NORMAL_BINDING: i32 = 2
@@ -50,6 +52,7 @@ pub struct Slot {
     id: i64,
     attachment: render_target.Attachment,
     transfer: Transfer,
+    mean: [f32; 3],
 }
 
 @repr(C)
@@ -158,6 +161,21 @@ pub unsafe fn valid_handle(r: &state.Renderer, id: i64) -> bool {
     if r.material.table == ptr(0) { return false }
     owner: u8 = 0
     id != 0 && sample_slot(r, ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap(), id) >= 0
+}
+
+pub unsafe fn live_handle(r: &state.Renderer, id: i64) -> bool {
+    if r.material.table == ptr(0) { return false }
+    owner: u8 = 0
+    live(ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap(), id)
+}
+
+pub unsafe fn mean_handle(r: &state.Renderer, id: i64) -> [f32; 3] {
+    if r.material.table == ptr(0) || id == 0 { return [1.0; 3] }
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    slot := slot_of(table, id)
+    if slot < 0 || table.slots[slot].attachment.owner != 0 { return [1.0; 3] }
+    table.slots[slot].mean.clone()
 }
 
 pub unsafe fn claim(table: &mut Table, slot: i32) -> Result<i64, string> {
@@ -279,7 +297,9 @@ unsafe fn upload_slot(r: &state.Renderer, place: &mut Slot, pixels: []u8, width:
     status.check(.CreateFence, r.api.CreateFence(r.device, addr(&fence), ptr(0), addr(&mut made)))?
     transfer.fence = made
     transfer.bytes = bytes
-    device.submit_one_time(r, transfer.command, transfer.fence)
+    device.submit_one_time(r, transfer.command, transfer.fence)?
+    place.mean = texture_color.mean_rgba8(&pixels, width, height, encoding)
+    .Ok
 }
 
 unsafe fn release_transfer(r: &state.Renderer, transfer: &mut Transfer) {
@@ -374,9 +394,9 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     needed := FEATURE_BLIT_SRC.bit_or(FEATURE_BLIT_DST).bit_or(FEATURE_LINEAR_FILTER)
     r.material.blit = if features.optimalTilingFeatures.bit_and(needed) == needed { 1 } else { 0 }
 
-    // One binding per map of a material, all sampled images in the fragment
-    // stage; a draw binds all five, a missing one as its identity.
-    mut bindings: [vkl.DescriptorSetLayoutBinding; 5] = [vkl.DescriptorSetLayoutBinding::new(), vkl.DescriptorSetLayoutBinding::new(), vkl.DescriptorSetLayoutBinding::new(), vkl.DescriptorSetLayoutBinding::new(), vkl.DescriptorSetLayoutBinding::new()]
+    // Bind every sampled image in the fragment stage, with identities for
+    // missing textures.
+    mut bindings: [vkl.DescriptorSetLayoutBinding; BINDINGS] = [vkl.DescriptorSetLayoutBinding::new(); BINDINGS]
     for b in 0..BINDINGS {
         bindings[i32(b)].binding = u32(b)
         bindings[i32(b)].descriptorType = enums.descriptor_type(.CombinedImageSampler)
@@ -442,20 +462,16 @@ pub unsafe fn begin_frame(r: &mut state.Renderer) -> Result<(), string> {
     .Ok
 }
 
-fn material_ids(textures: &gfx.Textures) -> [i64; BINDINGS] {
-    [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id]
-}
-
 unsafe fn live_material(r: &state.Renderer, table: &Table, handles: &[i64; BINDINGS]) -> bool {
     for id in handles { if id != 0 && sample_slot(r, table, id) < 0 { return false } }
     true
 }
 
-pub unsafe fn valid_material(r: &state.Renderer, textures: &gfx.Textures) -> bool {
+pub unsafe fn valid_material(r: &state.Renderer, handles: &[i64; BINDINGS]) -> bool {
     if r.material.table == ptr(0) { return false }
     owner: u8 = 0
     table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
-    live_material(r, table, &material_ids(textures))
+    live_material(r, table, handles)
 }
 
 unsafe fn take_set(r: &mut state.Renderer) -> ptr {
@@ -519,25 +535,24 @@ unsafe fn write_set(r: &state.Renderer, table: &Table, set: ptr, handles: &[i64;
     r.api.UpdateDescriptorSets(r.device, u32(BINDINGS), addr(&writes[0]), 0, ptr(0))
 }
 
-pub unsafe fn bind(r: &mut state.Renderer, textures: &gfx.Textures) -> ptr {
+pub unsafe fn bind(r: &mut state.Renderer, handles: &[i64; BINDINGS]) -> ptr {
     if r.material.table == ptr(0) || r.material.epoch == 0 { return ptr(0) }
-    handles := material_ids(textures)
     mut table_owner: u8 = 0
     table := ffi.from_ptr<Table>(r.material.table).as_ref(&table_owner).unwrap()
-    if !live_material(&r, table, &handles) { return ptr(0) }
+    if !live_material(&r, table, handles) { return ptr(0) }
     if r.material.cache == ptr(0) {
         r.material.cache = allocate(1, size_of(Cache))
         if r.material.cache == ptr(0) { return ptr(0) }
     }
     mut cache_owner: u8 = 0
     cache := ffi.from_ptr_mut<Cache>(r.material.cache).as_mut(&mut cache_owner).unwrap()
-    found := lookup(cache, &handles, r.material.epoch)
+    found := lookup(cache, handles, r.material.epoch)
     if found.set != ptr(0) { return found.set }
 
     set := take_set(&mut r)
     if set == ptr(0) { return ptr(0) }
-    write_set(&r, table, set, &handles)
-    cache.entries[found.index] = Entry { ids: handles, set: set, epoch: r.material.epoch }
+    write_set(&r, table, set, handles)
+    cache.entries[found.index] = Entry { ids: handles.clone(), set: set, epoch: r.material.epoch }
     set
 }
 

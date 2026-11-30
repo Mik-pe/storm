@@ -156,6 +156,90 @@ pub fn lighting<B: gfx.Device>(device: &mut B) -> Result<(), string> {
     require(blue[2] > blue[0] + 45, "the blue environment did not replace the red one")
 }
 
+fn probe_atlas<B: gfx.Device>(device: &mut B, right: [u8; 4], moments: [u8; 4]) -> Result<gfx.Texture, string> {
+    red: [u8; 4] = [255, 0, 0, 128]
+    green: [u8; 4] = [0, 255, 0, 128]
+    mut pixels: []u8 = []
+    for row in 0..4 {
+        for lobe in [red, right] {
+            for axis in 0..6 {
+                // Only -Z faces the camera. The back slice is green.
+                color: [u8; 4] = if axis != 5 { [0; 4] } else if row >= 2 { green.clone() } else { lobe.clone() }
+                for byte in color { pixels.push(byte) }
+            }
+        }
+        for texel in 0..12 {
+            // From a front probe to the receiver the ray travels towards +Z.
+            distance: [u8; 4] = if texel % 6 == 5 { [0; 4] } else { moments.clone() }
+            for byte in distance { pixels.push(byte) }
+        }
+    }
+    mut desc := gfx.TextureDesc::rgba8(12, 8, .Linear)
+    desc.sampler.mag = .Nearest
+    desc.sampler.min = .Nearest
+    device.create_texture(&desc, move pixels)
+}
+
+fn capture_probes<B: gfx.Device>(device: &mut B, vertices: &[]f32, volume: &gfx.IrradianceVolume) -> Result<gfx.Readback, string> {
+    device.capture_next()?
+    start(&mut device, u64(vertices.len) * 4, 1.0, false, &gfx.no_sky())?
+    mut draw := mesh(0.0, gfx.MeshMaterial::new([1.0; 4]))
+    draw.view.indirect = volume.clone()
+    device.draw_mesh(vertices, &draw)?
+    preview_image(&mut device)
+}
+
+// Exercise the stock mesh shader on an unlit receiver before building an environment.
+pub fn probe_lighting<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    require(device.features().irradiance, "the native preview is missing probe lighting")?
+    red: [u8; 4] = [255, 0, 0, 128]
+    open: [u8; 4] = [255, 255, 0, 0]
+    lit := probe_atlas(&mut device, red, open)?
+    defer { device.free_texture(lit) }
+    gradient := probe_atlas(&mut device, [0, 0, 255, 128], open)?
+    defer { device.free_texture(gradient) }
+    blocked := probe_atlas(&mut device, red, [0; 4])?
+    defer { device.free_texture(blocked) }
+    weak := probe_atlas(&mut device, red, [0, 0, 12, 0])?
+    defer { device.free_texture(weak) }
+    vertices := geometry()
+    mut volume := gfx.IrradianceVolume { origin: [-0.5, -0.5, -0.9], spacing: 1.0, counts: [2; 3], atlas: lit }
+    bright := capture_probes(&mut device, &vertices, &volume)?
+    x := bright.width / 2
+    y := bright.height / 2
+    require(dominates(&bright, x, y, 0), "visible probes did not light the front-facing mesh")?
+    require(channel(&bright, x, y, 1) == 0, "probes behind the receiver contributed to the front face")?
+
+    volume.atlas = gradient
+    ramp := capture_probes(&mut device, &vertices, &volume)?
+    offset := ramp.width / 8
+    require(dominates(&ramp, x - offset, y, 0) && dominates(&ramp, x + offset, y, 2) &&
+        (channel(&ramp, x, y, 0) - channel(&ramp, x, y, 2)).abs() < 12 && channel(&ramp, x, y, 0) > 60,
+        "probe irradiance did not interpolate between the red and blue probes")?
+
+    unlit := capture_probes(&mut device, &vertices, &gfx.no_irradiance())?
+    for c in 0..3 { require(channel(&unlit, x, y, c) == 0, "disabled probes lit an unlit mesh")? }
+    volume.atlas = blocked
+    occluded := capture_probes(&mut device, &vertices, &volume)?
+    require(same_rgba(&occluded, &unlit), "fully occluded probes leaked light")?
+    volume.atlas = weak
+    low_support := capture_probes(&mut device, &vertices, &volume)?
+    require(channel(&low_support, x, y, 0) < 12, "normalizing almost invisible probes restored their brightness")?
+
+    volume.atlas = lit
+    volume.origin[1] = 0.25
+    edge := capture_probes(&mut device, &vertices, &volume)?
+    level := channel(&edge, x, y, 0)
+    require(level > 35 && level < channel(&bright, x, y, 0) - 18, "probe light did not fade at the volume edge")?
+    volume.origin[1] = 2.0
+    outside := capture_probes(&mut device, &vertices, &volume)?
+    require(same_rgba(&outside, &unlit), "the probe volume lit geometry beyond its fade distance")?
+    volume.origin[1] = -0.5
+    volume.counts[2] = 3
+    invalid := capture_probes(&mut device, &vertices, &volume)?
+    require(same_rgba(&invalid, &unlit), "a mismatched probe layout contributed light")
+}
+
 // Run before any successful capture on a resizable offscreen device.
 // A cancelled capture must leave the stream reusable by the next frame.
 pub fn recover<B: gfx.Device>(device: &mut B) -> Result<(), string> {
@@ -594,6 +678,7 @@ fn first_device<B: gfx.Device>(device: &mut B) -> Result<gfx.Texture, string> {
     require(device.supports_pipelines(), "the native preview does not support programmable pipelines")?
     canvas_margins(&mut device)?
     material_mips(&mut device)?
+    probe_lighting(&mut device)?
     lighting(&mut device)?
     if device.features().environment { device.build_environment(&light())? }
     foreign := check_textures(&mut device)?

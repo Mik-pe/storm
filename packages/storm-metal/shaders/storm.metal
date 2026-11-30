@@ -61,11 +61,12 @@ fragment float4 sky_fragment(SkyOut in [[stage_in]], constant SkyPush& sky [[buf
 
 // ---- mesh: Cook-Torrance metallic-roughness PBR with split-sum IBL ----
 //
-// Lighting comes from three places that all agree on the same sky model:
+// Lighting includes:
 //   * a directional sun, shadowed by its depth map,
 //   * diffuse irradiance from a cosine-convolved environment cube,
 //   * specular from a roughness-prefiltered environment cube and a BRDF
-//     lookup table: prefiltered(r, roughness) * (F0 * scale + bias).
+//     lookup table: prefiltered(r, roughness) * (F0 * scale + bias),
+//   * local bounced diffuse irradiance from a probe volume.
 // ACES tonemap, then gamma.
 
 // The draw's own values: its two matrices, its material and the eye it
@@ -79,6 +80,8 @@ struct MeshPush {
     float4 emissive_factor; // rgb scales the emissive map, w = its strength
     float4 occlusion;       // x = occlusionTexture.strength, y = normalTexture.scale
     float4 sightline;       // xyz = eye to subject, w = outer radius at subject
+    float4 probe_origin;    // xyz = first probe, w = spacing (zero when disabled)
+    float4 probe_counts;    // xyz = probe counts
 };
 
 // The frame's values, the same on every draw of a frame: the sun's
@@ -239,6 +242,86 @@ bool clears_sightline(float3 offset, float3 axis, float radius, float2 pixel) {
     return threshold < fade;
 }
 
+// The atlas stores +X, -X, +Y, -Y, +Z, -Z per probe, with irradiance
+// above distance data. Both rows are fetched without texture filtering.
+int3 probe_columns(int first, float3 dir) {
+    return int3(first) + int3(0, 2, 4) + int3(dir < float3(0.0));
+}
+
+float3 axial_irradiance(texture2d<float, access::read> atlas, int2 texel) {
+    float4 rgbe = atlas.read(uint2(texel));
+    return rgbe.rgb * exp2(round(rgbe.a * 255.0) - 128.0);
+}
+
+float axial_visibility(texture2d<float, access::read> atlas, int2 texel, float distance) {
+    float4 packed = atlas.read(uint2(texel));
+    const float2 be16 = float2(65280.0, 255.0) / 65535.0;
+    float excess = distance - dot(packed.rg, be16);
+    if (excess <= 0.0) { return 1.0; }
+    float sigma = dot(packed.ba, be16);
+    float variance = sigma * sigma;
+    return variance / (variance + excess * excess);
+}
+
+float probe_visibility(texture2d<float, access::read> atlas, int2 texel, float3 delta) {
+    float distance = length(delta);
+    if (distance <= 0.0001) { return 1.0; }
+    float3 dir = delta / distance;
+    int3 col = probe_columns(texel.x, dir);
+    int row = texel.y + 1;
+    // Chebyshev visibility per lobe. Combining their means would invent
+    // variance even when each direction has a consistent hit distance.
+    float normalized_distance = distance * 0.5;
+    float3 visibility = float3(axial_visibility(atlas, int2(col.x, row), normalized_distance),
+                               axial_visibility(atlas, int2(col.y, row), normalized_distance),
+                               axial_visibility(atlas, int2(col.z, row), normalized_distance));
+    float visible = dot(dir * dir, visibility);
+    return visible * visible * visible;
+}
+
+float3 probe_irradiance(texture2d<float, access::read> atlas, constant MeshPush& push,
+    float3 world_pos, float3 normal, float3 n_geo) {
+    float3 grid = (world_pos - push.probe_origin.xyz) / push.probe_origin.w;
+    float3 counts = push.probe_counts.xyz;
+    float3 lookup = clamp(grid, float3(0.0), counts - 1.0);
+    float outside = length(grid - lookup);
+    float influence = 1.0 - smoothstep(0.0, 0.5, outside);
+    if (influence <= 0.0) { return float3(0.0); }
+
+    if (float(atlas.get_width()) != 6.0 * counts.x || float(atlas.get_height()) != 2.0 * counts.y * counts.z) {
+        return float3(0.0);
+    }
+    int3 first = int3(floor(lookup));
+    float3 fraction = lookup - float3(first);
+    float3 n2 = normal * normal;
+    float3 irradiance = float3(0.0);
+    float support = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        int3 corner = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        float3 tri = mix(1.0 - fraction, fraction, float3(corner));
+        float weight = tri.x * tri.y * tri.z;
+        if (weight <= 0.0) { continue; }
+        int3 cell = first + corner;
+        float3 toward = float3(cell) - grid;
+        float facing = dot(n_geo, toward) / max(length(toward), 0.0001);
+        weight *= smoothstep(-0.2, 0.1, facing);
+        if (weight <= 0.0) { continue; }
+        int2 texel = int2(6 * cell.x, 2 * (cell.y + int(counts.y) * cell.z));
+        weight *= probe_visibility(atlas, texel, -toward + 0.04 * n_geo);
+        if (weight <= 0.0) { continue; }
+        int3 col = probe_columns(texel.x, normal);
+        float3 e = n2.x * axial_irradiance(atlas, int2(col.x, texel.y)) +
+                   n2.y * axial_irradiance(atlas, int2(col.y, texel.y)) +
+                   n2.z * axial_irradiance(atlas, int2(col.z, texel.y));
+        irradiance += weight * e;
+        support += weight;
+    }
+
+    // Normalization below this support would turn a set of almost entirely
+    // occluded probes into a fully lit result.
+    return irradiance * (influence / max(support, 0.25));
+}
+
 fragment float4 mesh_fragment(MeshOut in [[stage_in]],
     constant MeshPush& push [[buffer(1)]],
     constant Light& light [[buffer(2)]],
@@ -261,6 +344,7 @@ fragment float4 mesh_fragment(MeshOut in [[stage_in]],
     texture2d<float> emissive_texture [[texture(8)]],
     // The material's occlusion map (R channel), linear. White is the fallback.
     texture2d<float> occlusion_texture [[texture(7)]],
+    texture2d<float, access::read> probe_atlas [[texture(9)]],
     sampler shadow_sampler [[sampler(0)]],
     sampler env_sampler [[sampler(1)]],
     sampler material_sampler [[sampler(2)]],
@@ -353,6 +437,10 @@ fragment float4 mesh_fragment(MeshOut in [[stage_in]],
 
     float3 fill = mix(light.horizon.rgb * 0.75, light.zenith.rgb, n.y * 0.5 + 0.5) * light.sun_color.w;
     float3 color = albedo * (1.0 - metallic) * fill + direct + (diffuse_ambient + specular_ambient) * ambient_occlusion * occluded + albedo * emissive + emitted;
+    if (push.probe_origin.w > 0.0 && metallic < 1.0) {
+        float3 bounced = probe_irradiance(probe_atlas, push, in.world_position, n, n_geo);
+        color += albedo * (1.0 - metallic) * bounced * (occluded / PI);
+    }
     color = aces(color * 1.35);
     return float4(pow(color, float3(1.0 / 2.2)), push.base_color.a);
 }

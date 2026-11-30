@@ -10,7 +10,7 @@ import ..src.texture
 @repr(C)
 struct Calls {
     made: i32, reset: i32, allocated: i32, written: i32, destroyed: i32, capacity: u32,
-    views: [ptr; 5], samplers: [ptr; 5],
+    views: [ptr; texture.BINDINGS], samplers: [ptr; texture.BINDINGS],
 }
 
 extern "C" fn pool(device: ptr, info: ptr, allocator: ptr, out: ptr) -> i32 {
@@ -19,6 +19,8 @@ extern "C" fn pool(device: ptr, info: ptr, allocator: ptr, out: ptr) -> i32 {
         calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
         info_owner: u8 = 0
         details := ffi.from_ptr<vk.DescriptorPoolCreateInfo>(info).as_ref(&info_owner).unwrap()
+        size := ffi.from_ptr<vk.DescriptorPoolSize>(details.pPoolSizes).as_ref(&info_owner).unwrap()
+        assert(details.poolSizeCount == 1 && size.descriptorCount == details.maxSets * u32(texture.BINDINGS))
         calls.made += 1
         calls.capacity = details.maxSets
         store_ptr(out, ptr(usize(calls.made)))
@@ -50,13 +52,13 @@ extern "C" fn take(device: ptr, info: ptr, out: ptr) -> i32 {
 
 extern "C" fn write(device: ptr, count: u32, specs: ptr, copies: u32, copy_specs: ptr) {
     unsafe {
-        assert(count == 5 && copies == 0)
+        assert(count == u32(texture.BINDINGS) && copies == 0)
         mut owner: u8 = 0
         calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
         info_owner: u8 = 0
-        writes := ffi.from_ptr<[vk.WriteDescriptorSet; 5]>(specs).as_ref(&info_owner).unwrap()
+        writes := ffi.from_ptr<[vk.WriteDescriptorSet; texture.BINDINGS]>(specs).as_ref(&info_owner).unwrap()
         calls.written += 1
-        for i in 0..5 {
+        for i in 0..texture.BINDINGS {
             item := &writes[i]
             assert(item.dstSet == ptr(usize(calls.allocated)) && item.dstBinding == u32(i))
             assert(item.descriptorCount == 1 && item.descriptorType == enums.descriptor_type(.CombinedImageSampler))
@@ -104,7 +106,7 @@ unsafe fn dispose(r: &mut state.Renderer) {
     texture.destroy(&mut r)
 }
 
-@test fn a_material_set_is_immutable_and_uses_all_five_handles() {
+@test fn a_material_set_is_immutable_and_keys_on_the_atlas_and_all_material_maps() {
     unsafe {
         mut r: state.Renderer = zeroed()
         mut table: texture.Table = zeroed()
@@ -113,39 +115,36 @@ unsafe fn dispose(r: &mut state.Renderer) {
         defer { dispose(&mut r) }
         table.slots[0].image.view = ptr(100)
         table.slots[0].sampler = ptr(200)
-        maps := gfx.Textures { base: texture_at(&mut table, 1), metallic_roughness: texture_at(&mut table, 2),
-            normal: texture_at(&mut table, 3), occlusion: texture_at(&mut table, 4), emissive: texture_at(&mut table, 5) }
+        mut maps: [i64; texture.BINDINGS] = [0; texture.BINDINGS]
+        for i in 0..texture.BINDINGS { maps[i] = texture_at(&mut table, i + 1).id }
         assert(texture.begin_frame(&mut r).is_ok())
         assert(calls.made == 0 && r.material.cache == ptr(0))
         full := texture.bind(&mut r, &maps)
         assert(full == ptr(1) && calls.made == 1 && calls.reset == 0 && calls.written == 1)
-        for i in 0..5 {
+        for i in 0..texture.BINDINGS {
             assert(calls.views[i] == ptr(usize(101 + i)) && calls.samplers[i] == ptr(usize(201 + i)))
         }
         assert(texture.bind(&mut r, &maps) == full && calls.allocated == 1 && calls.written == 1)
 
-        for i in 0..5 {
+        for i in 0..texture.BINDINGS {
             mut changed := maps.clone()
-            match i {
-                0 => { changed.base = gfx.no_texture() },
-                1 => { changed.metallic_roughness = gfx.no_texture() },
-                2 => { changed.normal = gfx.no_texture() },
-                3 => { changed.occlusion = gfx.no_texture() },
-                _ => { changed.emissive = gfx.no_texture() },
-            }
+            changed[i] = 0
             set := texture.bind(&mut r, &changed)
             assert(set != ptr(0) && set != full)
             assert(calls.views[i] == (if i == 2 { ptr(1500) } else { ptr(100) }))
             assert(calls.samplers[i] == (if i == 2 { ptr(1501) } else { ptr(200) }))
         }
-        assert(calls.allocated == 6 && calls.written == 6)
-        assert(texture.revoke(&mut table, maps.emissive.id))
+        assert(calls.allocated == 7 && calls.written == 7)
+        atlas := texture.BINDINGS - 1
+        assert(texture.live_handle(&r, maps[atlas]))
+        assert(texture.revoke(&mut table, maps[atlas]))
+        assert(!texture.live_handle(&r, maps[atlas]))
         assert(texture.bind(&mut r, &maps) == ptr(0))
         mut replacement := maps.clone()
-        replacement.emissive = texture_at(&mut table, 5)
-        assert(replacement.emissive.id != maps.emissive.id)
-        assert(texture.bind(&mut r, &replacement) == ptr(7))
-        assert(calls.allocated == 7 && calls.written == 7 && calls.reset == 0)
+        replacement[atlas] = texture_at(&mut table, atlas + 1).id
+        assert(replacement[atlas] != maps[atlas])
+        assert(texture.bind(&mut r, &replacement) == ptr(8))
+        assert(calls.allocated == 8 && calls.written == 8 && calls.reset == 0)
     }
 }
 
@@ -160,16 +159,16 @@ unsafe fn dispose(r: &mut state.Renderer) {
         for slot in 1..33 { maps.push(texture_at(&mut table, slot)) }
         assert(texture.begin_frame(&mut r).is_ok())
         for i in 0..300 {
-            mut pair := gfx.no_textures()
-            pair.base = maps[i % maps.len]
-            pair.emissive = maps[i / maps.len]
+            mut pair: [i64; texture.BINDINGS] = [0; texture.BINDINGS]
+            pair[0] = maps[i % maps.len].id
+            pair[4] = maps[i / maps.len].id
             assert(texture.bind(&mut r, &pair) == ptr(usize(i + 1)))
         }
         assert(calls.made == 2 && calls.capacity == 512 && calls.allocated == 300 && calls.written == 300)
         assert(texture.begin_frame(&mut r).is_ok())
         assert(texture.begin_frame(&mut r).is_ok())
         assert(calls.reset == 0 && calls.destroyed == 0)
-        assert(texture.bind(&mut r, &gfx.no_textures()) == ptr(301))
+        assert(texture.bind(&mut r, &[i64(0); texture.BINDINGS]) == ptr(301))
         assert(calls.reset == 1 && calls.made == 2 && calls.destroyed == 0)
     }
 }

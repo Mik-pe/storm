@@ -7,4 +7,6 @@ layout(set = 2, binding = 0, std140) uniform Draw {
     vec4 emissive_factor; // rgb scales emissive map, w = its strength
     vec4 occlusion;       // x = occlusionTexture.strength, y = normalTexture.scale
     vec4 sightline;       // xyz = eye to subject, w = outer radius at subject
+    vec4 probe_origin;    // xyz = first probe, w = spacing (zero when disabled)
+    vec4 probe_counts;    // xyz = probe counts
 } draw;

@@ -3,13 +3,15 @@
 #include "display.glsl"
 #include "draw.glsl"
 #include "light.glsl"
+#include "probes.glsl"
 // Cook-Torrance metallic-roughness PBR with split-sum image-based lighting.
 //
-// Lighting comes from three places that all agree on the same sky model:
+// Lighting includes:
 //   * a directional sun, shadowed by a projected distance map,
 //   * diffuse irradiance from a cosine-convolved environment cubemap,
 //   * specular from a roughness-prefiltered environment cubemap and a
-//     BRDF lookup table:  env_prefiltered(r, roughness) * (F0 * scale + bias).
+//     BRDF lookup table: env_prefiltered(r, roughness) * (F0 * scale + bias),
+//   * local bounced diffuse irradiance from a probe volume.
 // The environment is rendered once from the sky dome (env.frag), so metals
 // reflect the real sky: a horizon line, a sun highlight and blur that grows
 // with roughness. ACES tonemap, then gamma.
@@ -245,6 +247,10 @@ void main() {
 
     vec3 fill = mix(sky_horizon.rgb * 0.75, sky_zenith.rgb, n.y * 0.5 + 0.5) * sky_sun_color.w;
     vec3 color = albedo * (1.0 - metallic) * fill + direct + (diffuse_ambient + specular_ambient) * ambient_occlusion * occluded + albedo * emissive + emitted;
+    if (draw.probe_origin.w > 0.0 && metallic < 1.0) {
+        vec3 bounced = probe_irradiance(world_position, n, n_geo);
+        color += albedo * (1.0 - metallic) * bounced * (occluded / PI);
+    }
     color = aces(color * 1.35);
     out_color = display_color(pow(color, vec3(1.0 / 2.2)), vertex_base_color.a);
 }
