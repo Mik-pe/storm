@@ -16,6 +16,15 @@ import .enums as enums
 import .objc as objc
 
 pub const CAPACITY: i32 = 64
+// Small uploads share an encoder. Large textures are submitted immediately
+// so their GPU work can overlap later CPU uploads.
+const MIP_BATCH_BYTES: u64 = 256 * 1024
+
+pub struct MipUploads { command: ptr, encoder: ptr, bytes: u64, images: i32 }
+
+pub unsafe fn no_mip_uploads() -> MipUploads {
+    MipUploads { command: ptr(0), encoder: ptr(0), bytes: 0, images: 0 }
+}
 
 // One uploaded texture: the Metal texture object, its sampler state, and
 // its public identity. A null image marks a freed slot.
@@ -64,7 +73,8 @@ unsafe fn identity(slot: i32) -> Result<i64, string> {
 pub unsafe fn setup(rt: &objc.Runtime, gpu: ptr, queue: ptr, textures: &mut []Texture, flat: &mut Flat) -> Result<(), string> {
     default := gfx.sampler()
     pixels: []u8 = [255, 255, 255, 255]
-    white := create(rt, gpu, queue, &pixels, 1, 1, .Srgb, &default, 0)?
+    mut uploads := no_mip_uploads()
+    white := create(rt, gpu, queue, &mut uploads, &pixels, 1, 1, .Srgb, &default, 0)?
     textures.push(white)
     flat.image = device.texture(rt, gpu, .Type2D, .RGBA8Unorm, 1, 1, 1, .ShaderRead, .Shared)?
     flat.sampler = device.sampler(rt, gpu, &default)?
@@ -99,19 +109,35 @@ pub unsafe fn sampler_of(textures: &[]Texture, id: i64) -> ptr {
     if live(textures, id) { textures[slot_of(id)].sampler } else { ptr(0) }
 }
 
-unsafe fn generate_mips(rt: &objc.Runtime, queue: ptr, image: ptr) -> Result<(), string> {
-    command := objc.send(rt, queue, rt.sel.command_buffer)
-    if command == ptr(0) { return .Err("could not create a command buffer for texture mipmaps") }
-    blit := objc.send(rt, command, rt.sel.blit_encoder)
-    if blit == ptr(0) { return .Err("could not create a blit encoder for texture mipmaps") }
-    objc.tell_to(rt, blit, rt.sel.generate_mips, image)
-    objc.tell(rt, blit, rt.sel.end_encoding)
-    // The frame that first samples the texture is submitted to the same queue.
-    objc.tell(rt, command, rt.sel.commit)
+pub unsafe fn submit_mips(rt: &objc.Runtime, uploads: &mut MipUploads) {
+    if uploads.command == ptr(0) { return }
+    objc.tell(rt, uploads.encoder, rt.sel.end_encoding)
+    objc.tell(rt, uploads.command, rt.sel.commit)
+    rt.release(uploads.encoder)
+    rt.release(uploads.command)
+    uploads = no_mip_uploads()
+}
+
+unsafe fn generate_mips(rt: &objc.Runtime, queue: ptr, uploads: &mut MipUploads, image: ptr, bytes: u64) -> Result<(), string> {
+    if uploads.command != ptr(0) && uploads.bytes + bytes > MIP_BATCH_BYTES { submit_mips(rt, &mut uploads) }
+    if uploads.command == ptr(0) {
+        pool := rt.poolPush()
+        defer { rt.poolPop(pool) }
+        command := objc.send(rt, queue, rt.sel.command_buffer)
+        if command == ptr(0) { return .Err("could not create a command buffer for texture mipmaps") }
+        blit := objc.send(rt, command, rt.sel.blit_encoder)
+        if blit == ptr(0) { return .Err("could not create a blit encoder for texture mipmaps") }
+        uploads.command = objc.send(rt, command, rt.sel.retain)
+        uploads.encoder = objc.send(rt, blit, rt.sel.retain)
+    }
+    objc.tell_to(rt, uploads.encoder, rt.sel.generate_mips, image)
+    uploads.bytes += bytes
+    uploads.images += 1
+    if uploads.images == CAPACITY || uploads.bytes >= MIP_BATCH_BYTES { submit_mips(rt, &mut uploads) }
     .Ok
 }
 
-unsafe fn create(rt: &objc.Runtime, gpu: ptr, queue: ptr, pixels: &[]u8, width: i32, height: i32,
+unsafe fn create(rt: &objc.Runtime, gpu: ptr, queue: ptr, uploads: &mut MipUploads, pixels: &[]u8, width: i32, height: i32,
     encoding: gfx.Encoding, spec: &gfx.Sampler, id: i64) -> Result<Texture, string> {
     levels := if spec.mips == .None { 1 } else { gfx.mip_levels(width, height) }
     image := device.texture(rt, gpu, .Type2D, format_of(encoding), u64(width), u64(height), u64(levels), .ShaderRead, .Shared)?
@@ -119,9 +145,10 @@ unsafe fn create(rt: &objc.Runtime, gpu: ptr, queue: ptr, pixels: &[]u8, width: 
         .Ok(value) => value,
         .Err(message) => { rt.release(image); return .Err(message) },
     }
-    device.upload(rt, image, u64(width), u64(height), u64(width) * u64(gfx.TEXTURE_BYTES_PER_PIXEL), addr(&pixels[0]))
+    row := u64(width) * u64(gfx.TEXTURE_BYTES_PER_PIXEL)
+    device.upload(rt, image, u64(width), u64(height), row, addr(&pixels[0]))
     if levels > 1 {
-        match generate_mips(rt, queue, image) {
+        match generate_mips(rt, queue, &mut uploads, image, row * u64(height)) {
             .Ok => {},
             .Err(message) => { rt.release(made); rt.release(image); return .Err(message) },
         }
@@ -132,11 +159,11 @@ unsafe fn create(rt: &objc.Runtime, gpu: ptr, queue: ptr, pixels: &[]u8, width: 
     .Ok(texture)
 }
 
-pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, queue: ptr, textures: &mut []Texture, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> Result<i64, string> {
+pub unsafe fn upload(rt: &objc.Runtime, gpu: ptr, queue: ptr, textures: &mut []Texture, uploads: &mut MipUploads, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, spec: &gfx.Sampler) -> Result<i64, string> {
     gfx.validate_rgba8(width, height, pixels.len)?
     slot := free_slot(&textures)?
     id := identity(slot)?
-    uploaded := create(rt, gpu, queue, &pixels, width, height, encoding, spec, id)?
+    uploaded := create(rt, gpu, queue, &mut uploads, &pixels, width, height, encoding, spec, id)?
     install(&mut textures, slot, move uploaded)
     .Ok(id)
 }
