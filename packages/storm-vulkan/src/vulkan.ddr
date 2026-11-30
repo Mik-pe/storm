@@ -21,9 +21,11 @@ import std.dl as dl
 import std.ffi as ffi
 import std.sys as sys
 import vk.api as api
+import .buffers
 import .depth as depth
 import .device as device
 import .geometry
+import .gpu_programs
 import vk.enums as enums
 import .headless as headless
 import .ibl as ibl
@@ -204,32 +206,17 @@ fn gpu_error(stage: string, code: i32) -> string {
     stage + " (" + enums.result_name(code) + ")"
 }
 
-fn remember_loss(r: &mut state.Renderer, code: i32) {
-    match enums.result_of(code) {
-        .Some(.ErrorDeviceLost) => { r.frameFault = code },
-        _ => {},
-    }
-}
-
-unsafe fn wait_slot(r: &mut state.Renderer, slot: i32) -> i32 {
-    if r.fencePending[slot] == 0 { return 0 }
-    code := r.api.WaitForFences(r.device, 1, addr(&r.fences[slot]), 1, 18446744073709551615)
-    if code == 0 { r.fencePending[slot] = 0 }
-    remember_loss(&mut r, code)
-    code
-}
-
 unsafe fn submit(r: &mut state.Renderer, info: ptr) -> i32 {
     slot := r.current
     // Nothing which can abandon the recording lies between reset and submit.
     reset := r.api.ResetFences(r.device, 1, addr(&r.fences[slot]))
     if reset != 0 {
-        remember_loss(&mut r, reset)
+        device.remember_loss(&mut r, reset)
         return reset
     }
     code := r.api.QueueSubmit(r.queue, 1, info, r.fences[slot])
     if code == 0 { r.fencePending[slot] = 1 }
-    remember_loss(&mut r, code)
+    device.remember_loss(&mut r, code)
     code
 }
 
@@ -238,13 +225,14 @@ unsafe fn discard_frame(r: &mut state.Renderer, retain_request: bool) -> Result<
     recording := state.pass(&r) != .Idle
     state.set_pass(&mut r, .Idle)
     r.shadowRecorded = 0
+    buffers.discard(&mut r)
     render_target.discard(&mut r)
     if !recording && r.imageAcquired == 0 { return .Ok }
     if r.frameFault != 0 { return .Err(gpu_error("the rendering device is unavailable", r.frameFault)) }
 
     mut reset := 0
     if recording { reset = r.api.ResetCommandBuffer(r.commands[r.current], 0) }
-    remember_loss(&mut r, reset)
+    device.remember_loss(&mut r, reset)
     if r.imageAcquired != 0 && r.frameFault == 0 {
         // Consume the acquire semaphore without executing any recorded draws.
         // Retire the swapchain before acquiring again to release its image.
@@ -276,7 +264,7 @@ unsafe fn resize_offscreen(r: &mut state.Renderer, size: &gfx.FrameSize) -> Resu
     if r.width == u32(extent.width) && r.height == u32(extent.height) && r.depth.view != ptr(0) { return .Ok }
     waited := r.api.DeviceWaitIdle(r.device)
     if waited != 0 {
-        remember_loss(&mut r, waited)
+        device.remember_loss(&mut r, waited)
         return .Err(gpu_error("waiting for the offscreen target failed", waited))
     }
     headless.destroy_target(&mut r)
@@ -309,12 +297,14 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     trace_step(&r, "frame " + r.frameIndex.str() + " slot " + slot.str() + " wait fence")
     // The CPU is about to reuse the mapped mesh, UI and light buffers shared by both slots.
     for i in 0..state.FRAME_COUNT {
-        waited := wait_slot(&mut r, i)
+        waited := device.wait_slot(&mut r, i)
         if waited != 0 { return .Err(gpu_error("waiting for the frame fence failed", waited)) }
     }
     // Every set of the last frame is out of use now: its pool starts over.
     geometry.collect(&mut r)
     programs.retire(&mut r)
+    gpu_programs.next_frame(&mut r)
+    buffers.collect(&mut r)
     texture.begin_frame(&mut r)?
     if r.presentation.context != ptr(0) && (r.rebuildSurface != 0 || r.resizePending != 0 || r.window.handle == ptr(0)) {
         (width, height) := presentation.drawable_size(&r.presentation)
@@ -345,7 +335,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     }
     reset := r.api.ResetCommandBuffer(r.commands[slot], 0)
     if reset != 0 {
-        remember_loss(&mut r, reset)
+        device.remember_loss(&mut r, reset)
         return .Err(gpu_error("resetting the command buffer failed", reset))
     }
     if present {
@@ -370,7 +360,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
             return .Ok(.Unavailable)
         }
         if !records.is_success(enums.result_of(acquired)) {
-            remember_loss(&mut r, acquired)
+            device.remember_loss(&mut r, acquired)
             return .Err(gpu_error("acquiring a swapchain image failed", acquired))
         }
         r.imageAcquired = 1
@@ -383,7 +373,7 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
     begun := r.api.BeginCommandBuffer(r.commands[slot], addr(&begin))
     if begun != 0 {
-        remember_loss(&mut r, begun)
+        device.remember_loss(&mut r, begun)
         return .Err(abandoned(&mut r, gpu_error("beginning the command buffer failed", begun), true))
     }
     mut clear_color: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
@@ -437,6 +427,7 @@ unsafe fn open_main_pass(r: &mut state.Renderer, filtered: bool) -> BeginResult 
 unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawResult {
     pass := state.pass(&r)
     if !state.scene_pass(pass) { return draw_error(r.frameIndex, "sky requires an open scene") }
+    if pass == .Target && !render_target.active_legacy(&r) { return draw_error(r.frameIndex, "the scene sky requires a scene color target") }
     slot := r.current
     push := draw_data.pack_sky(inv_view_proj, &r.sky)
     selected := if pass == .Target { r.targets.sky } else { r.skyPipeline }
@@ -447,7 +438,9 @@ unsafe fn sky_pass(r: &mut state.Renderer, inv_view_proj: &[f32; 16]) -> DrawRes
 }
 
 unsafe fn mesh_ready(r: &state.Renderer) -> Result<(), string> {
-    if !state.scene_pass(state.pass(&r)) { return .Err("mesh requires an open scene") }
+    pass := state.pass(r)
+    if !state.scene_pass(pass) { return .Err("mesh requires an open scene") }
+    if pass == .Target && !render_target.active_legacy(r) { return .Err("the scene material requires a scene color target") }
     .Ok
 }
 
@@ -521,30 +514,38 @@ unsafe fn programmable_pass(r: &mut state.Renderer, vertices: &[]f32, draw: &gfx
 }
 
 unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
-    if state.pass(&r) == .Idle { return draw_error(r.frameIndex, "end without begin") }
-    if state.pass(&r) != .Direct && state.pass(&r) != .Composite {
+    pass := state.pass(&r)
+    if pass == .Idle { return draw_error(r.frameIndex, "end without begin") }
+    compute_only := pass == .Waiting && buffers.has_dispatch(&r)
+    if !compute_only && pass != .Direct && pass != .Composite {
         return draw_error(r.frameIndex, abandoned(&mut r, "end requires a finished scene", false))
     }
     slot := r.current
-    present_frame := r.imageAcquired != 0
-    capture := state.capture(&r) == .Armed
-    r.api.CmdEndRenderPass(r.commands[slot])
-    if capture {
-        headless.copy_to_host(&r)
-    } else if present_frame {
-        records.transition_image(&r, r.commands[slot], r.images[r.imageIndex], 0, 1, 1, &records.to_present())
+    acquired := r.imageAcquired != 0
+    present_frame := acquired && !compute_only
+    capture := state.capture(&r) == .Armed && !compute_only
+    if !compute_only {
+        r.api.CmdEndRenderPass(r.commands[slot])
+        if capture {
+            headless.copy_to_host(&r)
+        } else if present_frame {
+            records.transition_image(&r, r.commands[slot], r.images[r.imageIndex], 0, 1, 1, &records.to_present())
+        }
     }
+    buffers.before_submit(&mut r)
     ended := r.api.EndCommandBuffer(r.commands[slot])
     if ended != 0 {
-        remember_loss(&mut r, ended)
+        device.remember_loss(&mut r, ended)
         return draw_error(r.frameIndex, abandoned(&mut r, gpu_error("ending the command buffer failed", ended), false))
     }
     mut submit_info: vk.SubmitInfo = vk.SubmitInfo::new()
-    wait_stage := enums.pipeline_stage(.ColorAttachmentOutput)
-    if present_frame {
+    wait_stage := enums.pipeline_stage(if compute_only { .AllCommands } else { .ColorAttachmentOutput })
+    if acquired {
         submit_info.waitSemaphoreCount = 1
         submit_info.pWaitSemaphores = addr(&r.image_available[slot])
         submit_info.pWaitDstStageMask = addr(&wait_stage)
+    }
+    if present_frame {
         submit_info.signalSemaphoreCount = 1
         submit_info.pSignalSemaphores = addr(&r.render_finished[r.imageIndex])
     }
@@ -557,13 +558,16 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
     }
 
     state.set_pass(&mut r, .Idle)
+    // A compute-only submission consumes the acquire semaphore without
+    // presenting its image. Retire that swapchain before acquiring again.
+    if acquired && compute_only { r.rebuildSurface = 1 }
     r.imageAcquired = 0
     if r.shadowRecorded != 0 { r.shadow.shadowInitialized = 1 }
     r.shadowRecorded = 0
     render_target.commit(&mut r)
     r.current = (slot + 1) % state.FRAME_COUNT
     if capture {
-        waited := wait_slot(&mut r, slot)
+        waited := device.wait_slot(&mut r, slot)
         if waited != 0 {
             state.set_capture(&mut r, .Off)
             return draw_error(r.frameIndex, gpu_error("waiting for capture readback failed", waited))
@@ -585,7 +589,7 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
         result := enums.result_of(presented)
         if records.is_out_of_date(result) { return DrawResult { ok: true, error: "", frames: r.frameIndex } }
         if !records.is_success(result) {
-            remember_loss(&mut r, presented)
+            device.remember_loss(&mut r, presented)
             return draw_error(r.frameIndex, gpu_error("presenting failed", presented))
         }
     }
@@ -599,7 +603,7 @@ unsafe fn recreate(r: &mut state.Renderer) -> Result<(), string> {
     r.rebuildSurface = 1
     waited := r.api.DeviceWaitIdle(r.device)
     if waited != 0 {
-        remember_loss(&mut r, waited)
+        device.remember_loss(&mut r, waited)
         return .Err(gpu_error("waiting to rebuild the swapchain failed", waited))
     }
     for i in 0..state.FRAME_COUNT { r.fencePending[i] = 0 }
@@ -763,6 +767,34 @@ impl gfx.Device for Window {
         }
     }
 
+    fn create_color_target(&mut self, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            mut owner: u8 = 0
+            texture.create_color_target(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), desc)
+        }
+    }
+
+    fn resize_color_target(&mut self, handle: gfx.RenderTarget, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            mut owner: u8 = 0
+            texture.resize_color_target(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, desc)
+        }
+    }
+
+    fn begin_color_target(&mut self, handle: gfx.RenderTarget, clears: &[][f32; 4]) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            render_target.begin_colors(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, clears)
+        }
+    }
+
+    fn color_texture(&self, handle: gfx.RenderTarget, attachment: i32) -> Result<gfx.Texture, string> {
+        unsafe {
+            owner: u8 = 0
+            texture.color_texture(ffi.from_ptr<state.Renderer>(self.address).as_ref(&owner).unwrap(), handle, attachment)
+        }
+    }
+
     fn begin_target(&mut self, handle: gfx.RenderTarget, clear: [f32; 4]) -> Result<(), string> {
         unsafe {
             mut owner: u8 = 0
@@ -864,6 +896,76 @@ impl gfx.Device for Window {
         previous := replace(&mut current, fresh)
         self.free_texture(previous)
         .Ok
+    }
+
+    fn create_buffer(&mut self, desc: &gfx.BufferDesc, data: &[]u8) -> Result<gfx.Buffer, string> {
+        unsafe {
+            mut owner: u8 = 0
+            return buffers.create(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), desc, data)
+        }
+    }
+
+    fn write_buffer(&mut self, buffer: gfx.Buffer, offset: i32, data: &[]u8) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            return buffers.write(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), buffer, offset, data)
+        }
+    }
+
+    fn read_buffer(&mut self, buffer: gfx.Buffer) -> Result<[]u8, string> {
+        unsafe {
+            mut owner: u8 = 0
+            return buffers.read(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), buffer)
+        }
+    }
+
+    fn release_buffer(&mut self, buffer: gfx.Buffer) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            return buffers.free(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), buffer)
+        }
+    }
+
+    fn create_raster_pipeline(&mut self, desc: &gfx.RasterDesc, code: &shaders.Graphics) -> Result<gfx.RasterPipeline, string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.create_raster(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), desc, code)
+        }
+    }
+
+    fn release_raster_pipeline(&mut self, handle: gfx.RasterPipeline) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.release_raster(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle)
+        }
+    }
+
+    fn draw_raster(&mut self, draw: &gfx.RasterDraw) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.draw(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), draw)
+        }
+    }
+
+    fn create_compute_pipeline(&mut self, code: &shaders.Compute) -> Result<gfx.ComputePipeline, string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.create_compute(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), code)
+        }
+    }
+
+    fn release_compute_pipeline(&mut self, handle: gfx.ComputePipeline) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.release_compute(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle)
+        }
+    }
+
+    fn dispatch(&mut self, handle: gfx.ComputePipeline, groups: [i32; 3], bindings: &[]gfx.Binding) -> Result<(), string> {
+        unsafe {
+            mut owner: u8 = 0
+            gpu_programs.dispatch(ffi.from_ptr_mut<state.Renderer>(self.address).as_mut(&mut owner).unwrap(), handle, groups, bindings)
+        }
     }
 
     fn supports_pipelines(&self) -> bool { true }
@@ -976,10 +1078,13 @@ unsafe fn teardown(r: &mut state.Renderer) {
         ui.destroy(&mut r)
         post.destroy(&mut r)
         programs.destroy(&mut r)
+        gpu_programs.destroy(&r)
         pipeline.destroy(&mut r)
         ibl.destroy(&mut r)
         geometry.destroy(&mut r)
+        buffers.destroy(&mut r)
         texture.destroy(&mut r)
+        render_target.destroy_passes(&mut r)
         shadow.destroy(&mut r)
         depth.destroy(&mut r)
     }

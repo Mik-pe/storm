@@ -171,9 +171,9 @@ pub unsafe fn slot_of(table: &Table, id: i64) -> i32 {
 unsafe fn sample_slot(r: &state.Renderer, table: &Table, id: i64) -> i32 {
     slot := slot_of(table, id)
     if slot <= 0 { return slot }
-    attachment := &table.slots[slot].attachment
-    if attachment.framebuffer != ptr(0) &&
-        (r.activeTarget == slot || (attachment.written == 0 && !render_target.pending(r.pendingTargets, slot))) {
+    target := table.slots[slot].attachment.owner
+    if target != 0 && (r.activeTarget == target ||
+        (table.slots[target].attachment.written == 0 && !render_target.pending(r.pendingTargets, target))) {
         return -1
     }
     slot
@@ -590,34 +590,89 @@ pub unsafe fn upload(r: &mut state.Renderer, pixels: []u8, width: i32, height: i
 pub unsafe fn create_target(r: &mut state.Renderer, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
     if state.pass(&r) != .Idle { return .Err("render targets can only be created between frames") }
     gfx.validate_target_desc(desc)?
-    if r.material.table == ptr(0) { return .Err("render targets are not available on this device") }
     pipeline.ensure_target_pipelines(&mut r)?
+    formats: [gfx.Encoding; 1] = [.Srgb]
+    install_target(&r, desc.width, desc.height, &formats, r.targets.pass, true)
+}
+
+pub unsafe fn create_color_target(r: &mut state.Renderer, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
+    if state.pass(&r) != .Idle { return .Err("render targets can only be created between frames") }
+    gfx.validate_color_target(desc)?
+    native_pass := render_target.native_pass(&mut r, &desc.colors)?
+    install_target(&r, desc.width, desc.height, &desc.colors, native_pass, false)
+}
+
+unsafe fn install_target(r: &state.Renderer, width: i32, height: i32, formats: &[]gfx.Encoding, native_pass: ptr,
+    legacy: bool) -> Result<gfx.RenderTarget, string> {
+    if r.material.table == ptr(0) { return .Err("render targets are not available on this device") }
     mut owner: u8 = 0
     table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
-    if idle_and_completed(&r) { collect_retired(&r, &mut table) }
-    slot := first_free(&table)
-    if slot == CAPACITY { return .Err("the shared image and render target table is full") }
-    id := claim(&mut table, slot)?
-    place := &mut table.slots[slot]
-    mut code := render_target.create(&r, &mut place, desc)
+    if idle_and_completed(r) { collect_retired(r, &mut table) }
+    // Reserve in ascending order, so removing the first slot destroys the
+    // framebuffer before either the owner's or any other member's view.
+    mut members: [i32; 4] = zeroed()
+    mut handles: [i64; 4] = zeroed()
+    mut next := 1
+    for color in 0..formats.len {
+        while next < CAPACITY && table.slots[next].image != ptr(0) { next = next + 1 }
+        if next == CAPACITY { return .Err("the shared image and render target table is full") }
+        members[color] = next
+        handles[color] = identity(next)?
+        next = next + 1
+    }
+    mut views: [ptr; 4] = zeroed()
+    sampler := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
+    mut code := 0
+    for color in 0..formats.len {
+        place := &mut table.slots[members[color]]
+        place.id = handles[color]
+        place.attachment.owner = members[0]
+        code = render_target.create_color(r, &mut place, u32(width), u32(height), formats[color], legacy)
+        if code == 0 { code = make_sampler(r, &sampler, addr(&mut place.sampler)) }
+        if code != 0 { break }
+        views[color] = if legacy { place.attachment.color } else { place.view }
+    }
     if code == 0 {
-        sampler := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
-        code = make_sampler(&r, &sampler, addr(&mut place.sampler))
+        first := &mut table.slots[members[0]].attachment
+        first.width = u32(width)
+        first.height = u32(height)
+        first.members = members
+        first.count = formats.len
+        first.pass = native_pass
+        code = render_target.create_frame(r, &mut first, &views)
     }
     if code != 0 {
-        destroy_slot(&r, &mut place)
+        for color in 0..formats.len { destroy_slot(r, &mut table.slots[members[color]]) }
         return .Err("could not allocate the render target (" + enums.result_name(code) + ")")
     }
-    .Ok(gfx.RenderTarget { id: id })
+    .Ok(gfx.RenderTarget { id: handles[0] })
 }
 
 pub unsafe fn resize_target(r: &mut state.Renderer, handle: gfx.RenderTarget, desc: gfx.RenderTargetDesc) -> Result<gfx.RenderTarget, string> {
     if state.pass(&r) != .Idle { return .Err("render targets can only be resized between frames") }
-    slot := target_slot(&r, handle)
-    if slot < 0 { return .Err("invalid or expired render target") }
+    slot := target_slot_for(&r, handle, true)?
     replacement := create_target(&mut r, desc)?
     retire_target(&mut r, slot)
     .Ok(replacement)
+}
+
+pub unsafe fn resize_color_target(r: &mut state.Renderer, handle: gfx.RenderTarget, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
+    if state.pass(&r) != .Idle { return .Err("render targets can only be resized between frames") }
+    slot := target_slot_for(&r, handle, false)?
+    replacement := create_color_target(&mut r, desc)?
+    retire_target(&mut r, slot)
+    .Ok(replacement)
+}
+
+unsafe fn target_slot_for(r: &state.Renderer, handle: gfx.RenderTarget, legacy: bool) -> Result<i32, string> {
+    slot := target_slot(r, handle)
+    if slot < 0 { return .Err("invalid or expired render target") }
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    if (table.slots[slot].attachment.color != ptr(0)) != legacy {
+        return .Err("render target was created for a different pass API")
+    }
+    .Ok(slot)
 }
 
 pub unsafe fn release_target(r: &mut state.Renderer, handle: gfx.RenderTarget) -> Result<(), string> {
@@ -631,14 +686,28 @@ pub unsafe fn release_target(r: &mut state.Renderer, handle: gfx.RenderTarget) -
 unsafe fn retire_target(r: &mut state.Renderer, slot: i32) {
     mut owner: u8 = 0
     table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
-    table.slots[slot].id = 0
+    members := table.slots[slot].attachment.members
+    for color in 0..table.slots[slot].attachment.count { table.slots[members[color]].id = 0 }
     if idle_and_completed(&r) { collect_retired(&r, &mut table) }
 }
 
 pub unsafe fn target_texture(r: &state.Renderer, handle: gfx.RenderTarget) -> Result<gfx.Texture, string> {
-    if target_slot(r, handle) < 0 { return .Err("invalid or expired render target") }
-    if !valid_handle(r, handle.id) { return .Err("the render target must finish its pass before it can be sampled") }
-    .Ok(gfx.Texture { id: handle.id })
+    sample_color(r, handle, 0, true)
+}
+
+pub unsafe fn color_texture(r: &state.Renderer, handle: gfx.RenderTarget, color: i32) -> Result<gfx.Texture, string> {
+    sample_color(r, handle, color, false)
+}
+
+unsafe fn sample_color(r: &state.Renderer, handle: gfx.RenderTarget, color: i32, legacy: bool) -> Result<gfx.Texture, string> {
+    slot := target_slot_for(r, handle, legacy)?
+    owner: u8 = 0
+    table := ffi.from_ptr<Table>(r.material.table).as_ref(&owner).unwrap()
+    native := &table.slots[slot].attachment
+    if color < 0 || color >= native.count { return .Err("color attachment index is out of range") }
+    id := table.slots[native.members[color]].id
+    if sample_slot(r, table, id) < 0 { return .Err("the render target must finish its pass before it can be sampled") }
+    .Ok(gfx.Texture { id: id })
 }
 
 // A revoked slot is unavailable for reuse until all recorded bindings are done.
@@ -647,7 +716,7 @@ pub unsafe fn free(r: &mut state.Renderer, id: i64) {
     mut owner: u8 = 0
     table := ffi.from_ptr_mut<Table>(r.material.table).as_mut(&mut owner).unwrap()
     slot := slot_of(&table, id)
-    if slot > 0 && table.slots[slot].attachment.framebuffer != ptr(0) { return }
+    if slot > 0 && table.slots[slot].attachment.owner != 0 { return }
     if revoke(&mut table, id) && idle_and_completed(&r) { collect_retired(&r, &mut table) }
 }
 

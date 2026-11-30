@@ -1,0 +1,180 @@
+capability unsafe
+
+import gfx
+import std.ffi as ffi
+import vk.enums as enums
+import vk.layout as vk
+import ..src.buffers
+import ..src.state
+
+@repr(C)
+struct Calls {
+    bytes: [u8; 71],
+    type_chosen: u32,
+    flushed: i32,
+    invalidated: i32,
+    waits: i32,
+    unmapped: i32,
+    destroyed: i32,
+    freed: i32,
+}
+
+extern "C" fn create_buffer(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        owner: u8 = 0
+        spec := ffi.from_ptr<vk.BufferCreateInfo>(info).as_ref(&owner).unwrap()
+        assert(spec.size == 36)
+        assert(spec.usage == enums.buffer_usage(.StorageBuffer).bit_or(enums.buffer_usage(.VertexBuffer)))
+        store_ptr(output, ptr(111))
+        0
+    }
+}
+
+extern "C" fn requirements(device: ptr, buffer: ptr, output: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        spec := ffi.from_ptr_mut<vk.MemoryRequirements>(output).as_mut(&mut owner).unwrap()
+        spec.size = 71
+        spec.memoryTypeBits = 1
+    }
+}
+
+extern "C" fn allocate_memory(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        info_owner: u8 = 0
+        spec := ffi.from_ptr<vk.MemoryAllocateInfo>(info).as_ref(&info_owner).unwrap()
+        assert(spec.allocationSize == 71)
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.type_chosen = spec.memoryTypeIndex
+        store_ptr(output, ptr(222))
+        0
+    }
+}
+
+extern "C" fn bind_buffer(device: ptr, buffer: ptr, memory: ptr, offset: u64) -> i32 { 0 }
+
+extern "C" fn map_memory(device: ptr, memory: ptr, offset: u64, length: u64, flags: u32, output: ptr) -> i32 {
+    unsafe {
+        assert(memory == ptr(222) && offset == 0 && length == 71)
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        store_ptr(output, addr(&mut calls.bytes[0]))
+        0
+    }
+}
+
+unsafe fn check_range(count: u32, ranges: ptr) {
+    owner: u8 = 0
+    range := ffi.from_ptr<vk.MappedMemoryRange>(ranges).as_ref(&owner).unwrap()
+    assert(count == 1 && range.memory == ptr(222) && range.offset == 0 && range.size == 71)
+}
+
+extern "C" fn flush(device: ptr, count: u32, ranges: ptr) -> i32 {
+    unsafe {
+        check_range(count, ranges)
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.flushed += 1
+        0
+    }
+}
+
+extern "C" fn invalidate(device: ptr, count: u32, ranges: ptr) -> i32 {
+    unsafe {
+        check_range(count, ranges)
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        assert(calls.waits == 1)
+        calls.invalidated += 1
+        calls.bytes[5] = 77
+        0
+    }
+}
+
+extern "C" fn wait(device: ptr, count: u32, fences: ptr, all: u32, timeout: u64) -> i32 {
+    unsafe {
+        assert(count == 1 && load_ptr(fences) == ptr(333))
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.waits += 1
+        0
+    }
+}
+
+extern "C" fn unmap(device: ptr, memory: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.unmapped += 1
+    }
+}
+
+extern "C" fn destroy(device: ptr, buffer: ptr, allocator: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.destroyed += 1
+    }
+}
+
+extern "C" fn free(device: ptr, memory: ptr, allocator: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+        calls.freed += 1
+    }
+}
+
+@test fn noncoherent_buffers_flush_and_invalidate_the_mapped_allocation() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut calls: Calls = zeroed()
+        calls.bytes[0] = 200
+        calls.type_chosen = 99
+        r.device = addr(&mut calls)
+        r.api.CreateBuffer = create_buffer
+        r.api.GetBufferMemoryRequirements = requirements
+        r.api.AllocateMemory = allocate_memory
+        r.api.BindBufferMemory = bind_buffer
+        r.api.MapMemory = map_memory
+        r.api.FlushMappedMemoryRanges = flush
+        r.api.InvalidateMappedMemoryRanges = invalidate
+        r.api.WaitForFences = wait
+        r.api.UnmapMemory = unmap
+        r.api.DestroyBuffer = destroy
+        r.api.FreeMemory = free
+        r.memoryProperties.memoryTypeCount = 2
+        r.memoryProperties.memoryTypes[0].propertyFlags = enums.memory(.HostVisible)
+        r.memoryProperties.memoryTypes[1].propertyFlags = enums.memory(.HostVisibleCoherent)
+        defer { buffers.destroy(&mut r) }
+
+        mut usage := gfx.storage_buffer()
+        usage.vertex = true
+        desc := gfx.BufferDesc { size: 36, usage: usage }
+        buffer := buffers.create(&mut r, &desc, &[]).unwrap()
+        assert(calls.bytes[0] == 0 && calls.type_chosen == 0 && calls.flushed == 1)
+        r.fences[0] = ptr(333)
+        r.fencePending[0] = 1
+        state.set_pass(&mut r, .Waiting)
+        assert(buffers.write(&mut r, buffer, 2, &[u8(40)]).is_err())
+        assert(buffers.read(&mut r, buffer).is_err() && calls.waits == 0)
+        state.set_pass(&mut r, .Idle)
+        assert(buffers.write(&mut r, buffer, 2, &[u8(40)]).is_ok())
+        assert(calls.waits == 1 && calls.invalidated == 1 && calls.flushed == 2)
+        assert(calls.bytes[2] == 40 && calls.bytes[5] == 77)
+        bytes := buffers.read(&mut r, buffer).unwrap()
+        assert(bytes.len == 36 && bytes[2] == 40 && bytes[5] == 77 && calls.invalidated == 2)
+
+        state.set_pass(&mut r, .Waiting)
+        assert(buffers.free(&mut r, buffer).is_ok())
+        assert(buffers.get(&r, buffer).is_err())
+        assert(calls.unmapped == 0 && calls.destroyed == 0 && calls.freed == 0)
+        state.set_pass(&mut r, .Idle)
+        buffers.collect(&mut r)
+        assert(calls.unmapped == 1 && calls.destroyed == 1 && calls.freed == 1)
+        replacement := buffers.create(&mut r, &desc, &[]).unwrap()
+        assert(replacement.id != buffer.id && buffers.get(&r, buffer).is_err())
+        assert(buffers.get(&r, replacement).unwrap().usage.vertex)
+    }
+}

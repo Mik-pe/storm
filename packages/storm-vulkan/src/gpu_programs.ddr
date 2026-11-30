@@ -1,0 +1,367 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import gfx.texture_ids as ids
+import vk.enums as enums
+import vk.layout as vk
+import .buffers
+import .pipeline
+import .programs
+import .records
+import .resource_sets
+import .state
+import .target
+
+const CAPACITY: i32 = 64
+
+@repr(C)
+enum Kind { Raster, Compute }
+
+@repr(C)
+struct Entry {
+    id: i64,
+    kind: Kind,
+    layout: ptr,
+    set_layout: ptr,
+    primary: ptr,
+    auxiliary: ptr,
+    target_pass: ptr,
+    vertices: i32,
+    writes: bool,
+    bindings: gfx.BindingLayout,
+}
+
+@repr(C)
+pub struct Table {
+    slots: [Entry; CAPACITY],
+    pools: resource_sets.Pools,
+    auxiliary_drawn: bool,
+}
+
+fn error(operation: string, code: i32) -> string { operation + " (" + enums.result_name(code) + ")" }
+
+unsafe fn build_layout(r: &state.Renderer, set_layout: ptr) -> Result<ptr, string> {
+    mut description := vk.PipelineLayoutCreateInfo::new()
+    if set_layout != ptr(0) {
+        description.setLayoutCount = 1
+        description.pSetLayouts = addr(&set_layout)
+    }
+    mut layout := ptr(0)
+    result := r.api.CreatePipelineLayout(r.device, addr(&description), ptr(0), addr(&mut layout))
+    if result != 0 { return .Err(error("creating the programmable layout failed", result)) }
+    .Ok(layout)
+}
+
+unsafe fn destroy_entry(r: &state.Renderer, entry: &Entry) {
+    if entry.primary != ptr(0) { r.api.DestroyPipeline(r.device, entry.primary, ptr(0)) }
+    if entry.auxiliary != ptr(0) { r.api.DestroyPipeline(r.device, entry.auxiliary, ptr(0)) }
+    if entry.layout != ptr(0) { r.api.DestroyPipelineLayout(r.device, entry.layout, ptr(0)) }
+    if entry.set_layout != ptr(0) { r.api.DestroyDescriptorSetLayout(r.device, entry.set_layout, ptr(0)) }
+}
+
+unsafe fn free_slot(r: &state.Renderer) -> Result<i32, string> {
+    for i in 0..CAPACITY {
+        if r.gpuProgram.slots[i].layout == ptr(0) { return .Ok(i) }
+    }
+    .Err("the programmable pipeline table is full")
+}
+
+unsafe fn index_of(r: &state.Renderer, id: i64, kind: Kind) -> Result<i32, string> {
+    slot := ids.index(id)
+    if id <= 0 || slot < 0 || slot >= CAPACITY { return .Err("invalid pipeline handle") }
+    entry := &r.gpuProgram.slots[slot]
+    if entry.id != id || entry.kind != kind { return .Err("invalid, foreign or expired pipeline handle") }
+    .Ok(slot)
+}
+
+unsafe fn retire(r: &mut state.Renderer) {
+    for i in 0..CAPACITY {
+        entry := &r.gpuProgram.slots[i]
+        if entry.id != 0 || entry.layout == ptr(0) { continue }
+        destroy_entry(&r, &entry)
+        r.gpuProgram.slots[i] = zeroed()
+    }
+}
+
+pub unsafe fn next_frame(r: &mut state.Renderer) {
+    retire(&mut r)
+    resource_sets.next_frame(&mut r.gpuProgram.pools)
+    r.gpuProgram.auxiliary_drawn = false
+}
+
+pub unsafe fn destroy(r: &state.Renderer) {
+    resource_sets.destroy(r, &r.gpuProgram.pools)
+    for i in 0..CAPACITY { destroy_entry(r, &r.gpuProgram.slots[i]) }
+}
+
+unsafe fn release(r: &mut state.Renderer, id: i64, kind: Kind) -> Result<(), string> {
+    slot := index_of(&r, id, kind)?
+    r.gpuProgram.slots[slot].id = 0
+    if state.pass(&r) != .Idle { return .Ok }
+    for pending in r.fencePending { if pending != 0 { return .Ok } }
+    retire(&mut r)
+    .Ok
+}
+
+pub unsafe fn release_raster(r: &mut state.Renderer, handle: gfx.RasterPipeline) -> Result<(), string> {
+    release(&mut r, handle.id, .Raster)
+}
+
+pub unsafe fn release_compute(r: &mut state.Renderer, handle: gfx.ComputePipeline) -> Result<(), string> {
+    release(&mut r, handle.id, .Compute)
+}
+
+fn vertex_format(components: i32) -> enums.Format {
+    match components {
+        1 => .R32_SFLOAT, 2 => .R32G32_SFLOAT, 3 => .R32G32B32_SFLOAT, _ => .R32G32B32A32_SFLOAT,
+    }
+}
+
+unsafe fn check_vertex_limits(r: &state.Renderer, layout: &gfx.VertexLayout) -> Result<(), string> {
+    limits := &r.properties.limits
+    if u32(layout.stride) > limits.maxVertexInputBindingStride { return .Err("vertex stride exceeds the device's limit") }
+    for attribute in &layout.attributes {
+        if u32(attribute.location) >= limits.maxVertexInputAttributes || u32(attribute.offset) > limits.maxVertexInputAttributeOffset {
+            return .Err("vertex attribute exceeds the device's limits")
+        }
+    }
+    .Ok
+}
+
+fn raster_plan(layout: ptr, pass: ptr, desc: &gfx.PipelineDesc, vertex: ptr, fragment: ptr) -> pipeline.Plan {
+    cull := match desc.cull {
+        .None => enums.CullMode.None, .Front => .Front, .Back => .Back,
+    }
+    depth := match desc.depth {
+        .Off => pipeline.depth_off(), .Read => pipeline.depth_test_only(), .Write => pipeline.depth_write(),
+    }
+    pipeline.Plan {
+        vertex: vertex, fragment: fragment, layout: layout, pass: pass,
+        cull: cull, depth: depth, blend: if desc.surface == .Blended { .Some(records.alpha_over()) } else { .None },
+        vertices: .None, viewport: .Frame, encoded: false,
+    }
+}
+
+unsafe fn build_raster(r: &state.Renderer, plan: &pipeline.Plan, vertices: &gfx.VertexLayout, colors: i32) -> Result<ptr, string> {
+    mut description: pipeline.Description = zeroed()
+    pipeline.describe(r, plan, &mut description)
+    binding := vk.VertexInputBindingDescription { binding: 0, stride: u32(vertices.stride), inputRate: enums.vertex_input_rate(.Vertex) }
+    mut attributes: [vk.VertexInputAttributeDescription; shaders.MAX_ATTRIBUTES] = zeroed()
+    if vertices.attributes.len > 0 {
+        for i in 0..vertices.attributes.len {
+            attribute := &vertices.attributes[i]
+            attributes[i] = vk.VertexInputAttributeDescription {
+                location: u32(attribute.location), binding: 0,
+                format: enums.format(vertex_format(attribute.components)), offset: u32(attribute.offset),
+            }
+        }
+        description.input.vertexBindingDescriptionCount = 1
+        description.input.pVertexBindingDescriptions = addr(&binding)
+        description.input.vertexAttributeDescriptionCount = u32(vertices.attributes.len)
+        description.input.pVertexAttributeDescriptions = addr(&attributes[0])
+    }
+    attachments: [vk.PipelineColorBlendAttachmentState; shaders.MAX_COLOR_ATTACHMENTS] = [description.blend_attachment; shaders.MAX_COLOR_ATTACHMENTS]
+    description.blend.attachmentCount = u32(colors)
+    description.blend.pAttachments = addr(&attachments[0])
+    mut native := ptr(0)
+    result := pipeline.create(r, &description, addr(&mut native))
+    if result != 0 {
+        if native != ptr(0) { r.api.DestroyPipeline(r.device, native, ptr(0)) }
+        return .Err(error("creating the raster pipeline failed", result))
+    }
+    .Ok(native)
+}
+
+pub unsafe fn create_raster(r: &mut state.Renderer, desc: &gfx.RasterDesc, code: &shaders.Graphics) -> Result<gfx.RasterPipeline, string> {
+    shaders.validate_graphics(code)?
+    gfx.validate_raster(desc, code)?
+    check_vertex_limits(&r, &desc.vertices)?
+    if u32(code.color_count) > r.properties.limits.maxColorAttachments ||
+        u32(code.color_count) > r.properties.limits.maxFragmentOutputAttachments {
+        return .Err("color output count exceeds the device's limits")
+    }
+    resource_sets.validate(&r, &code.resources, false)?
+    slot := free_slot(&r)?
+    mut entry: Entry = zeroed()
+    defer { destroy_entry(&r, &entry) }
+    entry.id = programs.identity(slot)?
+    entry.kind = .Raster
+    entry.vertices = desc.vertices.stride
+    entry.bindings = gfx.binding_layout(&code.resources)?
+    entry.set_layout = resource_sets.layout(&r, &code.resources)?
+    entry.layout = build_layout(&r, entry.set_layout)?
+
+    vertex := programs.open_module(&r, &code.vertex.words)?
+    defer { r.api.DestroyShaderModule(r.device, vertex, ptr(0)) }
+    fragment := programs.open_module(&r, &code.fragment.words)?
+    defer { r.api.DestroyShaderModule(r.device, fragment, ptr(0)) }
+    match &desc.outputs {
+        .Scene => {
+            pipeline.ensure_target_pipelines(&mut r)?
+            entry.primary = build_raster(&r, &raster_plan(entry.layout, r.renderPass, &desc.state, vertex, fragment), &desc.vertices, 1)?
+            entry.target_pass = r.targets.pass
+        },
+        .Attachments(colors) => { entry.target_pass = target.native_pass(&mut r, colors)? },
+    }
+    entry.auxiliary = build_raster(&r, &raster_plan(entry.layout, entry.target_pass, &desc.state, vertex, fragment), &desc.vertices, code.color_count)?
+    id := entry.id
+    r.gpuProgram.slots[slot] = replace(&mut entry, zeroed())
+    .Ok(gfx.RasterPipeline { id: id })
+}
+
+fn valid_local_size(limits: &vk.PhysicalDeviceLimits, size: &[i32; 3]) -> bool {
+    mut invocations: u64 = 1
+    for i in 0..3 {
+        if size[i] <= 0 || u32(size[i]) > limits.maxComputeWorkGroupSize[i] { return false }
+        // Check each multiplication against the device's limit so even a
+        // malformed shape cannot overflow the intermediate.
+        invocations *= u64(size[i])
+        if invocations > u64(limits.maxComputeWorkGroupInvocations) { return false }
+    }
+    true
+}
+
+pub unsafe fn create_compute(r: &mut state.Renderer, code: &shaders.Compute) -> Result<gfx.ComputePipeline, string> {
+    if r.compute == 0 { return .Err("this device has no compute-capable graphics queue") }
+    shaders.validate_compute(code)?
+    if !valid_local_size(&r.properties.limits, &code.local_size) {
+        return .Err("compute workgroup size exceeds the device's limits")
+    }
+    resource_sets.validate(&r, &code.resources, true)?
+    slot := free_slot(&r)?
+    mut entry: Entry = zeroed()
+    defer { destroy_entry(&r, &entry) }
+    entry.id = programs.identity(slot)?
+    entry.kind = .Compute
+    entry.bindings = gfx.binding_layout(&code.resources)?
+    entry.set_layout = resource_sets.layout(&r, &code.resources)?
+    entry.layout = build_layout(&r, entry.set_layout)?
+    for resource in &code.resources { if resource.write { entry.writes = true; break } }
+
+    shader := programs.open_module(&r, &code.compute.words)?
+    defer { r.api.DestroyShaderModule(r.device, shader, ptr(0)) }
+    mut info := vk.ComputePipelineCreateInfo::new()
+    info.stage = vk.PipelineShaderStageCreateInfo::new()
+    info.stage.stage = enums.shader_stage(.Compute)
+    info.stage.module = shader
+    info.stage.pName = ptr(c"main".as_ptr().addr())
+    info.layout = entry.layout
+    info.basePipelineIndex = -1
+    made := r.api.CreateComputePipelines(r.device, ptr(0), 1, addr(&info), ptr(0), addr(&mut entry.primary))
+    if made != 0 { return .Err(error("creating the compute pipeline failed", made)) }
+    id := entry.id
+    r.gpuProgram.slots[slot] = replace(&mut entry, zeroed())
+    .Ok(gfx.ComputePipeline { id: id })
+}
+
+unsafe fn draw_vertex_buffer(r: &state.Renderer, draw: &gfx.RasterDraw, stride: i32) -> Result<ptr, string> {
+    if stride == 0 {
+        if draw.vertices.id != 0 { return .Err("this vertex layout has no vertex stream") }
+        return .Ok(ptr(0))
+    }
+    view := buffers.get(r, draw.vertices)?
+    if !view.usage.vertex { return .Err("buffer does not have vertex usage") }
+    needed := if draw.indices.is_some() { i64(stride) } else { (i64(draw.first) + i64(draw.count)) * i64(stride) }
+    if needed > i64(view.size) { return .Err("vertex draw exceeds its buffer") }
+    .Ok(view.handle)
+}
+
+unsafe fn draw_index_buffer(r: &state.Renderer, draw: &gfx.RasterDraw) -> Result<ptr, string> {
+    match draw.indices {
+        .None => .Ok(ptr(0)),
+        .Some(handle) => {
+            view := buffers.get(r, handle)?
+            if !view.usage.index { return .Err("buffer does not have index usage") }
+            if (i64(draw.first) + i64(draw.count)) * 4 > i64(view.size) { return .Err("index draw exceeds its buffer") }
+            .Ok(view.handle)
+        },
+    }
+}
+
+unsafe fn raster_native(r: &state.Renderer, entry: &Entry, pass: state.Pass) -> Result<ptr, string> {
+    if pass == .Target && target.active_pass(r) == entry.target_pass { return .Ok(entry.auxiliary) }
+    if (pass == .Direct || pass == .Filtered) && entry.primary != ptr(0) { return .Ok(entry.primary) }
+    .Err("raster pipeline is incompatible with the current render pass")
+}
+
+unsafe fn bind(r: &state.Renderer, point: enums.PipelineBindPoint, native: ptr, layout: ptr, set: ptr) {
+    command := r.commands[r.current]
+    r.api.CmdBindPipeline(command, enums.pipeline_bind_point(point), native)
+    if set != ptr(0) {
+        r.api.CmdBindDescriptorSets(command, enums.pipeline_bind_point(point), layout, 0, 1, addr(&set), 0, ptr(0))
+    }
+}
+
+pub unsafe fn draw(r: &mut state.Renderer, request: &gfx.RasterDraw) -> Result<(), string> {
+    if request.first < 0 || request.count < 0 || i64(request.first) + i64(request.count) > 2147483647 {
+        return .Err("invalid raster draw range")
+    }
+    pass := state.pass(&r)
+    slot := index_of(&r, request.pipeline.id, .Raster)?
+    entry := &r.gpuProgram.slots[slot]
+    native := raster_native(&r, entry, pass)?
+    vertex := draw_vertex_buffer(&r, request, entry.vertices)?
+    index := draw_index_buffer(&r, request)?
+    resources := resource_sets.resolve(&r, &entry.bindings, &request.bindings)?
+    layout := entry.layout
+    set_layout := entry.set_layout
+    if request.count == 0 { return .Ok }
+    set := resource_sets.prepare(&mut r, set_layout, &resources)?
+    bind(&r, .Graphics, native, layout, set)
+    if set != ptr(0) { r.programs.disturbed = 1 }
+    if pass == .Target { r.gpuProgram.auxiliary_drawn = true }
+    command := r.commands[r.current]
+    if vertex != ptr(0) {
+        offset: u64 = 0
+        r.api.CmdBindVertexBuffers(command, 0, 1, addr(&vertex), addr(&offset))
+    }
+    if index != ptr(0) {
+        r.api.CmdBindIndexBuffer(command, index, 0, enums.index_type(.UInt32))
+        r.api.CmdDrawIndexed(command, u32(request.count), 1, u32(request.first), 0, 0)
+    } else {
+        r.api.CmdDraw(command, u32(request.count), 1, u32(request.first), 0)
+    }
+    .Ok
+}
+
+pub unsafe fn dispatch(r: &mut state.Renderer, handle: gfx.ComputePipeline, groups: [i32; 3], bindings: &[]gfx.Binding) -> Result<(), string> {
+    if state.pass(&r) != .Waiting { return .Err("dispatch requires a frame outside a render pass") }
+    for i in 0..3 {
+        if groups[i] <= 0 || u32(groups[i]) > r.properties.limits.maxComputeWorkGroupCount[i] {
+            return .Err("invalid compute workgroup count")
+        }
+    }
+    slot := index_of(&r, handle.id, .Compute)?
+    entry := &r.gpuProgram.slots[slot]
+    resources := resource_sets.resolve(&r, &entry.bindings, bindings)?
+    native := entry.primary
+    layout := entry.layout
+    set_layout := entry.set_layout
+    writes := entry.writes
+    set := resource_sets.prepare(&mut r, set_layout, &resources)?
+    command := r.commands[r.current]
+    compute := enums.pipeline_stage(.ComputeShader)
+    graphics := enums.pipeline_stage(.VertexInput).bit_or(enums.pipeline_stage(.VertexShader)).bit_or(enums.pipeline_stage(.FragmentShader))
+    // A draw in an earlier auxiliary pass may still be reading a buffer
+    // this dispatch writes. Compute-only dependences are already chained.
+    if r.gpuProgram.auxiliary_drawn && writes {
+        r.api.CmdPipelineBarrier(command, graphics, compute, 0, 0, ptr(0), 0, ptr(0), 0, ptr(0))
+        r.gpuProgram.auxiliary_drawn = false
+    }
+    bind(&r, .Compute, native, layout, set)
+    r.api.CmdDispatch(command, u32(groups[0]), u32(groups[1]), u32(groups[2]))
+    // Chain later dispatches even for read-only compute (read before write).
+    if writes {
+        mut memory := vk.MemoryBarrier::new()
+        memory.srcAccessMask = enums.access(.ShaderWrite)
+        shader_access := enums.access(.ShaderRead).bit_or(enums.access(.ShaderWrite)).bit_or(enums.access(.UniformRead))
+        vertex_access := enums.access(.VertexAttributeRead).bit_or(enums.access(.IndexRead))
+        memory.dstAccessMask = shader_access.bit_or(vertex_access)
+        r.api.CmdPipelineBarrier(command, compute, compute.bit_or(graphics), 0, 1, addr(&memory), 0, ptr(0), 0, ptr(0))
+    } else {
+        r.api.CmdPipelineBarrier(command, compute, compute, 0, 0, ptr(0), 0, ptr(0), 0, ptr(0))
+    }
+    buffers.dispatched(&mut r, writes)
+    .Ok
+}

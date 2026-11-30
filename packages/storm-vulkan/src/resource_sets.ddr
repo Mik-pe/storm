@@ -1,0 +1,227 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import std.ffi as ffi
+import vk.enums as enums
+import vk.layout as vk
+import .buffers
+import .state
+import .texture
+
+pub const MAX_BINDINGS: i32 = 16
+const FIRST_POOL: u32 = 128
+const POOLS: i32 = 8
+
+@repr(C)
+pub struct Pools {
+    handles: [ptr; POOLS],
+    current: i32,
+    taken: u32,
+}
+
+pub fn next_frame(pools: &mut Pools) {
+    pools.current = 0
+    pools.taken = 0
+}
+
+pub unsafe fn destroy(r: &state.Renderer, pools: &Pools) {
+    for pool in pools.handles {
+        if pool != ptr(0) { r.api.DestroyDescriptorPool(r.device, pool, ptr(0)) }
+    }
+}
+
+fn kind(resource: shaders.ResourceKind) -> enums.DescriptorType {
+    match resource {
+        .UniformBuffer => .UniformBuffer,
+        .StorageBuffer => .StorageBuffer,
+        .SampledImage => .CombinedImageSampler,
+    }
+}
+
+fn stages(resource: &shaders.Resource) -> u32 {
+    mut flags: u32 = 0
+    if resource.vertex { flags = flags.bit_or(enums.shader_stage(.Vertex)) }
+    if resource.fragment { flags = flags.bit_or(enums.shader_stage(.Fragment)) }
+    if resource.compute { flags = flags.bit_or(enums.shader_stage(.Compute)) }
+    flags
+}
+
+pub unsafe fn validate(r: &state.Renderer, resources: &[]shaders.Resource, compute: bool) -> Result<(), string> {
+    if resources.len > MAX_BINDINGS { return .Err("too many shader resource slots") }
+    limits := &r.properties.limits
+    max_uniform := limits.maxPerStageDescriptorUniformBuffers
+    max_storage := limits.maxPerStageDescriptorStorageBuffers
+    max_image := limits.maxPerStageDescriptorSampledImages.min(limits.maxPerStageDescriptorSamplers)
+    mut seen: u32 = 0
+    mut totals: [u32; 3] = [0; 3]
+    mut all: [u32; 3] = [0; 3]
+    mut uniforms: [u32; 3] = [0; 3]
+    mut storage: [u32; 3] = [0; 3]
+    mut images: [u32; 3] = [0; 3]
+    for resource in &resources {
+        if resource.binding < 0 || resource.binding >= MAX_BINDINGS { return .Err("invalid shader resource slot") }
+        bit := u32(1).shl(resource.binding)
+        if seen.bit_and(bit) != 0 { return .Err("duplicate shader resource slot") }
+        seen = seen.bit_or(bit)
+        if resource.compute != compute || (compute && (resource.vertex || resource.fragment)) ||
+            (!compute && !resource.vertex && !resource.fragment) {
+            return .Err("invalid shader resource visibility")
+        }
+        if resource.write && (!compute || resource.kind != .StorageBuffer) {
+            return .Err("only compute shaders may write storage buffers")
+        }
+        kind_index := match resource.kind {
+            .UniformBuffer => 0, .StorageBuffer => 1, .SampledImage => 2,
+        }
+        all[kind_index] += 1
+        visible := [resource.vertex, resource.fragment, resource.compute]
+        for stage in 0..3 {
+            if !visible[stage] { continue }
+            totals[stage] += 1
+            match resource.kind {
+                .UniformBuffer => { uniforms[stage] += 1 },
+                .StorageBuffer => { storage[stage] += 1 },
+                .SampledImage => { images[stage] += 1 },
+            }
+        }
+    }
+    for stage in 0..3 {
+        if totals[stage] > limits.maxPerStageResources || uniforms[stage] > max_uniform ||
+            storage[stage] > max_storage || images[stage] > max_image {
+            return .Err("shader resources exceed the device's per-stage limits")
+        }
+    }
+    if all[0] > limits.maxDescriptorSetUniformBuffers || all[1] > limits.maxDescriptorSetStorageBuffers ||
+        all[2] > limits.maxDescriptorSetSampledImages.min(limits.maxDescriptorSetSamplers) {
+        return .Err("shader resources exceed the device's descriptor-set limits")
+    }
+    .Ok
+}
+
+pub unsafe fn layout(r: &state.Renderer, resources: &[]shaders.Resource) -> Result<ptr, string> {
+    if resources.len == 0 { return .Ok(ptr(0)) }
+    mut slots: [vk.DescriptorSetLayoutBinding; MAX_BINDINGS] = zeroed()
+    for i in 0..resources.len {
+        resource := &resources[i]
+        slots[i] = vk.DescriptorSetLayoutBinding {
+            binding: u32(resource.binding), descriptorType: enums.descriptor_type(kind(resource.kind)),
+            descriptorCount: 1, stageFlags: stages(resource), pImmutableSamplers: ptr(0),
+        }
+    }
+    mut spec := vk.DescriptorSetLayoutCreateInfo::new()
+    spec.bindingCount = u32(resources.len)
+    spec.pBindings = addr(&slots[0])
+    mut output := ptr(0)
+    made := r.api.CreateDescriptorSetLayout(r.device, addr(&spec), ptr(0), addr(&mut output))
+    if made != 0 { return .Err("creating the shader resource layout failed (" + enums.result_name(made) + ")") }
+    .Ok(output)
+}
+
+unsafe fn make_pool(r: &state.Renderer, sets: u32) -> Result<ptr, string> {
+    descriptors := sets * u32(MAX_BINDINGS)
+    sizes := [
+        vk.DescriptorPoolSize { type: enums.descriptor_type(.UniformBuffer), descriptorCount: descriptors },
+        vk.DescriptorPoolSize { type: enums.descriptor_type(.StorageBuffer), descriptorCount: descriptors },
+        vk.DescriptorPoolSize { type: enums.descriptor_type(.CombinedImageSampler), descriptorCount: descriptors },
+    ]
+    mut info := vk.DescriptorPoolCreateInfo::new()
+    info.maxSets = sets
+    info.poolSizeCount = 3
+    info.pPoolSizes = addr(&sizes[0])
+    mut pool := ptr(0)
+    made := r.api.CreateDescriptorPool(r.device, addr(&info), ptr(0), addr(&mut pool))
+    if made != 0 { return .Err("creating the shader resource pool failed (" + enums.result_name(made) + ")") }
+    .Ok(pool)
+}
+
+unsafe fn take(r: &state.Renderer, pools: &mut Pools, set_layout: ptr) -> Result<ptr, string> {
+    if pools.taken == FIRST_POOL.shl(pools.current) {
+        if pools.current + 1 == POOLS { return .Err("the frame's shader resource sets are used up") }
+        pools.current += 1
+        pools.taken = 0
+    }
+    index := pools.current
+    if pools.handles[index] == ptr(0) {
+        pools.handles[index] = make_pool(&r, FIRST_POOL.shl(index))?
+    } else if pools.taken == 0 {
+        code := r.api.ResetDescriptorPool(r.device, pools.handles[index], 0)
+        if code != 0 { return .Err("resetting the shader resource pool failed (" + enums.result_name(code) + ")") }
+    }
+    mut set := ptr(0)
+    mut allocation := vk.DescriptorSetAllocateInfo::new()
+    allocation.descriptorPool = pools.handles[index]
+    allocation.descriptorSetCount = 1
+    allocation.pSetLayouts = addr(&set_layout)
+    code := r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set))
+    if code != 0 { return .Err("allocating a shader resource set failed (" + enums.result_name(code) + ")") }
+    pools.taken += 1
+    .Ok(set)
+}
+
+unsafe fn image_info(r: &state.Renderer, texture_handle: gfx.Texture) -> Result<vk.DescriptorImageInfo, string> {
+    if !texture.valid_handle(r, texture_handle.id) { return .Err("invalid, expired or unavailable texture for this pass") }
+    owner: u8 = 0
+    table := ffi.from_ptr<texture.Table>(r.material.table).as_ref(&owner).unwrap()
+    .Ok(vk.DescriptorImageInfo {
+        sampler: texture.sampler_of(table, texture_handle.id), imageView: texture.view_of(table, texture_handle.id),
+        imageLayout: enums.image_layout(.ShaderReadOnlyOptimal),
+    })
+}
+
+unsafe fn buffer_info(r: &state.Renderer, resource: &shaders.Resource, buffer: gfx.Buffer) -> Result<vk.DescriptorBufferInfo, string> {
+    view := buffers.get(r, buffer)?
+    gfx.validate_bound_buffer(resource, &gfx.BufferDesc { size: view.size, usage: view.usage })?
+    max_size := if resource.kind == .UniformBuffer { r.properties.limits.maxUniformBufferRange } else { r.properties.limits.maxStorageBufferRange }
+    if u32(view.size) > max_size { return .Err("shader buffer exceeds the device's descriptor range limit") }
+    .Ok(vk.DescriptorBufferInfo { buffer: view.handle, offset: 0, range: u64(view.size) })
+}
+
+pub struct Resolved {
+    count: i32,
+    bindings: [i32; MAX_BINDINGS],
+    kinds: [enums.DescriptorType; MAX_BINDINGS],
+    buffer_data: [vk.DescriptorBufferInfo; MAX_BINDINGS],
+    image_data: [vk.DescriptorImageInfo; MAX_BINDINGS],
+}
+
+pub unsafe fn resolve(r: &state.Renderer, expected: &gfx.BindingLayout, supplied: &[]gfx.Binding) -> Result<Resolved, string> {
+    gfx.validate_binding_layout(expected, supplied)?
+    mut resolved: Resolved = zeroed()
+    resolved.count = expected.count
+    for i in 0..expected.count {
+        resource := &expected.resources[i]
+        mut s := 0
+        while supplied[s].binding != resource.binding { s += 1 }
+        resolved.bindings[i] = resource.binding
+        resolved.kinds[i] = kind(resource.kind)
+        match supplied[s].resource {
+            .Texture(handle) => { resolved.image_data[i] = image_info(&r, handle)? },
+            .Buffer(handle) => { resolved.buffer_data[i] = buffer_info(&r, resource, handle)? },
+        }
+    }
+    .Ok(resolved)
+}
+
+pub unsafe fn prepare(r: &mut state.Renderer, set_layout: ptr, resolved: &Resolved) -> Result<ptr, string> {
+    if resolved.count == 0 { return .Ok(ptr(0)) }
+    mut pools := r.gpuProgram.pools
+    made := take(&r, &mut pools, set_layout)
+    r.gpuProgram.pools = pools
+    set := made?
+
+    mut writes: [vk.WriteDescriptorSet; MAX_BINDINGS] = [vk.WriteDescriptorSet::new(); MAX_BINDINGS]
+    for i in 0..resolved.count {
+        writes[i].dstSet = set
+        writes[i].dstBinding = u32(resolved.bindings[i])
+        writes[i].descriptorCount = 1
+        writes[i].descriptorType = enums.descriptor_type(resolved.kinds[i])
+        if resolved.kinds[i] == .CombinedImageSampler {
+            writes[i].pImageInfo = addr(&resolved.image_data[i])
+        } else {
+            writes[i].pBufferInfo = addr(&resolved.buffer_data[i])
+        }
+    }
+    r.api.UpdateDescriptorSets(r.device, u32(resolved.count), addr(&writes[0]), 0, ptr(0))
+    .Ok(set)
+}

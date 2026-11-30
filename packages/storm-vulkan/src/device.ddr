@@ -96,25 +96,44 @@ unsafe fn pick_queue(r: &mut state.Renderer) -> state.SetupStep {
     mut count: u32 = 0
     r.api.GetPhysicalDeviceQueueFamilyProperties(r.physical, addr(&mut count), ptr(0))
     if count == 0 || count > 32 { return .QueueFamily }
-    // VkQueueFamilyProperties is six u32 words on 64-bit: flags, count, timestamp, gran x/y/z.
-    mut families: [u32; 192] = [0; 192]
+    mut families: [vk.QueueFamilyProperties; 32] = zeroed()
     r.api.GetPhysicalDeviceQueueFamilyProperties(r.physical, addr(&mut count), addr(&mut families[0]))
-    mut family := 0
-    while family < i32(count) {
-        graphics := i32(families[family * 6]).bit_and(1) != 0
-        mut present: u32 = 1
-        // The query itself can fail (e.g. ERROR_SURFACE_LOST_KHR); that is not
-        // "this family cannot present", so report the code instead of skipping.
+    mut fallback := -1
+    for family in 0..i32(count) {
+        flags := families[family].queueFlags
+        if families[family].queueCount == 0 || flags.bit_and(enums.queue_flag(.Graphics)) == 0 { continue }
         if r.surface != ptr(0) {
+            mut present: u32 = 0
             code := r.api.GetPhysicalDeviceSurfaceSupportKHR(r.physical, u32(family), r.surface, addr(&mut present))
             if code != 0 { return fail(&mut r, code, .QueueFamily) }
+            if present == 0 { continue }
         }
-        if graphics && present != 0 && families[family * 6 + 1] > 0 { break }
-        family = family + 1
+        // A combined queue keeps graphics and compute in submission order.
+        if flags.bit_and(enums.queue_flag(.Compute)) != 0 {
+            r.family = u32(family)
+            r.compute = 1
+            return .Ready
+        }
+        if fallback < 0 { fallback = family }
     }
-    if family == i32(count) { return .QueueFamily }
-    r.family = u32(family)
+    if fallback < 0 { return .QueueFamily }
+    r.family = u32(fallback)
     .Ready
+}
+
+pub fn remember_loss(r: &mut state.Renderer, code: i32) {
+    match enums.result_of(code) {
+        .Some(.ErrorDeviceLost) => { r.frameFault = code },
+        _ => {},
+    }
+}
+
+pub unsafe fn wait_slot(r: &mut state.Renderer, slot: i32) -> i32 {
+    if r.fencePending[slot] == 0 { return 0 }
+    code := r.api.WaitForFences(r.device, 1, addr(&r.fences[slot]), 1, 18446744073709551615)
+    if code == 0 { r.fencePending[slot] = 0 }
+    remember_loss(&mut r, code)
+    code
 }
 
 unsafe fn create_device(r: &mut state.Renderer) -> state.SetupStep {
@@ -127,6 +146,11 @@ unsafe fn create_device(r: &mut state.Renderer) -> state.SetupStep {
     mut device: vk.DeviceCreateInfo = vk.DeviceCreateInfo::new()
     device.queueCreateInfoCount = 1
     device.pQueueCreateInfos = addr(&q)
+    // Vulkan requires robustBufferAccess. GPU-written vertex indices must
+    // not cause out-of-range vertex fetches to access another allocation.
+    mut features: vk.PhysicalDeviceFeatures = zeroed()
+    features.robustBufferAccess = 1
+    device.pEnabledFeatures = addr(&features)
     if r.surface != ptr(0) {
         device.enabledExtensionCount = 1
         device.ppEnabledExtensionNames = addr(&swapchain)
@@ -241,6 +265,14 @@ pub unsafe fn display_encoding(format: u32, storage: &mut records.DisplayEncodin
     addr(&storage.info)
 }
 
+fn surface_format_rank(format: u32) -> i32 {
+    if format == enums.format(.B8G8R8A8_UNORM) { return 0 }
+    if format == enums.format(.R8G8B8A8_UNORM) { return 1 }
+    if format == enums.format(.B8G8R8A8_SRGB) { return 2 }
+    if format == enums.format(.R8G8B8A8_SRGB) { return 3 }
+    4
+}
+
 unsafe fn pick_format(r: &mut state.Renderer) -> state.SetupStep {
     mut count: u32 = 0
     mut code := r.api.GetPhysicalDeviceSurfaceFormatsKHR(r.physical, r.surface, addr(&mut count), ptr(0))
@@ -249,15 +281,21 @@ unsafe fn pick_format(r: &mut state.Renderer) -> state.SetupStep {
     if count > 32 { count = 32 }
     // Each VkSurfaceFormatKHR is two u32 words (format, colorSpace). Read them as words.
     mut words: [u32; 64] = [0; 64]
-    _ := r.api.GetPhysicalDeviceSurfaceFormatsKHR(r.physical, r.surface, addr(&mut count), addr(&mut words[0]))
-    // Prefer B8G8R8A8_UNORM or B8G8R8A8_SRGB; else take the first.
-    r.format = words[0]
-    r.colorSpace = words[1]
+    code = r.api.GetPhysicalDeviceSurfaceFormatsKHR(r.physical, r.surface, addr(&mut count), addr(&mut words[0]))
+    if code != 0 && enums.result_of(code) != .Some(.Incomplete) { return fail(&mut r, code, .Format) }
+    // Prefer UNORM so raw scene shader output is consistent with previews.
+    // The legacy display shaders also support sRGB-only surfaces.
+    mut best := 5
     for i in 0..i32(count) {
-        f := words[i * 2]
-        if f == enums.format(.B8G8R8A8_UNORM) || f == enums.format(.B8G8R8A8_SRGB) { r.format = f; r.colorSpace = words[i * 2 + 1]; break }
-        if f == enums.format(.R8G8B8A8_UNORM) && r.format != enums.format(.B8G8R8A8_UNORM) && r.format != enums.format(.B8G8R8A8_SRGB) { r.format = f; r.colorSpace = words[i * 2 + 1] }
+        format := words[i * 2]
+        rank := surface_format_rank(format)
+        if rank < best {
+            r.format = format
+            r.colorSpace = words[i * 2 + 1]
+            best = rank
+        }
     }
+    if r.format == enums.format(.Undefined) { r.format = enums.format(.B8G8R8A8_UNORM) }
     .Ready
 }
 
@@ -405,14 +443,16 @@ pub fn memory_type(properties: &vk.PhysicalDeviceMemoryProperties, requirements:
 // no code from it, and -13 is Khronos' spelling of "unspecified".
 pub unsafe fn allocate(r: &state.Renderer, requirements: &vk.MemoryRequirements, want: Option<enums.Memory>, output: ptr) -> i32 {
     match memory_type(&r.memoryProperties, requirements, want) {
-        .Some(i) => {
-            mut alloc: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo::new()
-            alloc.allocationSize = requirements.size
-            alloc.memoryTypeIndex = u32(i)
-            r.api.AllocateMemory(r.device, addr(&alloc), ptr(0), output)
-        },
+        .Some(i) => allocate_type(r, requirements.size, u32(i), output),
         .None => -13,
     }
+}
+
+pub unsafe fn allocate_type(r: &state.Renderer, bytes: u64, memory_type_index: u32, output: ptr) -> i32 {
+    mut alloc: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo::new()
+    alloc.allocationSize = bytes
+    alloc.memoryTypeIndex = memory_type_index
+    r.api.AllocateMemory(r.device, addr(&alloc), ptr(0), output)
 }
 
 // A host-visible buffer of `bytes` holding what a one-time upload copies

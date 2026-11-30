@@ -1,0 +1,286 @@
+capability unsafe
+
+import gfx
+import gfx.texture_ids as ids
+import sys
+import std.ffi as ffi
+import vk.enums as enums
+import vk.layout as vk
+import .device
+import .state
+
+pub struct View {
+    handle: ptr,
+    size: i32,
+    usage: gfx.BufferUsage,
+}
+
+@repr(C)
+struct Entry {
+    buffer: state.Buffer,
+    allocation: u64,
+    id: i64,
+    usage: u32,
+    coherent: u32,
+}
+
+@link("c")
+extern "C" {
+    @link_name("calloc") fn allocate(count: usize, bytes: usize) -> ptr
+    @link_name("free") fn deallocate(memory: ptr)
+    @link_name("memcpy") fn copy_bytes(destination: ptr, source: ptr, bytes: usize) -> ptr
+    @link_name("memset") fn fill_bytes(destination: ptr, value: i32, bytes: usize) -> ptr
+}
+
+fn usage_bits(usage: &gfx.BufferUsage) -> u32 {
+    mut bits: u32 = 0
+    if usage.vertex { bits = bits.bit_or(enums.buffer_usage(.VertexBuffer)) }
+    if usage.index { bits = bits.bit_or(enums.buffer_usage(.IndexBuffer)) }
+    if usage.uniform { bits = bits.bit_or(enums.buffer_usage(.UniformBuffer)) }
+    if usage.storage { bits = bits.bit_or(enums.buffer_usage(.StorageBuffer)) }
+    bits
+}
+
+fn usage_from(bits: u32) -> gfx.BufferUsage {
+    gfx.BufferUsage {
+        vertex: bits.bit_and(enums.buffer_usage(.VertexBuffer)) != 0,
+        index: bits.bit_and(enums.buffer_usage(.IndexBuffer)) != 0,
+        uniform: bits.bit_and(enums.buffer_usage(.UniformBuffer)) != 0,
+        storage: bits.bit_and(enums.buffer_usage(.StorageBuffer)) != 0,
+    }
+}
+
+unsafe fn identity(index: i32) -> Result<i64, string> {
+    counter := static_bytes("native", 8)
+    while true {
+        serial := sys.atomic_load_i64(counter)
+        if serial >= ids.LAST_SERIAL { return .Err("buffer identities are exhausted") }
+        if sys.atomic_cas_i64(counter, serial, serial + 1) == serial {
+            return .Ok(ids.pack(index, 2 * serial + 2))
+        }
+    }
+    .Err("buffer identities are exhausted")
+}
+
+unsafe fn slot(r: &state.Renderer, index: i32) -> ptr {
+    ptr(usize(r.buffers.table) + usize(index) * size_of(Entry))
+}
+
+unsafe fn lookup(r: &state.Renderer, handle: gfx.Buffer) -> Result<Entry, string> {
+    index := ids.index(handle.id)
+    if handle.id <= 0 || index < 0 || index >= r.buffers.count { return .Err("expired or foreign buffer handle") }
+    owner: u8 = 0
+    entry := ffi.from_ptr<Entry>(slot(r, index)).as_ref(&owner).unwrap()
+    if entry.id != handle.id { return .Err("expired or foreign buffer handle") }
+    .Ok(entry.clone())
+}
+
+pub unsafe fn get(r: &state.Renderer, handle: gfx.Buffer) -> Result<View, string> {
+    entry := lookup(r, handle)?
+    .Ok(View { handle: entry.buffer.handle, size: i32(entry.buffer.capacity), usage: usage_from(entry.usage) })
+}
+
+unsafe fn reserve(r: &mut state.Renderer) -> bool {
+    if r.buffers.count < r.buffers.capacity { return true }
+    capacity := if r.buffers.capacity == 0 { 16 } else { (r.buffers.capacity * 2).min(65535) }
+    if capacity <= r.buffers.capacity { return false }
+    table := allocate(usize(capacity), size_of(Entry))
+    if table == ptr(0) { return false }
+    if r.buffers.table != ptr(0) {
+        _ := copy_bytes(table, r.buffers.table, usize(r.buffers.count) * size_of(Entry))
+        deallocate(r.buffers.table)
+    }
+    r.buffers.table = table
+    r.buffers.capacity = capacity
+    true
+}
+
+fn check(r: &mut state.Renderer, operation: string, code: i32) -> Result<(), string> {
+    if code == 0 { return .Ok }
+    device.remember_loss(&mut r, code)
+    .Err(operation + " (" + enums.result_name(code) + ")")
+}
+
+unsafe fn idle(r: &state.Renderer) -> Result<(), string> {
+    if state.pass(r) != .Idle { return .Err("CPU buffer access requires an idle frame") }
+    if r.frameFault != 0 { return .Err("the rendering device is unavailable (" + enums.result_name(r.frameFault) + ")") }
+    .Ok
+}
+
+unsafe fn synchronize(r: &mut state.Renderer) -> Result<(), string> {
+    for i in 0..state.FRAME_COUNT {
+        waited := device.wait_slot(&mut r, i)
+        if waited != 0 { return .Err("waiting for the buffer's GPU work failed (" + enums.result_name(waited) + ")") }
+    }
+    collect(&mut r)
+    .Ok
+}
+
+// The allocation is dedicated to this buffer. Map it to the end so a cache
+// operation covers the whole allocation even when its last atom is partial.
+unsafe fn map(r: &mut state.Renderer, entry: &mut Entry) -> Result<(), string> {
+    mut info := vk.BufferCreateInfo::new()
+    info.size = entry.buffer.capacity
+    info.usage = entry.usage
+    info.sharingMode = enums.sharing_mode(.Exclusive)
+    made := r.api.CreateBuffer(r.device, addr(&info), ptr(0), addr(&mut entry.buffer.handle))
+    check(&mut r, "could not create GPU buffer", made)?
+    mut requirements: vk.MemoryRequirements = zeroed()
+    r.api.GetBufferMemoryRequirements(r.device, entry.buffer.handle, addr(&mut requirements))
+    mut memory_index := device.memory_type(&r.memoryProperties, &requirements, .Some(.HostVisibleCoherent))
+    if memory_index.is_some() {
+        entry.coherent = 1
+    } else {
+        memory_index = device.memory_type(&r.memoryProperties, &requirements, .Some(.HostVisible))
+    }
+    index := match memory_index {
+        .Some(index) => index,
+        .None => { return .Err("no host-visible memory supports this GPU buffer") },
+    }
+    entry.allocation = requirements.size
+    assigned := device.allocate_type(&r, entry.allocation, u32(index), addr(&mut entry.buffer.memory))
+    check(&mut r, "could not allocate GPU buffer memory", assigned)?
+    bound := r.api.BindBufferMemory(r.device, entry.buffer.handle, entry.buffer.memory, 0)
+    check(&mut r, "could not bind GPU buffer memory", bound)?
+    mapped := r.api.MapMemory(r.device, entry.buffer.memory, 0, entry.allocation, 0, addr(&mut entry.buffer.mapped))
+    check(&mut r, "could not map GPU buffer memory", mapped)
+}
+
+unsafe fn cache_operation(r: &mut state.Renderer, entry: &Entry, flush: bool) -> Result<(), string> {
+    if entry.coherent != 0 { return .Ok }
+    mut range := vk.MappedMemoryRange::new()
+    range.memory = entry.buffer.memory
+    range.size = entry.allocation
+    if flush {
+        code := r.api.FlushMappedMemoryRanges(r.device, 1, addr(&range))
+        return check(&mut r, "flushing GPU buffer writes failed", code)
+    }
+    code := r.api.InvalidateMappedMemoryRanges(r.device, 1, addr(&range))
+    check(&mut r, "invalidating GPU buffer reads failed", code)
+}
+
+pub unsafe fn create(r: &mut state.Renderer, desc: &gfx.BufferDesc, data: &[]u8) -> Result<gfx.Buffer, string> {
+    gfx.validate_buffer_desc(desc, data.len)?
+    idle(&r)?
+    mut index := 0
+    while index < r.buffers.count {
+        owner: u8 = 0
+        if ffi.from_ptr<Entry>(slot(&r, index)).as_ref(&owner).unwrap().buffer.handle == ptr(0) { break }
+        index += 1
+    }
+    if index == r.buffers.count && !reserve(&mut r) { return .Err("could not grow the GPU buffer table") }
+    id := identity(index)?
+    mut entry: Entry = zeroed()
+    entry.id = id
+    entry.usage = usage_bits(&desc.usage)
+    entry.buffer.capacity = u64(desc.size)
+    match map(&mut r, &mut entry) {
+        .Ok => {},
+        .Err(message) => { device.destroy_vertex_buffer(&r, &entry.buffer); return .Err(message) },
+    }
+    if data.len == 0 {
+        _ := fill_bytes(entry.buffer.mapped, 0, usize(desc.size))
+    } else {
+        _ := copy_bytes(entry.buffer.mapped, addr(&data[0]), usize(data.len))
+    }
+    match cache_operation(&mut r, &entry, true) {
+        .Ok => {},
+        .Err(message) => { device.destroy_vertex_buffer(&r, &entry.buffer); return .Err(message) },
+    }
+    mut owner: u8 = 0
+    place := ffi.from_ptr_mut<Entry>(slot(&r, index)).as_mut(&mut owner).unwrap()
+    place = entry
+    if index == r.buffers.count { r.buffers.count += 1 }
+    .Ok(gfx.Buffer { id: id })
+}
+
+pub unsafe fn write(r: &mut state.Renderer, handle: gfx.Buffer, offset: i32, data: &[]u8) -> Result<(), string> {
+    idle(&r)?
+    entry := lookup(&r, handle)?
+    size := i32(entry.buffer.capacity)
+    gfx.validate_buffer_range(size, offset, data.len)?
+    if data.len == 0 { return .Ok }
+    synchronize(&mut r)?
+    // A partial update must preserve bytes written by the GPU in the same
+    // cache atom as the CPU's write.
+    if data.len < size { cache_operation(&mut r, &entry, false)? }
+    destination := ptr(usize(entry.buffer.mapped) + usize(offset))
+    _ := copy_bytes(destination, addr(&data[0]), usize(data.len))
+    cache_operation(&mut r, &entry, true)
+}
+
+pub unsafe fn read(r: &mut state.Renderer, handle: gfx.Buffer) -> Result<[]u8, string> {
+    idle(&r)?
+    entry := lookup(&r, handle)?
+    synchronize(&mut r)?
+    cache_operation(&mut r, &entry, false)?
+    size := i32(entry.buffer.capacity)
+    mut bytes: []u8 = []
+    bytes.reserve(size)
+    for i in 0..size { bytes.push(load_u8(ptr(usize(entry.buffer.mapped) + usize(i)))) }
+    .Ok(bytes)
+}
+
+unsafe fn destroy_entry(r: &state.Renderer, index: i32, all: bool) {
+    mut owner: u8 = 0
+    entry := ffi.from_ptr_mut<Entry>(slot(r, index)).as_mut(&mut owner).unwrap()
+    if entry.buffer.handle != ptr(0) && (all || entry.id == 0) {
+        device.destroy_vertex_buffer(r, &entry.buffer)
+        entry = zeroed()
+    }
+}
+
+pub unsafe fn free(r: &mut state.Renderer, handle: gfx.Buffer) -> Result<(), string> {
+    _ := lookup(&r, handle)?
+    index := ids.index(handle.id)
+    mut owner: u8 = 0
+    entry := ffi.from_ptr_mut<Entry>(slot(&r, index)).as_mut(&mut owner).unwrap()
+    entry.id = 0
+    if can_destroy(&r) {
+        destroy_entry(&r, index, false)
+    } else {
+        r.buffers.retired += 1
+    }
+    .Ok
+}
+
+unsafe fn can_destroy(r: &state.Renderer) -> bool {
+    if state.pass(r) != .Idle { return false }
+    for pending in &r.fencePending { if pending != 0 { return false } }
+    true
+}
+
+pub unsafe fn collect(r: &mut state.Renderer) {
+    if r.buffers.retired == 0 { return }
+    for i in 0..r.buffers.count { destroy_entry(&r, i, false) }
+    r.buffers.retired = 0
+}
+
+pub unsafe fn destroy(r: &mut state.Renderer) {
+    for i in 0..r.buffers.count { destroy_entry(&r, i, true) }
+    if r.buffers.table != ptr(0) { deallocate(r.buffers.table) }
+    r.buffers = zeroed()
+}
+
+pub fn dispatched(r: &mut state.Renderer, writes: bool) {
+    r.buffers.dispatched = 1
+    if writes { r.buffers.shaderWrites = 1 }
+}
+
+pub fn has_dispatch(r: &state.Renderer) -> bool { r.buffers.dispatched != 0 }
+
+pub fn discard(r: &mut state.Renderer) {
+    r.buffers.dispatched = 0
+    r.buffers.shaderWrites = 0
+}
+
+pub unsafe fn before_submit(r: &mut state.Renderer) {
+    if r.buffers.shaderWrites != 0 {
+        mut barrier := vk.MemoryBarrier::new()
+        barrier.srcAccessMask = enums.access(.ShaderWrite)
+        barrier.dstAccessMask = enums.access(.HostRead).bit_or(enums.access(.HostWrite))
+        r.api.CmdPipelineBarrier(r.commands[r.current], enums.pipeline_stage(.AllCommands),
+            enums.pipeline_stage(.Host), 0, 1, addr(&barrier), 0, ptr(0), 0, ptr(0))
+    }
+    discard(&mut r)
+}
