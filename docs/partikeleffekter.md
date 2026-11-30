@@ -5,6 +5,26 @@ utseende och startar nya partiklar när en händelse inträffar. Storm validerar
 filen och binder ihop sändarna en gång när den läses. Samma effekt kan sedan
 startas flera gånger med egna positioner, fält och slumpfrön.
 
+## Öppna en egen effekt
+
+Kopiera Tidvatten och öppna kopian i förhandsvisningen.
+
+```sh
+cd examples/particles
+cp effects/tidvatten.storm.particles.json /tmp/tidvatten.json
+dunder run --locked -- --preview /tmp/tidvatten.json --tick 231 --seed 731083
+```
+
+Ändra exempelvis en färg i `dyning.appearance.color` och spara. Storm
+läser om filen i samma fönster och spelar den från valt startsteg och
+slumpfrö. En pausad bild förblir pausad. Om filen innehåller ett fel
+fortsätter den senast fungerande versionen och terminalen visar var felet
+finns. Spara rättningen för att prova igen.
+
+Förhandsvisningen kan öppna en effekt med en enda sändare. Kameran ser mot
+origo med Y uppåt. Klick lägger en namngiven puls vid pekaren i planet
+Z = 0. Mellanslag utlöser den vid sändarens position på tidslinjen.
+
 ## Prova egna värden i Jonstorm
 
 Bygg demot en gång. Kopiera effektfilen och ändra till exempel partikelantalet
@@ -29,7 +49,7 @@ sändare och länkar i samma fil.
 Filen är ett JSON-objekt med `format` satt till `"storm.particles"`,
 `version` satt till `1`, ett `name` och en lista `emitters` med 1–128
 sändare. Varje sändare ska ha ett unikt `name`. Namn är skiftlägeskänsliga.
-`limits` och `links` är valfria. Filstorleken får vara högst 1 MiB.
+`limits`, `links` och `timeline` är valfria. Filstorleken får vara högst 1 MiB.
 Fel i en sändare eller länk rapporteras med dess plats i listan.
 Okända och upprepade fält avvisas. Simuleringen tar 60 fasta steg per sekund.
 
@@ -73,6 +93,48 @@ händelserna avfyras. Länkar kan peka på flera olika målsändare från samma
 händelse. Varje länk skapar upp till `count` partiklar vid händelsens
 position, inom effektens budget.
 
+## Animera med en tidslinje
+
+Den här kompletta effekten flyttar en källa fram och tillbaka på två sekunder.
+Den skickar en skur varje gång källan vänder till höger. Tryck mellanslag
+för att utlösa samma typ av skur när som helst under uppspelningen.
+
+```json
+{
+  "format": "storm.particles",
+  "version": 1,
+  "name": "Pendeln",
+  "emitters": [
+    {
+      "name": "ljus",
+      "spawn": { "rate": 100, "velocity": [0, 1, 0], "velocity_spread": [0.4, 0.4, 0.2] }
+    }
+  ],
+  "timeline": {
+    "loop_ticks": 120,
+    "tracks": [{
+      "emitter": "ljus",
+      "position": [[0, [-2, 0, 0]], [60, [2, 0, 0]]],
+      "rate": [[0, 0.25], [60, 1.5]]
+    }],
+    "bursts": [{ "tick": 60, "emitter": "ljus", "count": 30 }],
+    "triggers": [{ "name": "skur", "emitter": "ljus", "count": 30 }]
+  }
+}
+```
+
+Ett steg är 1/60 sekund. `position` anger källans position i världen och
+`rate` multiplicerar `spawn.rate`. Ett spår får ange båda eller bara en
+av dem. Nycklarna har stigande heltalssteg och interpoleras linjärt.
+Med `loop_ticks` går interpoleringen från sista nyckeln till första över
+slingans skarv. Partiklar som redan lever fortsätter sin rörelse.
+Utan slinga behålls ändvärdena och schemalagda pulser spelas en gång.
+
+`bursts` köas på angivet steg. `triggers` kan dela namn för att låta en
+enda puls starta flera olika sändare. Båda följer samma partikelbudget
+som händelselänkarna. Tidvatten använder en tidslinje, träffhändelser vid
+vattenytan och en manuell puls. [Tidvattens effektfil](../examples/particles/effects/tidvatten.storm.particles.json)
+
 ## Använd i en app
 
 `storm.particles.effect.decode` tar JSON-text, även från `@embed_file`.
@@ -81,7 +143,16 @@ position, inom effektens budget.
 för att slå upp körningens sändar-ID och `instance.appearance(id)`
 för att hämta en partikels utseende. Styr källor och fält och köa pulser via
 `instance.system_mut()`. Läs partiklarna via `instance.system()` för att
-rita med `storm.particles.render`.
+rita med `storm.particles.render`. `appearance.sample(particle, alpha)` beräknar
+renderingsprovet mellan två simulerade lägen.
+
+För en författad tidslinje kör du `instance.step()` i projektets fasta
+uppdatering, eller `instance.advance(elapsed)` när instansen håller sin
+egen klocka. `instance.tick()` är nästa steg som ska simuleras. En puls
+som köas med `instance.trigger(namn)` eller `trigger_at(namn, position)`
+körs på nästa steg. `instance.seek(seed, tick)` bygger upp tillståndet
+från början och stöder steg 0–36 000. Manuella pulser som ska upprepas
+i ett eget återspel behöver skickas igen på samma steg.
 
 ## Rita ett sammanhängande spår
 

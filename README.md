@@ -138,7 +138,7 @@ dunder run --locked tools/mobile.ddr -- android --project "$SPEL"
 dunder run --locked tools/mobile.ddr -- ios-simulator --project "$SPEL"
 ```
 
-## Styr en jonstorm
+## Skapa och styr partikeleffekter
 
 Jonstorm är ett interaktivt partikelexempel. Flytta pekaren för att dra med
 dig virveln. Klicka eller tryck mellanslag för att skicka en puls genom
@@ -152,8 +152,18 @@ dunder run --locked
 dunder run --locked -- --seed 42 --tick 228 --burst --capture /tmp/jonstorm.ppm
 ```
 
-Ändra sändare, händelselänkar och färgkurvor i effektfilen och öppna den
-med `--effect FIL`. [Effektformat och exempel](docs/partikeleffekter.md) · [Se Jonstorm i rörelse](docs/jonstorm.mp4)
+Öppna en egen effekt med `--preview FIL` för att se ändringar när du sparar.
+Tidvatten använder samma motor för att låta två lysande strömmar slå ned
+i vattenytan. Kopiera och prova med samma startbild.
+
+```sh
+cp effects/tidvatten.storm.particles.json /tmp/tidvatten.json
+dunder run --locked -- --preview /tmp/tidvatten.json --seed 731083 --tick 231
+```
+
+[![Tidvattens två fontänstrålar och den expanderande vågen](docs/tidvatten.jpg)](docs/tidvatten.mp4)
+
+[Se Tidvatten i rörelse](docs/tidvatten.mp4) · [Effektformat och exempel](docs/partikeleffekter.md) · [Se Jonstorm i rörelse](docs/jonstorm.mp4)
 
 ## Spela Storm Arcade
 
