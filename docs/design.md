@@ -133,7 +133,11 @@ kontroller färger, typgrader och mått för deras ritning och träffytor.
 [Typade handlingar i Rune](https://github.com/anomalyco/rune/blob/938ba14f09bb3381946b3486ef8aa36363a3e8b2/examples/hello/src/main.rs) · [Blixts vygränssnitt](https://github.com/Mik-pe/blixt#write-a-native-view)
 
 Studio kopplar en arbetsyta genom `app.Workspace` och skickar egna
-resurskrokar i `app.WorkspaceLifecycle`. Editorn härleder de synliga
+resurskrokar i `app.WorkspaceLifecycle`. Vid **Play scene** lämnar Studio
+en kopia av den öppna grafen, dess musik, kamera och ljus till samma
+spelloop som ett fristående projekt använder. Grafen i editorn äger de
+gemensamma grafikresurserna. Ett dokumentbyte avslutar provspelningen.
+**Stop** återvänder till samma urval och historik. Editorn härleder de synliga
 raderna ur hierarkin och panelens öppna grenar. Urval och
 ändringar använder entitetens generationshandtag. Atlasen rastreras i
 displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.

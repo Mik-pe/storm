@@ -36,20 +36,21 @@ därmed oberoende av spelreglerna.
 
 ### Musik på banan
 
-Öppna **Music** i Studios verktygsrad. I **Library** finns *Mimikpanik* och
-*Sista färjan*. Under **Files** kan du bläddra till en egen WAV eller
+Öppna **Scene music** i Studios verktygsrad. I **Library** finns *Mimikpanik* och
+*Sista färjan*. Under **Audio files** kan du bläddra till en egen WAV eller
 `.stormscore`. Om partituret innehåller flera ljud visas deras namn så att
 du kan välja ett. Klicka på låten och sedan på **Preview**. **Stop** avslutar
 provlyssningen. **Clear** tar bort musikvalet från scenen.
 
-Fältet **Scene file** visar vilken scen som ska sparas. Skriv ett namn som
-`kryptan.storm.json` och klicka på **Save scene**. För att redigera en
-befintlig bana kan du skriva dess sökväg i samma fält och klicka på **Open**.
+Stäng musikpanelen och välj **Save** vid scennamnet. Välj mapp och skriv
+exempelvis `kryptan.storm.json`. **Open** bredvid scennamnet öppnar en sparad bana.
 Bibliotekets låtar följer med motorn. Lägg egna ljudfiler i spelprojektet
 och distribuera dem tillsammans med scenen. Studio sparar filreferenser
 relativt scenen, även när scenen sparas i en annan mapp.
 
-Stäng panelen och tryck **Play** för att prova musiken med Studios värdspel.
+Klicka på **Play scene** för att prova scenen med sin musik. Studio använder
+scenens egen kamera om den har en, annars redigeringsvyns kamera.
+**Stop** återgår till scenen med ditt urval och din redigeringshistorik.
 När ditt eget spel på macOS eller Linux laddar samma scen med
 `storm.scene.file.load` och använder dess graf som projektets scen, spelar
 Storm låten vid banstart. I ett eget projekts `dunder.toml` kan du ge
