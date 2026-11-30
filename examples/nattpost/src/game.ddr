@@ -1,0 +1,228 @@
+capability filesystem
+
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.story
+import storm.text
+import storm.ui
+import std.text as words
+import .coast
+import .journey
+import .reading
+import .view
+
+struct ReaderLayout { excerpt: view.Excerpt, width: f32, raster: f32 }
+
+pub struct Game {
+    journey: journey.Journey, directory: string, save: string, glyphs: string,
+    notice: string, notice_failed: bool, reload_requested: bool,
+    focus: i32, scroll: f32, choice_scroll: f32, page_scroll: i32, reveal: bool, pressed: view.Target,
+    seconds: f32, layout: Option<ReaderLayout>,
+}
+
+fn add_characters(characters: &mut []rune, value: string) {
+    for ch in value.runes() {
+        if i32(ch) < 128 { continue }
+        mut known := false
+        for existing in &characters { if existing == ch { known = true; break } }
+        if !known { characters.push(ch) }
+    }
+}
+
+fn story_glyphs(graph: &story.Graph) -> string {
+    mut characters: []rune = []
+    add_characters(&mut characters, "↑↓”’—")
+    for i in 0..graph.node_count() {
+        node := graph.node(i)
+        add_characters(&mut characters, node.title)
+        for paragraph in &node.paragraphs { add_characters(&mut characters, paragraph) }
+        for choice in &node.choices { add_characters(&mut characters, choice.label) }
+    }
+    mut packed := ""
+    for ch in &characters { packed = packed + ch.str() }
+    packed
+}
+
+pub fn new(move journey: journey.Journey, directory: string, save: string) -> Game {
+    glyphs := story_glyphs(&journey.graph)
+    mut game := Game { journey: move journey, directory: directory.clone(), save: save.clone(), glyphs: move glyphs,
+        notice: "", notice_failed: false, reload_requested: false, focus: -1,
+        scroll: 0.0, choice_scroll: 0.0, page_scroll: 0, reveal: false, pressed: .None, seconds: 0.0, layout: .None }
+    reset_reader(&mut game)
+    game
+}
+
+fn reset_reader(game: &mut Game) {
+    game.focus = -1
+    for i in 0..game.journey.current().choices.len {
+        if game.journey.available(i) { game.focus = i; break }
+    }
+    game.scroll = 0.0
+    game.choice_scroll = 0.0
+    game.page_scroll = 0
+    game.reveal = false
+    game.pressed = .None
+    game.layout = .None
+}
+
+fn report(game: &mut Game, result: Result<(), string>, message: string) {
+    match result {
+        .Ok => { game.notice = message.clone(); game.notice_failed = false },
+        .Err(error) => { game.notice = error.clone(); game.notice_failed = true },
+    }
+}
+
+fn activate(game: &mut Game, target: view.Target) {
+    match target {
+        .None => {},
+        .Save => {
+            result := game.journey.save(game.save)
+            report(&mut game, result, "Postjournalen sparades.")
+        },
+        .Resume => {
+            result := match game.journey.resume(game.save) {
+                .Ok(true) => { reset_reader(&mut game); Result<(), string>.Ok },
+                .Ok(false) => Result<(), string>.Err("Ingen sparad postjournal ännu."),
+                .Err(error) => Result<(), string>.Err(error),
+            }
+            report(&mut game, result, "Fortsätter från den sparade platsen.")
+        },
+        .Restart => {
+            result := game.journey.restart()
+            if result.is_ok() { reset_reader(&mut game) }
+            report(&mut game, result, "Ny utdelning från kajen.")
+        },
+        .Reload => { game.reload_requested = true },
+        .Choice(index) => {
+            if game.journey.choose(index).is_ok() {
+                game.notice = ""
+                reset_reader(&mut game)
+            }
+        },
+    }
+}
+
+fn shift_focus(game: &mut Game, direction: i32) {
+    count := game.journey.current().choices.len
+    if count == 0 { return }
+    mut index := if game.focus >= 0 { game.focus } else if direction > 0 { count - 1 } else { 0 }
+    for _ in 0..count {
+        index = (index + direction + count) % count
+        if game.journey.available(index) {
+            game.focus = index
+            game.reveal = true
+            return
+        }
+    }
+}
+
+fn scene(node: &story.Node) -> coast.Scene {
+    if words.starts_with(node.id, "fyr.") || words.starts_with(node.id, "vakt.") { return .Lighthouse }
+    if node.choices.len == 0 || words.starts_with(node.id, "gryning.") { return .Dawn }
+    .Harbor
+}
+
+fn landscape_variant(motif: coast.Scene, journal: &journey.Journey) -> i32 {
+    state := &journal.state
+    graph := &journal.graph
+    match motif {
+        .Harbor => if state.flag(graph, "vittne") { 1 } else { 0 },
+        .Lighthouse => if state.flag(graph, "radiokod") { 2 } else { 0 },
+        .Dawn => if state.flag(graph, "kvittens") { 1 } else { 0 },
+    }
+}
+
+fn clamp_scroll(scroll: f32, content_height: f32, viewport_height: f32) -> f32 {
+    limit := content_height - viewport_height
+    if scroll <= 0.0 || limit <= 0.0 { return 0.0 }
+    if scroll > limit { return limit }
+    scroll
+}
+
+fn fit_reader(game: &mut Game, atlas: &text.Atlas, width: f32) {
+    raster: f32 = if atlas.glyph_count() == 0 { 0.0 } else { atlas.glyph_at(0).size }
+    match &game.layout {
+        .Some(loaded) => { if loaded.width == width && loaded.raster == raster { return } },
+        .None => {},
+    }
+    game.layout = .Some(ReaderLayout { excerpt: view.measure(game.journey.current(), atlas, width), width: width, raster: raster })
+}
+
+impl canvas.Game for Game {
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 40.0 }
+    fn labels(&self) -> []string { [self.glyphs.clone()] }
+    fn canvas_background(&self) -> ui.Color { view.NIGHT }
+
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        if keys.hit(.Escape) { return app.Commands::from_action(.Quit) }
+        if keys.hit(.T) { self.reload_requested = true }
+        app.Commands::from_action(move action)
+    }
+
+    fn reload(&mut self, now: f64) -> Result<bool, string> {
+        if !self.reload_requested { return .Ok(false) }
+        self.reload_requested = false
+        result := self.journey.reload(self.directory)
+        changed := result.is_ok()
+        if changed {
+            self.glyphs = story_glyphs(&self.journey.graph)
+            reset_reader(&mut self)
+        }
+        report(&mut self, result, "Kapitlen lästes om. Din plats och dina val finns kvar.")
+        .Ok(changed)
+    }
+
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        self.seconds += f32(if dt < 0.1 { dt } else { 0.1 })
+        keys := &frame.input
+        if keys.hit(.S) { activate(&mut self, .Save); return }
+        if keys.hit(.F) { activate(&mut self, .Resume); return }
+        if keys.hit(.R) { activate(&mut self, .Restart); return }
+        if keys.hit(.Enter) { activate(&mut self, .Choice(self.focus)); return }
+        if keys.hit(.Up) || (keys.hit(.Tab) && keys.down(.Shift)) { shift_focus(&mut self, -1) }
+        else if keys.hit(.Down) || keys.hit(.Tab) { shift_focus(&mut self, 1) }
+        if keys.hit(.Space) { self.page_scroll += if keys.down(.Shift) { -1 } else { 1 } }
+    }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        blank := view.arrange(frame.width, frame.height, 0, 0.0)
+        notice: []string = if self.notice.len == 0 { [] } else { reading.wrap(self.notice, atlas, 13.0, blank.footer.w - 20.0) }
+        fit_reader(&mut self, atlas, blank.text.w)
+        copy := match &self.layout { .Some(loaded) => &loaded.excerpt, .None => { return .Idle } }
+        node := self.journey.current()
+        page := view.arrange(frame.width, frame.height, notice.len, copy.choices_height)
+        mut enabled: []bool = []
+        for i in 0..node.choices.len { enabled.push(self.journey.available(i)) }
+        motif := scene(node)
+        if page.reader.contains(frame.pointer.x, frame.pointer.y) && frame.wheel != 0.0 {
+            change: f32 = if frame.wheel > 0.0 { -51.0 } else { 51.0 }
+            if page.choices.contains(frame.pointer.x, frame.pointer.y) && copy.choices_height > page.choices.h { self.choice_scroll += change }
+            else { self.scroll += change }
+        }
+        self.scroll += f32(self.page_scroll) * page.text.h * 0.85
+        self.page_scroll = 0
+        if self.reveal && self.focus >= 0 {
+            row := &copy.choices[self.focus]
+            if row.y < self.choice_scroll { self.choice_scroll = row.y }
+            else if row.y + row.height > self.choice_scroll + page.choices.h { self.choice_scroll = row.y + row.height - page.choices.h }
+        }
+        self.reveal = false
+        self.scroll = clamp_scroll(self.scroll, copy.height, page.text.h)
+        self.choice_scroll = clamp_scroll(self.choice_scroll, copy.choices_height, page.choices.h)
+
+        hover := view.hit(&page, copy, self.choice_scroll, frame.pointer.x, frame.pointer.y)
+        if frame.pointer.pressed { self.pressed = hover }
+        view.paint_header(&mut canvas, atlas, &page, hover, self.pressed)
+        view.paint_reader(&mut canvas, atlas, &page, copy, self.scroll)
+        view.paint_choices(&mut canvas, atlas, &page, copy, &enabled, self.focus, self.choice_scroll, hover, self.pressed)
+        view.paint_art(&mut canvas, atlas, &page, motif, landscape_variant(motif, &self.journey), self.seconds)
+        view.paint_footer(&mut canvas, atlas, &page, &notice, self.notice_failed)
+        if !frame.pointer.down {
+            target := replace(&mut self.pressed, .None)
+            if target == hover { activate(&mut self, target) }
+        }
+        .Idle
+    }
+}

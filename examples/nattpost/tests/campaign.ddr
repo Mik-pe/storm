@@ -1,0 +1,135 @@
+capability filesystem
+
+import std.map
+import storm.story
+import storm.story.save
+import ..src.content
+
+struct Edge { from_state: i32, to_state: i32 }
+
+fn identify(snapshot: &story.Snapshot) -> string {
+    mut key := snapshot.current.clone()
+    for flag in &snapshot.flags { key += "/" + flag }
+    key
+}
+
+fn remember(known: &mut map.Map<string, i32>, pending: &mut []story.Snapshot, move snapshot: story.Snapshot) -> i32 {
+    key := identify(&snapshot)
+    match known.get(key) {
+        .Some(index) => index,
+        .None => {
+            index := pending.len
+            known.put(move key, index)
+            pending.push(move snapshot)
+            index
+        },
+    }
+}
+
+fn early_flags(graph: &story.Graph, state: &story.State) -> i32 {
+    (if state.flag(graph, "vittne") { 1 } else { 0 }) +
+    (if state.flag(graph, "lotslofte") { 2 } else { 0 }) +
+    (if state.flag(graph, "radiokod") { 4 } else { 0 })
+}
+
+fn ending(graph: &story.Graph, state: &story.State, id: string) -> i32 {
+    match id {
+        "gryning.brev" => 0,
+        "gryning.lots" => {
+            assert(state.flag(graph, "lotslofte") && state.flag(graph, "kvittens"))
+            1
+        },
+        "gryning.radio" => {
+            assert(state.flag(graph, "radiokod") && state.flag(graph, "farled") && state.flag(graph, "stopp"))
+            2
+        },
+        "gryning.vittnet" => {
+            assert(state.flag(graph, "vittne") && state.flag(graph, "intyg"))
+            3
+        },
+        _ => -1,
+    }
+}
+
+fn resume(graph: &story.Graph, state: &story.State) -> story.State {
+    data := save.encode(content.CAMPAIGN, graph, state).unwrap()
+    restored := save.decode(content.CAMPAIGN, graph, data).unwrap()
+    assert(identify(&state.snapshot(graph)) == identify(&restored.snapshot(graph)))
+    restored
+}
+
+@test fn shipped_campaign_can_be_finished_from_every_reachable_position() {
+    graph := content.load("content").unwrap()
+    mut states: []story.Snapshot = []
+    mut known := map.Map<string, i32>::new()
+    first := graph.start(content.START).unwrap()
+    _ := remember(&mut known, &mut states, first.snapshot(&graph))
+
+    mut chapters: []bool = []
+    for _ in 0..graph.node_count() { chapters.push(false) }
+    mut crossings: [bool; 8] = [false; 8]
+    mut ending_seen: [bool; 4] = [false; 4]
+    mut endings: []i32 = []
+    mut edges: []Edge = []
+    mut index := 0
+    while index < states.len {
+        state := graph.restore(&states[index]).unwrap()
+        node := graph.node(state.position())
+        chapters[state.position()] = true
+        if node.id == "sund.start" { crossings[early_flags(&graph, &state)] = true }
+        if node.choices.len == 0 {
+            result := ending(&graph, &state, node.id)
+            assert(result >= 0)
+            ending_seen[result] = true
+            endings.push(index)
+        } else {
+            // Continue through the actual save format at the two deciding junctions.
+            mut continued := false
+            for choice in 0..node.choices.len {
+                if !state.available(&graph, choice) { continue }
+                mut next := if node.id == "sund.start" || node.id == "gryning.start" { resume(&graph, &state) }
+                else { graph.restore(&states[index]).unwrap() }
+                assert(next.choose(&graph, choice).is_ok())
+                destination := remember(&mut known, &mut states, next.snapshot(&graph))
+                edges.push(Edge { from_state: index, to_state: destination })
+                continued = true
+            }
+            assert(continued)
+        }
+        index += 1
+    }
+
+    for visited in chapters { assert(visited) }
+    for crossed in crossings { assert(crossed) }
+    for reached in ending_seen { assert(reached) }
+
+    // A reachable cycle with no exit would pass the outgoing-choice check.
+    mut finishable: []bool = []
+    for _ in 0..states.len { finishable.push(false) }
+    for index in endings { finishable[index] = true }
+    mut changed := true
+    while changed {
+        changed = false
+        for edge in &edges {
+            if !finishable[edge.from_state] && finishable[edge.to_state] {
+                finishable[edge.from_state] = true
+                changed = true
+            }
+        }
+    }
+    for can_finish in finishable { assert(can_finish) }
+}
+
+@test fn without_saved_decisions_the_shortcuts_and_special_endings_are_closed() {
+    graph := content.load("content").unwrap()
+    for start in ["sund.start", "gryning.start"] {
+        mut state := graph.start(start).unwrap()
+        node := graph.node(state.position())
+        assert(node.choices.len > 1 && state.available(&graph, 0))
+        for choice in 1..node.choices.len {
+            assert(!state.available(&graph, choice))
+            assert(state.choose(&graph, choice).is_err())
+        }
+        assert(state.position() == graph.index(start).unwrap() && state.snapshot(&graph).flags.len == 0)
+    }
+}

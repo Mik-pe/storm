@@ -1,0 +1,131 @@
+capability filesystem
+
+import std.fs
+import std.text as words
+import gfx
+import storm.app
+import storm.app.canvas as _
+import storm.story
+import storm.text
+import storm.ui
+import storm.ui.view as widgets_view
+import storm.ui.widgets
+import ..src.content
+import ..src.game
+import ..src.journey
+import ..src.options
+import ..src.view
+
+const START: string = "@ kaj.start\n= Kajen\nEtt kort brev.\n> fyr.start | Gå till fyren | +nyckel\n> slut | Stanna vid kajen\n"
+const END: string = "@ fyr.start\n= Fyren\nDimman skingras.\n> slut | Öppna dörren | ?nyckel\n@ slut\n= Gryning\nBrevet har lämnats.\n"
+
+fn fresh() -> journey.Journey {
+    graph := story.compile(&[story.Source { name: "kaj.story", text: START }, story.Source { name: "fyr.story", text: END }]).unwrap()
+    journey.start(move graph).unwrap()
+}
+
+fn key(button: gfx.Key) -> gfx.Frame {
+    mut input := gfx.Input::empty()
+    input.pressed = gfx.key_bit(button)
+    gfx.Frame { width: 480, height: 700, scale: 1.0, time: 0.0, resized: false, closed: false, input: move input }
+}
+
+fn paint(game: &mut game.Game, pointer: widgets.Pointer, wheel: f32) {
+    frame := app.HudFrame { width: 480.0, height: 700.0, pointer: pointer, navigation: .None,
+        entry: widgets_view.Entry { text: "", erase: false }, wheel: wheel, paused: false, exact: true, can_edit: false }
+    mut target := ui.Canvas::new()
+    _ := game.draw_hud(&mut target, &text.Atlas::new(0, 0), &frame)
+}
+
+@test fn a_cli_route_is_one_based_and_capture_never_requests_a_save() {
+    cfg := options.read(&["--route", "1, 3,2", "--save", "session.json"]).unwrap()
+    assert(cfg.route.len == 3 && cfg.route[0] == 0 && cfg.route[1] == 2 && cfg.route[2] == 1)
+    assert(cfg.headless && !cfg.write_save && cfg.save == "session.json")
+    shot := options.read(&["--route", "1", "--capture", "frame.ppm", "--width", "480"]).unwrap()
+    assert(!shot.headless && !shot.write_save && shot.width == 480)
+    assert(options.read(&["--route", "1,,2"]).is_err())
+    assert(options.read(&["--route", "0"]).is_err())
+    assert(options.read(&["--capture", "shot.ppm", "--write-save"]).is_err())
+    assert(options.read(&["--headless", "--write-save", "--continue"]).unwrap().resume)
+}
+
+@test fn rejecting_a_route_leaves_the_journey_unchanged_and_saved_choices_resume() {
+    temp := fs.temp_dir("nattpost-play-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    filename := temp.value + "/post.save"
+    mut run := fresh()
+    assert(!run.resume(filename).unwrap())
+    assert(run.route(&[0, 7]).is_err() && run.current().id == content.START)
+    assert(run.route(&[0]).is_ok() && run.current().id == "fyr.start" && run.available(0))
+    assert(run.save(filename).is_ok())
+    assert(run.restart().is_ok() && run.current().id == content.START)
+    assert(run.resume(filename).unwrap() && run.current().id == "fyr.start" && run.available(0))
+    assert(run.choose(0).is_ok() && run.current().choices.len == 0)
+}
+
+@test fn chapter_order_is_stable_and_non_story_files_are_ignored() {
+    temp := fs.temp_dir("nattpost-order-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    assert(fs.write_private_text_atomic(temp.value + "/02.story", END).is_ok())
+    assert(fs.write_private_text_atomic(temp.value + "/anteckningar.txt", "not a chapter").is_ok())
+    assert(fs.write_private_text_atomic(temp.value + "/01.story", START).is_ok())
+    graph := content.load(temp.value).unwrap()
+    assert(graph.node_count() == 3 && graph.node(0).id == content.START && graph.node(1).id == "fyr.start")
+}
+
+@test fn keyboard_choices_and_a_new_distribution_use_the_same_game_state() {
+    mut run := game.new(fresh(), "content", "nattpost-nonexistent.save")
+    run.sample(&key(.Down), 0.0, false)
+    run.sample(&key(.Enter), 0.0, false)
+    assert(run.journey.current().id == "slut")
+    run.sample(&key(.R), 0.0, false)
+    assert(run.journey.current().id == content.START)
+    run.sample(&key(.Enter), 0.0, false)
+    assert(run.journey.current().id == "fyr.start" && run.journey.available(0))
+    assert(run.commands(&key(.Escape).input, .Idle).quit)
+}
+
+@test fn a_visible_choice_activates_only_when_the_pointer_releases_over_it() {
+    mut run := game.new(fresh(), "content", "nattpost-nonexistent.save")
+    atlas := text.Atlas::new(0, 0)
+    blank := view.arrange(480.0, 700.0, 0, 0.0)
+    copy := view.measure(run.journey.current(), &atlas, blank.text.w)
+    page := view.arrange(480.0, 700.0, 0, copy.choices_height)
+    assert(!page.choices.empty() && page.choices.y >= page.text.y + page.text.h)
+    point := widgets.Pointer::at(page.choices.x + 10.0, page.choices.y + 5.0, true, true)
+    paint(&mut run, point, 0.0)
+    assert(run.journey.current().id == content.START)
+    paint(&mut run, widgets.Pointer::at(-1.0, -1.0, false, false), 0.0)
+    assert(run.journey.current().id == content.START)
+    paint(&mut run, point, 0.0)
+    paint(&mut run, widgets.Pointer::at(point.x, point.y, false, false), 0.0)
+    assert(run.journey.current().id == "fyr.start")
+}
+
+@test fn the_reload_shortcut_reports_bad_content_without_losing_the_active_choice() {
+    temp := fs.temp_dir("nattpost-key-reload-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    path := temp.value + "/kaj.story"
+    assert(fs.write_private_text_atomic(path, START + END).is_ok())
+    graph := content.load(temp.value).unwrap()
+    mut run := game.new(journey.start(move graph).unwrap(), temp.value, temp.value + "/save.json")
+    run.sample(&key(.Enter), 0.0, false)
+    assert(run.journey.available(0))
+
+    assert(fs.write_private_text_atomic(path, "@ kaj.start\n= Kajen\nBrevet.\n> okand | Gå\n").is_ok())
+    assert(!run.reload(0.0).unwrap() && run.notice.len == 0)
+    _ := run.commands(&key(.T).input, .Idle)
+    assert(!run.reload(1.0).unwrap() && run.notice_failed && words.contains(run.notice, "kaj.story:"))
+    assert(run.journey.current().id == "fyr.start" && run.journey.available(0))
+
+    edited := words.replace(END, "= Fyren", "= Fyrens sjømärke")
+    assert(fs.write_private_text_atomic(path, START + edited).is_ok())
+    _ := run.commands(&key(.T).input, .Idle)
+    assert(run.reload(2.0).unwrap() && !run.notice_failed && words.contains(run.glyphs, "ø"))
+    assert(run.journey.current().title == "Fyrens sjømärke" && run.journey.available(0))
+    run.sample(&key(.Enter), 0.0, false)
+    assert(run.journey.current().id == "slut")
+}
