@@ -1,0 +1,87 @@
+import gfx
+import storm.math as core
+import ..course3d
+import ..vehicles as shared
+import .course
+
+pub const DT: f32 = 1.0 / 60.0
+
+pub enum Status { Driving, Finished, Retired }
+
+pub struct Drive {
+    position: core.Vec3, previous: core.Vec3, velocity: core.Vec3, yaw: f32, before_yaw: f32,
+    steering: f32, segment: i32, gate: i32, ticks: i32, gravel: bool, off_road: i32, status: Status,
+}
+
+pub fn new(track: &course.Track) -> Drive {
+    start := core.vec3(0.0, course.START_Y, 7.0)
+    near := course.nearest(track, start, 3)
+    Drive { position: start, previous: start, velocity: core.vec3(0.0, 0.0, 0.0), yaw: 0.0, before_yaw: 0.0,
+        steering: 0.0, segment: near.segment, gate: 0, ticks: 0, gravel: false, off_road: 0, status: .Driving }
+}
+
+pub fn speed(state: &Drive) -> f32 { core.length(state.velocity) }
+
+pub fn step(state: &mut Drive, track: &course.Track, keys: &gfx.Input) {
+    state.previous = state.position
+    state.before_yaw = state.yaw
+    if state.status != .Driving { return }
+    state.ticks += 1
+
+    wheels := course.nearest(track, state.position, state.segment)
+    state.segment = wheels.segment
+    state.gravel = wheels.distance > course.ROAD
+    if wheels.distance > 12.0 { state.off_road += 1 } else { state.off_road = 0 }
+    if state.off_road >= 210 || state.ticks >= 3600 { state.status = .Retired; return }
+
+    gas := keys.down(.W) || keys.down(.Up)
+    brake := keys.down(.S) || keys.down(.Down)
+    slide := keys.down(.Space)
+    input := shared.axis(keys, .D, .Right, .A, .Left)
+    state.steering += (input - state.steering) * 0.18
+    forward := shared.heading(state.yaw)
+    along := core.dot(state.velocity, forward)
+    off := if state.gravel { 0.51 } else { 1.0 }
+    steering_rate := course3d.clamp(along.abs() * 0.22, 0.0, 1.0) * (if slide { 2.15 } else { 1.43 }) * off
+    reverse: f32 = if along < -0.01 { -1.0 } else { 1.0 }
+    state.yaw += state.steering * steering_rate * reverse * DT
+
+    heading := shared.heading(state.yaw)
+    right := shared.right(state.yaw)
+    mut rolling := core.dot(state.velocity, heading)
+    lateral := core.dot(state.velocity, right)
+    if gas { rolling += 13.4 * off * DT }
+    if brake {
+        power: f32 = if rolling > 0.75 { 24.0 } else { 5.0 }
+        rolling -= power * DT
+    }
+    traction: f32 = if state.gravel { 0.966 } else if slide { 0.982 } else { 0.994 }
+    grip: f32 = if slide { 0.978 } else if state.gravel { 0.912 } else { 0.81 }
+    max_speed: f32 = if state.gravel { 14.0 } else { 31.0 }
+    rolling = course3d.clamp(rolling * traction, -5.0, max_speed)
+    state.velocity = core.add(core.scale(heading, rolling), core.scale(right, lateral * grip))
+    state.position = core.add(state.position, core.scale(state.velocity, DT))
+    if course.crossed(&track.gates[state.gate], state.previous, state.position) {
+        state.gate += 1
+        if state.gate == track.gates.len { state.status = .Finished }
+    }
+}
+
+pub fn guide(state: &Drive, track: &course.Track) -> gfx.Input {
+    mut keys := gfx.Input::empty()
+    if state.status != .Driving { return keys }
+    nearest := course.nearest(track, state.position, state.segment)
+    i := nearest.segment + 3
+    target := track.line[if i < track.line.len { i } else { track.line.len - 1 }]
+    a := shared.heading(state.yaw)
+    direction := core.normalize(core.sub(target, nearest_height(state.position)))
+    turn := core.dot(direction, shared.right(state.yaw))
+    if turn > 0.06 { keys.held = gfx.key_bit(.D) }
+    if turn < -0.06 { keys.held = gfx.key_bit(.A) }
+    limit: f32 = if core.dot(direction, a) < 0.96 { 11.0 } else { 17.0 }
+    if speed(state) < limit { keys.held = keys.held.bit_or(gfx.key_bit(.W)) }
+    if speed(state) > limit + 2.0 { keys.held = keys.held.bit_or(gfx.key_bit(.S)) }
+    keys
+}
+
+fn nearest_height(p: core.Vec3) -> core.Vec3 { core.vec3(p.x, 0.0, p.z) }

@@ -1,0 +1,163 @@
+import gfx
+import std.text as strings
+import storm.ecs
+import storm.input
+import storm.math as m
+import storm.math.quat
+import storm.physics
+import storm.physics.world
+import storm.scene
+import storm.scene.codec
+
+pub struct Relay {
+    body: world.BodyId, core: ecs.Entity, halo: Option<ecs.Entity>,
+    origin: m.Vec3, sweep: m.Vec3, active: bool,
+}
+
+pub struct Barrier { entity: ecs.Entity, body: world.BodyId }
+pub struct Course {
+    graph: scene.Graph, collision: world.World, targets: []Relay, barriers: []Barrier, eye: input.Camera, light: gfx.Sky,
+}
+
+struct Pose { center: m.Vec3, scale: m.Vec3, rigid: m.Mat4 }
+struct Adornments { sweep: m.Vec3, halo: Option<ecs.Entity> }
+
+pub fn position(matrix: &m.Mat4) -> m.Vec3 {
+    m.vec3(matrix.m[12], matrix.m[13], matrix.m[14])
+}
+
+fn finite(value: m.Vec3) -> bool { value.x.is_finite() && value.y.is_finite() && value.z.is_finite() }
+
+fn pose(matrix: &m.Mat4, name: string) -> Result<Pose, string> {
+    x := m.vec3(matrix.m[0], matrix.m[1], matrix.m[2])
+    y := m.vec3(matrix.m[4], matrix.m[5], matrix.m[6])
+    z := m.vec3(matrix.m[8], matrix.m[9], matrix.m[10])
+    size := m.vec3(m.length(x), m.length(y), m.length(z))
+    center := position(matrix)
+    if !finite(size) || !finite(center) || size.x < 0.0002 || size.y < 0.0002 || size.z < 0.0002 {
+        return .Err(name + " needs a finite, nonzero world transform")
+    }
+    a := m.scale(x, 1.0 / size.x)
+    b := m.scale(y, 1.0 / size.y)
+    c := m.scale(z, 1.0 / size.z)
+    if m.dot(a, b).abs() > 0.0001 || m.dot(a, c).abs() > 0.0001 || m.dot(b, c).abs() > 0.0001 {
+        return .Err(name + " has a sheared world transform")
+    }
+    // Reflecting a centered box does not change its solid. Keep Y and Z so
+    // a camera also keeps its authored up and forward directions.
+    right := m.cross(b, c)
+    rigid := m.Mat4 {
+        m: [right.x, right.y, right.z, 0.0, b.x, b.y, b.z, 0.0,
+            c.x, c.y, c.z, 0.0, center.x, center.y, center.z, 1.0]
+    }
+    .Ok(Pose { center: center, scale: size, rigid: rigid })
+}
+
+fn same(a: ecs.Entity, b: ecs.Entity) -> bool { a.index == b.index && a.generation == b.generation }
+
+fn adornments(graph: &scene.Graph, nodes: &[]ecs.Entity, relay: ecs.Entity, name: string) -> Result<Adornments, string> {
+    mut halo: Option<ecs.Entity> = .None
+    mut sweep: Option<ecs.Entity> = .None
+    for child in nodes {
+        parent := graph.parent_of(child)
+        if parent.is_none() || !same(parent.unwrap(), relay) { continue }
+        label := graph.name(child)
+        if label == "Sweep" {
+            if sweep.is_some() { return .Err(name + " has more than one Sweep marker") }
+            sweep = .Some(child)
+        } else if strings.starts_with(label, "Halo ") {
+            if halo.is_some() { return .Err(name + " has more than one Halo child") }
+            halo = .Some(child)
+        }
+    }
+    // Move the relay in its parent's coordinates. Its own rotation and
+    // scale determine how the child marker maps into those coordinates.
+    travel := match sweep {
+        .Some(marker) => {
+            local := graph.local(relay)
+            m.sub(m.transform_point(&scene.matrix_for(local), graph.local(marker).position), local.position)
+        },
+        .None => m.vec3(0.0, 0.0, 0.0),
+    }
+    if !finite(travel) { return .Err(name + " has a non-finite Sweep offset") }
+    .Ok(Adornments { sweep: travel, halo: halo })
+}
+
+fn build_relay(graph: &scene.Graph, nodes: &[]ecs.Entity, collision: &mut world.World, entity: ecs.Entity,
+    name: string) -> Result<Relay, string> {
+    match graph.shape(entity) {
+        .Some(.Sphere) => {},
+        _ => { return .Err(name + " must be a sphere") },
+    }
+    transform := pose(&graph.world(entity).matrix, name)?
+    size := transform.scale
+    if (size.x - size.y).abs() > size.x * 0.0001 || (size.x - size.z).abs() > size.x * 0.0001 {
+        return .Err(name + " needs uniform world scale")
+    }
+    details := adornments(graph, nodes, entity, name)?
+    // Scene spheres are unit radius before the model transform.
+    handle := collision.spawn(physics.sphere(transform.center, size.x, 0.0))
+    .Ok(Relay {
+        body: handle, core: entity, halo: details.halo, origin: graph.local(entity).position,
+        sweep: details.sweep, active: true
+    })
+}
+
+fn build_barrier(graph: &scene.Graph, collision: &mut world.World, entity: ecs.Entity, name: string) -> Result<Barrier, string> {
+    match graph.shape(entity) {
+        .Some(.Cube) => {},
+        _ => { return .Err(name + " must be a cube") },
+    }
+    transform := pose(&graph.world(entity).matrix, name)?
+    // Match the scene renderer's cube mesh, whose half-edge is 0.6.
+    cube := physics.box_body(transform.center, m.scale(transform.scale, 0.6), 0.0)
+    handle := collision.spawn_rigid(cube, quat.from_matrix(&transform.rigid))
+    .Ok(Barrier { entity: entity, body: handle })
+}
+
+fn scene_light(authored: Option<scene.Lighting>) -> gfx.Sky {
+    match authored {
+        .None => gfx.no_sky(),
+        .Some(sky) => {
+            sun := sky.sun.clone()
+            mut light := gfx.sky_params(sun.clone(), sky.sun_color, sky.zenith, sky.horizon,
+                m.identity().m, [sun[0], sun[1], sun[2], 0.0])
+            light.diffuse_fill = sky.diffuse_fill
+            light
+        },
+    }
+}
+
+pub fn load(text: string) -> Result<Course, string> {
+    document := codec.decode(text)?
+    nodes := document.graph.nodes()
+    mut collision := world.World::new(m.vec3(0.0, 0.0, 0.0))
+    mut targets: []Relay = []
+    mut barriers: []Barrier = []
+    mut camera: Option<input.Camera> = .None
+    for entity in &nodes {
+        name := document.graph.name(entity)
+        if name == "Spawn" {
+            if camera.is_some() { return .Err("expected exactly one Spawn camera") }
+            lens := match document.graph.camera(entity) {
+                .Some(value) => value,
+                .None => { return .Err("Spawn requires a camera") },
+            }
+            transform := pose(&document.graph.world(entity).matrix, name)?
+            camera = .Some(input.Camera::from_transform(&transform.rigid, lens.fov, lens.near_clip, lens.far_clip))
+        } else if document.graph.world(entity).visible {
+            if strings.starts_with(name, "Relay ") { targets.push(build_relay(&document.graph, &nodes, &mut collision, entity, name)?) }
+            else if strings.starts_with(name, "Barrier ") { barriers.push(build_barrier(&document.graph, &mut collision, entity, name)?) }
+        }
+    }
+    eye := match camera {
+        .Some(value) => value,
+        .None => { return .Err("expected a camera named Spawn") },
+    }
+    if targets.len == 0 { return .Err("the course needs at least one visible Relay sphere") }
+    light := scene_light(document.sky)
+    .Ok(Course {
+        graph: move document.graph, collision: move collision, targets: move targets, barriers: move barriers,
+        eye: eye, light: light
+    })
+}

@@ -1,0 +1,74 @@
+# Egna banor
+
+Från `examples/arcade` väljer du en egen bana med `--game SPEL --level FIL`.
+Spelet läser filen vid start. En relativ sökväg utgår från katalogen där
+spelet startas. Standardbanorna byggs in i programmet, så de fungerar även
+om binären startas från en annan katalog. Ändringar i standardfilerna kommer
+med vid nästa bygge.
+
+## Textbanor
+
+Varje rad ska ha lika många rutor och varje ruta är ett ASCII-tecken.
+Mellanslag räknas som rutor där spelet använder dem. LF och CRLF fungerar.
+Fel i en ruta visas som `fil:rad:kolumn` med numrering från 1.
+
+| Spel | Standardbanor | Tecken |
+| --- | --- | --- |
+| `sokoban` | `levels/parcel-receiving.txt`, `levels/parcel-dispatch.txt` | `#` vägg, mellanslag golv, `@` spelare, `$` låda, `.` mål, `*` låda på mål, `+` spelare på mål. En spelare och minst en låda, med lika många lådor som mål. |
+| `platformer` | `levels/signal-mooring.txt`, `levels/signal-breakwater.txt` | `-` luft, `#` plattform, `@` start och `>` mål. En start och ett mål, båda med plattform direkt under. |
+| `snake` | `assets/snake.map` | `.` golv, `#` hinder, `S` start. Sätt ut reläer `1`–`9` och sedan `a`, i följd från `1`. Lämna tre golvrutor till vänster om starten och en öppen ruta till höger. |
+| `breakout` | `assets/breakout.map` | `.` tom ruta, `#` vanligt block, `+` block som kräver två träffar. Minst ett block. |
+
+## Flytta starten i Parcel Works
+
+Kopiera den första banan.
+
+```sh
+cp levels/parcel-receiving.txt /tmp/parcel-egen.txt
+```
+
+Ersätt rad 5, `# @    #`, med `#  @   #`. Starta spelet och kontrollera att
+spelaren börjar en ruta längre åt höger.
+
+```sh
+dunder run --locked -- --game sokoban --level /tmp/parcel-egen.txt
+```
+
+## Flytta ett relä i Beacon
+
+Beacon läser Storm-dokument. Namnet ger vissa objekt en spelroll.
+`Spawn` är startkameran. Synliga sfärer med namn som börjar med `Relay `
+är reläer och måste ha samma världsskala längs alla axlar. Ett direkt barn
+som heter `Sweep` anger reläets rörelse från startläget. Synliga kuber med
+namn som börjar med `Barrier ` blockerar pulsen.
+
+Öppna den medföljande banan i en Studio-session från reporoten.
+
+```sh
+dunder run --locked -- --editor-headless --editor-session /tmp/beacon-session.json \
+  --document examples/arcade/levels/beacon.storm.json
+```
+
+Kör sedan följande från reporoten i en annan terminal. Kopiera id för
+`Relay Cyan` från första kommandots svar och sätt in det i stället för `ID`.
+
+```sh
+dunder run --locked -- --editor-session /tmp/beacon-session.json \
+  --editor-command '{"name":"editor_inspect","arguments":{}}'
+dunder run --locked -- --editor-session /tmp/beacon-session.json \
+  --editor-command '{"name":"editor_edit","arguments":{"id":"ID","position":[-2.2,1.58,-2.2]}}'
+dunder run --locked -- --editor-session /tmp/beacon-session.json \
+  --editor-command '{"name":"editor_save","arguments":{"path":"/tmp/beacon-egen.storm.json"}}'
+```
+
+Prova den sparade banan från `examples/arcade`. Den första demopulsen går
+rakt fram och träffar skölden när reläet har flyttats åt vänster.
+
+```sh
+dunder run --locked -- --game beacon --level /tmp/beacon-egen.storm.json \
+  --tick 9 --capture /tmp/beacon-egen.ppm
+```
+
+Rally- och glidflygbanorna byggs från koordinaterna i
+[`src/rally/course.ddr`](src/rally/course.ddr) respektive
+[`src/glider/course.ddr`](src/glider/course.ddr).

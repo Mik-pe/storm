@@ -1,0 +1,210 @@
+import gfx
+import storm.app
+import storm.ecs
+import storm.input
+import storm.math as m
+import storm.math.quat
+import storm.physics
+import storm.physics.world
+import storm.scene
+import storm.text
+import storm.time
+import storm.ui
+import storm.ui.layout
+import storm.ui.icons
+import .controls
+import .course3d as course
+import .marble_course as track
+
+pub struct Game {
+    graph_data: scene.Graph, stage: world.World, marks: track.Marks,
+    marble: ecs.Entity, stripe: ecs.Entity, body: world.BodyId,
+    previous: m.Vec3, tilt: m.Vec3, checkpoint: i32, falls: i32, elapsed: i32,
+    recovery: i32, finished: bool,
+}
+
+impl Game {
+    pub fn position(&self) -> m.Vec3 { self.stage.body(self.body).unwrap().position }
+    pub fn velocity(&self) -> m.Vec3 { self.stage.body(self.body).unwrap().velocity }
+    pub fn checkpoint_count(&self) -> i32 { self.checkpoint }
+    pub fn fall_count(&self) -> i32 { self.falls }
+    pub fn won(&self) -> bool { self.finished }
+}
+
+pub fn new() -> Game {
+    mut graph := scene.Graph::new()
+    mut stage := world.World::new(m.vec3(0.0, -12.0, 0.0))
+    marks := track.build(&mut graph, &mut stage)
+    start := track.reset_point(0)
+    marble := course.ball(&mut graph, start, track.RADIUS, scene.material(0.058, 0.18, 0.74, 1.0, 0.32, 0.19))
+    stripe := course.ring(&mut graph, start, 0.508, 0.031, track.signal(0.92, 0.71, 0.23))
+    mut sphere := physics.sphere(start, track.RADIUS, 1.0)
+    sphere.friction = 0.52
+    sphere.restitution = 0.14
+    id := stage.spawn_rigid(sphere, quat.identity())
+    _ := stage.set_continuous(id, true)
+    Game {
+        graph_data: move graph, stage: move stage, marks: marks, marble: marble, stripe: stripe, body: id,
+        previous: start, tilt: m.vec3(0.0, 0.0, 0.0), checkpoint: 0, falls: 0, elapsed: 0, recovery: 0, finished: false
+    }
+}
+
+fn steering(keys: &gfx.Input) -> m.Vec3 {
+    x := course.clamp(course.axis(keys, .D, .A) + course.axis(keys, .Right, .Left), -1.0, 1.0)
+    z := course.clamp(course.axis(keys, .S, .W) + course.axis(keys, .Down, .Up), -1.0, 1.0)
+    factor: f32 = if x != 0.0 && z != 0.0 { 0.70710678 } else { 1.0 }
+    m.vec3(x * factor, 0.0, z * factor)
+}
+
+fn recover(game: &mut Game) {
+    spot := track.reset_point(game.checkpoint)
+    still := m.vec3(0.0, 0.0, 0.0)
+    _ := game.stage.set_position(game.body, spot)
+    _ := game.stage.set_velocity(game.body, still)
+    _ := game.stage.set_angular_velocity(game.body, still)
+    _ := game.stage.set_orientation(game.body, quat.identity())
+    game.previous = spot
+    game.tilt = still
+    game.recovery = 94
+    game.falls += 1
+}
+
+fn near(body: &physics.Body, x: f32, z: f32, extent: f32) -> bool {
+    dx := body.position.x - x
+    dz := body.position.z - z
+    body.grounded && dx * dx + dz * dz <= extent * extent
+}
+
+fn progress(game: &mut Game, body: &physics.Body) {
+    if body.position.y < -5.0 { recover(&mut game); return }
+    if game.checkpoint == 0 && near(body, 0.0, -8.35, 1.14) {
+        game.checkpoint = 1
+        _ := game.graph_data.set_material(game.marks.checkpoints[0], track.signal(0.66, 0.94, 0.31))
+    } else if game.checkpoint == 1 && near(body, 8.0, -19.05, 1.18) {
+        game.checkpoint = 2
+        _ := game.graph_data.set_material(game.marks.checkpoints[1], track.signal(0.66, 0.94, 0.31))
+    }
+    if game.checkpoint == 2 && near(body, 8.0, -29.1, 1.22) {
+        game.finished = true
+        _ := game.graph_data.set_material(game.marks.goal, track.signal(0.92, 0.80, 0.23))
+    }
+}
+
+fn drive(game: &mut Game, keys: &gfx.Input) {
+    initial := game.stage.body(game.body).unwrap()
+    game.previous = initial.position
+    if game.recovery > 0 { game.recovery -= 1 }
+    desired := steering(keys)
+    game.tilt = m.add(m.scale(game.tilt, 0.83), m.scale(desired, 0.17))
+    _ := game.stage.set_gravity(m.vec3(game.tilt.x * 12.4, -12.0, game.tilt.z * 12.4))
+    speed := (initial.velocity.x * initial.velocity.x + initial.velocity.z * initial.velocity.z).sqrt()
+    brake := keys.down(.Space)
+    mut damp: f32 = if brake { 0.79 } else { 0.996 }
+    if speed > 6.15 && !brake { damp = 6.15 / speed }
+    _ := game.stage.set_velocity(game.body, m.vec3(initial.velocity.x * damp, initial.velocity.y, initial.velocity.z * damp))
+    if brake {
+        spin := game.stage.angular_velocity(game.body).unwrap()
+        _ := game.stage.set_angular_velocity(game.body, m.scale(spin, 0.76))
+    }
+    _ := game.stage.step(f32(time.TICK_SECONDS))
+    settled := game.stage.body(game.body).unwrap()
+    progress(&mut game, &settled)
+}
+
+fn sky() -> gfx.Sky {
+    sun := m.normalize(m.vec3(-0.54, 0.72, 0.43))
+    gfx.sky_params([sun.x, sun.y, sun.z, 2.7], [1.0, 0.88, 0.70, 1.0],
+        [0.16, 0.31, 0.39, 1.0], [0.64, 0.41, 0.34, 1.0], m.identity().m, [sun.x, sun.y, sun.z, 0.0])
+}
+
+fn camera(position: m.Vec3) -> input.Camera {
+    height := course.clamp(position.y, -2.8, 2.0)
+    eye := m.vec3(position.x + 6.7, height + 8.4, position.z + 9.8)
+    look := m.vec3(position.x + 0.8, height - 0.50, position.z - 4.2)
+    mut view := course.look(eye, look)
+    view.fov = 0.89
+    view.far_clip = 130.0
+    view
+}
+
+impl app.Project for Game {
+    fn graph(&self) -> &scene.Graph from self { &self.graph_data }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
+    fn restart(&mut self) { self = new() }
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if self.finished { return }
+        self.elapsed += 1
+        drive(&mut self, keys)
+    }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        current := self.position()
+        center := m.add(self.previous, m.scale(m.sub(current, self.previous), alpha))
+        self.graph_data.set_position(self.marble, center)
+        self.graph_data.set_position(self.stripe, center)
+        euler := quat.to_euler(self.stage.orientation(self.body).unwrap())
+        self.graph_data.set_angles(self.stripe, euler.x, euler.y, euler.z)
+        self.graph_data.propagate()
+        view := camera(center)
+        mut light := sky()
+        sun := m.vec3(light.sun[0], light.sun[1], light.sun[2])
+        focus := m.add(center, m.vec3(1.7, -2.0, -5.0))
+        light.light_vp = app.shadow_view(sun, focus, 27.0).m
+        light.light_dir_c = [sun.x, sun.y, sun.z, m.dot(focus, sun) + 45.0]
+        mut output := app.Output::new(&view, f32(frame.width.max(1)) / f32(frame.height.max(1)), light)
+        output.shadows = true
+        output.finish = gfx.PostProcess { antialias: true, strength: 0.0 }
+        output
+    }
+    fn wants_hud(&self) -> bool { true }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        hud(&mut canvas, atlas, frame, &self)
+    }
+}
+
+fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &Game) -> app.Action {
+    base := ui.rgba(0.14, 0.095, 0.089, 0.94)
+    ink := ui.rgb(0.98, 0.91, 0.80)
+    gold := ui.rgb(0.99, 0.73, 0.35)
+    quiet := ui.rgb(0.82, 0.69, 0.60)
+    header := course.clamp(frame.width - 32.0, 0.0, 286.0)
+    stacked := frame.width < 586.0
+    head_height: f32 = if stacked { 110.0 } else { 88.0 }
+    canvas.smooth_rounded_rect(16.0, 16.0, header, head_height, 8.0, &base)
+    course.caption(&mut canvas, atlas, "MARBLE", 30.0, 28.0, header - 28.0, 0.96, &ink)
+    line := game.checkpoint.str() + " / 2 checkpoints   |   " + game.falls.str() + " falls"
+    course.caption(&mut canvas, atlas, line, 30.0, 64.0, header - 28.0, 0.69, &gold)
+    mut status := "Follow the lit track"
+    if frame.paused { status = "Paused" }
+    else if game.finished { status = "Course complete in " + (game.elapsed / time.TICK_RATE).str() + " s" }
+    else if game.recovery > 0 { status = "Back at the last checkpoint" }
+    if stacked { course.caption(&mut canvas, atlas, status, 30.0, 91.0, header - 28.0, 0.65, &ink) }
+    else {
+        canvas.smooth_rounded_rect(frame.width - 267.0, 16.0, 251.0, 43.0, 7.0, &base)
+        course.caption(&mut canvas, atlas, status, frame.width - 254.0, 26.0, 223.0, 0.68, &ink)
+    }
+    foot := frame.height - 55.0
+    canvas.smooth_rounded_rect(16.0, foot, frame.width - 32.0, 40.0, 7.0, &base)
+    action := layout.rect(frame.width - 112.0, foot + 4.0, 92.0, 32.0)
+    hot := action.contains(frame.pointer.x, frame.pointer.y)
+    fill := if hot { ui.rgb(0.42, 0.25, 0.15) } else { ui.rgb(0.27, 0.17, 0.12) }
+    canvas.smooth_rounded_rect(action.x, action.y, action.w, action.h, 5.0, &fill)
+    icons.paint(&mut canvas, .Redo, layout.rect(action.x + 6.0, action.y + 8.0, 16.0, 16.0), &gold)
+    course.caption(&mut canvas, atlas, "Restart", action.x + 26.0, action.y + 6.0, 60.0, 0.65, &ink)
+    instruction := if frame.width >= 590.0 { "WASD or arrows steer / Space brake / Q pause / Esc leave" }
+    else if frame.width >= 420.0 { "WASD steer / Space brake / Q pause / Esc leave" }
+    else if frame.width >= 360.0 { "WASD / Space / Q / Esc" }
+    else { "Esc leave" }
+    course.caption(&mut canvas, atlas, instruction, 28.0, foot + 10.0,
+        action.x - 35.0, 0.69, &quiet)
+    if hot && frame.pointer.pressed { .Restart } else { .Idle }
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    mut keys := gfx.Input::empty()
+    if tick < 157 { keys.held = gfx.key_bit(.W) }
+    else if tick < 185 { keys.held = gfx.key_bit(.Space) }
+    else if tick < 282 { keys.held = gfx.key_bit(.D) }
+    else if tick < 308 { keys.held = gfx.key_bit(.Space) }
+    else { keys.held = gfx.key_bit(.W) }
+    keys
+}

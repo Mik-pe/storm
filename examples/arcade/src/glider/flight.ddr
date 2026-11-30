@@ -1,0 +1,86 @@
+import gfx
+import storm.math as core
+import ..course3d
+import ..vehicles as shared
+import .course
+
+const DT: f32 = 1.0 / 60.0
+
+pub enum Status { Flying, Finished, Crashed }
+
+pub struct Flight {
+    position: core.Vec3, previous: core.Vec3,
+    yaw: f32, last_yaw: f32, pitch: f32, last_pitch: f32, bank: f32, last_bank: f32,
+    speed: f32, charge: f32, boosting: bool, sinking: bool, ticks: i32, ring: i32, status: Status,
+}
+
+pub fn new() -> Flight {
+    spawn := course.origin()
+    Flight { position: spawn, previous: spawn, yaw: 0.0, last_yaw: 0.0, pitch: 0.0, last_pitch: 0.0,
+        bank: 0.0, last_bank: 0.0, speed: 15.8, charge: 1.0, boosting: false, sinking: false,
+        ticks: 0, ring: 0, status: .Flying }
+}
+
+pub fn step(state: &mut Flight, air: &course.Airspace, keys: &gfx.Input) {
+    state.previous = state.position
+    state.last_yaw = state.yaw
+    state.last_pitch = state.pitch
+    state.last_bank = state.bank
+    if state.status != .Flying { return }
+    state.ticks += 1
+    if state.ticks >= 4200 || state.position.y > 76.0 || state.position.z < -220.0 || state.position.z > 70.0 || state.position.x.abs() > 105.0 {
+        state.status = .Crashed
+        state.boosting = false
+        return
+    }
+    bank := shared.axis(keys, .D, .Right, .A, .Left)
+    elevator := shared.axis(keys, .W, .Up, .S, .Down)
+    state.bank += (bank * 0.67 - state.bank) * 0.094
+    state.pitch += (elevator * 0.49 - state.pitch) * 0.073
+    state.sinking = state.speed < 8.8
+    control: f32 = if state.sinking { 0.47 } else { 1.0 }
+    state.yaw += state.bank * control * (0.77 + state.speed * 0.013) * DT
+    state.boosting = keys.down(.Space) && state.charge > 0.0
+    if state.boosting { state.charge = course3d.clamp(state.charge - DT * 0.23, 0.0, 1.0) }
+
+    // Diving trades altitude for speed. Pulling up or banking hard burns momentum.
+    boost: f32 = if state.boosting { 6.1 } else { 0.0 }
+    drag := (state.speed - 15.2) * 0.43 + state.bank.abs() * 0.78
+    state.speed = course3d.clamp(state.speed + (boost - state.pitch.sin() * 9.6 - drag) * DT, 5.8, 31.0)
+    sink := 0.77 + state.bank.abs() * 0.91 + course3d.clamp((10.0 - state.speed) * 1.15, 0.0, 7.0)
+    flat := shared.heading(state.yaw)
+    motion := core.add(core.scale(flat, state.pitch.cos() * state.speed), core.vec3(0.0, state.pitch.sin() * state.speed - sink, 0.0))
+    state.position = core.add(state.position, core.scale(motion, DT))
+    if state.position.y <= course.terrain(air, state.position) + 0.35 {
+        state.status = .Crashed
+        state.boosting = false
+        return
+    }
+    if course.crossed(&air.rings[state.ring], state.previous, state.position) {
+        state.ring += 1
+        state.charge = course3d.clamp(state.charge + 0.34, 0.0, 1.0)
+        if state.ring == air.rings.len {
+            state.status = .Finished
+            state.boosting = false
+        }
+    }
+}
+
+pub fn guide(state: &Flight, air: &course.Airspace) -> gfx.Input {
+    mut keys := gfx.Input::empty()
+    if state.status != .Flying { return keys }
+    ring := &air.rings[state.ring]
+    target := core.add(ring.center, core.scale(ring.normal, 1.1))
+    delta := core.sub(target, state.position)
+    ahead := core.dot(delta, shared.heading(state.yaw))
+    turn: f32 = core.dot(delta, shared.right(state.yaw)) / (if ahead > 3.0 { ahead } else { 3.0 })
+    // Bank anticipates angular drift while held keys produce discrete inputs.
+    correction := turn - 0.32 * state.bank
+    if correction > 0.047 { keys.held = gfx.key_bit(.D) }
+    if correction < -0.047 { keys.held = gfx.key_bit(.A) }
+    pitch := shared.elevation(delta) + 0.075
+    if pitch > 0.038 { keys.held = keys.held.bit_or(gfx.key_bit(.W)) }
+    if pitch < -0.035 { keys.held = keys.held.bit_or(gfx.key_bit(.S)) }
+    if (delta.y > 2.0 && state.speed < 18.6) || state.ticks < 100 { keys.held = keys.held.bit_or(gfx.key_bit(.Space)) }
+    keys
+}

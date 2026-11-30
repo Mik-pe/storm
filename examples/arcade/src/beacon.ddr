@@ -1,0 +1,265 @@
+import gfx
+import storm.app
+import storm.ecs
+import storm.input
+import storm.math as m
+import storm.physics.world
+import storm.scene
+import storm.text
+import storm.time
+import storm.ui
+import storm.ui.layout
+import storm.ui.icons
+import .course3d as course
+import .controls
+import .beacon_scene as authored
+
+const DEFAULT_LEVEL: string = @embed_file("levels/beacon.storm.json")
+const PERIOD: i32 = 9
+const LIMIT: i32 = 45 * time.TICK_RATE
+const DECK_SPEED: f32 = 3.6
+const POINTER_RATE: f32 = 0.0038
+
+@derive(Eq)
+pub enum Outcome { Ready, Running, Linked, Expired }
+@derive(Eq)
+pub enum Pulse { None, Relay, Blocked, Miss }
+
+pub struct Game {
+    graph_data: scene.Graph, collision: world.World, targets: []authored.Relay, barriers: []authored.Barrier, flash: ecs.Entity,
+    eye: input.Camera, spawn: m.Vec3, light: gfx.Sky, source: string, level: string,
+    elapsed: i32, linked: i32, cooldown: i32, feedback: i32,
+    phase: Outcome, last: Pulse, drag: bool, over_restart: bool,
+}
+
+impl Game {
+    pub fn outcome(&self) -> Outcome { self.phase }
+    pub fn linked_count(&self) -> i32 { self.linked }
+    pub fn relay_count(&self) -> i32 { self.targets.len }
+    pub fn elapsed_ticks(&self) -> i32 { self.elapsed }
+    pub fn last_pulse(&self) -> Pulse { self.last }
+    pub fn camera(&self) -> input.Camera { self.eye.clone() }
+    pub fn relay_position(&self, index: i32) -> m.Vec3 {
+        authored.position(&self.graph_data.world(self.targets[index].core).matrix)
+    }
+}
+
+fn luminous(color: [f32; 3], brightness: f32) -> scene.Material {
+    scene.emissive_material(color[0], color[1], color[2], 1.0, 0.04, 0.36, brightness)
+}
+
+pub fn new() -> Game {
+    from_level("levels/beacon.storm.json", DEFAULT_LEVEL).unwrap()
+}
+
+pub fn from_level(source: string, text: string) -> Result<Game, string> {
+    file := match authored.load(text) {
+        .Ok(level) => move level,
+        .Err(error) => { return .Err(source + ": " + error) },
+    }
+    mut graph := move file.graph
+    spark := course.ball(&mut graph, m.vec3(0.0, 0.0, 0.0), 0.12, luminous([0.75, 1.0, 0.96], 0.86))
+    graph.set_visible(spark, false)
+    graph.propagate()
+    spawn := file.eye.position
+    .Ok(Game {
+        graph_data: move graph, collision: move file.collision, targets: move file.targets, barriers: move file.barriers, flash: spark,
+        eye: file.eye, spawn: spawn, light: file.light, source: source.clone(), level: text.clone(),
+        elapsed: 0, linked: 0, cooldown: 0, feedback: 0, phase: .Ready, last: .None, drag: false, over_restart: false
+    })
+}
+
+fn sync(game: &mut Game) {
+    wave := (f32(game.elapsed) * 0.034).sin()
+    mut moved := false
+    for relay in &game.targets {
+        if !relay.active || m.dot(relay.sweep, relay.sweep) == 0.0 { continue }
+        game.graph_data.set_position(relay.core, m.add(relay.origin, m.scale(relay.sweep, wave)))
+        moved = true
+    }
+    if !moved { return }
+    game.graph_data.propagate()
+    for target in &game.targets {
+        if target.active {
+            _ := game.collision.set_position(target.body, authored.position(&game.graph_data.world(target.core).matrix))
+        }
+    }
+    // A barrier may be attached to a moving relay. The only runtime change
+    // is translation, so its authored rotation and box dimensions still apply.
+    for barrier in &game.barriers {
+        _ := game.collision.set_position(barrier.body, authored.position(&game.graph_data.world(barrier.entity).matrix))
+    }
+}
+
+fn pulse(game: &mut Game) {
+    game.cooldown = PERIOD
+    game.feedback = 68
+    game.last = .Miss
+    direction := game.eye.forward()
+    match game.collision.raycast(game.eye.position, m.scale(direction, 42.0)) {
+        .None => {},
+        .Some(hit) => {
+            game.graph_data.set_position(game.flash, m.add(hit.point, m.scale(direction, -0.16)))
+            game.graph_data.set_visible(game.flash, true)
+            game.last = .Blocked
+            for i in 0..game.targets.len {
+                target := &mut game.targets[i]
+                if !target.active || hit.body.index != target.body.index || hit.body.generation != target.body.generation { continue }
+                target.active = false
+                _ := game.collision.remove(target.body)
+                _ := game.graph_data.set_material(target.core, luminous([0.22, 0.76, 0.60], 0.45))
+                match target.halo {
+                    .Some(halo) => { _ := game.graph_data.set_material(halo, luminous([0.18, 0.56, 0.49], 0.30)) },
+                    .None => {},
+                }
+                game.linked += 1
+                game.last = .Relay
+                if game.linked == game.targets.len { game.phase = .Linked }
+                break
+            }
+        },
+    }
+}
+
+fn drive(game: &mut Game, keys: &gfx.Input) {
+    if keys.button_hit(.Right) { game.drag = true }
+    if !keys.button_down(.Right) { game.drag = false }
+    yaw_key := course.axis(keys, .Right, .Left)
+    pitch_key := course.axis(keys, .Up, .Down)
+    dx := if game.drag && keys.mouse.dx.is_finite() { keys.mouse.dx } else { f32(0.0) }
+    dy := if game.drag && keys.mouse.dy.is_finite() { keys.mouse.dy } else { f32(0.0) }
+    game.eye.yaw = (game.eye.yaw + 0.025 * yaw_key + dx * POINTER_RATE) % 6.2831853
+    game.eye.pitch = course.clamp(game.eye.pitch + 0.022 * pitch_key - dy * POINTER_RATE, -0.65, 0.65)
+    sideways := course.axis(keys, .D, .A)
+    forwards := course.axis(keys, .W, .S)
+    cos := game.eye.yaw.cos()
+    sin := game.eye.yaw.sin()
+    length: f32 = if sideways != 0.0 && forwards != 0.0 { 1.41421356 } else { 1.0 }
+    step := DECK_SPEED * f32(time.TICK_SECONDS) / length
+    game.eye.position.x = course.clamp(game.eye.position.x + (cos * sideways + sin * forwards) * step,
+        game.spawn.x - 5.9, game.spawn.x + 5.9)
+    game.eye.position.z = course.clamp(game.eye.position.z + (sin * sideways - cos * forwards) * step,
+        game.spawn.z - 4.2, game.spawn.z + 1.1)
+}
+
+impl app.Project for Game {
+    fn graph(&self) -> &scene.Graph from self { &self.graph_data }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        controls.commands(keys, move action)
+    }
+    fn restart(&mut self) { self = from_level(self.source.clone(), self.level.clone()).unwrap() }
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        self.over_restart = restart_button(f32(frame.width), f32(frame.height)).contains(frame.input.mouse.x, frame.input.mouse.y)
+    }
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if self.phase == .Expired || self.phase == .Linked { return }
+        shot := keys.hit(.Space) || (keys.button_hit(.Left) && !self.over_restart)
+        if self.phase == .Ready {
+            if !shot && keys.held == 0 && !keys.button_down(.Right) { return }
+            self.phase = .Running
+        }
+        drive(&mut self, keys)
+        self.elapsed += 1
+        if self.feedback > 0 { self.feedback -= 1 }
+        if self.cooldown > 0 {
+            self.cooldown -= 1
+            if self.cooldown == 0 { self.graph_data.set_visible(self.flash, false) }
+        }
+        sync(&mut self)
+        if shot && self.cooldown == 0 { pulse(&mut self) }
+        if self.elapsed >= LIMIT && self.phase == .Running { self.phase = .Expired }
+    }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        self.graph_data.propagate()
+        mut output := app.Output::new(&self.eye, f32(frame.width.max(1)) / f32(frame.height.max(1)), self.light.clone())
+        output.finish = gfx.PostProcess { antialias: true, strength: 0.0 }
+        output
+    }
+    fn wants_hud(&self) -> bool { true }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        hud(&mut canvas, atlas, frame, &self)
+    }
+}
+
+fn restart_button(width: f32, height: f32) -> layout.Rect {
+    layout.rect(width - 118.0, height - 51.0, 98.0, 32.0)
+}
+
+fn status(game: &Game, paused: bool) -> string {
+    if paused { return "Paused" }
+    if game.phase == .Linked { return "All relays linked" }
+    if game.phase == .Expired { return "Signal window closed" }
+    if game.feedback > 0 && game.last == .Blocked { return "Blocked. Move to find a clear angle." }
+    if game.feedback > 0 && game.last == .Relay { return "Relay linked" }
+    if game.feedback > 0 && game.last == .Miss { return "No relay in line" }
+    "Link all relays"
+}
+
+fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &Game) -> app.Action {
+    base := ui.rgba(0.067, 0.055, 0.15, 0.94)
+    ink := ui.rgb(0.87, 0.94, 1.0)
+    accent := ui.rgb(0.37, 0.88, 0.98)
+    faint := ui.rgb(0.67, 0.70, 0.86)
+    available := frame.width - 32.0
+    header := course.clamp(available, 0.0, 330.0)
+    stacked := frame.width < 640.0
+    header_height: f32 = if stacked { 103.0 } else { 78.0 }
+    canvas.smooth_rounded_rect(16.0, 16.0, header, header_height, 8.0, &base)
+    course.caption(&mut canvas, atlas, "BEACON", 29.0, 26.0, header - 24.0, 0.96, &ink)
+    count := game.linked.str() + " / " + game.relay_count().str() + " relays"
+    remaining := (LIMIT - game.elapsed + time.TICK_RATE - 1) / time.TICK_RATE
+    course.caption(&mut canvas, atlas, count + "   /   " + remaining.str() + " s", 29.0, 59.0, header - 24.0, 0.68, &accent)
+    title := status(game, frame.paused)
+    if stacked { course.caption(&mut canvas, atlas, title, 29.0, 86.0, header - 24.0, 0.62, &ink) }
+    else {
+        canvas.smooth_rounded_rect(frame.width - 302.0, 16.0, 286.0, 43.0, 7.0, &base)
+        course.caption(&mut canvas, atlas, title, frame.width - 289.0, 27.0, 258.0, 0.69, &ink)
+    }
+    cx := frame.width * 0.5
+    cy := frame.height * 0.5
+    reticle := if game.cooldown > 0 && game.last == .Relay { accent } else { ink }
+    canvas.rect(cx - 10.0, cy - 0.7, 7.0, 1.4, &reticle)
+    canvas.rect(cx + 3.0, cy - 0.7, 7.0, 1.4, &reticle)
+    canvas.rect(cx - 0.7, cy - 10.0, 1.4, 7.0, &reticle)
+    canvas.rect(cx - 0.7, cy + 3.0, 1.4, 7.0, &reticle)
+    foot := frame.height - 55.0
+    canvas.smooth_rounded_rect(16.0, foot, available, 40.0, 7.0, &base)
+    action := restart_button(frame.width, frame.height)
+    hot := action.contains(frame.pointer.x, frame.pointer.y)
+    fill := if hot { ui.rgb(0.22, 0.28, 0.43) } else { ui.rgb(0.14, 0.18, 0.31) }
+    canvas.smooth_rounded_rect(action.x, action.y, action.w, action.h, 5.0, &fill)
+    icons.paint(&mut canvas, .Redo, layout.rect(action.x + 6.0, action.y + 8.0, 16.0, 16.0), &accent)
+    course.caption(&mut canvas, atlas, "Restart", action.x + 26.0, action.y + 6.0, 66.0, 0.65, &ink)
+    instruction := if frame.width >= 920.0 { "WASD move / Arrows or right drag aim / Space or click pulse / Q pause / Esc leave" }
+    else if frame.width >= 500.0 { "WASD move / Arrows aim / Space pulse / Esc leave" }
+    else if frame.width >= 400.0 { "WASD / Arrows / Space / Q / Esc" }
+    else { "Esc leave" }
+    course.caption(&mut canvas, atlas, instruction,
+        27.0, foot + 10.0, action.x - 35.0, 0.66, &faint)
+    if hot && frame.pointer.pressed { .Restart } else { .Idle }
+}
+
+fn aim(keys: &mut gfx.Input, dx: f32, dy: f32, pulse: bool) {
+    keys.mouse.buttons = gfx.button_bit(.Right)
+    keys.mouse.pressed = gfx.button_bit(.Right)
+    keys.mouse.dx = dx
+    keys.mouse.dy = dy
+    if pulse { keys.pressed = gfx.key_bit(.Space) }
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    mut keys := gfx.Input::empty()
+    // Replay the same pointer deltas against the document loaded by the
+    // launcher. A moved relay changes the result of an unchanged pulse.
+    match tick {
+        8 => { keys.pressed = gfx.key_bit(.Space) },
+        22 => { aim(&mut keys, 59.779, -6.044, true) },
+        34 => { aim(&mut keys, -59.779, 6.044, false) },
+        111 => { aim(&mut keys, 57.202, -0.631, true) },
+        131 => { aim(&mut keys, -70.284, -12.435, true) },
+        153 => { aim(&mut keys, 139.090, 0.644, true) },
+        _ => {},
+    }
+    if tick >= 40 && tick < 100 { keys.held = gfx.key_bit(.A) }
+    keys
+}
