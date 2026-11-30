@@ -1,0 +1,149 @@
+import ..math as core
+import ..scene
+import .light_transport as transport
+import std.array
+import std.math
+
+// Estimate how much of the current image samples each probe. Only the motion
+// scheduler consumes these weights. The final irradiance remains camera independent.
+const COLUMNS: i32 = 24
+const ROWS: i32 = 16
+
+pub struct Support { total: f32, receiver: i32, share: f32 }
+struct Observation { probe: i32, receiver: i32, weight: f32 }
+struct Estimate { probes: []Support, surfaces: []Observation }
+
+fn bound(value: f32, count: i32) -> f32 { f32(math.clamp(f64(value), 0.0, f64(count - 1))) }
+
+fn smooth(value: f32) -> f32 {
+    t := f32(math.clamp(f64(value), 0.0, 1.0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn accumulate(estimate: &mut Estimate, volume: &scene.ProbeVolume, position: core.Vec3, normal: core.Vec3, diffuse: f32, receiver: i32) {
+    grid := core.scale(core.sub(position, volume.origin), 1.0 / volume.spacing)
+    nx := volume.counts[0]
+    ny := volume.counts[1]
+    nz := volume.counts[2]
+    bounded := core.vec3(bound(grid.x, nx), bound(grid.y, ny), bound(grid.z, nz))
+    influence := 1.0 - smooth(2.0 * core.length(core.sub(grid, bounded)))
+    if influence <= 0.0 { return }
+    // Same surface offset and front-facing trilinear support as the fragment lookup.
+    x := bound(grid.x + 0.1 * normal.x, nx)
+    y := bound(grid.y + 0.1 * normal.y, ny)
+    z := bound(grid.z + 0.1 * normal.z, nz)
+    ix := i32(x)
+    iy := i32(y)
+    iz := i32(z)
+    mut corners: [f32; 8] = [0.0; 8]
+    mut total: f32 = 0.0
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                if ix + dx >= nx || iy + dy >= ny || iz + dz >= nz { continue }
+                tx := 1.0 - (x - f32(ix + dx)).abs()
+                ty := 1.0 - (y - f32(iy + dy)).abs()
+                tz := 1.0 - (z - f32(iz + dz)).abs()
+                toward := core.sub(core.vec3(f32(ix + dx), f32(iy + dy), f32(iz + dz)), grid)
+                facing := core.dot(normal, toward) / f32(math.max(0.0001, f64(core.length(toward))))
+                weight := tx * ty * tz * smooth((facing + 0.2) / 0.3)
+                corners[dx + 2 * dy + 4 * dz] = weight
+                total += weight
+            }
+        }
+    }
+    if total <= 0.0 { return }
+    for i in 0..8 {
+        if corners[i] > 0.0 {
+            slot := ix + i % 2 + nx * (iy + i / 2 % 2 + ny * (iz + i / 4))
+            weight := diffuse * influence * corners[i] / total
+            estimate.probes[slot].total += weight
+            if receiver >= 0 && weight > 0.0 { estimate.surfaces.push(Observation { probe: slot, receiver: receiver, weight: weight }) }
+        }
+    }
+}
+
+fn receiver_group(instance: i32, grouped: bool, moving: &[]transport.Motion) -> i32 {
+    if !grouped { return -1 }
+    for edit in moving { if edit.instance == instance { return -1 } }
+    instance
+}
+
+fn measure(world: &transport.World, volume: &scene.ProbeVolume, inverse_projection: &core.Mat4, eye: core.Vec3,
+    grouped: bool, moving: &[]transport.Motion) -> Estimate {
+    mut estimate := Estimate { probes: [], surfaces: [] }
+    if !volume.valid() { return estimate }
+    array.resize(&mut estimate.probes, volume.counts[0] * volume.counts[1] * volume.counts[2],
+        Support { total: 0.0, receiver: -1, share: 0.0 })
+    m := &inverse_projection.m
+    for row in 0..ROWS {
+        for col in 0..COLUMNS {
+            x := (f32(col) + 0.5) * 2.0 / f32(COLUMNS) - 1.0
+            y := (f32(row) + 0.5) * 2.0 / f32(ROWS) - 1.0
+            // The camera's rotation-only inverse keeps the same xyz along a
+            // perspective ray. Its w at clip z=0 and z=1 sets the depth range.
+            direction := core.vec3(
+                m[0] * x + m[4] * y + m[8] + m[12],
+                m[1] * x + m[5] * y + m[9] + m[13],
+                m[2] * x + m[6] * y + m[10] + m[14])
+            span := core.length(direction)
+            near_w := m[3] * x + m[7] * y + m[15]
+            far_w := near_w + m[11]
+            if span <= 0.0 || near_w <= 0.0 { continue }
+            dir := core.scale(direction, 1.0 / span)
+            near := span / near_w
+            // Very far perspective planes can round to infinite distance.
+            far := if far_w > 0.0 { span / far_w } else { f32(3.402823466e38) }
+            match world.cast_visible(eye, dir, near, far) {
+                .Some(hit) => {
+                    normal := world.hit_normal(hit)
+                    albedo := world.hit_surface(hit).diffuse
+                    diffuse := f32(math.max(f64(albedo.x), math.max(f64(albedo.y), f64(albedo.z))))
+                    if diffuse > 0.0 {
+                        receiver := receiver_group(hit.instance_index(), grouped, moving)
+                        accumulate(&mut estimate, volume, world.hit_position(hit, eye, dir), normal, diffuse, receiver)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    estimate
+}
+
+fn receiver_order(a: &Observation, b: &Observation) -> Ordering {
+    if a.receiver < b.receiver { return .Less }
+    if a.receiver > b.receiver { return .Greater }
+    if a.probe < b.probe { .Less } else if a.probe > b.probe { .Greater } else { .Equal }
+}
+
+// Measure an object's share separately so a large floor cannot hide smaller receivers.
+pub fn supports(world: &transport.World, volume: &scene.ProbeVolume, inverse_projection: &core.Mat4, eye: core.Vec3,
+    grouped: bool, moving: &[]transport.Motion) -> []Support {
+    mut estimate := measure(world, volume, inverse_projection, eye, grouped, moving)
+    array.sort_by(&mut estimate.surfaces, receiver_order)
+    mut first := 0
+    while first < estimate.surfaces.len {
+        receiver := estimate.surfaces[first].receiver
+        mut last := first
+        mut total: f32 = 0.0
+        while last < estimate.surfaces.len && estimate.surfaces[last].receiver == receiver {
+            total += estimate.surfaces[last].weight
+            last += 1
+        }
+        while first < last {
+            probe := estimate.surfaces[first].probe
+            mut weight: f32 = 0.0
+            while first < last && estimate.surfaces[first].probe == probe {
+                weight += estimate.surfaces[first].weight
+                first += 1
+            }
+            share := weight / total
+            if share > estimate.probes[probe].share {
+                estimate.probes[probe].receiver = receiver
+                estimate.probes[probe].share = share
+            }
+        }
+    }
+    estimate.probes
+}

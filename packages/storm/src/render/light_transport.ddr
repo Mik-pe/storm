@@ -66,6 +66,15 @@ pub struct Surface {
 pub struct Bounds { low: core.Vec3, high: core.Vec3 }
 
 impl Bounds {
+    pub fn contains(&self, point: core.Vec3) -> bool {
+        point.x >= self.low.x && point.x <= self.high.x && point.y >= self.low.y && point.y <= self.high.y &&
+            point.z >= self.low.z && point.z <= self.high.z
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        Self { low: min_position(self.low, other.low), high: max_position(self.high, other.high) }
+    }
+
     pub fn intersects_segment(&self, start: core.Vec3, end: core.Vec3) -> bool {
         mut interval := Interval { near: 0.0, far: 1.0 }
         box_interval(&self, &ray(start, core.sub(end, start)), &mut interval)
@@ -145,6 +154,7 @@ struct Mesh {
 struct Inverse {
     rows: [core.Vec3; 3],
     normal_rows: [core.Vec3; 3],
+    mirrored: bool,
 }
 
 enum Pose {
@@ -268,7 +278,7 @@ fn invert(model: &core.Mat4) -> Option<Inverse> {
     normal_rows: [core.Vec3; 3] = [core.vec3(f32(a[0] / scale), f32(b[0] / scale), f32(c[0] / scale)),
         core.vec3(f32(a[1] / scale), f32(b[1] / scale), f32(c[1] / scale)),
         core.vec3(f32(a[2] / scale), f32(b[2] / scale), f32(c[2] / scale))]
-    .Some(Inverse { rows: rows, normal_rows: normal_rows })
+    .Some(Inverse { rows: rows, normal_rows: normal_rows, mirrored: det < 0.0 })
 }
 
 fn affine_extent(bounds: &Bounds, model: &core.Mat4, row: i32) -> [f32; 2] {
@@ -446,11 +456,12 @@ struct Ray { origin: core.Vec3, direction: core.Vec3, inverse: core.Vec3 }
 pub opaque struct Hit { distance: f32, instance: i32, triangle: i32 }
 
 impl Hit {
+    pub fn instance_index(&self) -> i32 { self.instance }
     pub fn instance_bit(&self) -> u64 { instance_bit(self.instance) }
 }
 struct Interval { near: f32, far: f32 }
 enum RayPurpose { Probe, From(i32, i32, bool) }
-struct TraceFilter { instance: i32, triangle: i32, any: bool }
+struct TraceFilter { instance: i32, triangle: i32, any: bool, near: f32, facing: f32 }
 
 struct DirectionSample {
     direction: core.Vec3,
@@ -646,8 +657,11 @@ impl Mesh {
                     distance := intersection(&self.triangles[triangle], ray, hit.distance)
                     // Coincident geometry resolves by slot and source triangle,
                     // independent of tree order after unrelated instances move.
-                    if distance < hit.distance || (distance == hit.distance && hit.instance >= 0 &&
-                        (slot < hit.instance || (slot == hit.instance && triangle < hit.triangle))) {
+                    if distance == RAY_LIMIT { continue }
+                    if distance < hit.distance || hit.instance < 0 || slot < hit.instance ||
+                        (slot == hit.instance && triangle < hit.triangle) {
+                        if filter.facing != 0.0 && (distance < filter.near ||
+                            filter.facing * core.dot(self.triangles[triangle].normal, ray.direction) >= 0.0) { continue }
                         hit.distance = distance
                         hit.instance = slot
                         hit.triangle = triangle
@@ -692,6 +706,11 @@ impl Mesh {
 }
 
 impl World {
+    pub fn is_emitter(&self, slot: i32) -> bool {
+        light := self.instances[slot].surface.emission
+        light.x > 0.0 || light.y > 0.0 || light.z > 0.0
+    }
+
     pub fn instance_bounds(&self, slot: i32) -> Option<Bounds> { self.instances[slot].bounds.clone() }
 
     // Slots retain the order of builder calls. A transform change can reuse
@@ -741,13 +760,17 @@ impl World {
     }
 
     fn trace(&self, ray: &Ray, purpose: RayPurpose) -> Hit {
-        mut hit := Hit { distance: RAY_LIMIT, instance: -1, triangle: -1 }
-        if self.hierarchy.nodes.len > 0 && box_entry(&self.hierarchy.nodes[0].bounds, ray, hit.distance) < hit.distance {
-            filter := match purpose {
-                .Probe => TraceFilter { instance: -1, triangle: -1, any: false },
-                .From(slot, triangle, any) => TraceFilter { instance: slot, triangle: triangle, any: any },
-            }
-            self.visit(0, ray, &filter, &mut hit)
+        filter := match purpose {
+            .Probe => TraceFilter { instance: -1, triangle: -1, any: false, near: 0.0, facing: 0.0 },
+            .From(slot, triangle, any) => TraceFilter { instance: slot, triangle: triangle, any: any, near: 0.0, facing: 0.0 },
+        }
+        self.trace_range(ray, &filter, RAY_LIMIT)
+    }
+
+    fn trace_range(&self, ray: &Ray, filter: &TraceFilter, far: f32) -> Hit {
+        mut hit := Hit { distance: far, instance: -1, triangle: -1 }
+        if self.hierarchy.nodes.len > 0 && reaches_hit(box_entry(&self.hierarchy.nodes[0].bounds, ray, far), far) {
+            self.visit(0, ray, filter, &mut hit)
         }
         hit
     }
@@ -787,7 +810,13 @@ impl World {
                 local := ray(linear(&inverse.rows, relative), linear(&inverse.rows, world_ray.direction))
                 mesh := &self.meshes[instance.mesh]
                 if reaches_hit(box_entry(&mesh.hierarchy.nodes[0].bounds, &local, hit.distance), hit.distance) {
-                    mesh.visit(0, &local, slot, filter, &mut hit)
+                    if filter.facing != 0.0 && inverse.mirrored {
+                        // A mirrored model reverses raster winding, even when
+                        // its shading normal is kept in the original hemisphere.
+                        mut local_filter := filter.clone()
+                        local_filter.facing = -filter.facing
+                        mesh.visit(0, &local, slot, &local_filter, &mut hit)
+                    } else { mesh.visit(0, &local, slot, filter, &mut hit) }
                 }
             },
             .Baked(mesh) => { mesh.visit(0, world_ray, slot, filter, &mut hit) },
@@ -868,6 +897,14 @@ impl World {
 
     pub fn cast(&self, origin: core.Vec3, direction: core.Vec3) -> Option<Hit> {
         hit := self.trace(&ray(origin, direction), .Probe)
+        if hit.instance >= 0 { .Some(hit) } else { .None }
+    }
+
+    // Clip distances are parameters along the same ray as the returned hit.
+    pub fn cast_visible(&self, origin: core.Vec3, direction: core.Vec3, near: f32, far: f32) -> Option<Hit> {
+        if near < 0.0 || far < near || !near.is_finite() || !far.is_finite() { return .None }
+        filter := TraceFilter { instance: -1, triangle: -1, any: false, near: near, facing: 1.0 }
+        hit := self.trace_range(&ray(origin, direction), &filter, far)
         if hit.instance >= 0 { .Some(hit) } else { .None }
     }
 
