@@ -6,6 +6,8 @@ import vk.enums as enums
 import vk.layout as vk
 import .state as state
 import .records as records
+import .status
+import .image
 import .surface as presentation
 
 // A presentation provider describes the extensions required by its surface.
@@ -14,15 +16,27 @@ import .surface as presentation
 // without a name for where it happened.
 pub unsafe fn fail(r: &mut state.Renderer, code: i32, step: state.SetupStep) -> state.SetupStep {
     r.lastResult = code
+    r.lastOperation = .Unspecified
     step
 }
 
-// The step that failed, and what Vulkan said when it did. Lives beside fail():
-// the two are the one writer and the one reader of the code.
+pub fn fail_operation(r: &mut state.Renderer, failure: &status.Failure, step: state.SetupStep) -> state.SetupStep {
+    r.lastResult = match failure.code { .Some(code) => code, .None => 0 }
+    r.lastOperation = failure.operation
+    step
+}
+
 pub unsafe fn describe(r: &state.Renderer, failed: state.SetupStep) -> string {
-    mut text := failed.name()
-    if r.lastResult != 0 { text = text + " (" + enums.result_name(r.lastResult) + ")" }
-    text
+    name := failed.name()
+    if r.lastOperation != .Unspecified {
+        failure := status.Failure {
+            operation: r.lastOperation,
+            code: if r.lastResult == 0 { .None } else { .Some(r.lastResult) },
+        }
+        return name + ": " + failure.describe()
+    }
+    if r.lastResult != 0 { return name + " (" + enums.result_name(r.lastResult) + ")" }
+    name
 }
 
 unsafe fn create_instance(r: &mut state.Renderer) -> state.SetupStep {
@@ -310,7 +324,7 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
     // 0xFFFFFFFF means "pick your own size"; use the window's.
     if width == 4294967295 || height == 4294967295 {
         (w, h) := presentation.drawable_size(&r.presentation)
-        if w <= 0 || h <= 0 { return .Swapchain }
+        if w <= 0 || h <= 0 { return fail(&mut r, 0, .Swapchain) }
         width = u32(w)
         height = u32(h)
         if width < caps.minImageExtent.width { width = caps.minImageExtent.width }
@@ -318,7 +332,7 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
         if width > caps.maxImageExtent.width { width = caps.maxImageExtent.width }
         if height > caps.maxImageExtent.height { height = caps.maxImageExtent.height }
     }
-    if width == 0 || height == 0 { return .Swapchain }
+    if width == 0 || height == 0 { return fail(&mut r, 0, .Swapchain) }
     r.width = width
     r.height = height
     mut images := caps.minImageCount + 1
@@ -343,27 +357,28 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
     mut count: u32 = 8
     code = r.api.GetSwapchainImagesKHR(r.device, r.swapchain, addr(&mut count), addr(&mut r.images[0]))
     if code != 0 { return fail(&mut r, code, .Swapchain) }
-    if count == 0 || count > 8 { return .Swapchain }
+    if count == 0 || count > 8 { return fail(&mut r, 0, .Swapchain) }
     r.imageCount = i32(count)
     for i in 0..i32(count) {
-        mut view: vk.ImageViewCreateInfo = vk.ImageViewCreateInfo::new()
-        view.image = r.images[i]
-        view.viewType = enums.image_view_type(.Type2D)
-        view.format = r.format
-        view.subresourceRange.aspectMask = enums.image_aspect(.Color)
-        view.subresourceRange.levelCount = 1
-        view.subresourceRange.layerCount = 1
-        mut semaphore: vk.SemaphoreCreateInfo = vk.SemaphoreCreateInfo::new()
-        code = r.api.CreateSemaphore(r.device, addr(&semaphore), ptr(0), addr(&mut r.render_finished[i]))
-        if code != 0 { return fail(&mut r, code, .FrameSync) }
-        code = r.api.CreateImageView(r.device, addr(&view), ptr(0), addr(&mut r.views[i]))
-        if code != 0 { return fail(&mut r, code, .Swapchain) }
+        semaphore: vk.SemaphoreCreateInfo = vk.SemaphoreCreateInfo::new()
+        mut made := ptr(0)
+        code = r.api.CreateSemaphore(r.device, addr(&semaphore), ptr(0), addr(&mut made))
+        if code != 0 {
+            failure := status.Failure { operation: .CreateSemaphore, code: .Some(code) }
+            return fail_operation(&mut r, &failure, .FrameSync)
+        }
+        r.render_finished[i] = made
+        r.views[i] = match image.view(&r, r.images[i], r.format, &image.whole(.Type2D, .Color, 1, 1)) {
+            .Ok(view) => view,
+            .Err(failure) => return fail_operation(&mut r, &failure, .Swapchain),
+        }
     }
     .Ready
 }
 
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     r.lastResult = 0
+    r.lastOperation = .Unspecified
     mut step := create_instance(&mut r)
     if step != .Ready { return step }
     step = pick_physical(&mut r)
@@ -403,7 +418,7 @@ pub unsafe fn destroy(r: &mut state.Renderer) {
     if r.device != ptr(0) {
         _ := r.api.DeviceWaitIdle(r.device)
         destroy_swapchain(&mut r)
-        destroy_vertex_buffer(&r, &r.vertex)
+        destroy_buffer(&r, &r.vertex)
         r.vertex = zeroed()
         for i in 0..state.FRAME_COUNT {
             r.api.DestroyFence(r.device, r.fences[i], ptr(0))
@@ -438,14 +453,14 @@ pub fn memory_type(properties: &vk.PhysicalDeviceMemoryProperties, requirements:
     .None
 }
 
-// Returns the VkResult of vkAllocateMemory, or VK_ERROR_UNKNOWN (-13) when no
-// memory type satisfies the requirements: Vulkan was never asked, so there is
-// no code from it, and -13 is Khronos' spelling of "unspecified".
-pub unsafe fn allocate(r: &state.Renderer, requirements: &vk.MemoryRequirements, want: Option<enums.Memory>, output: ptr) -> i32 {
-    match memory_type(&r.memoryProperties, requirements, want) {
-        .Some(i) => allocate_type(r, requirements.size, u32(i), output),
-        .None => -13,
+pub unsafe fn allocate(r: &state.Renderer, requirements: &vk.MemoryRequirements, want: Option<enums.Memory>) -> Result<ptr, status.Failure> {
+    index := match memory_type(&r.memoryProperties, requirements, want) {
+        .Some(index) => index,
+        .None => return .Err(status.Failure { operation: .SelectMemoryType, code: .None }),
     }
+    mut memory := ptr(0)
+    status.check(.AllocateMemory, allocate_type(r, requirements.size, u32(index), addr(&mut memory)))?
+    .Ok(memory)
 }
 
 pub unsafe fn allocate_type(r: &state.Renderer, bytes: u64, memory_type_index: u32, output: ptr) -> i32 {
@@ -455,52 +470,31 @@ pub unsafe fn allocate_type(r: &state.Renderer, bytes: u64, memory_type_index: u
     r.api.AllocateMemory(r.device, addr(&alloc), ptr(0), output)
 }
 
-// A host-visible buffer of `bytes` holding what a one-time upload copies
-// from, mapped for the CPU. The driver's code is the return value and the
-// handles are written last, through out-parameters; a step that fails frees
-// what the steps before it made, so a failed staging owns nothing. One
-// factory for the texture, atlas and BRDF uploads (three copies of it, each
-// leaking on its own failure path, were the tech-debt find of 2026-11-29).
-pub unsafe fn staging_buffer(r: &state.Renderer, bytes: u64, buffer_out: ptr, memory_out: ptr, mapped_out: ptr) -> i32 {
-    mut info: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
-    info.size = bytes
-    info.usage = enums.buffer_usage(.TransferSrc)
-    info.sharingMode = enums.sharing_mode(.Exclusive)
-    mut buffer := ptr(0)
-    mut code := r.api.CreateBuffer(r.device, addr(&info), ptr(0), addr(&mut buffer))
-    if code != 0 { return code }
-    mut requirements: vk.MemoryRequirements = zeroed()
-    r.api.GetBufferMemoryRequirements(r.device, buffer, addr(&requirements))
-    mut memory := ptr(0)
-    code = allocate(r, &requirements, .Some(enums.Memory.HostVisibleCoherent), addr(&mut memory))
-    if code != 0 {
-        r.api.DestroyBuffer(r.device, buffer, ptr(0))
-        return code
+pub unsafe fn begin_one_time(r: &state.Renderer) -> Result<ptr, status.Failure> {
+    mut alloc: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo::new()
+    alloc.commandPool = r.pool
+    alloc.commandBufferCount = 1
+    mut command := ptr(0)
+    status.check(.AllocateCommandBuffers, r.api.AllocateCommandBuffers(r.device, addr(&alloc), addr(&mut command)))?
+    mut begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo::new()
+    begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
+    match status.check(.BeginCommandBuffer, r.api.BeginCommandBuffer(command, addr(&begin))) {
+        .Ok => .Ok(command),
+        .Err(failure) => {
+            r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&command))
+            .Err(failure)
+        },
     }
-    code = r.api.BindBufferMemory(r.device, buffer, memory, 0)
-    if code != 0 {
-        r.api.FreeMemory(r.device, memory, ptr(0))
-        r.api.DestroyBuffer(r.device, buffer, ptr(0))
-        return code
-    }
-    mut mapped := ptr(0)
-    code = r.api.MapMemory(r.device, memory, 0, bytes, 0, addr(&mut mapped))
-    if code != 0 {
-        r.api.FreeMemory(r.device, memory, ptr(0))
-        r.api.DestroyBuffer(r.device, buffer, ptr(0))
-        return code
-    }
-    store_ptr(buffer_out, buffer)
-    store_ptr(memory_out, memory)
-    store_ptr(mapped_out, mapped)
-    0
 }
 
-// Release a staging buffer once the queue has finished with it.
-pub unsafe fn release_staging(r: &state.Renderer, buffer: ptr, memory: ptr) {
-    _ := r.api.UnmapMemory(r.device, memory)
-    r.api.DestroyBuffer(r.device, buffer, ptr(0))
-    r.api.FreeMemory(r.device, memory, ptr(0))
+pub unsafe fn submit_one_time(r: &state.Renderer, command: ptr, fence: ptr) -> Result<(), status.Failure> {
+    status.check(.EndCommandBuffer, r.api.EndCommandBuffer(command))?
+    mut info: vk.SubmitInfo = vk.SubmitInfo::new()
+    info.commandBufferCount = 1
+    info.pCommandBuffers = addr(&command)
+    status.check(.QueueSubmit, r.api.QueueSubmit(r.queue, 1, addr(&info), fence))?
+    if fence == ptr(0) { return status.check(.QueueWaitIdle, r.api.QueueWaitIdle(r.queue)) }
+    .Ok
 }
 
 // One SPIR-V module from words already in memory. `bytes` is the word count
@@ -512,60 +506,58 @@ pub unsafe fn shader_module(r: &state.Renderer, words: ptr, bytes: usize, output
     r.api.CreateShaderModule(r.device, addr(&info), ptr(0), output)
 }
 
-pub unsafe fn destroy_vertex_buffer(r: &state.Renderer, buffer: &state.Buffer) {
+pub unsafe fn destroy_buffer(r: &state.Renderer, buffer: &state.Buffer) {
     if buffer.mapped != ptr(0) { r.api.UnmapMemory(r.device, buffer.memory) }
     if buffer.handle != ptr(0) { r.api.DestroyBuffer(r.device, buffer.handle, ptr(0)) }
     if buffer.memory != ptr(0) { r.api.FreeMemory(r.device, buffer.memory, ptr(0)) }
 }
 
-pub unsafe fn create_vertex_buffer(r: &state.Renderer, bytes: u64) -> Result<state.Buffer, i32> {
+pub unsafe fn create_vertex_buffer(r: &state.Renderer, bytes: u64) -> Result<state.Buffer, status.Failure> {
     mapped_buffer(r, bytes, enums.buffer_usage(.VertexBuffer))
 }
 
-pub unsafe fn create_geometry_buffer(r: &state.Renderer, bytes: u64, indexed: bool) -> Result<state.Buffer, i32> {
+pub unsafe fn create_geometry_buffer(r: &state.Renderer, bytes: u64, indexed: bool) -> Result<state.Buffer, status.Failure> {
     vertex := enums.buffer_usage(.VertexBuffer)
     usage := if indexed { vertex.bit_or(enums.buffer_usage(.IndexBuffer)) } else { vertex }
     mapped_buffer(r, bytes, usage)
 }
 
-unsafe fn mapped_buffer(r: &state.Renderer, bytes: u64, usage: u32) -> Result<state.Buffer, i32> {
+unsafe fn allocate_buffer(r: &state.Renderer, made: &mut state.Buffer, bytes: u64, usage: u32) -> Result<(), status.Failure> {
     mut info: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
     info.size = bytes
     info.usage = usage
     info.sharingMode = enums.sharing_mode(.Exclusive)
     mut handle := ptr(0)
-    mut code := r.api.CreateBuffer(r.device, addr(&info), ptr(0), addr(&mut handle))
-    if code != 0 { return .Err(code) }
+    status.check(.CreateBuffer, r.api.CreateBuffer(r.device, addr(&info), ptr(0), addr(&mut handle)))?
+    made.handle = handle
     mut requirements: vk.MemoryRequirements = zeroed()
-    r.api.GetBufferMemoryRequirements(r.device, handle, addr(&mut requirements))
-    mut memory := ptr(0)
-    code = allocate(&r, &requirements, .Some(enums.Memory.HostVisibleCoherent), addr(&mut memory))
-    if code != 0 {
-        r.api.DestroyBuffer(r.device, handle, ptr(0))
-        return .Err(code)
-    }
-    code = r.api.BindBufferMemory(r.device, handle, memory, 0)
-    if code != 0 {
-        r.api.DestroyBuffer(r.device, handle, ptr(0))
-        r.api.FreeMemory(r.device, memory, ptr(0))
-        return .Err(code)
-    }
+    r.api.GetBufferMemoryRequirements(r.device, made.handle, addr(&mut requirements))
+    made.memory = allocate(&r, &requirements, .Some(enums.Memory.HostVisibleCoherent))?
+    status.check(.BindBufferMemory, r.api.BindBufferMemory(r.device, made.handle, made.memory, 0))?
     mut mapped := ptr(0)
-    code = r.api.MapMemory(r.device, memory, 0, bytes, 0, addr(&mut mapped))
-    if code != 0 {
-        r.api.DestroyBuffer(r.device, handle, ptr(0))
-        r.api.FreeMemory(r.device, memory, ptr(0))
-        return .Err(code)
+    status.check(.MapMemory, r.api.MapMemory(r.device, made.memory, 0, bytes, 0, addr(&mut mapped)))?
+    made.mapped = mapped
+    made.capacity = bytes
+    .Ok
+}
+
+pub unsafe fn mapped_buffer(r: &state.Renderer, bytes: u64, usage: u32) -> Result<state.Buffer, status.Failure> {
+    mut made: state.Buffer = zeroed()
+    match allocate_buffer(r, &mut made, bytes, usage) {
+        .Ok => .Ok(made),
+        .Err(failure) => {
+            destroy_buffer(r, &made)
+            .Err(failure)
+        },
     }
-    .Ok(state.Buffer { handle: handle, memory: memory, mapped: mapped, capacity: bytes })
 }
 
 // Replace only after all commands using the previous mapping have retired.
 pub unsafe fn replace_vertex_buffer(r: &mut state.Renderer, bytes: u64) -> state.SetupStep {
     match create_vertex_buffer(&r, bytes) {
-        .Err(code) => fail(&mut r, code, .VertexBuffer),
+        .Err(failure) => fail_operation(&mut r, &failure, .VertexBuffer),
         .Ok(buffer) => {
-            destroy_vertex_buffer(&r, &r.vertex)
+            destroy_buffer(&r, &r.vertex)
             r.vertex = buffer
             .Ready
         },

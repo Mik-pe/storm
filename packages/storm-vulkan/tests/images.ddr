@@ -1,0 +1,234 @@
+capability unsafe
+
+import std.ffi as ffi
+import vk.enums as enums
+import vk.layout as vk
+import ..src.depth
+import ..src.device
+import ..src.image
+import ..src.shadow
+import ..src.state
+import ..src.status
+
+const CREATE: i32 = 1
+const REQUIREMENTS: i32 = 2
+const ALLOCATE: i32 = 3
+const BIND: i32 = 4
+const PRIMARY: i32 = 5
+const ALIAS: i32 = 6
+const DESTROY_PRIMARY: i32 = 7
+const DESTROY_ALIAS: i32 = 8
+const DESTROY_IMAGE: i32 = 9
+const FREE_MEMORY: i32 = 10
+const SAMPLER: i32 = 11
+
+@repr(C)
+struct Calls {
+    events: [i32; 12],
+    count: i32,
+    fail_at: i32,
+}
+
+unsafe fn event(device: ptr, operation: i32) -> i32 {
+    mut owner: u8 = 0
+    calls := ffi.from_ptr_mut<Calls>(device).as_mut(&mut owner).unwrap()
+    calls.events[calls.count] = operation
+    calls.count += 1
+    if calls.fail_at == operation { -2 } else { 0 }
+}
+
+extern "C" fn create(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        store_ptr(output, ptr(101))
+        event(device, CREATE)
+    }
+}
+
+extern "C" fn requirements(device: ptr, handle: ptr, output: ptr) {
+    unsafe {
+        assert(handle == ptr(101))
+        mut owner: u8 = 0
+        req := ffi.from_ptr_mut<vk.MemoryRequirements>(output).as_mut(&mut owner).unwrap()
+        req.size = 4096
+        req.memoryTypeBits = 1
+        _ := event(device, REQUIREMENTS)
+    }
+}
+
+extern "C" fn allocate(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        owner: u8 = 0
+        spec := ffi.from_ptr<vk.MemoryAllocateInfo>(info).as_ref(&owner).unwrap()
+        assert(spec.allocationSize == 4096 && spec.memoryTypeIndex == 0)
+        store_ptr(output, ptr(202))
+        event(device, ALLOCATE)
+    }
+}
+
+extern "C" fn bind(device: ptr, handle: ptr, memory: ptr, offset: u64) -> i32 {
+    unsafe {
+        assert(handle == ptr(101) && memory == ptr(202) && offset == 0)
+        event(device, BIND)
+    }
+}
+
+extern "C" fn view(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        owner: u8 = 0
+        spec := ffi.from_ptr<vk.ImageViewCreateInfo>(info).as_ref(&owner).unwrap()
+        assert(spec.image == ptr(101))
+        assert(spec.viewType == enums.image_view_type(.Type2D))
+        assert(spec.subresourceRange.levelCount == 1 && spec.subresourceRange.layerCount == 1)
+        alias := spec.format == enums.format(.R8G8B8A8_SRGB)
+        store_ptr(output, if alias { ptr(404) } else { ptr(303) })
+        event(device, if alias { ALIAS } else { PRIMARY })
+    }
+}
+
+extern "C" fn destroy_view(device: ptr, handle: ptr, allocator: ptr) {
+    unsafe {
+        assert(handle == ptr(303) || handle == ptr(404))
+        _ := event(device, if handle == ptr(303) { DESTROY_PRIMARY } else { DESTROY_ALIAS })
+    }
+}
+
+extern "C" fn destroy_image(device: ptr, handle: ptr, allocator: ptr) {
+    unsafe {
+        assert(handle == ptr(101))
+        _ := event(device, DESTROY_IMAGE)
+    }
+}
+
+extern "C" fn free_memory(device: ptr, memory: ptr, allocator: ptr) {
+    unsafe {
+        assert(memory == ptr(202))
+        _ := event(device, FREE_MEMORY)
+    }
+}
+
+extern "C" fn sampler(device: ptr, info: ptr, allocator: ptr, output: ptr) -> i32 {
+    unsafe {
+        store_ptr(output, ptr(505))
+        event(device, SAMPLER)
+    }
+}
+
+extern "C" fn unused_handle(device: ptr, handle: ptr, allocator: ptr) {
+    unsafe { assert(handle == ptr(0)) }
+}
+
+unsafe fn fixture(r: &mut state.Renderer, calls: ptr) {
+    r.device = calls
+    r.api.CreateImage = create
+    r.api.GetImageMemoryRequirements = requirements
+    r.api.AllocateMemory = allocate
+    r.api.BindImageMemory = bind
+    r.api.CreateImageView = view
+    r.api.DestroyImageView = destroy_view
+    r.api.DestroyImage = destroy_image
+    r.api.FreeMemory = free_memory
+    r.api.CreateSampler = sampler
+    r.api.DestroyPipeline = unused_handle
+    r.api.DestroyShaderModule = unused_handle
+    r.api.DestroyPipelineLayout = unused_handle
+    r.api.DestroyDescriptorPool = unused_handle
+    r.api.DestroyDescriptorSetLayout = unused_handle
+    r.api.DestroyFramebuffer = unused_handle
+    r.api.DestroyRenderPass = unused_handle
+    r.api.DestroySampler = unused_handle
+    r.memoryProperties.memoryTypeCount = 1
+    r.memoryProperties.memoryTypes[0].propertyFlags = enums.memory(.DeviceLocal)
+}
+
+fn expected(calls: &Calls, want: &[]i32) {
+    assert(calls.count == want.len)
+    for i in 0..want.len { assert(calls.events[i] == want[i]) }
+}
+
+unsafe fn make(r: &state.Renderer) -> Result<image.Image, status.Failure> {
+    mut info := device.image_2d_info(enums.format(.R8G8B8A8_UNORM), 32, 16, .Optimal, .ColorAttachmentSampled)
+    info.flags = enums.image_create(.MutableFormat)
+    image.create(r, &info, .Some(enums.Memory.DeviceLocal), &image.whole(.Type2D, .Color, 1, 1), .Some(enums.format(.R8G8B8A8_SRGB)))
+}
+
+unsafe fn failed(at: i32, operation: status.Operation, want: &[]i32) {
+    mut r: state.Renderer = zeroed()
+    mut calls: Calls = zeroed()
+    calls.fail_at = at
+    fixture(&mut r, addr(&mut calls))
+    match make(&r) {
+        .Ok(_) => assert(false),
+        .Err(failure) => {
+            assert(failure.operation == operation)
+            match failure.result() {
+                .Some(code) => assert(code == .ErrorOutOfDeviceMemory),
+                .None => assert(false),
+            }
+        },
+    }
+    expected(&calls, want)
+}
+
+@test fn image_failure_unwinds_exactly_the_acquired_handles() {
+    unsafe {
+        failed(CREATE, .CreateImage, &[CREATE])
+        failed(ALLOCATE, .AllocateMemory, &[CREATE, REQUIREMENTS, ALLOCATE, DESTROY_IMAGE])
+        failed(BIND, .BindImageMemory, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, DESTROY_IMAGE, FREE_MEMORY])
+        failed(PRIMARY, .CreateImageView, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, PRIMARY, DESTROY_IMAGE, FREE_MEMORY])
+        failed(ALIAS, .CreateImageView, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, PRIMARY, ALIAS, DESTROY_PRIMARY, DESTROY_IMAGE, FREE_MEMORY])
+    }
+}
+
+@test fn a_missing_memory_type_has_no_driver_result() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut calls: Calls = zeroed()
+        fixture(&mut r, addr(&mut calls))
+        r.memoryProperties.memoryTypes[0].propertyFlags = 0
+        match make(&r) {
+            .Ok(_) => assert(false),
+            .Err(failure) => {
+                assert(failure.operation == .SelectMemoryType)
+                assert(failure.result().is_none())
+                assert(failure.describe() == "no compatible Vulkan memory type")
+            },
+        }
+        expected(&calls, &[CREATE, REQUIREMENTS, DESTROY_IMAGE])
+    }
+}
+
+@test fn complete_images_own_both_views() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut calls: Calls = zeroed()
+        fixture(&mut r, addr(&mut calls))
+        made := make(&r).unwrap()
+        assert(made.handle == ptr(101) && made.memory == ptr(202))
+        assert(made.view == ptr(303) && image.sampling_view(&made) == ptr(404))
+        expected(&calls, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, PRIMARY, ALIAS])
+        image.destroy(&r, &made)
+        expected(&calls, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, PRIMARY, ALIAS, DESTROY_ALIAS, DESTROY_PRIMARY, DESTROY_IMAGE, FREE_MEMORY])
+    }
+}
+
+@test fn depth_and_shadow_preserve_failed_setup_without_leaking_images() {
+    unsafe {
+        mut r: state.Renderer = zeroed()
+        mut calls: Calls = zeroed()
+        fixture(&mut r, addr(&mut calls))
+        calls.fail_at = ALLOCATE
+        assert(depth.create(&mut r, 32, 16) == .DepthBuffer)
+        assert(device.describe(&r, .DepthBuffer) == "depth buffer: vkAllocateMemory (VK_ERROR_OUT_OF_DEVICE_MEMORY)")
+        assert(r.depth.handle == ptr(0))
+        expected(&calls, &[CREATE, REQUIREMENTS, ALLOCATE, DESTROY_IMAGE])
+
+        calls.count = 0
+        calls.fail_at = SAMPLER
+        assert(shadow.setup(&mut r) == .Shadow)
+        assert(device.describe(&r, .Shadow) == "shadow pass: vkCreateSampler (VK_ERROR_OUT_OF_DEVICE_MEMORY)")
+        assert(r.shadow.map.handle == ptr(0))
+        expected(&calls, &[CREATE, REQUIREMENTS, ALLOCATE, BIND, PRIMARY, SAMPLER, DESTROY_PRIMARY, DESTROY_IMAGE, FREE_MEMORY])
+        shadow.destroy(&mut r)
+        assert(calls.count == 9)
+    }
+}

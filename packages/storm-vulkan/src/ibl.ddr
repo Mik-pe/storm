@@ -2,6 +2,8 @@ capability unsafe
 
 import gfx.ibl as lighting
 import .device as device
+import .image
+import .status
 import vk.enums as enums
 import vk.layout as vk
 import .pipeline as pipelines
@@ -14,22 +16,16 @@ import .records as records
 // one-time build's render pass, pipelines, layout, pool and sets.
 @repr(C)
 pub struct Environment {
-    envImage: ptr,
-    envMemory: ptr,
-    envView: ptr,
+    env: image.Image,
     envSampler: ptr,
     envMipViews: [ptr; 6],
     envFaceViews: [ptr; 36],
     envFramebuffers: [ptr; 36],
-    irradianceImage: ptr,
-    irradianceMemory: ptr,
-    irradianceView: ptr,
+    irradiance: image.Image,
     irradianceSampler: ptr,
     irradianceFaceViews: [ptr; 6],
     irradianceFramebuffers: [ptr; 6],
-    brdfImage: ptr,
-    brdfMemory: ptr,
-    brdfView: ptr,
+    brdf: image.Image,
     brdfSampler: ptr,
     iblPass: ptr,
     iblPipelineLayout: ptr,
@@ -39,18 +35,6 @@ pub struct Environment {
     envPipeline: ptr,
     prefilterPipelines: [ptr; 6],
     irradiancePipeline: ptr,
-}
-
-unsafe fn nothing() -> Environment {
-    Environment {
-        envImage: ptr(0), envMemory: ptr(0), envView: ptr(0), envSampler: ptr(0),
-        envMipViews: [ptr(0); 6], envFaceViews: [ptr(0); 36], envFramebuffers: [ptr(0); 36],
-        irradianceImage: ptr(0), irradianceMemory: ptr(0), irradianceView: ptr(0), irradianceSampler: ptr(0),
-        irradianceFaceViews: [ptr(0); 6], irradianceFramebuffers: [ptr(0); 6],
-        brdfImage: ptr(0), brdfMemory: ptr(0), brdfView: ptr(0), brdfSampler: ptr(0),
-        iblPass: ptr(0), iblPipelineLayout: ptr(0), iblSetLayout: ptr(0), iblPool: ptr(0), iblSets: [ptr(0); 6],
-        envPipeline: ptr(0), prefilterPipelines: [ptr(0); 6], irradiancePipeline: ptr(0),
-    }
 }
 
 // Image-based lighting maps:
@@ -87,16 +71,13 @@ const PUSH_BYTES: u32 = 96
 // filled in or the pipeline rasterises nothing, and this keeps the state
 // struct list to what layout.ddr already declares.
 unsafe fn fullscreen_pipeline(r: &state.Renderer, vertex_words: ptr, vertex_count: usize,
-    fragment_words: ptr, fragment_count: usize, layout: ptr, pass: ptr, size: u32, output: ptr) -> i32 {
+    fragment_words: ptr, fragment_count: usize, layout: ptr, pass: ptr, size: u32, output: ptr) -> Result<(), status.Failure> {
     mut vmodule := ptr(0)
-    mut code := device.shader_module(&r, vertex_words, vertex_count * 4, addr(&mut vmodule))
-    if code != 0 { return code }
+    status.check(.CreateShaderModule, device.shader_module(&r, vertex_words, vertex_count * 4, addr(&mut vmodule)))?
+    defer { r.api.DestroyShaderModule(r.device, vmodule, ptr(0)) }
     mut fmodule := ptr(0)
-    code = device.shader_module(&r, fragment_words, fragment_count * 4, addr(&mut fmodule))
-    if code != 0 {
-        r.api.DestroyShaderModule(r.device, vmodule, ptr(0))
-        return code
-    }
+    status.check(.CreateShaderModule, device.shader_module(&r, fragment_words, fragment_count * 4, addr(&mut fmodule)))?
+    defer { r.api.DestroyShaderModule(r.device, fmodule, ptr(0)) }
 
     // An environment face is a fullscreen triangle into a fixed square:
     // nothing is culled, no vertex buffer, no depth, no blending.
@@ -106,61 +87,20 @@ unsafe fn fullscreen_pipeline(r: &state.Renderer, vertex_words: ptr, vertex_coun
         cull: .None, depth: pipelines.depth_off(), blend: .None,
         vertices: .None, viewport: .Square(size), encoded: false,
     }
-    code = pipelines.build(r, &plan, output)
-    // The pipeline keeps its own reference; the modules are not needed again.
-    r.api.DestroyShaderModule(r.device, vmodule, ptr(0))
-    r.api.DestroyShaderModule(r.device, fmodule, ptr(0))
-    code
+    status.check(.CreateGraphicsPipelines, pipelines.build(r, &plan, output))
 }
 
-unsafe fn create_image(r: &state.Renderer, info: &vk.ImageCreateInfo, image_out: ptr, memory_out: ptr) -> i32 {
-    mut image := ptr(0)
-    mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut image))
-    if code != 0 { return code }
-    mut requirements: vk.MemoryRequirements = zeroed()
-    r.api.GetImageMemoryRequirements(r.device, image, addr(&requirements))
-    mut memory := ptr(0)
-    code = device.allocate(&r, &requirements, .Some(enums.Memory.DeviceLocal), addr(&mut memory))
-    if code != 0 {
-        r.api.DestroyImage(r.device, image, ptr(0))
-        return code
-    }
-    code = r.api.BindImageMemory(r.device, image, memory, 0)
-    if code != 0 {
-        r.api.DestroyImage(r.device, image, ptr(0))
-        r.api.FreeMemory(r.device, memory, ptr(0))
-        return code
-    }
-    store_ptr(image_out, image)
-    store_ptr(memory_out, memory)
-    0
-}
-
-unsafe fn create_cube(r: &state.Renderer, size: u32, mips: u32, usage: enums.ImageUsage, image_out: ptr, memory_out: ptr) -> i32 {
+unsafe fn create_cube(r: &state.Renderer, size: u32, mips: u32, usage: enums.ImageUsage) -> Result<image.Image, status.Failure> {
     mut info := device.image_2d_info(enums.format(.R16G16B16A16_SFLOAT), size, size, .Optimal, usage)
     info.flags = enums.image_create(.CubeCompatible)
     info.mipLevels = mips
     info.arrayLayers = 6
-    create_image(&r, &info, image_out, memory_out)
-}
-
-unsafe fn make_view(r: &state.Renderer, image: ptr, view_type: enums.ImageViewType, format: u32,
-    base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, output: ptr) -> i32 {
-    mut view: vk.ImageViewCreateInfo = vk.ImageViewCreateInfo::new()
-    view.image = image
-    view.viewType = enums.image_view_type(view_type)
-    view.format = format
-    view.subresourceRange.aspectMask = enums.image_aspect(.Color)
-    view.subresourceRange.baseMipLevel = base_mip
-    view.subresourceRange.levelCount = mip_count
-    view.subresourceRange.baseArrayLayer = base_layer
-    view.subresourceRange.layerCount = layer_count
-    r.api.CreateImageView(r.device, addr(&view), ptr(0), output)
+    image.create(r, &info, .Some(enums.Memory.DeviceLocal), &image.whole(.Cube, .Color, mips, 6), .None)
 }
 
 // Linear filtering with a mip chain: the mesh shader picks the level with
 // textureLod, so the sampler's maxLod must cover the whole chain.
-unsafe fn create_sampler(r: &state.Renderer, max_lod: f32, output: ptr) -> i32 {
+unsafe fn create_sampler(r: &state.Renderer, max_lod: f32) -> Result<ptr, status.Failure> {
     mut info: vk.SamplerCreateInfo = vk.SamplerCreateInfo::new()
     info.magFilter = enums.filter(.Linear)
     info.minFilter = enums.filter(.Linear)
@@ -169,7 +109,9 @@ unsafe fn create_sampler(r: &state.Renderer, max_lod: f32, output: ptr) -> i32 {
     info.addressModeV = enums.sampler_address_mode(.ClampToEdge)
     info.addressModeW = enums.sampler_address_mode(.ClampToEdge)
     info.maxLod = max_lod
-    r.api.CreateSampler(r.device, addr(&info), ptr(0), output)
+    mut made := ptr(0)
+    status.check(.CreateSampler, r.api.CreateSampler(r.device, addr(&info), ptr(0), addr(&mut made)))?
+    .Ok(made)
 }
 
 unsafe fn create_framebuffer(r: &state.Renderer, pass: ptr, view: ptr, size: u32, output: ptr) -> i32 {
@@ -234,127 +176,97 @@ unsafe fn record_upload(r: &state.Renderer, cmd: ptr, buffer: ptr, image: ptr, s
     records.transition_image(&r, cmd, image, 0, 1, layers, records.transition(.TransferDstOptimal, .ShaderReadOnlyOptimal, .TransferWrite, .ShaderRead, .Transfer, .FragmentShader))
 }
 
-struct Upload { buffer: ptr, memory: ptr, command: ptr }
+@repr(C)
+struct Upload { buffer: state.Buffer, command: ptr }
 
-unsafe fn begin_upload(r: &state.Renderer, data: ptr, bytes: u64, upload: &mut Upload) -> i32 {
-    mut mapped := ptr(0)
-    mut code := device.staging_buffer(&r, bytes, addr(&mut upload.buffer), addr(&mut upload.memory), addr(&mut mapped))
-    if code != 0 { return code }
-    _ := copy_bytes(mapped, data, usize(bytes))
-    mut alloc: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo::new()
-    alloc.commandPool = r.pool
-    alloc.commandBufferCount = 1
-    code = r.api.AllocateCommandBuffers(r.device, addr(&alloc), addr(&mut upload.command))
-    if code != 0 { return code }
-    mut begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo::new()
-    begin.flags = enums.command_buffer_usage(.OneTimeSubmit)
-    r.api.BeginCommandBuffer(upload.command, addr(&begin))
-}
-
-unsafe fn submit(r: &state.Renderer, command: ptr) -> i32 {
-    mut code := r.api.EndCommandBuffer(command)
-    if code != 0 { return code }
-    mut info: vk.SubmitInfo = vk.SubmitInfo::new()
-    info.commandBufferCount = 1
-    info.pCommandBuffers = addr(&command)
-    code = r.api.QueueSubmit(r.queue, 1, addr(&info), ptr(0))
-    if code != 0 { return code }
-    r.api.QueueWaitIdle(r.queue)
+unsafe fn begin_upload(r: &state.Renderer, data: ptr, bytes: u64, upload: &mut Upload) -> Result<(), status.Failure> {
+    upload.buffer = device.mapped_buffer(&r, bytes, enums.buffer_usage(.TransferSrc))?
+    _ := copy_bytes(upload.buffer.mapped, data, usize(bytes))
+    upload.command = device.begin_one_time(r)?
+    .Ok
 }
 
 unsafe fn finish_upload(r: &state.Renderer, upload: &Upload) {
     if upload.command != ptr(0) { _ := r.api.FreeCommandBuffers(r.device, r.pool, 1, addr(&upload.command)) }
-    if upload.buffer != ptr(0) { device.release_staging(&r, upload.buffer, upload.memory) }
+    device.destroy_buffer(&r, &upload.buffer)
 }
 
 unsafe fn create_maps(r: &state.Renderer, made: &mut Environment, cube_size: u32, mips: u32,
-    diffuse_size: u32, lut_size: u32, cube_usage: enums.ImageUsage) -> i32 {
-    mut code := create_cube(&r, cube_size, mips, cube_usage, addr(&mut made.envImage), addr(&mut made.envMemory))
-    if code != 0 { return code }
-    code = create_cube(&r, diffuse_size, 1, cube_usage, addr(&mut made.irradianceImage), addr(&mut made.irradianceMemory))
-    if code != 0 { return code }
-    rgba := enums.format(.R16G16B16A16_SFLOAT)
-    rg := enums.format(.R32G32_SFLOAT)
-    lut_info := device.image_2d_info(rg, lut_size, lut_size, .Optimal, .TransferDstSampled)
-    code = create_image(&r, &lut_info, addr(&mut made.brdfImage), addr(&mut made.brdfMemory))
-    if code != 0 { return code }
-    code = make_view(&r, made.envImage, .Cube, rgba, 0, mips, 0, 6, addr(&mut made.envView))
-    if code != 0 { return code }
-    code = make_view(&r, made.irradianceImage, .Cube, rgba, 0, 1, 0, 6, addr(&mut made.irradianceView))
-    if code != 0 { return code }
-    code = make_view(&r, made.brdfImage, .Type2D, rg, 0, 1, 0, 1, addr(&mut made.brdfView))
-    if code != 0 { return code }
-    code = create_sampler(&r, f32(mips), addr(&mut made.envSampler))
-    if code != 0 { return code }
-    code = create_sampler(&r, 1.0, addr(&mut made.irradianceSampler))
-    if code != 0 { return code }
-    create_sampler(&r, 1.0, addr(&mut made.brdfSampler))
+    diffuse_size: u32, lut_size: u32, cube_usage: enums.ImageUsage) -> Result<(), status.Failure> {
+    made.env = create_cube(r, cube_size, mips, cube_usage)?
+    made.irradiance = create_cube(r, diffuse_size, 1, cube_usage)?
+    lut_info := device.image_2d_info(enums.format(.R32G32_SFLOAT), lut_size, lut_size, .Optimal, .TransferDstSampled)
+    made.brdf = image.create(r, &lut_info, .Some(enums.Memory.DeviceLocal), &image.whole(.Type2D, .Color, 1, 1), .None)?
+    made.envSampler = create_sampler(r, f32(mips))?
+    made.irradianceSampler = create_sampler(r, 1.0)?
+    made.brdfSampler = create_sampler(r, 1.0)?
+    .Ok
 }
 
 unsafe fn publish(r: &mut state.Renderer, move made: Environment) {
     layout := enums.image_layout(.ShaderReadOnlyOptimal)
-    write_image(&r, r.shadowSet, 2, made.envSampler, made.envView, layout)
-    write_image(&r, r.shadowSet, 3, made.irradianceSampler, made.irradianceView, layout)
-    write_image(&r, r.shadowSet, 4, made.brdfSampler, made.brdfView, layout)
+    write_image(&r, r.shadowSet, 2, made.envSampler, made.env.view, layout)
+    write_image(&r, r.shadowSet, 3, made.irradianceSampler, made.irradiance.view, layout)
+    write_image(&r, r.shadowSet, 4, made.brdfSampler, made.brdf.view, layout)
     release(&r, &r.environment)
     r.environment = move made
 }
 
 pub unsafe fn neutral(r: &mut state.Renderer) -> state.SetupStep {
-    mut made := nothing()
-    code := fill_neutral(&r, &mut made)
-    if code != 0 {
-        release(&r, &made)
-        return device.fail(&mut r, code, .Environment)
+    mut made: Environment = zeroed()
+    match fill_neutral(&r, &mut made) {
+        .Ok => {},
+        .Err(failure) => {
+            release(&r, &made)
+            return device.fail_operation(&mut r, &failure, .Environment)
+        },
     }
     publish(&mut r, move made)
     .Ready
 }
 
-unsafe fn fill_neutral(r: &state.Renderer, made: &mut Environment) -> i32 {
-    mut code := create_maps(&r, &mut made, 1, 1, 1, 1, .TransferDstSampled)
-    if code != 0 { return code }
+unsafe fn fill_neutral(r: &state.Renderer, made: &mut Environment) -> Result<(), status.Failure> {
+    create_maps(&r, &mut made, 1, 1, 1, 1, .TransferDstSampled)?
     // Six RGBA16F texels, also enough for the one RG32F LUT texel.
     zeros: [u32; 12] = [0; 12]
-    mut upload := Upload { buffer: ptr(0), memory: ptr(0), command: ptr(0) }
-    code = begin_upload(&r, addr(&zeros[0]), 48, &mut upload)
-    if code == 0 {
-        record_upload(&r, upload.command, upload.buffer, made.envImage, 1, 6)
-        record_upload(&r, upload.command, upload.buffer, made.irradianceImage, 1, 6)
-        record_upload(&r, upload.command, upload.buffer, made.brdfImage, 1, 1)
-        code = submit(&r, upload.command)
-    }
-    finish_upload(&r, &upload)
-    code
+    mut upload: Upload = zeroed()
+    defer { finish_upload(&r, &upload) }
+    begin_upload(&r, addr(&zeros[0]), 48, &mut upload)?
+    record_upload(&r, upload.command, upload.buffer.handle, made.env.handle, 1, 6)
+    record_upload(&r, upload.command, upload.buffer.handle, made.irradiance.handle, 1, 6)
+    record_upload(&r, upload.command, upload.buffer.handle, made.brdf.handle, 1, 1)
+    device.submit_one_time(r, upload.command, ptr(0))
 }
 
 pub unsafe fn setup(r: &mut state.Renderer, sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> state.SetupStep {
-    mut made := nothing()
-    code := build(&r, &mut made, sun, zenith, horizon)
-    if code != 0 {
-        release(&r, &made)
-        return device.fail(&mut r, code, .Environment)
+    mut made: Environment = zeroed()
+    match build(&r, &mut made, sun, zenith, horizon) {
+        .Ok => {},
+        .Err(failure) => {
+            release(&r, &made)
+            return device.fail_operation(&mut r, &failure, .Environment)
+        },
     }
     publish(&mut r, move made)
     .Ready
 }
 
-unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> i32 {
-    mut code := create_maps(&r, &mut made, ENV_SIZE, ENV_MIPS, IRRADIANCE_SIZE, LUT_SIZE, .ColorAttachmentSampled)
-    if code != 0 { return code }
+unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zenith: &[f32; 4], horizon: &[f32; 4]) -> Result<(), status.Failure> {
+    create_maps(&r, &mut made, ENV_SIZE, ENV_MIPS, IRRADIANCE_SIZE, LUT_SIZE, .ColorAttachmentSampled)?
 
+    format := enums.format(.R16G16B16A16_SFLOAT)
     for mip in 0..i32(ENV_MIPS) {
-        code = make_view(&r, made.envImage, .Cube, enums.format(.R16G16B16A16_SFLOAT), u32(mip), 1, 0, 6, addr(&mut made.envMipViews[mip]))
-        if code != 0 { return code }
+        cube := image.View { kind: .Cube, aspect: .Color, base_mip: u32(mip), mips: 1, base_layer: 0, layers: 6 }
+        made.envMipViews[mip] = image.view(r, made.env.handle, format, &cube)?
         for face in 0..lighting.CUBE_FACE_COUNT {
             index := mip * 6 + face
-            code = make_view(&r, made.envImage, .Type2D, enums.format(.R16G16B16A16_SFLOAT), u32(mip), 1, u32(face), 1, addr(&mut made.envFaceViews[index]))
-            if code != 0 { return code }
+            spec := image.View { kind: .Type2D, aspect: .Color, base_mip: u32(mip), mips: 1, base_layer: u32(face), layers: 1 }
+            made.envFaceViews[index] = image.view(r, made.env.handle, format, &spec)?
         }
     }
     for face in 0..lighting.CUBE_FACE_COUNT {
-        code = make_view(&r, made.irradianceImage, .Type2D, enums.format(.R16G16B16A16_SFLOAT), 0, 1, u32(face), 1, addr(&mut made.irradianceFaceViews[face]))
-        if code != 0 { return code }
+        spec := image.View { kind: .Type2D, aspect: .Color, base_mip: 0, mips: 1, base_layer: u32(face), layers: 1 }
+        made.irradianceFaceViews[face] = image.view(r, made.irradiance.handle, format, &spec)?
     }
 
     // --- render pass shared by every IBL draw: one RGBA16F attachment,
@@ -380,21 +292,18 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     pass_info.pAttachments = addr(&attachment)
     pass_info.subpassCount = 1
     pass_info.pSubpasses = addr(&subpass)
-    code = r.api.CreateRenderPass(r.device, addr(&pass_info), ptr(0), addr(&mut made.iblPass))
-    if code != 0 { return code }
+    status.check(.CreateRenderPass, r.api.CreateRenderPass(r.device, addr(&pass_info), ptr(0), addr(&mut made.iblPass)))?
 
     // --- framebuffers ---
     for mip in 0..i32(ENV_MIPS) {
         size := ENV_SIZE.shr(mip)
         for face in 0..lighting.CUBE_FACE_COUNT {
             index := mip * 6 + face
-            code = create_framebuffer(&r, made.iblPass, made.envFaceViews[index], size, addr(&mut made.envFramebuffers[index]))
-            if code != 0 { return code }
+            status.check(.CreateFramebuffer, create_framebuffer(&r, made.iblPass, made.envFaceViews[index], size, addr(&mut made.envFramebuffers[index])))?
         }
     }
     for face in 0..lighting.CUBE_FACE_COUNT {
-        code = create_framebuffer(&r, made.iblPass, made.irradianceFaceViews[face], IRRADIANCE_SIZE, addr(&mut made.irradianceFramebuffers[face]))
-        if code != 0 { return code }
+        status.check(.CreateFramebuffer, create_framebuffer(&r, made.iblPass, made.irradianceFaceViews[face], IRRADIANCE_SIZE, addr(&mut made.irradianceFramebuffers[face])))?
     }
 
     // --- descriptor sets for the convolve passes: binding 0 = source cube ---
@@ -405,8 +314,7 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     mut set_layout_info: vk.DescriptorSetLayoutCreateInfo = vk.DescriptorSetLayoutCreateInfo::new()
     set_layout_info.bindingCount = 1
     set_layout_info.pBindings = addr(&mut bindings[0])
-    code = r.api.CreateDescriptorSetLayout(r.device, addr(&set_layout_info), ptr(0), addr(&mut made.iblSetLayout))
-    if code != 0 { return code }
+    status.check(.CreateDescriptorSetLayout, r.api.CreateDescriptorSetLayout(r.device, addr(&set_layout_info), ptr(0), addr(&mut made.iblSetLayout)))?
     // Sets 0..4 sample mip 0..4 as the prefilter source, set 5 samples mip 0
     // for the irradiance pass.
     mut pool_sizes: [u32; 2] = [enums.descriptor_type(.CombinedImageSampler), 6]
@@ -414,15 +322,13 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     pool_info.maxSets = 6
     pool_info.poolSizeCount = 1
     pool_info.pPoolSizes = addr(&mut pool_sizes[0])
-    code = r.api.CreateDescriptorPool(r.device, addr(&pool_info), ptr(0), addr(&mut made.iblPool))
-    if code != 0 { return code }
+    status.check(.CreateDescriptorPool, r.api.CreateDescriptorPool(r.device, addr(&pool_info), ptr(0), addr(&mut made.iblPool)))?
     for i in 0..6 {
         mut allocate_info: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo::new()
         allocate_info.descriptorPool = made.iblPool
         allocate_info.descriptorSetCount = 1
         allocate_info.pSetLayouts = addr(&made.iblSetLayout)
-        code = r.api.AllocateDescriptorSets(r.device, addr(&allocate_info), addr(&mut made.iblSets[i]))
-        if code != 0 { return code }
+        status.check(.AllocateDescriptorSets, r.api.AllocateDescriptorSets(r.device, addr(&allocate_info), addr(&mut made.iblSets[i])))?
         write_image(&r, made.iblSets[i], 0, made.envSampler, made.envMipViews[i], enums.image_layout(.ShaderReadOnlyOptimal))
     }
 
@@ -435,26 +341,22 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     layout_info.pPushConstantRanges = addr(&push_range)
     layout_info.setLayoutCount = 1
     layout_info.pSetLayouts = addr(&made.iblSetLayout)
-    code = r.api.CreatePipelineLayout(r.device, addr(&layout_info), ptr(0), addr(&mut made.iblPipelineLayout))
-    if code != 0 { return code }
+    status.check(.CreatePipelineLayout, r.api.CreatePipelineLayout(r.device, addr(&layout_info), ptr(0), addr(&mut made.iblPipelineLayout)))?
 
     // --- pipelines: env at 64, prefilter at 32..2, irradiance at 16 ---
     vertex := shader.env_vertex()
     env_fragment := shader.env_fragment()
-    code = fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&env_fragment[0]), usize(env_fragment.len),
-        made.iblPipelineLayout, made.iblPass, ENV_SIZE, addr(&mut made.envPipeline))
-    if code != 0 { return code }
+    fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&env_fragment[0]), usize(env_fragment.len),
+        made.iblPipelineLayout, made.iblPass, ENV_SIZE, addr(&mut made.envPipeline))?
     prefilter_fragment := shader.prefilter_fragment()
     for mip in 1..i32(ENV_MIPS) {
         size := ENV_SIZE.shr(mip)
-        code = fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&prefilter_fragment[0]), usize(prefilter_fragment.len),
-            made.iblPipelineLayout, made.iblPass, size, addr(&mut made.prefilterPipelines[mip]))
-        if code != 0 { return code }
+        fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&prefilter_fragment[0]), usize(prefilter_fragment.len),
+            made.iblPipelineLayout, made.iblPass, size, addr(&mut made.prefilterPipelines[mip]))?
     }
     irradiance_fragment := shader.irradiance_fragment()
-    code = fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&irradiance_fragment[0]), usize(irradiance_fragment.len),
-        made.iblPipelineLayout, made.iblPass, IRRADIANCE_SIZE, addr(&mut made.irradiancePipeline))
-    if code != 0 { return code }
+    fullscreen_pipeline(&r, addr(&vertex[0]), usize(vertex.len), addr(&irradiance_fragment[0]), usize(irradiance_fragment.len),
+        made.iblPipelineLayout, made.iblPass, IRRADIANCE_SIZE, addr(&mut made.irradiancePipeline))?
 
     // --- the BRDF LUT on the CPU ---
     mut lut := lighting.brdf_lut(i32(LUT_SIZE), LUT_SAMPLES)
@@ -462,14 +364,11 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     lut_words.reserve(lut.len)
     for i in 0..lut.len { lut_words.push(u32(lut[i].to_bits())) }
 
-    mut upload := Upload { buffer: ptr(0), memory: ptr(0), command: ptr(0) }
-    code = begin_upload(&r, addr(&lut_words[0]), u64(lut_words.len * 4), &mut upload)
-    if code != 0 {
-        finish_upload(&r, &upload)
-        return code
-    }
+    mut upload: Upload = zeroed()
+    defer { finish_upload(&r, &upload) }
+    begin_upload(&r, addr(&lut_words[0]), u64(lut_words.len * 4), &mut upload)?
     cmd := upload.command
-    record_upload(&r, cmd, upload.buffer, made.brdfImage, LUT_SIZE, 1)
+    record_upload(&r, cmd, upload.buffer.handle, made.brdf.handle, LUT_SIZE, 1)
 
     // Mip 0 of every face: the sky, from the face's own basis.
     mut push: [f32; 24] = [0.0; 24]
@@ -482,7 +381,7 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
     // source (the attachment's finalLayout already set SHADER_READ_ONLY;
     // this adds the execution dependency).
     for mip in 1..i32(ENV_MIPS) {
-        records.transition_image(&r, cmd, made.envImage, u32(mip - 1), 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
+        records.transition_image(&r, cmd, made.env.handle, u32(mip - 1), 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
         for face in 0..lighting.CUBE_FACE_COUNT {
             convolve_push(&mut push, face, f32(mip) / f32(ENV_MIPS - 1))
             index := mip * 6 + face
@@ -490,7 +389,7 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
                 made.envFramebuffers[index], made.iblSets[mip - 1], ENV_SIZE.shr(mip), &push)
         }
     }
-    records.transition_image(&r, cmd, made.envImage, ENV_MIPS - 1, 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
+    records.transition_image(&r, cmd, made.env.handle, ENV_MIPS - 1, 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
     // Irradiance: cosine convolve of mip 0, which is SHADER_READ_ONLY and
     // already ordered before this by the mip-1 barrier.
     for face in 0..lighting.CUBE_FACE_COUNT {
@@ -498,11 +397,9 @@ unsafe fn build(r: &state.Renderer, made: &mut Environment, sun: &[f32; 4], zeni
         draw_face(&r, cmd, made.irradiancePipeline, made.iblPipelineLayout, made.iblPass,
             made.irradianceFramebuffers[face], made.iblSets[0], IRRADIANCE_SIZE, &push)
     }
-    records.transition_image(&r, cmd, made.irradianceImage, 0, 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
+    records.transition_image(&r, cmd, made.irradiance.handle, 0, 1, 6, records.transition(.ShaderReadOnlyOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
 
-    code = submit(&r, cmd)
-    finish_upload(&r, &upload)
-    code
+    device.submit_one_time(r, cmd, ptr(0))
 }
 
 // Push constants for the env pass: right, up, forward, sun, zenith, horizon.
@@ -534,7 +431,7 @@ unsafe fn convolve_push(push: &mut [f32; 24], face: i32, roughness: f32) {
 
 pub unsafe fn destroy(r: &mut state.Renderer) {
     release(&r, &r.environment)
-    r.environment = nothing()
+    r.environment = zeroed()
 }
 
 unsafe fn release(r: &state.Renderer, made: &Environment) {
@@ -558,16 +455,10 @@ unsafe fn release(r: &state.Renderer, made: &Environment) {
         r.api.DestroyImageView(r.device, made.irradianceFaceViews[face], ptr(0))
     }
     r.api.DestroyRenderPass(r.device, made.iblPass, ptr(0))
-    r.api.DestroyImageView(r.device, made.envView, ptr(0))
-    r.api.DestroyImageView(r.device, made.irradianceView, ptr(0))
-    r.api.DestroyImageView(r.device, made.brdfView, ptr(0))
     r.api.DestroySampler(r.device, made.envSampler, ptr(0))
     r.api.DestroySampler(r.device, made.irradianceSampler, ptr(0))
     r.api.DestroySampler(r.device, made.brdfSampler, ptr(0))
-    r.api.DestroyImage(r.device, made.envImage, ptr(0))
-    r.api.DestroyImage(r.device, made.irradianceImage, ptr(0))
-    r.api.DestroyImage(r.device, made.brdfImage, ptr(0))
-    r.api.FreeMemory(r.device, made.envMemory, ptr(0))
-    r.api.FreeMemory(r.device, made.irradianceMemory, ptr(0))
-    r.api.FreeMemory(r.device, made.brdfMemory, ptr(0))
+    image.destroy(r, &made.env)
+    image.destroy(r, &made.irradiance)
+    image.destroy(r, &made.brdf)
 }

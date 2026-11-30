@@ -1,6 +1,8 @@
 capability unsafe
 
 import .device
+import .image
+import .status
 import .depth
 import .records
 import .shadow
@@ -16,11 +18,8 @@ pub struct Pipelines { pass: ptr, opaque: ptr, blended: ptr, sky: ptr }
 
 @repr(C)
 pub struct Attachment {
-    color: ptr,
     framebuffer: ptr,
-    depth: ptr,
-    depth_memory: ptr,
-    depth_view: ptr,
+    depth: image.Image,
     width: u32,
     height: u32,
     written: u32,
@@ -109,56 +108,25 @@ pub unsafe fn destroy_passes(r: &mut state.Renderer) {
     }
 }
 
-unsafe fn bind_image(r: &state.Renderer, image: ptr, memory: &mut ptr) -> i32 {
-    mut requirements: vk.MemoryRequirements = zeroed()
-    r.api.GetImageMemoryRequirements(r.device, image, addr(&mut requirements))
-    code := device.allocate(r, &requirements, .None, addr(&mut memory))
-    if code != 0 { return code }
-    r.api.BindImageMemory(r.device, image, memory, 0)
-}
-
-unsafe fn make_view(r: &state.Renderer, image: ptr, format: enums.Format, aspect: enums.ImageAspect, output: ptr) -> i32 {
-    mut view: vk.ImageViewCreateInfo = vk.ImageViewCreateInfo::new()
-    view.image = image
-    view.viewType = enums.image_view_type(.Type2D)
-    view.format = enums.format(format)
-    view.subresourceRange.aspectMask = enums.image_aspect(aspect)
-    view.subresourceRange.levelCount = 1
-    view.subresourceRange.layerCount = 1
-    r.api.CreateImageView(r.device, addr(&view), ptr(0), output)
-}
-
 // Rendering uses the engine's display RGB shaders into UNORM. The sampled
 // alias decodes those stored colors before they enter mesh or UI lighting.
-pub unsafe fn create_color(r: &state.Renderer, place: &mut texture.Slot, width: u32, height: u32,
-    encoding: gfx.Encoding, legacy: bool) -> i32 {
+pub unsafe fn create_color(r: &state.Renderer, width: u32, height: u32,
+    encoding: gfx.Encoding, legacy: bool) -> Result<image.Image, status.Failure> {
     format := format_of(if legacy { .Linear } else { encoding })
     mut color := device.image_2d_info(enums.format(format), width, height, .Optimal, .ColorAttachmentSampled)
     if legacy { color.flags = enums.image_create(.MutableFormat) }
-    mut code := r.api.CreateImage(r.device, addr(&color), ptr(0), addr(&mut place.image))
-    if code != 0 { return code }
-    code = bind_image(r, place.image, &mut place.memory)
-    if code != 0 { return code }
-    if legacy {
-        code = make_view(r, place.image, format, .Color, addr(&mut place.attachment.color))
-        if code != 0 { return code }
-    }
-    make_view(r, place.image, if legacy { .R8G8B8A8_SRGB } else { format }, .Color, addr(&mut place.view))
+    alias := if legacy { .Some(enums.format(.R8G8B8A8_SRGB)) } else { .None }
+    image.create(r, &color, .None, &image.whole(.Type2D, .Color, 1, 1), alias)
 }
 
-pub unsafe fn create_frame(r: &state.Renderer, attachment: &mut Attachment, colors: &[ptr; 4]) -> i32 {
+pub unsafe fn create_frame(r: &state.Renderer, attachment: &mut Attachment, colors: &[ptr; 4]) -> Result<(), status.Failure> {
     width := attachment.width
     height := attachment.height
     depth := device.image_2d_info(enums.format(.D32_SFLOAT), width, height, .Optimal, .DepthStencilAttachment)
-    mut code := r.api.CreateImage(r.device, addr(&depth), ptr(0), addr(&mut attachment.depth))
-    if code != 0 { return code }
-    code = bind_image(r, attachment.depth, &mut attachment.depth_memory)
-    if code != 0 { return code }
-    code = make_view(r, attachment.depth, .D32_SFLOAT, .Depth, addr(&mut attachment.depth_view))
-    if code != 0 { return code }
+    attachment.depth = image.create(r, &depth, .None, &image.whole(.Type2D, .Depth, 1, 1), .None)?
 
     mut views: [ptr; 5] = [colors[0], colors[1], colors[2], colors[3], ptr(0)]
-    views[attachment.count] = attachment.depth_view
+    views[attachment.count] = attachment.depth.view
     mut info: vk.FramebufferCreateInfo = vk.FramebufferCreateInfo::new()
     info.renderPass = attachment.pass
     info.attachmentCount = u32(attachment.count + 1)
@@ -166,15 +134,15 @@ pub unsafe fn create_frame(r: &state.Renderer, attachment: &mut Attachment, colo
     info.width = width
     info.height = height
     info.layers = 1
-    r.api.CreateFramebuffer(r.device, addr(&info), ptr(0), addr(&mut attachment.framebuffer))
+    mut framebuffer := ptr(0)
+    status.check(.CreateFramebuffer, r.api.CreateFramebuffer(r.device, addr(&info), ptr(0), addr(&mut framebuffer)))?
+    attachment.framebuffer = framebuffer
+    .Ok
 }
 
 pub unsafe fn destroy(r: &state.Renderer, attachment: &mut Attachment) {
     if attachment.framebuffer != ptr(0) { r.api.DestroyFramebuffer(r.device, attachment.framebuffer, ptr(0)) }
-    if attachment.color != ptr(0) { r.api.DestroyImageView(r.device, attachment.color, ptr(0)) }
-    if attachment.depth_view != ptr(0) { r.api.DestroyImageView(r.device, attachment.depth_view, ptr(0)) }
-    if attachment.depth != ptr(0) { r.api.DestroyImage(r.device, attachment.depth, ptr(0)) }
-    if attachment.depth_memory != ptr(0) { r.api.FreeMemory(r.device, attachment.depth_memory, ptr(0)) }
+    image.destroy(r, &attachment.depth)
     attachment = zeroed()
 }
 
@@ -206,7 +174,7 @@ unsafe fn open(r: &mut state.Renderer, handle: gfx.RenderTarget, colors: &[][f32
     owner: u8 = 0
     table := ffi.from_ptr<texture.Table>(r.material.table).as_ref(&owner).unwrap()
     native := &table.slots[slot].attachment
-    if (native.color != ptr(0)) != legacy { return .Err("render target was created for a different pass API") }
+    if (table.slots[slot].image.alias != ptr(0)) != legacy { return .Err("render target was created for a different pass API") }
     gfx.validate_color_clears(native.count, colors)?
     if legacy && !shadow.ensure_readable(&mut r) { return .Err("could not initialize the shadow map") }
     mut pass: vk.RenderPassBeginInfo = vk.RenderPassBeginInfo::new()
@@ -242,10 +210,10 @@ pub unsafe fn end(r: &mut state.Renderer) -> Result<(), string> {
     slot := r.activeTarget
     cmd := r.commands[r.current]
     r.api.CmdEndRenderPass(cmd)
-    if table.slots[slot].attachment.color != ptr(0) {
+    if table.slots[slot].image.alias != ptr(0) {
         transition := records.transition(.ColorAttachmentOptimal, .ShaderReadOnlyOptimal,
             .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .AllCommands)
-        records.transition_image(&r, cmd, table.slots[slot].image, 0, 1, 1, transition)
+        records.transition_image(&r, cmd, table.slots[slot].image.handle, 0, 1, 1, transition)
     }
     r.pendingTargets = r.pendingTargets.bit_or(u64(1).shl(slot))
     r.activeTarget = 0

@@ -1,9 +1,10 @@
-capability unsafe, stdio
+capability unsafe
 
 import gfx.draw_data
 import gfx
-import std.sys as sys
 import .device as device
+import .image
+import .status
 import .geometry
 import vk.enums as enums
 import .depth as depth
@@ -22,18 +23,14 @@ import .records as records
 @repr(C)
 pub struct Shadow {
     shadowInitialized: u32,
-    shadowImage: ptr,
-    shadowMemory: ptr,
-    shadowView: ptr,
+    map: image.Image,
     shadowSampler: ptr,
     shadowPass: ptr,
     shadowFramebuffer: ptr,
     shadowPipeline: ptr,
     shadowPipelineLayout: ptr,
     shadowPool: ptr,
-    lightBuffer: ptr,
-    lightMemory: ptr,
-    lightMapped: ptr,
+    light: state.Buffer,
     shadowVertShader: ptr,
     shadowFragShader: ptr,
 }
@@ -54,36 +51,19 @@ const CLEAR_FAR: f32 = 1000.0
 // sun and the sky from here, once per frame, not once per draw.
 
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
-    // --- image ---
-    image_create_info := device.image_2d_info(enums.format(.R32_SFLOAT), SHADOW_SIZE, SHADOW_SIZE, enums.ImageTiling.Optimal, enums.ImageUsage.ColorAttachmentSampled)
-    mut image := ptr(0)
-    mut code := r.api.CreateImage(r.device, addr(&image_create_info), ptr(0), addr(&mut image))
-    if code != 0 {
-        _ := sys.eprint("shadow: could not create the shadow map")
-        return device.fail(&mut r, code, .Shadow)
+    match build(&mut r) {
+        .Ok => .Ready,
+        .Err(failure) => {
+            destroy(&mut r)
+            device.fail_operation(&mut r, &failure, .Shadow)
+        },
     }
-    mut req: [u64; 3] = [0; 3]
-    r.api.GetImageMemoryRequirements(r.device, image, addr(&mut req[0]))
-    mut requirements: vk.MemoryRequirements = zeroed()
-    requirements.size = req[0]
-    requirements.alignment = req[1]
-    requirements.memoryTypeBits = u32(req[2])
-    mut memory := ptr(0)
-    code = device.allocate(&r, &requirements, .Some(enums.Memory.DeviceLocal), addr(&mut memory))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
-    code = r.api.BindImageMemory(r.device, image, memory, 0)
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+}
 
-    mut view_info: vk.ImageViewCreateInfo = vk.ImageViewCreateInfo::new()
-    view_info.image = image
-    view_info.viewType = enums.image_view_type(.Type2D)
-    view_info.format = enums.format(.R32_SFLOAT)
-    view_info.subresourceRange.aspectMask = enums.image_aspect(.Color)
-    view_info.subresourceRange.levelCount = 1
-    view_info.subresourceRange.layerCount = 1
-    mut view := ptr(0)
-    code = r.api.CreateImageView(r.device, addr(&view_info), ptr(0), addr(&mut view))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+unsafe fn build(r: &mut state.Renderer) -> Result<(), status.Failure> {
+    info := device.image_2d_info(enums.format(.R32_SFLOAT), SHADOW_SIZE, SHADOW_SIZE, .Optimal, .ColorAttachmentSampled)
+    r.shadow.map = image.create(&r, &info, .Some(enums.Memory.DeviceLocal), &image.whole(.Type2D, .Color, 1, 1), .None)?
+    view := r.shadow.map.view
 
     // --- sampler ---
     mut sampler_info: vk.SamplerCreateInfo = vk.SamplerCreateInfo::new()
@@ -95,27 +75,10 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     sampler_info.addressModeW = enums.sampler_address_mode(.ClampToEdge)
     sampler_info.maxLod = 0.0
     mut sampler := ptr(0)
-    code = r.api.CreateSampler(r.device, addr(&sampler_info), ptr(0), addr(&mut sampler))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateSampler, r.api.CreateSampler(r.device, addr(&sampler_info), ptr(0), addr(&mut sampler)))?
+    r.shadow.shadowSampler = sampler
 
-    // --- light uniform buffer for the frame's values ---
-    mut buffer_info: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
-    buffer_info.size = draw_data.LIGHT_BYTES
-    buffer_info.usage = enums.buffer_usage(.UniformBuffer)
-    buffer_info.sharingMode = enums.sharing_mode(.Exclusive)
-    mut light_buffer := ptr(0)
-    code = r.api.CreateBuffer(r.device, addr(&buffer_info), ptr(0), addr(&mut light_buffer))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
-    mut breq: vk.MemoryRequirements = zeroed()
-    r.api.GetBufferMemoryRequirements(r.device, light_buffer, addr(&mut breq))
-    mut light_memory := ptr(0)
-    code = device.allocate(&r, &breq, .Some(enums.Memory.HostVisibleCoherent), addr(&mut light_memory))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
-    code = r.api.BindBufferMemory(r.device, light_buffer, light_memory, 0)
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
-    mut light_mapped := ptr(0)
-    code = r.api.MapMemory(r.device, light_memory, 0, draw_data.LIGHT_BYTES, 0, addr(&mut light_mapped))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    r.shadow.light = device.mapped_buffer(&r, draw_data.LIGHT_BYTES, enums.buffer_usage(.UniformBuffer))?
 
     // --- descriptor set: binding 0 shadow sampler, 1 light UBO, 2 prefiltered
     // env cube, 3 irradiance cube, 4 BRDF LUT (the three IBL bindings are
@@ -138,8 +101,8 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     layout_info.bindingCount = 5
     layout_info.pBindings = addr(&mut bindings[0])
     mut set_layout := ptr(0)
-    code = r.api.CreateDescriptorSetLayout(r.device, addr(&layout_info), ptr(0), addr(&mut set_layout))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateDescriptorSetLayout, r.api.CreateDescriptorSetLayout(r.device, addr(&layout_info), ptr(0), addr(&mut set_layout)))?
+    r.shadowSetLayout = set_layout
 
     // Four combined image samplers and one uniform buffer.
     mut pool_sizes: [u32; 4] = [1, 4, 6, 1]
@@ -148,23 +111,23 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     pool_info.poolSizeCount = 2
     pool_info.pPoolSizes = addr(&mut pool_sizes[0])
     mut pool := ptr(0)
-    code = r.api.CreateDescriptorPool(r.device, addr(&pool_info), ptr(0), addr(&mut pool))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateDescriptorPool, r.api.CreateDescriptorPool(r.device, addr(&pool_info), ptr(0), addr(&mut pool)))?
+    r.shadow.shadowPool = pool
 
     mut allocate_info: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo::new()
     allocate_info.descriptorPool = pool
     allocate_info.descriptorSetCount = 1
     allocate_info.pSetLayouts = addr(&set_layout)
     mut set := ptr(0)
-    code = r.api.AllocateDescriptorSets(r.device, addr(&allocate_info), addr(&mut set))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.AllocateDescriptorSets, r.api.AllocateDescriptorSets(r.device, addr(&allocate_info), addr(&mut set)))?
+    r.shadowSet = set
 
     mut image_info: vk.DescriptorImageInfo = zeroed()
     image_info.sampler = sampler
     image_info.imageView = view
     image_info.imageLayout = enums.image_layout(.ShaderReadOnlyOptimal)
     mut buffer_info2: vk.DescriptorBufferInfo = zeroed()
-    buffer_info2.buffer = light_buffer
+    buffer_info2.buffer = r.shadow.light.handle
     buffer_info2.offset = 0
     buffer_info2.range = draw_data.LIGHT_BYTES
     // Two vkWriteDescriptorSet records (14 words each) laid out contiguously.
@@ -225,8 +188,8 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     pass_info.dependencyCount = 2
     pass_info.pDependencies = addr(&deps)
     mut pass := ptr(0)
-    code = r.api.CreateRenderPass(r.device, addr(&pass_info), ptr(0), addr(&mut pass))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateRenderPass, r.api.CreateRenderPass(r.device, addr(&pass_info), ptr(0), addr(&mut pass)))?
+    r.shadow.shadowPass = pass
 
     mut views: [ptr; 1] = [view]
     mut fbi: vk.FramebufferCreateInfo = vk.FramebufferCreateInfo::new()
@@ -237,8 +200,8 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     fbi.height = SHADOW_SIZE
     fbi.layers = 1
     mut framebuffer := ptr(0)
-    code = r.api.CreateFramebuffer(r.device, addr(&fbi), ptr(0), addr(&mut framebuffer))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateFramebuffer, r.api.CreateFramebuffer(r.device, addr(&fbi), ptr(0), addr(&mut framebuffer)))?
+    r.shadow.shadowFramebuffer = framebuffer
 
     // --- pipeline ---
     vertex := shader.shadow_vertex()
@@ -246,15 +209,15 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     mut module_info: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo::new()
     module_info.codeSize = usize(vertex.len * 4)
     module_info.pCode = addr(&vertex[0])
-    code = r.api.CreateShaderModule(r.device, addr(&module_info), ptr(0), addr(&mut vshader))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateShaderModule, r.api.CreateShaderModule(r.device, addr(&module_info), ptr(0), addr(&mut vshader)))?
+    r.shadow.shadowVertShader = vshader
     fragment := shader.shadow_fragment()
     mut fshader := ptr(0)
     mut module_info2: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo::new()
     module_info2.codeSize = usize(fragment.len * 4)
     module_info2.pCode = addr(&fragment[0])
-    code = r.api.CreateShaderModule(r.device, addr(&module_info2), ptr(0), addr(&mut fshader))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreateShaderModule, r.api.CreateShaderModule(r.device, addr(&module_info2), ptr(0), addr(&mut fshader)))?
+    r.shadow.shadowFragShader = fshader
 
     // light_vp(64) + model(64) + light_dir_c(16) = 144 bytes.
     mut push_range: vk.PushConstantRange = zeroed()
@@ -264,8 +227,8 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     layout_info2.pushConstantRangeCount = 1
     layout_info2.pPushConstantRanges = addr(&push_range)
     mut pipeline_layout := ptr(0)
-    code = r.api.CreatePipelineLayout(r.device, addr(&layout_info2), ptr(0), addr(&mut pipeline_layout))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
+    status.check(.CreatePipelineLayout, r.api.CreatePipelineLayout(r.device, addr(&layout_info2), ptr(0), addr(&mut pipeline_layout)))?
+    r.shadow.shadowPipelineLayout = pipeline_layout
 
     // The shadow pass draws the scene from the light: the whole mesh stream
     // declared, back faces culled, no depth buffer — MAX blending keeps the
@@ -277,26 +240,9 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
         vertices: .Mesh, viewport: .Square(SHADOW_SIZE), encoded: false,
     }
     mut pipeline := ptr(0)
-    code = pipelines.build(&r, &plan, addr(&mut pipeline))
-    if code != 0 { return device.fail(&mut r, code, .Shadow) }
-
-    r.shadow.shadowImage = image
-    r.shadow.shadowMemory = memory
-    r.shadow.shadowView = view
-    r.shadow.shadowSampler = sampler
-    r.shadow.shadowPass = pass
-    r.shadow.shadowFramebuffer = framebuffer
+    status.check(.CreateGraphicsPipelines, pipelines.build(&r, &plan, addr(&mut pipeline)))?
     r.shadow.shadowPipeline = pipeline
-    r.shadow.shadowPipelineLayout = pipeline_layout
-    r.shadowSetLayout = set_layout
-    r.shadow.shadowPool = pool
-    r.shadowSet = set
-    r.shadow.lightBuffer = light_buffer
-    r.shadow.lightMemory = light_memory
-    r.shadow.lightMapped = light_mapped
-    r.shadow.shadowVertShader = vshader
-    r.shadow.shadowFragShader = fshader
-    .Ready
+    .Ok
 }
 
 // --- recording ---
@@ -306,7 +252,7 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
 // two words a pipeline without set 0 needs from the record.
 pub unsafe fn begin(r: &mut state.Renderer) -> bool {
     if state.pass(&r) != .Waiting || r.shadow.shadowPass == ptr(0) { return false }
-    if r.shadow.lightMapped == ptr(0) { return false }
+    if r.shadow.light.mapped == ptr(0) { return false }
     // Clear to -1000 so MAX blending lets any real surface win, and so the
     // shading pass can tell "no geometry" apart from a real distance.
     // ClearValue is a union; the shadow pass has only a colour attachment, so
@@ -386,18 +332,17 @@ pub unsafe fn ensure_readable(r: &mut state.Renderer) -> bool {
 
 pub unsafe fn destroy(r: &mut state.Renderer) {
     r.api.DestroyPipeline(r.device, r.shadow.shadowPipeline, ptr(0))
-    r.api.DestroyShaderModule(r.device, r.shadow.shadowVertShader, ptr(0))
-    r.api.DestroyShaderModule(r.device, r.shadow.shadowFragShader, ptr(0))
     r.api.DestroyPipelineLayout(r.device, r.shadow.shadowPipelineLayout, ptr(0))
-    r.api.DestroyDescriptorPool(r.device, r.shadow.shadowPool, ptr(0))
-    r.api.DestroyDescriptorSetLayout(r.device, r.shadowSetLayout, ptr(0))
+    r.api.DestroyShaderModule(r.device, r.shadow.shadowFragShader, ptr(0))
+    r.api.DestroyShaderModule(r.device, r.shadow.shadowVertShader, ptr(0))
     r.api.DestroyFramebuffer(r.device, r.shadow.shadowFramebuffer, ptr(0))
     r.api.DestroyRenderPass(r.device, r.shadow.shadowPass, ptr(0))
+    r.api.DestroyDescriptorPool(r.device, r.shadow.shadowPool, ptr(0))
+    r.api.DestroyDescriptorSetLayout(r.device, r.shadowSetLayout, ptr(0))
+    device.destroy_buffer(&r, &r.shadow.light)
     r.api.DestroySampler(r.device, r.shadow.shadowSampler, ptr(0))
-    r.api.DestroyImageView(r.device, r.shadow.shadowView, ptr(0))
-    r.api.DestroyImage(r.device, r.shadow.shadowImage, ptr(0))
-    r.api.FreeMemory(r.device, r.shadow.shadowMemory, ptr(0))
-    if r.shadow.lightMapped != ptr(0) { r.api.UnmapMemory(r.device, r.shadow.lightMemory) }
-    r.api.DestroyBuffer(r.device, r.shadow.lightBuffer, ptr(0))
-    r.api.FreeMemory(r.device, r.shadow.lightMemory, ptr(0))
+    image.destroy(&r, &r.shadow.map)
+    r.shadow = zeroed()
+    r.shadowSetLayout = ptr(0)
+    r.shadowSet = ptr(0)
 }

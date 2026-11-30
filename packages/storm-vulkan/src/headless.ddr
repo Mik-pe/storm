@@ -2,6 +2,8 @@ capability unsafe
 
 import gfx
 import .device as device
+import .image
+import .status
 import vk.enums as enums
 import vk.layout as vk
 import .state as state
@@ -15,9 +17,7 @@ pub fn readback_size(width: u32, height: u32) -> u64 { u64(width) * u64(height) 
 // module reads it. The framebuffer other modules bind stays on `Renderer`.
 @repr(C)
 pub struct Capture {
-    image: ptr,
-    memory: ptr,
-    view: ptr,
+    target: image.Image,
     readback: state.Buffer,
     capturedWidth: u32,
     capturedHeight: u32,
@@ -26,86 +26,40 @@ pub struct Capture {
 
 pub unsafe fn destroy_target(r: &mut state.Renderer) {
     r.api.DestroyFramebuffer(r.device, r.captureFramebuffer, ptr(0))
-    r.api.DestroyImageView(r.device, r.capture.view, ptr(0))
-    r.api.DestroyImage(r.device, r.capture.image, ptr(0))
-    r.api.FreeMemory(r.device, r.capture.memory, ptr(0))
+    image.destroy(&r, &r.capture.target)
     r.captureFramebuffer = ptr(0)
-    r.capture.view = ptr(0)
-    r.capture.image = ptr(0)
-    r.capture.memory = ptr(0)
-}
-
-unsafe fn release_readback(r: &state.Renderer, buffer: &state.Buffer) {
-    if buffer.mapped != ptr(0) { r.api.UnmapMemory(r.device, buffer.memory) }
-    r.api.DestroyBuffer(r.device, buffer.handle, ptr(0))
-    r.api.FreeMemory(r.device, buffer.memory, ptr(0))
+    r.capture.target = zeroed()
 }
 
 pub unsafe fn destroy(r: &mut state.Renderer) {
     destroy_target(&mut r)
-    release_readback(&r, &r.capture.readback)
+    device.destroy_buffer(&r, &r.capture.readback)
     r.capture.readback = zeroed()
     state.set_capture(&mut r, .Off)
 }
 
 // The color attachment uses optimal tiling, including on devices that cannot
 // render into a linear image. Transfer into a tightly packed coherent buffer.
-unsafe fn create(r: &mut state.Renderer) -> i32 {
-    info := device.image_2d_info(r.format, r.width, r.height, enums.ImageTiling.Optimal, enums.ImageUsage.ColorAttachmentTransferSrc)
-    mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut r.capture.image))
-    if code != 0 { return code }
-    mut req: vk.MemoryRequirements = zeroed()
-    r.api.GetImageMemoryRequirements(r.device, r.capture.image, addr(&mut req))
-    mut memory := ptr(0)
-    code = device.allocate(&r, &req, .None, addr(&mut memory))
-    r.capture.memory = memory
-    if code != 0 { return code }
-    code = r.api.BindImageMemory(r.device, r.capture.image, r.capture.memory, 0)
-    if code != 0 { return code }
-    mut view: vk.ImageViewCreateInfo = vk.ImageViewCreateInfo::new()
-    view.image = r.capture.image
-    view.viewType = enums.image_view_type(.Type2D)
-    view.format = r.format
-    view.subresourceRange.aspectMask = enums.image_aspect(.Color)
-    view.subresourceRange.levelCount = 1
-    view.subresourceRange.layerCount = 1
-    code = r.api.CreateImageView(r.device, addr(&view), ptr(0), addr(&mut r.capture.view))
-    if code != 0 { return code }
+unsafe fn create(r: &mut state.Renderer) -> Result<(), status.Failure> {
+    info := device.image_2d_info(r.format, r.width, r.height, .Optimal, .ColorAttachmentTransferSrc)
+    r.capture.target = image.create(&r, &info, .None, &image.whole(.Type2D, .Color, 1, 1), .None)?
     mut framebuffer := ptr(0)
-    code = device.color_framebuffer(&r, r.capture.view, addr(&mut framebuffer))
+    status.check(.CreateFramebuffer, device.color_framebuffer(&r, r.capture.target.view, addr(&mut framebuffer)))?
     r.captureFramebuffer = framebuffer
-    code
-}
-
-unsafe fn create_readback(r: &state.Renderer, bytes: u64, result: &mut state.Buffer) -> i32 {
-    mut buffer: vk.BufferCreateInfo = vk.BufferCreateInfo::new()
-    buffer.size = bytes
-    buffer.usage = enums.buffer_usage(.TransferDst)
-    buffer.sharingMode = enums.sharing_mode(.Exclusive)
-    mut code := r.api.CreateBuffer(r.device, addr(&buffer), ptr(0), addr(&mut result.handle))
-    if code != 0 { return code }
-    mut req: vk.MemoryRequirements = zeroed()
-    r.api.GetBufferMemoryRequirements(r.device, result.handle, addr(&mut req))
-    code = device.allocate(&r, &req, .Some(enums.Memory.HostVisibleCoherent), addr(&mut result.memory))
-    if code != 0 { return code }
-    code = r.api.BindBufferMemory(r.device, result.handle, result.memory, 0)
-    if code != 0 { return code }
-    result.capacity = bytes
-    r.api.MapMemory(r.device, result.memory, 0, bytes, 0, addr(&mut result.mapped))
+    .Ok
 }
 
 pub unsafe fn prepare_readback(r: &mut state.Renderer) -> state.SetupStep {
     required := readback_size(r.width, r.height)
     if r.capture.readback.mapped != ptr(0) && r.capture.readback.capacity >= required { return .Ready }
-    mut buffer: state.Buffer = zeroed()
-    code := create_readback(&r, required, &mut buffer)
-    if code != 0 {
-        release_readback(&r, &buffer)
-        return device.fail(&mut r, code, .CaptureTarget)
+    match device.mapped_buffer(&r, required, enums.buffer_usage(.TransferDst)) {
+        .Err(failure) => device.fail_operation(&mut r, &failure, .CaptureTarget),
+        .Ok(buffer) => {
+            device.destroy_buffer(&r, &r.capture.readback)
+            r.capture.readback = buffer
+            .Ready
+        },
     }
-    release_readback(&r, &r.capture.readback)
-    r.capture.readback = buffer
-    .Ready
 }
 
 pub fn completed(r: &mut state.Renderer) {
@@ -116,25 +70,26 @@ pub fn completed(r: &mut state.Renderer) {
 }
 
 pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
-    if r.width == 0 || r.height == 0 || !records.format_has_bytes(r.format) { return .CaptureTarget }
-    result := create(&mut r)
-    if result != 0 {
-        destroy_target(&mut r)
-        return device.fail(&mut r, result, .CaptureTarget)
+    if r.width == 0 || r.height == 0 || !records.format_has_bytes(r.format) { return device.fail(&mut r, 0, .CaptureTarget) }
+    match create(&mut r) {
+        .Ok => .Ready,
+        .Err(failure) => {
+            destroy_target(&mut r)
+            device.fail_operation(&mut r, &failure, .CaptureTarget)
+        },
     }
-    .Ready
 }
 
 pub unsafe fn copy_to_host(r: &state.Renderer) {
     cmd := r.commands[r.current]
-    records.transition_image(&r, cmd, r.capture.image, 0, 1, 1, records.transition(.ColorAttachmentOptimal, .TransferSrcOptimal, .ColorAttachmentWrite, .TransferRead, .ColorAttachmentOutput, .Transfer))
+    records.transition_image(&r, cmd, r.capture.target.handle, 0, 1, 1, records.transition(.ColorAttachmentOptimal, .TransferSrcOptimal, .ColorAttachmentWrite, .TransferRead, .ColorAttachmentOutput, .Transfer))
     mut copy: vk.BufferImageCopy = zeroed()
     copy.imageSubresource.aspectMask = enums.image_aspect(.Color)
     copy.imageSubresource.layerCount = 1
     copy.imageExtent.width = r.width
     copy.imageExtent.height = r.height
     copy.imageExtent.depth = 1
-    r.api.CmdCopyImageToBuffer(cmd, r.capture.image, enums.image_layout(.TransferSrcOptimal), r.capture.readback.handle, 1, addr(&copy))
+    r.api.CmdCopyImageToBuffer(cmd, r.capture.target.handle, enums.image_layout(.TransferSrcOptimal), r.capture.readback.handle, 1, addr(&copy))
     mut host := vk.MemoryBarrier::new()
     host.srcAccessMask = enums.access(.TransferWrite)
     host.dstAccessMask = enums.access(.HostRead)

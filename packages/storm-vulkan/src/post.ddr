@@ -2,6 +2,8 @@ capability unsafe
 
 import gfx
 import .device as device
+import .image
+import .status
 import vk.enums as enums
 import vk.layout as vk2
 import .pipeline as pipelines
@@ -17,10 +19,7 @@ import .records as records
 // `compositePass` and `sceneFramebuffer` — stay on `Renderer`.
 @repr(C)
 pub struct Stage {
-    image: ptr,
-    memory: ptr,
-    view: ptr,
-    sampleView: ptr,
+    target: image.Image,
     pipeline: ptr,
     pipelineLayout: ptr,
     texture: state.SampledTexture,
@@ -74,63 +73,36 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
 
 pub unsafe fn destroy_target(r: &mut state.Renderer) {
     r.api.DestroyFramebuffer(r.device, r.sceneFramebuffer, ptr(0))
-    r.api.DestroyImageView(r.device, r.post.sampleView, ptr(0))
-    r.api.DestroyImageView(r.device, r.post.view, ptr(0))
-    r.api.DestroyImage(r.device, r.post.image, ptr(0))
-    r.api.FreeMemory(r.device, r.post.memory, ptr(0))
+    image.destroy(&r, &r.post.target)
     r.sceneFramebuffer = ptr(0)
-    r.post.sampleView = ptr(0)
-    r.post.view = ptr(0)
-    r.post.image = ptr(0)
-    r.post.memory = ptr(0)
+    r.post.target = zeroed()
 }
 
-unsafe fn create_target(r: &mut state.Renderer) -> i32 {
+unsafe fn create_target(r: &mut state.Renderer) -> Result<(), status.Failure> {
     // Match the scene attachment's transfer function to the display target.
     // The sampling view always reads the resulting display-encoded bytes.
     sampled := if records.format_is_bgra(r.format) { enums.format(.B8G8R8A8_UNORM) } else { enums.format(.R8G8B8A8_UNORM) }
-    mut info := device.image_2d_info(r.format, r.width, r.height, enums.ImageTiling.Optimal, enums.ImageUsage.ColorAttachmentSampled)
+    mut info := device.image_2d_info(r.format, r.width, r.height, .Optimal, .ColorAttachmentSampled)
+    alias: Option<u32> = if sampled == r.format { .None } else { .Some(sampled) }
     if sampled != r.format { info.flags = enums.image_create(.MutableFormat) }
-    mut code := r.api.CreateImage(r.device, addr(&info), ptr(0), addr(&mut r.post.image))
-    if code != 0 { return code }
-    mut req: vk2.MemoryRequirements = zeroed()
-    r.api.GetImageMemoryRequirements(r.device, r.post.image, addr(&mut req))
-    mut memory := ptr(0)
-    code = device.allocate(&r, &req, .Some(enums.Memory.DeviceLocal), addr(&mut memory))
-    r.post.memory = memory
-    if code != 0 { return code }
-    code = r.api.BindImageMemory(r.device, r.post.image, memory, 0)
-    if code != 0 { return code }
-    mut view: vk2.ImageViewCreateInfo = vk2.ImageViewCreateInfo::new()
-    view.image = r.post.image
-    view.viewType = enums.image_view_type(.Type2D)
-    view.format = r.format
-    view.subresourceRange.aspectMask = enums.image_aspect(.Color)
-    view.subresourceRange.levelCount = 1
-    view.subresourceRange.layerCount = 1
-    code = r.api.CreateImageView(r.device, addr(&view), ptr(0), addr(&mut r.post.view))
-    if code != 0 { return code }
-    mut sample_view := r.post.view
-    if sampled != r.format {
-        view.format = sampled
-        code = r.api.CreateImageView(r.device, addr(&view), ptr(0), addr(&mut r.post.sampleView))
-        if code != 0 { return code }
-        sample_view = r.post.sampleView
-    }
+    r.post.target = image.create(&r, &info, .Some(enums.Memory.DeviceLocal), &image.whole(.Type2D, .Color, 1, 1), alias)?
     mut framebuffer := ptr(0)
-    code = device.color_framebuffer(&r, r.post.view, addr(&mut framebuffer))
+    status.check(.CreateFramebuffer, device.color_framebuffer(&r, r.post.target.view, addr(&mut framebuffer)))?
     r.sceneFramebuffer = framebuffer
-    if code == 0 { device.sample_view(&r, &r.post.texture, sample_view) }
-    code
+    device.sample_view(&r, &r.post.texture, image.sampling_view(&r.post.target))
+    .Ok
 }
 
 pub unsafe fn ensure_target(r: &mut state.Renderer) -> state.SetupStep {
     if r.sceneFramebuffer != ptr(0) { return .Ready }
-    if !records.format_has_bytes(r.format) { return .Format }
-    code := create_target(&mut r)
-    if code == 0 { return .Ready }
-    destroy_target(&mut r)
-    device.fail(&mut r, code, .PostProcess)
+    if !records.format_has_bytes(r.format) { return device.fail(&mut r, 0, .Format) }
+    match create_target(&mut r) {
+        .Ok => .Ready,
+        .Err(failure) => {
+            destroy_target(&mut r)
+            device.fail_operation(&mut r, &failure, .PostProcess)
+        },
+    }
 }
 
 pub unsafe fn composite(r: &mut state.Renderer, settings: &gfx.PostProcess) -> Result<(), string> {
@@ -138,7 +110,7 @@ pub unsafe fn composite(r: &mut state.Renderer, settings: &gfx.PostProcess) -> R
     if !settings.valid() { return .Err("post-process strength must be between 0 and 1") }
     cmd := r.commands[r.current]
     r.api.CmdEndRenderPass(cmd)
-    records.transition_image(&r, cmd, r.post.image, 0, 1, 1, records.transition(.ColorAttachmentOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
+    records.transition_image(&r, cmd, r.post.target.handle, 0, 1, 1, records.transition(.ColorAttachmentOptimal, .ShaderReadOnlyOptimal, .ColorAttachmentWrite, .ShaderRead, .ColorAttachmentOutput, .FragmentShader))
     mut pass := r.pendingPass.clone()
     pass.renderPass = r.compositePass
     pass.clearValueCount = 0
