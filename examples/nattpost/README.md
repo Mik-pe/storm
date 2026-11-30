@@ -15,8 +15,12 @@ dunder run --locked
 Klicka på ett val eller använd upp/ned och Retur. Rulla i texten eller
 tryck mellanslag för att läsa vidare. **S** sparar, **F** fortsätter
 från sparfilen och **R** börjar om. Du kan även använda knapparna i
-fönstrets överkant. Standardfilen heter `nattpost.save` i katalogen där
-spelet startas. Med `--save FIL` kan flera personer ha egna sparningar.
+fönstrets överkant. Under utveckling hamnar `nattpost.save` i katalogen
+där spelet startas. Det paketerade spelet sparar under
+`~/Library/Application Support/se.mikpe.storm.nattpost/` på Mac och
+`${XDG_DATA_HOME:-~/.local/share}/se.mikpe.storm.nattpost/` på Linux.
+Du kan flytta eller byta ut spelet och fortsätta med samma sparfil.
+Med `--save FIL` kan flera personer ha egna sparningar.
 I korta fönster växlar Tabb mellan **Berättelse** och **Val**. Din plats
 i den rullade texten följer med när du växlar tillbaka.
 

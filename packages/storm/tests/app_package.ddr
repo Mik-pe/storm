@@ -1,0 +1,76 @@
+capability filesystem, process
+
+import std.fs
+import std.path
+import std.process
+import sys
+import ..src.app.package
+
+fn probe(program: string, caller: string, search: string, home: string, xdg: string, operation: string) -> process.Output {
+    mut command := process.Command::new(program.clone(), [operation.clone()])
+    command.cwd = caller.clone()
+    command.set_env("PATH", search.clone())
+    command.set_env("HOME", home.clone())
+    command.set_env("XDG_DATA_HOME", xdg.clone())
+    command.exec()
+}
+
+@test fn a_running_package_uses_its_resources_and_creates_data_only_at_write() {
+    temp := fs.temp_dir("storm-package-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    root := fs.realpath(temp.value).into_result().unwrap()
+    caller := path.join(root, "caller")
+    home := path.join(root, "home")
+    xdg := path.join(root, "profile-data")
+    shims := path.join(root, "bin")
+    release := path.join(root, "Spel Å")
+    macos := target_is("macos")
+    executable_dir := if macos { release + ".app/Contents/MacOS" } else { release.clone() }
+    resources := if macos { release + ".app/Contents/Resources" } else { release + "/resources" }
+    executable := path.join(executable_dir, "game")
+    assert(fs.mkdir_all(caller).ok && fs.mkdir_all(home).ok && fs.mkdir_all(shims).ok)
+    assert(fs.mkdir_all(executable_dir).ok && fs.mkdir_all(resources).ok)
+    compiled := process.run("dunder", ["build", "--locked", "tests/fixtures/package_paths.ddr", "-o", executable.clone()])
+    assert(compiled.succeeded())
+    link := path.join(shims, "storm-package-probe")
+    assert(fs.symlink(executable, link).ok)
+    search := shims + ":" + process.env_or("PATH", "/usr/bin:/bin")
+
+    save_root := if macos { home + "/Library/Application Support" } else { xdg.clone() }
+    expected := save_root + "/se.storm.fixture/slot.save"
+    marker := path.join(resources, "storm.package")
+    assert(fs.mkdir_all(marker).ok)
+    unpackaged := probe(executable, caller, search, home, xdg, "read")
+    assert(unpackaged.succeeded() && unpackaged.stdout_text() == "unpackaged\n" + expected + "\n")
+    assert(fs.remove_all(marker).ok)
+
+    assert(fs.write_private_text_atomic(marker, "").is_ok())
+    direct := probe(executable, caller, search, home, xdg, "read")
+    assert(direct.succeeded() && direct.stdout_text() == resources + "\n" + expected + "\n")
+    through_path := probe("storm-package-probe", caller, search, home, xdg, "read")
+    assert(through_path.succeeded() && through_path.stdout_text() == direct.stdout_text())
+    assert(!sys.metadata(save_root).ok && !sys.metadata(caller + "/se.storm.fixture").ok)
+
+    fallback := probe(link, caller, search, home, "relative", "read")
+    fallback_root := if macos { save_root } else { home + "/.local/share" }
+    assert(fallback.succeeded() && fallback.stdout_text() == resources + "\n" + fallback_root + "/se.storm.fixture/slot.save\n")
+    invalid := probe(link, caller, search, "", "relative", "read")
+    assert(!invalid.succeeded())
+
+    written := probe(link, caller, search, home, xdg, "write")
+    assert(written.succeeded() && written.stdout_text() == direct.stdout_text())
+    assert(sys.metadata(path.dirname(expected)).is_dir)
+    assert(!sys.metadata(expected).ok)
+}
+
+@test fn explicit_save_paths_keep_the_callers_relative_path() {
+    save := package.SavePath.File("../manual/saves/slot.save")
+    assert(save.for_read().unwrap() == "../manual/saves/slot.save")
+    assert(save.for_write().unwrap() == "../manual/saves/slot.save")
+}
+
+@test fn managed_save_paths_require_a_single_component_for_app_and_filename() {
+    assert(package.SavePath.User("../outside", "slot.save").for_write().is_err())
+    assert(package.SavePath.User("se.storm.fixture", "/slot.save").for_write().is_err())
+}

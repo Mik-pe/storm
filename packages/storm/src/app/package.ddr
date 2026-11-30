@@ -1,0 +1,114 @@
+capability filesystem, process
+
+import std.fs
+import std.path
+import std.process
+import std.text
+import sys
+
+const MARKER: string = "storm.package"
+
+fn resolve_executable(argv0: string, search_path: string) -> Option<string> {
+    if argv0.len == 0 { return .None }
+    if text.contains(argv0, "/") {
+        return match fs.realpath(argv0).into_result() {
+            .Ok(executable) => .Some(move executable),
+            .Err(_) => .None,
+        }
+    }
+    for directory in &text.split(search_path, ":") {
+        candidate := path.join(directory, argv0)
+        match fs.metadata(candidate) {
+            .Ok(info) => { if !info.is_file || info.permissions().bit_and(0x49) == 0 { continue } },
+            .Err(_) => { continue },
+        }
+        match fs.realpath(candidate).into_result() {
+            .Ok(executable) => { return .Some(move executable) },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+fn executable() -> Option<string> {
+    if target_is("linux") {
+        match fs.realpath("/proc/self/exe").into_result() {
+            .Ok(executable) => { return .Some(move executable) },
+            .Err(_) => {},
+        }
+    }
+    resolve_executable(sys.arg(0), process.env_or("PATH", "/usr/bin:/bin"))
+}
+
+fn package_resources(executable: string, macos: bool) -> Option<string> {
+    directory := path.dirname(executable)
+    mut root := path.join(directory, "resources")
+    if macos {
+        contents := path.dirname(directory)
+        if path.basename(directory) != "MacOS" || path.basename(contents) != "Contents" ||
+        !text.ends_with(path.basename(path.dirname(contents)), ".app") { return .None }
+        root = path.join(contents, "Resources")
+    }
+    match fs.metadata(path.join(root, MARKER)) {
+        .Ok(info) => { if info.is_file { return .Some(move root) } },
+        .Err(_) => {},
+    }
+    .None
+}
+
+// The absolute resource directory of the running installed game.
+pub fn resources() -> Option<string> {
+    if !target_is("macos") && !target_is("linux") { return .None }
+    match executable() {
+        .Some(binary) => package_resources(binary, target_is("macos")),
+        .None => .None,
+    }
+}
+
+fn data_directory(home: string, xdg_data_home: string, macos: bool) -> Result<string, string> {
+    if !macos && text.starts_with(xdg_data_home, "/") { return .Ok(xdg_data_home.clone()) }
+    if !text.starts_with(home, "/") { return .Err("could not locate the user data directory") }
+    .Ok(path.join(home, if macos { "Library/Application Support" } else { ".local/share" }))
+}
+
+fn valid_component(name: string) -> bool {
+    if name.len == 0 || name == "." || name == ".." { return false }
+    for byte in name.bytes() {
+        if byte == 0 || byte == 47 || byte == 58 || byte == 92 { return false }
+    }
+    true
+}
+
+fn user_file(base: string, app_id: string, filename: string) -> Result<string, string> {
+    if !valid_component(app_id) || !valid_component(filename) { return .Err("invalid user save path") }
+    .Ok(path.join(path.join(base, app_id), filename))
+}
+
+// A caller-supplied path or a filename kept under the game's stable application ID.
+pub enum SavePath { File(string), User(string, string) }
+
+impl SavePath {
+    pub fn for_read(&self) -> Result<string, string> {
+        match self {
+            .File(filename) => .Ok(filename.clone()),
+            .User(app_id, filename) => {
+                base := data_directory(process.env_or("HOME", ""), process.env_or("XDG_DATA_HOME", ""), target_is("macos"))?
+                user_file(base, app_id, filename)
+            },
+        }
+    }
+
+    // Create the managed directory only when the game actually writes a save.
+    pub fn for_write(&self) -> Result<string, string> {
+        filename := self.for_read()?
+        match self {
+            .File(_) => {},
+            .User(_, _) => {
+                directory := path.dirname(filename)
+                status := fs.mkdir_all(directory)
+                if !status.ok { return .Err("could not create '" + directory + "': " + sys.error_message(status.error)) }
+            },
+        }
+        .Ok(filename)
+    }
+}
