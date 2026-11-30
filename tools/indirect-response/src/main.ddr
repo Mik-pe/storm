@@ -24,6 +24,10 @@ const HEIGHT: i32 = 420
 const SETTLE_FRAMES: i32 = 510
 const SETTLED_FRAMES: i32 = 8
 const MOVING_FRAMES: i32 = 14
+const MIN_F2_RESPONSE: f64 = 0.20
+const MAX_F90: i32 = 12
+const MIN_MOVING_IMPROVEMENT: f64 = 0.20
+const MAX_MOVING_MAE: f64 = 12.0
 
 struct Region { x: i32, y: i32, w: i32, h: i32 }
 
@@ -178,6 +182,12 @@ fn main_result(prefix: string, from: &gfx.Readback, to: &gfx.Readback, samples: 
     for error in far_errors {
         if error > 1.0 { return .Err(prefix + " changed the distant live control (MAE " + error.str() + ")") }
     }
+    if response_f2 < MIN_F2_RESPONSE {
+        return .Err(prefix + " recovered " + (100.0 * response_f2).str() + "% by frame 2 (requires at least " + (100.0 * MIN_F2_RESPONSE).str() + "%)")
+    }
+    if f90 < 0 || f90 > MAX_F90 {
+        return .Err(prefix + " reached durable 90% response at frame " + f90.str() + " (requires frame " + MAX_F90.str() + " or earlier)")
+    }
     .Ok
 }
 
@@ -218,9 +228,42 @@ fn moving_pose(n: i32) -> Pose {
     Pose { x: -3.35 + 1.42 * f32(n) / f32(MOVING_FRAMES), yaw: 0.0 }
 }
 
+// The shutter moves above the receiver's probe cells. When the cold one-bounce
+// receiver is pixel-identical for every pose, holding its initial two-bounce
+// image measures lag without charging the frozen field for moving geometry.
+fn receiver_is_static<B: gfx.Device>(device: &mut B, rig: &mut Rig) -> Result<bool, string> {
+    lighting := rig.world.indirect_lighting().unwrap()
+    mut control := lighting.clone()
+    control.bounces = .One
+    assert(rig.world.set_indirect_lighting(.Some(move control)))
+    defer { assert(rig.world.set_indirect_lighting(.Some(lighting.clone()))) }
+    initial := cold_frame(&mut device, &mut rig, moving_pose(0))?
+    for n in 1..MOVING_FRAMES + 1 {
+        reference := cold_frame(&mut device, &mut rig, moving_pose(n))?
+        if sum_difference(&initial, &reference, RECEIVER) != 0 { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+fn check_moving_error(prefix: string, local_mean: f64, frozen_mean: f64, static_receiver: bool) -> Result<(), string> {
+    if static_receiver {
+        if frozen_mean <= 0.0 { return .Err(prefix + " frozen reference has no local lighting change") }
+        improvement := 1.0 - local_mean / frozen_mean
+        print(prefix + " moving_gate=frozen frozen_mean_mae=" + frozen_mean.str() + " improvement_pct=" + (100.0 * improvement).str())
+        if improvement < MIN_MOVING_IMPROVEMENT {
+            return .Err(prefix + " needs at least " + (100.0 * MIN_MOVING_IMPROVEMENT).str() + "% less local error than the frozen reference")
+        }
+    } else {
+        print(prefix + " moving_gate=absolute (cold one-bounce receiver changes with the shutter pose)")
+        if local_mean >= MAX_MOVING_MAE { return .Err(prefix + " local mean MAE must be below " + MAX_MOVING_MAE.str()) }
+    }
+    .Ok
+}
+
 fn moving<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string) -> Result<(), string> {
     mut references: []gfx.Readback = []
     for n in 0..MOVING_FRAMES + 1 { references.push(cold_frame(&mut device, &mut rig, moving_pose(n))?) }
+    static_receiver := receiver_is_static(&mut device, &mut rig)?
     pose(&mut rig, moving_pose(0))
     mut live := render.Renderer::new()
     defer { live.release_geometry(&mut device) }
@@ -229,10 +272,12 @@ fn moving<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string) -> Resul
     mut local: []f64 = []
     mut spatial: []f64 = []
     mut far: []f64 = []
+    mut frozen_total: f64 = 0.0
     for n in 1..MOVING_FRAMES + 1 {
         pose(&mut rig, moving_pose(n))
         image := frame(&mut device, &mut live, &rig)?
         local.push(mean_difference(&image, &references[n], RECEIVER))
+        frozen_total += mean_difference(&references[0], &references[n], RECEIVER)
         spatial.push(mean_difference(&image, &references[n], VISIBLE))
         far.push(mean_difference(&image, &references[0], FAR_RECEIVER))
         if far[n - 1] > 1.0 || mean_difference(&references[n], &references[0], FAR_RECEIVER) > 1.0 {
@@ -246,7 +291,9 @@ fn moving<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string) -> Resul
     print(prefix + " local_mae=" + csv(&local))
     print(prefix + " scene_mae=" + csv(&spatial))
     print(prefix + " far_mae=" + csv(&far))
-    print(prefix + " local_mean_mae=" + mean(&local).str() + " scene_mean_mae=" + mean(&spatial).str())
+    local_mean := mean(&local)
+    print(prefix + " local_mean_mae=" + local_mean.str() + " scene_mean_mae=" + mean(&spatial).str())
+    check_moving_error(prefix.clone(), local_mean, frozen_total / f64(MOVING_FRAMES), static_receiver)?
     mut exact_frames := 0
     for n in 1..SETTLE_FRAMES + 1 {
         image := frame(&mut device, &mut live, &rig)?
