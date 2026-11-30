@@ -188,6 +188,18 @@ kan hålla ihop sovande öar. En impuls eller en
 söker första kontakt längs translationen och sveper också roterande
 lådor. `raycast` hittar närmaste träff längs ett segment.
 
+När dynamiska kroppar stöder varandra under gravitation summerar lösaren
+först lasten uppifrån och ned till stödet. Den fördelar varje föreslagen
+impuls över de verkliga kontaktpunkterna och räknar ut kropparnas
+provhastigheter. En hel kontaktö måste klara både normalvillkoret och
+Coulombs friktionsvillkor innan hastigheterna används. Vid glidning,
+studs eller otillräckligt stöd löser samma kontaktblock ön iterativt.
+Kroppar på samma statiska golv kan tillhöra olika öar. Positionskorrigering,
+integration och sömn följer sedan det vanliga fysiksteget.
+Lösaren äger kontaktpunkterna i en återanvänd array. Varje kontaktpar anger
+första punkt och antal, så att samma punkter används för stöd, friktion
+och nästa stegs varmstart.
+
 `storm.physics.step` finns för den fristående kroppssamling som
 First light använder. Den vägen löser translation och spelets
 enkelriktade plattformar. Båda ingångarna kan köras fönsterlöst.

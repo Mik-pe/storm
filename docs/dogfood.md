@@ -1814,3 +1814,35 @@ fn main() -> i32 { distinct_action(); 0 }
 ```
 
 Storm indexerar bindningar med spelhandlingens enumvärde. Den tidigare tabellen slog ihop olika handlingars knappmasker när den använde generisk jämförelse. Lägg till ett kompilatortest med en separat modul vars härledda `Eq` endast används genom en generisk funktion, och kontrollera att testbinären jämför diskriminanterna.
+
+**151. Fasta index i en lånad array blir separata adressberäkningar.**
+Dunder 1.0.0 gav åtta teckenutvidgningar med `movslq` och åtta skalade
+`lea` för de åtta läsningarna i den här skalärprodukten på x86-64.
+Indexen är kända vid kompilering. Kör ett vanligt `dunder build` med
+rader hämtade från körningens indata så att anropet behövs.
+
+```dunder
+fn project(a: &[f64; 4], b: &[f64; 4], start: f64) -> f64 {
+    start + a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+```
+
+Med fyra namngivna fält krympte funktionen från 380 till 297 byte på
+x86-64 och från 236 till 204 byte på ARM64. Arrayens matematiska form
+passar kontaktlösaren. Låt kodgeneratorn vika de kända förskjutningarna
+i minnesinstruktionerna och bevara gränskontroller för dynamiska index. Den
+ändringen landade i [Dunders adressvikning](https://github.com/Mik-pe/dunder/commit/8594673).
+
+**152. Skalär flyttalsaritmetik tar en omväg via två tillfälliga XMM-register.**
+Samma funktion på x86-64 gav 24 registerflyttar kring fyra multiplikationer
+och fyra additioner i standardbygget. Även varianten med namngivna fält
+gav flyttarna. I ARM64-bygget arbetade aritmetiken direkt i de tilldelade
+registren. En omskrivning av uttrycket i Storm löser bara adressdelen i
+fynd 151. Låt x86-backenden använda den högra operanden på plats och skriva
+direkt till resultatregistret när operandernas livslängd medger det.
+
+Med båda rättningarna minskade arrayversionen från 96 till 42 maskininstruktioner
+på x86-64 och från 59 till 47 på ARM64. På x86-64 försvann samtliga 24
+registerflyttar kring aritmetiken. Jämförelsen gäller hela funktionen,
+inklusive prolog och retur, i ordinarie optimerade byggen.
+[Dunders registerval och bitprov](https://github.com/Mik-pe/dunder/commit/380f5f1)

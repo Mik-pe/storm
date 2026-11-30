@@ -164,8 +164,8 @@ spels system behöver behandla dem där.
 
 ## 10. Fysik
 
-384 vakna, fritt roterande lådor överskrider fortfarande 16,67 ms
-p95 på Mikparchy. Profilera hastighetslösningen för den sammanhängande
-högen och kontrollera kontakternas impulser, inträngning och drift mot
-referensen. Kör även om det glesa provet och golvprovet med sömn.
-[Fysikens mätningar och kvalitetskrav](physics.md#384-vakna-lådor-med-fri-rotation)
+384 vakna, fritt roterande lådor klarar 60 Hz på Mikparchy. Nästa
+fysikprov är det första kontaktticket när en hel hög faller tre meter.
+Mät hörnens inträngning före och efter korrigering samt kostnaden för
+kontinuerlig kollisionsdetektion med samma ingångsposer.
+[Fysikens mätningar och kvalitetskrav](physics.md#stöd-per-kontaktö-vid-60-hz)

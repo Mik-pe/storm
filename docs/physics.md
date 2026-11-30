@@ -64,6 +64,7 @@ i tre kalla byggen på Mikparchy med Dunder 1.0.0.
 | Glesa aktiva lådor | 1 024 | < 2 ms |
 | Glesa aktiva lådor | 4 096 | < 4 ms |
 | Lådor i vila på ett statiskt golv | 1 024 | < 1 ms |
+| Vakna staplar med fri rotation, tidig och sen fas | 384 | < 16,67 ms |
 
 Mät också lodräta rader med samma antal aktiva lådor. Kropparna i en
 rad delar x- och z-intervall, så provet visar hur bredfasen hanterar
@@ -86,7 +87,7 @@ intervallet. Separera körningar med låst rotation från körningar
 där kropparna kan rotera. Jämför tid i viloläge med samma inställning
 för sömn och läs av att kropparna har somnat.
 
-För den externa referensen används Bullet 3.25, låst till
+För Bullet-jämförelsen används version 3.25, låst till
 `2c204c49e56ed15ec5fcfa71d199ab6d6570b3f5`. Redovisa
 solverinställningar, kollisionstoleranser och eventuell skillnad i
 modellering tillsammans med tiderna.
@@ -103,7 +104,7 @@ Målet för `501ba69` var att sänka p95 för ett helt steg med minst 10 % i tid
 | Apple M5, tidig | 6,81 → 5,71 ms | 7,13 → 5,98 ms | 16,2 % |
 | Apple M5, sen | 6,51 → 5,43 ms | 6,66 → 5,59 ms | 16,1 % |
 
-På Mikparchy sjönk tidig p95 med 9,6 % och 12,0 % i de två serierna. För sen p95 var minskningen 11,0 % och 7,3 %. Båda faserna överskrider fortfarande 16,67 ms. Det sena golvprovet med 1 024 sovande kroppar tog 0,053 µs p95. För 4 096 glesa vakna lådor steg p95 från 1,52 till 1,60 ms i kontrollserien.
+På Mikparchy sjönk tidig p95 med 9,6 % och 12,0 % i de två serierna. För sen p95 var minskningen 11,0 % och 7,3 %. Båda faserna överskred 16,67 ms vid den mätningen. Det sena golvprovet med 1 024 sovande kroppar tog 0,053 µs p95. För 4 096 glesa vakna lådor steg p95 från 1,52 till 1,60 ms i kontrollserien.
 
 Vid `501ba69` avbröt kontaktlösaren bakåtsubstitutionen så snart en kontaktpunkt behövde en negativ normalimpuls utanför toleransen. En lådas tre rotationsaxlar delar nu nio kvaternionprodukter. För en klippt kontaktyta med upp till åtta hörn ryms triangelareorna i 21 värden. Samma fyra punkter väljs i samma ordning.
 
@@ -121,7 +122,58 @@ Fem växlade körpar på Mikparchys logiska CPU 2 med Dunder 1.0.0 gav
 medianen 28,12 → 28,90 ms för tidig p95 och 27,06 → 27,59 ms för sen
 p95 mot `b969a15`. På Apple M5 gav nio par 5,98 → 5,91 ms tidigt och
 5,58 → 5,52 ms sent. Korrigeringen förbättrar kontaktlösningen.
-60 Hz-målet för högen på Mikparchy återstår.
+
+### Stöd per kontaktö vid 60 Hz
+
+På Mikparchys logiska CPU 2 kördes fem växlade par för varje jämförelse.
+Tabellen visar medianen av körningarnas p95 för hela `World.step`.
+Alla 384 lådor var vakna genom provet och varje lager hade kvar 64 lådor.
+
+| Jämförelse | Tidig p95 (ms) | Sen p95 (ms) |
+| --- | ---: | ---: |
+| Storm `3657348` → `1ff4092`, installerad Dunder 1.0.0 | 20,61 → 9,64 | 19,10 → 10,44 |
+| Storm `1ff4092`, Dunder `4c219c2` → `7c0491c` | 9,85 → 6,75 | 10,79 → 7,39 |
+| Endast tätare lagring av kontaktpunkter, Dunder `7c0491c` | 6,58 → 6,45 | 6,87 → 6,70 |
+| Hela ändringen, Storm `3657348` med Dunder 1.0.0 → Storm `28a9b6d` med nya Dunder | 21,29 → 6,54 | 19,64 → 6,66 |
+
+Dunder `7c0491c` och `f2c888b` gav byteidentiska Linuxbinärer för slutprovet.
+
+Vid tick 241 sjönk största inträngningen från 2,82 till 0,44 mm och
+sidodriften från 59,55 till 0,74 mm. Ett separat prov projicerade
+hörnen i dubbelprecision. Rörliga öar som avvisade stödimpulsen
+behöll samma kroppstillstånd som den iterativa lösaren på samma
+kontaktgeometri. First light, Marble, Beacon och Breakout gav samma
+8 470 tick som `3657348`. I ett separat tremetersfall trängde det
+lägsta hörnet 181 mm in i golvet under första kontaktticket, mot
+161 mm i basen. Högarna hade då olika poser. Båda återhämtade sig
+till mindre än 5 mm vid tick 1 800.
+
+Vi körde också Jolt 5.7.0 och Box3D `01a9785` på Mikparchy med samma
+startposer, en tråd och sömn av. Jolt med åtta hastighets- och åtta
+positionsiterationer, 1 mm penetrationstolerans och noll konvexradie gav
+2,24/1,35 ms p95. Box3D med fyra delsteg, 5 mm tolerans och återanvända
+kontakter gav 0,71/0,72 ms. Sen maximal inträngning var 1,01 respektive
+3,00 mm med samma Storm-mätare på båda motorernas slutposer. Box3D
+samlar oberoende kontakter i grupper som kan lösas med breda
+vektorinstruktioner. Storms kontaktlösare arbetar skalärt.
+[Jolts kontaktlösare](https://github.com/jrouwe/JoltPhysics/blob/cf16769bb0ede9c45d57d06068ff0689e9702f5c/Jolt/Physics/Constraints/ContactConstraintManager.cpp) · [Box3D:s kontaktgrupper](https://github.com/erincatto/box3d/blob/01a978521ee999f59c946bfd90878d639e040ace/src/constraint_graph.c)
+
+### Datalayout i kontaktlösaren
+
+Kropparna ligger i en array av strukturer (AoS). Listan över vakna kroppar,
+sömnhistoriken och lösarens arbetsdata ligger i egna arrayer. I `28a9b6d`
+pekar varje roterande kontaktpar ut ett intervall i en gemensam array av
+kontaktpunkter. Ett par med en punkt tar nu 336 byte och ett med fyra tar
+960 byte. Tidigare tog båda 956 byte. Stegen initierar bara verkliga punkter.
+
+På Apple M5 kortade punktarrayen mediansteget med 5,9–6,5 % i stapeln
+och 4,0–4,9 % när lagren gled åt olika håll och alla kontakter gick genom
+den iterativa lösaren. Kropparnas tillstånd var bitidentiska i båda proven.
+Vi provade också separata kolumner för kropparnas gränslådor, trädnoderna
+och normalerna i grupper om fyra kontaktpunkter. Ingen av de varianterna
+gav en stabil vinst på M5. Dunder genererade fortfarande skalär maskinkod
+för fyrgrupperna på ARM64 och x86-64. För SIMD över flera kontaktpar behöver
+lösaren gruppera par som kan uppdatera sina kroppar oberoende av varandra.
 
 ## Fysiksteg och strålfrågor efter optimeringen
 
