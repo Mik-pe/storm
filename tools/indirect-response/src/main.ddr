@@ -1,6 +1,8 @@
 // Measure temporal response on the offscreen device selected for the target.
 capability filesystem, stdio
 
+import .capture
+import .studio_study
 import gfx
 import gfx.readback
 import metal
@@ -29,11 +31,9 @@ const MAX_F90: i32 = 12
 const MIN_MOVING_IMPROVEMENT: f64 = 0.20
 const MAX_MOVING_MAE: f64 = 12.0
 
-struct Region { x: i32, y: i32, w: i32, h: i32 }
-
-const RECEIVER: Region = Region { x: 216, y: 156, w: 55, h: 56 }
-const FAR_RECEIVER: Region = Region { x: 389, y: 282, w: 40, h: 40 }
-const VISIBLE: Region = Region { x: 62, y: 135, w: 516, h: 235 }
+const RECEIVER: capture.Region = capture.Region { x: 216, y: 156, w: 55, h: 56 }
+const FAR_RECEIVER: capture.Region = capture.Region { x: 389, y: 282, w: 40, h: 40 }
+const VISIBLE: capture.Region = capture.Region { x: 62, y: 135, w: 516, h: 235 }
 
 struct Pose { x: f32, yaw: f32 }
 
@@ -82,20 +82,8 @@ fn pose(rig: &mut Rig, state: Pose) {
 }
 
 fn frame<B: gfx.Device>(device: &mut B, renderer: &mut render.Renderer, rig: &Rig) -> Result<gfx.Readback, string> {
-    // Readback only. Unlike the app's capture command, this never requests
-    // a completed indirect field on the renderer.
-    device.capture_next()?
     size := gfx.FrameSize { width: WIDTH, height: HEIGHT, scale: 1.0 }
-    match renderer.draw_view(&mut device, &rig.world, &size, &rig.output.view, false, &rig.output.finish)? {
-        .Ready(_) => {},
-        .Skipped => { return .Err("the offscreen device skipped a frame") },
-    }
-    _ := device.end()?
-    image := device.read_capture()?
-    if image.width != WIDTH || image.height != HEIGHT || image.rgba.len != WIDTH * HEIGHT * 4 {
-        return .Err("unexpected readback extent")
-    }
-    .Ok(move image)
+    capture.frame(&mut device, &mut renderer, &rig.world, &rig.output, &size)
 }
 
 fn cold_frame<B: gfx.Device>(device: &mut B, rig: &mut Rig, state: Pose) -> Result<gfx.Readback, string> {
@@ -116,25 +104,6 @@ fn write(image: &gfx.Readback, prefix: string, label: string) -> Result<(), stri
     }
 }
 
-fn abs(value: i32) -> i32 { if value < 0 { -value } else { value } }
-
-fn sum_difference(a: &gfx.Readback, b: &gfx.Readback, region: Region) -> i64 {
-    mut total: i64 = 0
-    for y in region.y..region.y + region.h {
-        for x in region.x..region.x + region.w {
-            offset := (y * WIDTH + x) * 4
-            for channel in 0..3 {
-                total += i64(abs(i32(a.rgba[offset + channel]) - i32(b.rgba[offset + channel])))
-            }
-        }
-    }
-    total
-}
-
-fn mean_difference(a: &gfx.Readback, b: &gfx.Readback, region: Region) -> f64 {
-    f64(sum_difference(a, b, region)) / f64(region.w * region.h * 3)
-}
-
 fn csv(values: &[]f64) -> string {
     mut line := ""
     for value in values {
@@ -152,8 +121,8 @@ fn mean(values: &[]f64) -> f64 {
 
 fn main_result(prefix: string, from: &gfx.Readback, to: &gfx.Readback, samples: &[]f64,
     scene_errors: &[]f64, far_errors: &[]f64, settled: i32) -> Result<(), string> {
-    delta := mean_difference(from, to, RECEIVER)
-    far_delta := mean_difference(from, to, FAR_RECEIVER)
+    delta := capture.mean_difference(from, to, RECEIVER)
+    far_delta := capture.mean_difference(from, to, FAR_RECEIVER)
     if delta < 3.0 { return .Err(prefix + " did not move enough light on the receiver (MAE " + delta.str() + ")") }
     if far_delta > 1.0 { return .Err(prefix + " changed the distant reference control (MAE " + far_delta.str() + ")") }
 
@@ -210,9 +179,9 @@ fn step<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string, from: Pose
     pose(&mut rig, to)
     for n in 1..SETTLE_FRAMES + 1 {
         image := frame(&mut device, &mut live, &rig)?
-        samples.push(mean_difference(&image, &after, RECEIVER))
-        scene_errors.push(mean_difference(&image, &after, VISIBLE))
-        far_errors.push(mean_difference(&image, &before, FAR_RECEIVER))
+        samples.push(capture.mean_difference(&image, &after, RECEIVER))
+        scene_errors.push(capture.mean_difference(&image, &after, VISIBLE))
+        far_errors.push(capture.mean_difference(&image, &before, FAR_RECEIVER))
         if n <= 2 || n == 4 || n == 8 || n == 12 { write(&image, prefix, "f" + n.str())? }
         exact_frames = if image.rgba == after.rgba { exact_frames + 1 } else { 0 }
         if exact_frames == SETTLED_FRAMES {
@@ -240,7 +209,7 @@ fn receiver_is_static<B: gfx.Device>(device: &mut B, rig: &mut Rig) -> Result<bo
     initial := cold_frame(&mut device, &mut rig, moving_pose(0))?
     for n in 1..MOVING_FRAMES + 1 {
         reference := cold_frame(&mut device, &mut rig, moving_pose(n))?
-        if sum_difference(&initial, &reference, RECEIVER) != 0 { return .Ok(false) }
+        if capture.sum_difference(&initial, &reference, RECEIVER) != 0 { return .Ok(false) }
     }
     .Ok(true)
 }
@@ -276,11 +245,11 @@ fn moving<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string) -> Resul
     for n in 1..MOVING_FRAMES + 1 {
         pose(&mut rig, moving_pose(n))
         image := frame(&mut device, &mut live, &rig)?
-        local.push(mean_difference(&image, &references[n], RECEIVER))
-        frozen_total += mean_difference(&references[0], &references[n], RECEIVER)
-        spatial.push(mean_difference(&image, &references[n], VISIBLE))
-        far.push(mean_difference(&image, &references[0], FAR_RECEIVER))
-        if far[n - 1] > 1.0 || mean_difference(&references[n], &references[0], FAR_RECEIVER) > 1.0 {
+        local.push(capture.mean_difference(&image, &references[n], RECEIVER))
+        frozen_total += capture.mean_difference(&references[0], &references[n], RECEIVER)
+        spatial.push(capture.mean_difference(&image, &references[n], VISIBLE))
+        far.push(capture.mean_difference(&image, &references[0], FAR_RECEIVER))
+        if far[n - 1] > 1.0 || capture.mean_difference(&references[n], &references[0], FAR_RECEIVER) > 1.0 {
             return .Err("moving: distant control changed")
         }
         if n == 1 || n == MOVING_FRAMES / 2 || n == MOVING_FRAMES {
@@ -317,7 +286,8 @@ fn evaluate<B: gfx.Device>(move device: B, directory: string) -> Result<(), stri
     start := Pose { x: -3.35, yaw: 0.0 }
     step(&mut window, &mut rig, directory + "/local", start, Pose { x: -2.45, yaw: 0.0 })?
     step(&mut window, &mut rig, directory + "/hard", start, Pose { x: -1.93, yaw: 0.26 })?
-    moving(&mut window, &mut rig, directory + "/moving")
+    moving(&mut window, &mut rig, directory + "/moving")?
+    studio_study.check(&mut window)
 }
 
 fn run<B: gfx.Device>(open: fn(string, i32, i32) -> Result<B, string>, directory: string) -> Result<(), string> {

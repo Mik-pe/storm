@@ -1,0 +1,117 @@
+capability stdio
+
+import .capture
+import gfx
+import storm.app
+import storm.ecs
+import storm.input
+import storm.math
+import storm.render.frame as render
+import storm.scene
+import studio.editor
+import studio.gallery
+import studio.game
+
+const SIZE: gfx.FrameSize = gfx.FrameSize { width: 1280, height: 800, scale: 1.0 }
+// The lower front of the sphere, clear of the stand and the moving lamp.
+const PORCELAIN: capture.Region = capture.Region { x: 713, y: 426, w: 46, h: 22 }
+const MAX_SETTLE: i32 = 96
+const SETTLED_FRAMES: i32 = 8
+const MAX_F90: i32 = 10
+const MIN_F2_RESPONSE: f64 = 0.25
+
+struct Study {
+    world: scene.Graph,
+    lamp: ecs.Entity,
+    origin: math.Vec3,
+    output: app.Output,
+}
+
+fn new_study() -> Study {
+    mut world := scene.Graph::new()
+    gallery_layout := gallery.build(&mut world)
+    lamp := gallery.light_study(&mut world, &gallery_layout)
+    game.spawn_orbs(&mut world)
+    origin := world.local(lamp).position
+    // A fixed physical camera at the built-in study's opening angle. Use
+    // the editor's projection to hold the same viewport and receiver crop.
+    mut camera := input.Camera::new(math.vec3(0.0, 3.75, 9.65))
+    camera.pitch = -0.23
+    camera.fov = 0.85
+    width := f32(SIZE.width)
+    height := f32(SIZE.height)
+    projected := editor.projection(&camera, &editor.initial_viewport(width, height), width, height)
+    light := gallery.studio_light()
+    sun := math.normalize(math.vec3(light.sun[0], light.sun[1], light.sun[2]))
+    center := math.vec3(0.0, 0.9, 0.0)
+    eye := math.add(center, math.scale(sun, 16.0))
+    mut sky := gfx.sky_params([sun.x, sun.y, sun.z, light.sun[3]], light.sun_color, light.zenith, light.horizon,
+        app.shadow_view(sun, center, 10.0).m, [sun.x, sun.y, sun.z, math.dot(eye, sun)])
+    sky.diffuse_fill = light.diffuse_fill
+    mut output := app.Output::new(&camera, width / height, move sky)
+    output.view.projection = projected.forward
+    output.view.inverse_projection = projected.inverse
+    output.shadows = true
+    output.finish.antialias = true
+    Study { world: move world, lamp: lamp, origin: origin, output: move output }
+}
+
+fn pose(study: &mut Study, phase: f32) {
+    // Start each pose from the same authored transform, including cold poses.
+    study.world.set_position(study.lamp, study.origin)
+    gallery.move_light(&mut study.world, study.lamp, 0.0, phase)
+    study.world.propagate()
+}
+
+fn cold<B: gfx.Device>(device: &mut B, study: &mut Study, phase: f32) -> Result<gfx.Readback, string> {
+    pose(&mut study, phase)
+    mut renderer := render.Renderer::new()
+    defer { renderer.release_geometry(&mut device) }
+    renderer.complete_indirect_for_next_frame()
+    capture.frame(&mut device, &mut renderer, &study.world, &study.output, &SIZE)
+}
+
+fn check_step<B: gfx.Device>(device: &mut B, study: &mut Study, label: string, from: f32, to: f32) -> Result<(), string> {
+    before := cold(&mut device, &mut study, from)?
+    target := cold(&mut device, &mut study, to)?
+    delta := capture.mean_difference(&before, &target, PORCELAIN)
+    if delta < 3.0 { return .Err(label + " moved too little light on porcelain (cold MAE " + delta.str() + ")") }
+    pose(&mut study, from)
+    mut live := render.Renderer::new()
+    defer { live.release_geometry(&mut device) }
+    start := capture.frame(&mut device, &mut live, &study.world, &study.output, &SIZE)?
+    if start.rgba != before.rgba { return .Err(label + " live start differs from the cold pose") }
+
+    pose(&mut study, to)
+    first := capture.frame(&mut device, &mut live, &study.world, &study.output, &SIZE)?
+    second := capture.frame(&mut device, &mut live, &study.world, &study.output, &SIZE)?
+    f1 := 1.0 - capture.mean_difference(&first, &target, PORCELAIN) / delta
+    f2 := 1.0 - capture.mean_difference(&second, &target, PORCELAIN) / delta
+    print(label + " cold_porcelain_mae=" + delta.str() + " f1_response_pct=" + (100.0 * f1).str() +
+        " f2_response_pct=" + (100.0 * f2).str())
+    if f2 < MIN_F2_RESPONSE { return .Err(label + " must recover at least 25% of the porcelain change by frame 2") }
+
+    mut image := move second
+    mut exact_frames := 0
+    for n in 2..MAX_SETTLE + 1 {
+        exact := image.rgba == target.rgba
+        exact_frames = if exact { exact_frames + 1 } else { 0 }
+        if n >= MAX_F90 && !exact && capture.mean_difference(&image, &target, PORCELAIN) > 0.10 * delta {
+            return .Err(label + " missed 90% porcelain response at frame " + n.str())
+        }
+        if n >= MAX_F90 && exact_frames >= SETTLED_FRAMES {
+            print(label + " settled_exact=" + (n + 1 - exact_frames).str())
+            return .Ok
+        }
+        if n < MAX_SETTLE { image = capture.frame(&mut device, &mut live, &study.world, &study.output, &SIZE)? }
+    }
+    .Err(label + " did not converge to the full cold image")
+}
+
+pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
+    mut study := new_study()
+    device.build_environment(&study.output.view.sky)?
+    check_step(&mut device, &mut study, "studio-right-to-left", 7.40, 3.00)?
+    check_step(&mut device, &mut study, "studio-left-to-right", 3.00, 7.40)?
+    check_step(&mut device, &mut study, "studio-short", 0.0, 0.65)
+}

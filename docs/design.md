@@ -416,8 +416,10 @@ hela fältet direkt.
 Ljusschaktet och jämför varje renderad ruta med en full tvåstudsbild
 från samma kameraposition och objektläge. Provet mäter bildfelet på
 ett stillastående porslinsklot samt en kontroll i den andra kammaren.
-Det följer också en bana där luckan flyttas varje ruta. Slutbilden måste
-matcha den fulla beräkningen byte för byte åtta rutor i följd.
+Det följer också en bana där luckan flyttas varje ruta. Därefter körs
+samma typ av bildprov på Studios materialstudie med tre lampförflyttningar.
+Slutbilden måste matcha den fulla beräkningen byte för byte åtta rutor
+i följd.
 
 I Ljusschaktet med 810 prober gav två olika luckförflyttningar sin första
 synliga ändring i ruta 1 på både Apple M5 och Intel Iris Plus. Efter två
@@ -438,8 +440,12 @@ matchade den kalla målbilden efter 23–25 rutor.
 `dunder run tools/bench-indirect.ddr -- --motion-two` mäter CPU-tiden när
 en vägg flyttas i ett rum med upp till 34 272 ritade trianglar.
 `--local-two` mäter återhämtningen i probfältet kring väggen och tiden
-tills hela atlasen är byteidentisk med en ny beräkning. Efter ett nativebygge
-till `build/storm` körs de statiska bildproven med
+tills hela atlasen är byteidentisk med en ny beräkning. När väggen
+flyttades 45 cm i det täta rummet med 400 prober krävde hela atlasen
+78 uppdateringsrutor, jämfört med 222 på `54499e6`. På M5 tog de
+78 uppdateringarna sammanlagt 0,41 s CPU-tid utan bildrutepacing.
+
+Efter ett nativebygge till `build/storm` körs de statiska bildproven med
 `dunder run tools/check-indirect-lighting.ddr -- ./build/storm build/qa/lighting`.
 
 [Diffus ljustransport och sampling](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/Path_Tracing) ·
