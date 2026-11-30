@@ -1760,3 +1760,27 @@ fn selected(table: &Map<i32, Entry>, index: i32) -> &Entry from table {
 Med en känd nyckel kan en äldre kompilator använda `table.at(key)`. Standardbiblioteket anger `&V from self` även för uppslag med index. Kompilatorn använder nu det befintliga läslånet från tabellen på alla mål. Ett positivt test returnerar både en post och ett heltal genom en generisk hjälpfunktion. Ett diagnostiktest kontrollerar att tabellen inte får ändras så länge lånet används.
 
 Samma fel påverkade kompilatorns egen läsning av paketinnehåll. Vid verifieringen på x86-64 Linux avbröts ett normalt manifestbygge i sviten `test-strings-and-embed`. Med rättningen gick hela den självbyggda kompilatorns svit igenom på både Mikparchy och M5, inklusive manifestbygget och provkörningen av den färdiga binären. [Kompilatorändring och regressionstest](https://github.com/Mik-pe/dunder/commit/4c219c231e671237982a7010f94b30d582ac69fc)
+
+**149. En muterbar callback med två oberoende lån rapporterar att den ändrar sin lästa mottagare.** Dunder 1.0.0 ger E4003, `cannot mutate the source of a stored borrow ('self') while it is borrowed`, vid callbacken nedan. Både metoden och callbacken läser scenen. Det enda skrivlånet gäller den lokala variabeln `result`. Samma diagnos uppstår för arm64-macos och x86_64-linux.
+
+```dunder
+struct Indices { first: i32 }
+
+impl Indices {
+    fn visit(&self, f: &mut FnMut(i32) -> i32) -> i32 { f(self.first) }
+}
+
+struct Scene { indices: Indices, ids: []i32 }
+
+impl Scene {
+    fn pick(&self) -> i32 {
+        mut result := 0
+        self.indices.visit(fn[&self, &mut result](i: i32) -> i32 {
+            result = self.ids[i]
+            result
+        })
+    }
+}
+```
+
+I Storm tar strålfrågans hjälpfunktion emot trädet och kropparnas tabeller genom separata läslån. Med den uppdelningen accepterar kompilatorn callbacken på båda målen. Kontrollera varje infångat värdes lånetyp när ett `FnMut` anropas så att en skrivning till ett lokalt resultat kan kombineras med samtidiga läsningar av mottagaren.

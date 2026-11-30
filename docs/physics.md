@@ -92,6 +92,42 @@ solverinställningar, kollisionstoleranser och eventuell skillnad i
 modellering tillsammans med tiderna.
 [Bullet 3.25](https://github.com/bulletphysics/bullet3/releases/tag/3.25)
 
+## Fysiksteg och strålfrågor efter optimeringen
+
+Vi jämförde `4137ca6` och `5002f4c` med Dunder 1.0.0 på Apple M5 och Mikparchy (Core i5-1035G7, logisk CPU 2). Tabellen visar medianen av fem körningars p95. Vi växlade vilken version som kördes först. Alla dynamiska kroppar hölls vakna i tabellens fysikprov. Mikparchy var en delad maskin med rörlig CPU-frekvens.
+
+| Prov | Mikparchy före → efter | M5 före → efter |
+| --- | ---: | ---: |
+| 4 096 glesa lådor | 2,39 → 2,09 ms | 0,81 → 0,66 ms |
+| 4 096 lådor i lodrät rad | 2,96 → 2,09 ms | 0,80 → 0,68 ms |
+| 1 024 golvlådor, tidigt | 4,27 → 3,70 ms | 1,21 → 1,23 ms |
+| 384 rotationslåsta lådor, tidigt | 2,46 → 2,50 ms | 0,78 → 0,82 ms |
+| 384 fritt roterande lådor, tidigt | 30,99 → 28,21 ms | 7,64 → 7,49 ms |
+| 384 fritt roterande lådor, sent | 29,62 → 27,34 ms | 7,12 → 7,01 ms |
+| Kort lodrät stråle | 3,60 → 3,78 µs | 1,04 → 1,08 µs |
+| Lång diagonal framåt | 3464,81 → 12,65 µs | 908,50 → 2,00 µs |
+| Lång diagonal bakåt | 3456,77 → 61,90 µs | 902,58 → 8,83 µs |
+| Lång diagonal som missar | 3411,38 → 32,79 µs | 908,17 → 4,17 µs |
+| Gravitationsbyte med 18 kroppar | 259,47 → 64,86 ns | 30,50 → 13,59 ns |
+| Gravitationsbyte med 16 402 kroppar | 210,649 → 0,070 µs | 25,334 → 0,015 µs |
+
+Den roterande högen överskred 60 Hz-budgeten på 16,67 ms på Mikparchy i båda faserna. Korta lodräta strålar och tidiga rotationslåsta staplar fick något högre p95 på båda maskinerna. Det sena provet med en aktiv kontakt bland 16 384 statiska kroppar varierade mellan serierna. På Mikparchy gick p95 från 49 till 59 µs i huvudserien och från 54 till 48 µs när bara detta prov kördes i nio växlade par.
+
+Strålprovet har 2 048 sfärer och 2 048 lådor. Varje körning jämför 9 904 frågor med analytiska träffar och missar. En formträff förkortar återstoden av sökningen i trädet. Vid lika avstånd vinner den levande kroppen med lägst slotindex. Korta lodräta frågor och långa diagonaler mäts separat. [Box2D:s dynamiska träd](https://box2d.org/documentation/group__tree.html) · [PhysX om scenfrågor](https://nvidia-omniverse.github.io/PhysX/physx/5.4.1/docs/SceneQueries.html)
+
+Gravitationsprovet lutar Marble-banan med en vaken kula. Vi mäter 2 048 växlande gravitationsbyten per tidsprov. Med 16 384 extra statiska kroppar behöver varje byte fortfarande bara besöka kulan. När det finns sovande kroppar väcker Storm dem och börjar om deras vilotid. Jolt använder också aktiva kroppslistor vid applicering av gravitation. [Jolts fysiksteg](https://jrouwe.github.io/JoltPhysics/#apply-gravity-update)
+
+Kontaktlösaren lagrar raderna i kontaktblocken tillsammans och behåller beräkningsordningen. Kontrollsummorna för tillstånd och orientering samt antalet kandidater och kontakter matchade mellan versionerna i samtliga prov. Stapeln med fri rotation höll alla sex lager och nådde samma största inträngning, 7,74 mm i det sena provfönstret. [Erin Catto om blocklösning av kontakter](https://box2d.org/posts/2024/02/solver2d/#pgs_ngs_block)
+
+På båda maskinerna spelade vi om 3 600 tick och 11 separata scenariotillstånd i First light samt 5 911 tick i Marble, Beacon och Breakout. Spåren var byteidentiska både mellan versionerna och mellan operativsystemen. Sju Metal-bilder av bland annat hopp, mål och Marbles kontrollpunkter var också byteidentiska mellan versionerna.
+
+```sh
+dunder run tools/bench-physics-rays.ddr
+cd examples/arcade
+dunder run tools/bench-gravity.ddr
+dunder run tools/bench-gravity.ddr -- --scenery
+```
+
 ## Kvalitetsprov
 
 - **Kollisioner.** Jämför bredfasens kandidater mot ett parvis
