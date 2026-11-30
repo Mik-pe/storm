@@ -1,0 +1,293 @@
+// Reflect the portable interface directly from the binary before native
+// pipeline creation. Full module validation remains the compiler's job.
+import std.array as array
+import std.map as map
+
+pub struct Binding { slot: i32, kind: i32, read: bool, write: bool, min_bytes: i32 }
+pub struct Attribute { location: i32, components: i32 }
+pub struct Interface { bindings: []Binding, attributes: []Attribute, colors: i32 }
+
+struct Decoration {
+    seen: u32,
+    slot: i32, descriptor_set: i32, location: i32,
+    stride: i32, offset: i32, matrix_stride: i32,
+    builtin: bool, block: bool, buffer_block: bool,
+    nonwritable: bool, nonreadable: bool, row_major: bool, split_location: bool,
+}
+
+fn no_decoration() -> Decoration {
+    Decoration { seen: 0, slot: -1, descriptor_set: -1, location: -1, stride: -1, offset: -1, matrix_stride: -1,
+        builtin: false, block: false, buffer_block: false, nonwritable: false, nonreadable: false, row_major: false, split_location: false }
+}
+
+struct Index {
+    definitions: []i32,
+    decorations: []Decoration,
+    members: map.Map<i64, Decoration>,
+}
+
+fn apply(decoration: &mut Decoration, kind: u32, value: i32) -> Result<(), string> {
+    bit: u32 = match kind {
+        2 => 1, 3 => 2, 4 => 4, 5 => 4, 6 => 8, 7 => 16, 11 => 32,
+        24 => 64, 25 => 128, 30 => 256, 31 => 512, 32 => 1024, 33 => 2048, 34 => 4096, 35 => 8192,
+        _ => 0,
+    }
+    if decoration.seen.bit_and(bit) != 0 { return .Err("duplicate shader interface decoration") }
+    decoration.seen = decoration.seen.bit_or(bit)
+    match kind {
+        2 => { decoration.block = true },
+        3 => { decoration.buffer_block = true },
+        4 => { decoration.row_major = true },
+        6 => { decoration.stride = value },
+        7 => { decoration.matrix_stride = value },
+        11 => { decoration.builtin = true },
+        24 => { decoration.nonwritable = true },
+        25 => { decoration.nonreadable = true },
+        30 => { decoration.location = value },
+        31 => { decoration.split_location = true },
+        32 => { decoration.split_location = true },
+        33 => { decoration.slot = value },
+        34 => { decoration.descriptor_set = value },
+        35 => { decoration.offset = value },
+        _ => {},
+    }
+    .Ok
+}
+
+fn member_key(id: i32, member: i32) -> i64 { i64(id) * 4294967296 + i64(member) }
+
+fn definition(words: &[]u32, index: &Index, id: u32) -> Result<i32, string> {
+    if id == 0 || id >= u32(index.definitions.len) { return .Err("shader type ID is out of range") }
+    at := index.definitions[i32(id)]
+    if at < 0 || at >= words.len { return .Err("shader type ID has no definition") }
+    .Ok(at)
+}
+
+fn opcode(words: &[]u32, at: i32) -> u32 { words[at].bit_and(65535) }
+fn count(words: &[]u32, at: i32) -> i32 { i32(words[at] / 65536) }
+
+fn make_index(words: &[]u32) -> Result<Index, string> {
+    if words.len < 5 || words[0] != 0x07230203 || words[3] == 0 || words[3] > u32(words.len) {
+        return .Err("invalid shader instruction header")
+    }
+    limit := i32(words[3])
+    mut index := Index { definitions: [], decorations: [], members: map.Map<i64, Decoration>::new() }
+    array.resize(&mut index.definitions, limit, -1)
+    array.resize(&mut index.decorations, limit, no_decoration())
+    mut at := 5
+    while at < words.len {
+        size := count(words, at)
+        op := opcode(words, at)
+        if size == 0 || size > words.len - at { return .Err("truncated shader instruction") }
+        id_offset := if op >= 19 && op <= 39 { 1 } else if op == 43 || op == 46 || op == 59 { 2 } else { 0 }
+        if id_offset != 0 {
+            if size <= id_offset || words[at + id_offset] == 0 || words[at + id_offset] >= u32(limit) {
+                return .Err("invalid shader definition")
+            }
+            id := i32(words[at + id_offset])
+            if index.definitions[id] >= 0 { return .Err("duplicate shader definition") }
+            index.definitions[id] = at
+        }
+        if op == 71 || op == 72 {
+            member := op == 72
+            decoration_at := if member { 3 } else { 2 }
+            if size <= decoration_at || words[at + 1] == 0 || words[at + 1] >= u32(limit) {
+                return .Err("truncated shader decoration")
+            }
+            id := i32(words[at + 1])
+            kind := words[at + decoration_at]
+            value := if size > decoration_at + 1 && words[at + decoration_at + 1] <= 2147483647 { i32(words[at + decoration_at + 1]) } else { -1 }
+            if member {
+                if words[at + 2] > 2147483647 { return .Err("invalid shader struct member") }
+                key := member_key(id, i32(words[at + 2]))
+                dec := index.members.entry_or_insert(key, no_decoration())
+                apply(&mut dec, kind, value)?
+            } else {
+                apply(&mut index.decorations[id], kind, value)?
+            }
+        }
+        if (op >= 48 && op <= 52) || (op >= 73 && op <= 75) || (op >= 331 && op <= 332) {
+            return .Err("shader specialization and grouped decorations are outside the portable profile")
+        }
+        if op == 68 { return .Err("storage buffer runtime lengths must be supplied explicitly") }
+        at += size
+    }
+    .Ok(move index)
+}
+
+fn literal(words: &[]u32, index: &Index, id: u32) -> Result<i64, string> {
+    at := definition(words, index, id)?
+    if opcode(words, at) != 43 || count(words, at) != 4 { return .Err("shader array length must be a literal integer") }
+    shape := definition(words, index, words[at + 1])?
+    if opcode(words, shape) != 21 || count(words, shape) != 4 || words[shape + 2] != 32 || words[at + 3] > 2147483647 {
+        return .Err("invalid shader array length")
+    }
+    .Ok(i64(words[at + 3]))
+}
+
+fn scalar_size(words: &[]u32, at: i32) -> i32 {
+    op := opcode(words, at)
+    n := count(words, at)
+    if (op == 21 && n == 4) || (op == 22 && n == 3) {
+        if words[at + 2] == 32 { return 4 }
+    }
+    0
+}
+
+fn float_components(words: &[]u32, index: &Index, id: u32) -> Result<i32, string> {
+    at := definition(words, index, id)?
+    op := opcode(words, at)
+    n := count(words, at)
+    if op == 22 && n == 3 && words[at + 2] == 32 { return .Ok(1) }
+    if op == 23 && n == 4 && words[at + 3] >= 2 && words[at + 3] <= 4 {
+        element := definition(words, index, words[at + 2])?
+        if opcode(words, element) == 22 && scalar_size(words, element) == 4 { return .Ok(i32(words[at + 3])) }
+    }
+    .Err("shader color and vertex components must be 32-bit floats")
+}
+
+fn member_size(words: &[]u32, index: &Index, id: u32, field: &Decoration, depth: i32) -> Result<i64, string> {
+    if depth > 32 { return .Err("shader block nesting is too deep") }
+    at := definition(words, index, id)?
+    op := opcode(words, at)
+    n := count(words, at)
+    scalar := scalar_size(words, at)
+    if scalar > 0 { return .Ok(i64(scalar)) }
+    if op == 23 && n == 4 && words[at + 3] >= 2 && words[at + 3] <= 4 {
+        element := definition(words, index, words[at + 2])?
+        size := scalar_size(words, element)
+        if size > 0 { return .Ok(i64(size) * i64(words[at + 3])) }
+    }
+    if op == 24 && n == 4 && field.matrix_stride > 0 && words[at + 3] >= 2 && words[at + 3] <= 4 {
+        column := definition(words, index, words[at + 2])?
+        columns := i64(words[at + 3])
+        if opcode(words, column) != 23 || count(words, column) != 4 { return .Err("invalid shader matrix type") }
+        _ := float_components(words, index, words[at + 2])?
+        items := if field.row_major { i64(words[column + 3]) } else { columns }
+        return .Ok(i64(field.matrix_stride) * items)
+    }
+    if (op == 28 && n == 4) || (op == 29 && n == 3) {
+        stride := index.decorations[i32(id)].stride
+        if stride <= 0 { return .Err("shader array has no storage stride") }
+        element := member_size(words, index, words[at + 2], field, depth + 1)?
+        if element <= 0 || element > i64(stride) { return .Err("shader array stride is smaller than its element") }
+        if op == 29 { return .Ok(0) }
+        len := literal(words, index, words[at + 3])?
+        return .Ok(i64(stride) * len)
+    }
+    if op == 30 { return block_size(words, index, id, depth + 1) }
+    .Err("unsupported shader block member type")
+}
+
+fn block_size(words: &[]u32, index: &Index, id: u32, depth: i32) -> Result<i64, string> {
+    if depth > 32 { return .Err("shader block nesting is too deep") }
+    at := definition(words, index, id)?
+    if opcode(words, at) != 30 { return .Err("shader block must be a struct") }
+    mut extent: i64 = 0
+    for member in 0..count(words, at) - 2 {
+        field := index.members.get_or(member_key(i32(id), member), no_decoration())
+        if field.offset < 0 { return .Err("shader block member has no offset") }
+        size := member_size(words, index, words[at + member + 2], &field, depth + 1)?
+        if size > 2147483647 { return .Err("shader block size is out of range") }
+        extent = extent.max(i64(field.offset) + size)
+    }
+    if extent > 2147483647 { return .Err("shader block size is out of range") }
+    .Ok(extent)
+}
+
+fn sampled(words: &[]u32, index: &Index, id: u32) -> Result<(), string> {
+    combined := definition(words, index, id)?
+    if opcode(words, combined) != 27 || count(words, combined) != 3 { return .Err("shader image must be a combined sampler2D") }
+    image := definition(words, index, words[combined + 2])?
+    if opcode(words, image) != 25 || count(words, image) != 9 || words[image + 3] != 1 || words[image + 4] != 0 ||
+        words[image + 5] != 0 || words[image + 6] != 0 || words[image + 7] != 1 || words[image + 8] != 0 {
+        return .Err("shader image must be a combined sampler2D")
+    }
+    if float_components(words, index, words[image + 2])? != 1 { return .Err("shader image samples must be float") }
+    .Ok
+}
+
+fn buffer_access(words: &[]u32, index: &Index, id: u32, declared: &Decoration) -> Result<[bool; 2], string> {
+    at := definition(words, index, id)?
+    mut read := false
+    mut write := false
+    for i in 0..count(words, at) - 2 {
+        member := index.members.get_or(member_key(i32(id), i), no_decoration())
+        read = read || !member.nonreadable
+        write = write || !member.nonwritable
+    }
+    .Ok([read && !declared.nonreadable, write && !declared.nonwritable])
+}
+
+fn binding(words: &[]u32, index: &Index, value_id: u32, storage: u32, target: u32, mode: u32) -> Result<Binding, string> {
+    decorated := &index.decorations[i32(value_id)]
+    if decorated.descriptor_set != 0 || decorated.slot < 0 || decorated.slot >= 16 {
+        return .Err("shader resources must use set 0 bindings 0..15")
+    }
+    if storage == 0 {
+        sampled(words, index, target)?
+        return .Ok(Binding { slot: decorated.slot, kind: 3, read: true, write: false, min_bytes: 0 })
+    }
+    _ := definition(words, index, target)?
+    record := &index.decorations[i32(target)]
+    is_storage := (storage == 2 && record.buffer_block && !record.block) || (storage == 12 && record.block && !record.buffer_block)
+    if !is_storage && !(storage == 2 && record.block && !record.buffer_block) { return .Err("shader buffer must declare a block type") }
+    size := block_size(words, index, target, 0)?
+    if is_storage {
+        access := buffer_access(words, index, target, decorated)?
+        if (!access[0] && !access[1]) || (mode != 5 && access[1]) { return .Err("invalid storage buffer access for shader stage") }
+        return .Ok(Binding { slot: decorated.slot, kind: 2, read: access[0], write: access[1], min_bytes: i32(size) })
+    }
+    if size == 0 { return .Err("uniform shader block must contain data") }
+    .Ok(Binding { slot: decorated.slot, kind: 1, read: true, write: false, min_bytes: i32(size) })
+}
+
+pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
+    index := make_index(words)?
+    mut bindings: [Option<Binding>; 16] = [.None; 16]
+    mut attributes: [i32; 16] = [0; 16]
+    mut colors: [bool; 4] = [false; 4]
+    mut color_count := 0
+    for id in 1..index.definitions.len {
+        at := index.definitions[id]
+        if at < 0 || opcode(words, at) != 59 { continue }
+        if count(words, at) < 4 { return .Err("truncated shader variable") }
+        storage := words[at + 3]
+        if storage == 9 { return .Err("push constants are outside the portable shader profile") }
+        is_binding := storage == 0 || storage == 2 || storage == 12
+        attribute := storage == 1 && mode == 0
+        color := storage == 3 && mode == 4
+        if !is_binding && !attribute && !color { continue }
+        decorated := &index.decorations[id]
+        if !is_binding && decorated.builtin { continue }
+        pointer := definition(words, &index, words[at + 1])?
+        if opcode(words, pointer) != 32 || count(words, pointer) != 4 || words[pointer + 2] != storage {
+            return .Err("invalid shader variable type")
+        }
+        target := words[pointer + 3]
+        if is_binding {
+            found := binding(words, &index, u32(id), storage, target, mode)?
+            if bindings[found.slot].is_some() { return .Err("duplicate shader binding") }
+            bindings[found.slot] = .Some(found)
+        } else {
+            location := decorated.location
+            if location < 0 || decorated.split_location { return .Err("shader attribute or color output lacks a whole location") }
+            size := float_components(words, &index, target)?
+            if attribute {
+                if location >= attributes.len || attributes[location] != 0 { return .Err("invalid or duplicate shader vertex location") }
+                attributes[location] = size
+            } else {
+                if size != 4 || location >= colors.len || colors[location] { return .Err("invalid or duplicate shader color location") }
+                colors[location] = true
+                color_count += 1
+            }
+        }
+    }
+    for i in 0..color_count { if !colors[i] { return .Err("shader color locations must be consecutive starting at 0") } }
+    mut result := Interface { bindings: [], attributes: [], colors: color_count }
+    for value in bindings { match value { .Some(found) => { result.bindings.push(found) }, .None => {} } }
+    for i in 0..attributes.len {
+        if attributes[i] > 0 { result.attributes.push(Attribute { location: i, components: attributes[i] }) }
+    }
+    .Ok(move result)
+}

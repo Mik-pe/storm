@@ -1,6 +1,8 @@
 // Build one embeddable graphics program from a pair of GLSL stages.
 capability filesystem, process, stdio
 
+import .shader_profile as profile
+import gfx.shaders
 import std.bytes as bytes
 import std.fs as fs
 import std.json as json
@@ -134,11 +136,67 @@ fn compile_pair(vert: string, frag: string, dir: string) -> Result<[]u8, string>
     .Ok(move result)
 }
 
-fn build(vert: string, frag: string, output: string) -> Result<(), string> {
+fn portable_stage(input: string, mode: string, entry: string, stage: profile.Stage, dir: string) -> Result<(Stage, profile.Interface), string> {
+    file := path.join(dir, mode + ".spv")
+    compile(input, mode, path.dirname(input), file, [])?
+    reflection := profile.reflect(run("spirv-cross", [file.clone(), "--reflect"])?, stage)?
+    code := sys.read_u8(file)
+    if !code.ok { return .Err("cannot read " + file) }
+    source := run("spirv-cross", [file, "--msl", "--msl-version", "20100", "--msl-decoration-binding",
+        "--rename-entry-point", "main", entry.clone(), mode.clone()])?
+    .Ok((Stage { code: code.value, source: move source }, move reflection))
+}
+
+fn portable_header(kind: i32, attributes: i32, resources: i32, colors: i32, local: &[i32; 3], first: &Stage, second: Option<&Stage>) -> []u8 {
+    mut result := bytes.from_text("STSH")
+    second_code := match second { .Some(code) => code.code.len, .None => 0 }
+    second_source := match second { .Some(code) => code.source.len, .None => 0 }
+    for word in [2, kind, attributes, resources, colors, local[0], local[1], local[2], first.code.len, first.source.len, second_code, second_source] {
+        bytes.append_le(&mut result, i64(word), 4)
+    }
+    result
+}
+
+fn append_stage(out: &mut []u8, stage: &Stage) {
+    bytes.extend_range(&mut out, &stage.code, 0, stage.code.len)
+    bytes.append_utf8(&mut out, stage.source)
+}
+
+fn compile_graphics(vert: string, frag: string, dir: string) -> Result<[]u8, string> {
+    (v, vi) := portable_stage(vert, "vert", "storm_vertex", .Vertex, dir)?
+    (f, fi) := portable_stage(frag, "frag", "storm_fragment", .Fragment, dir)?
+    resources := profile.join_resources(&vi.resources, &fi.resources)?
+    _ := run("glslangValidator", ["-V", "-l", "--validate-io", "-I" + path.dirname(vert), "-I" + path.dirname(frag),
+        vert.clone(), frag.clone(), "-o", path.join(dir, "linked.spv")])?
+    empty: [i32; 3] = [0; 3]
+    mut packed := portable_header(1, vi.attributes.len, resources.len, fi.color_count, &empty, &v, .Some(&f))
+    profile.append_tables(&mut packed, &vi.attributes, &resources)
+    append_stage(&mut packed, &v)
+    append_stage(&mut packed, &f)
+    _ := shaders.decode_graphics(&packed)?
+    .Ok(move packed)
+}
+
+fn compile_compute(input: string, dir: string) -> Result<[]u8, string> {
+    (compute, meta) := portable_stage(input, "comp", "storm_compute", .Compute, dir)?
+    mut packed := portable_header(2, 0, meta.resources.len, 0, &meta.local_size, &compute, .None)
+    profile.append_tables(&mut packed, &meta.attributes, &meta.resources)
+    append_stage(&mut packed, &compute)
+    _ := shaders.decode_compute(&packed)?
+    .Ok(move packed)
+}
+
+enum Mode { Legacy, Graphics, Compute }
+
+fn build(mode: Mode, first: string, second: string, output: string) -> Result<(), string> {
     temp := fs.temp_dir("storm-shader-")
     if !temp.ok { return .Err("could not create a temporary shader directory") }
     defer { _ := fs.remove_all(temp.value) }
-    packed := compile_pair(vert, frag, temp.value)?
+    packed := match mode {
+        .Legacy => compile_pair(first, second, temp.value)?,
+        .Graphics => compile_graphics(first, second, temp.value)?,
+        .Compute => compile_compute(first, temp.value)?,
+    }
     match fs.write_private_atomic(output, &packed) {
         .Ok => .Ok,
         .Err(reason) => .Err("cannot write " + output + ": " + sys.io_error_message(reason)),
@@ -146,11 +204,21 @@ fn build(vert: string, frag: string, output: string) -> Result<(), string> {
 }
 
 fn main() -> i32 {
-    if sys.arg_count() != 4 {
+    args := sys.arg_count()
+    first := if args > 1 { sys.arg(1) } else { "" }
+    result := if first == "--graphics" && args == 5 {
+        build(.Graphics, sys.arg(2), sys.arg(3), sys.arg(4))
+    } else if first == "--compute" && args == 4 {
+        build(.Compute, sys.arg(2), "", sys.arg(3))
+    } else if args == 4 && first != "--graphics" && first != "--compute" {
+        build(.Legacy, first, sys.arg(2), sys.arg(3))
+    } else {
         _ := sys.eprint("usage: dunder run tools/shader.ddr -- INPUT.vert INPUT.frag OUTPUT.stormshader")
+        _ := sys.eprint("       dunder run tools/shader.ddr -- --graphics INPUT.vert INPUT.frag OUTPUT.stormshader")
+        _ := sys.eprint("       dunder run tools/shader.ddr -- --compute INPUT.comp OUTPUT.stormshader")
         return 2
     }
-    match build(sys.arg(1), sys.arg(2), sys.arg(3)) {
+    match result {
         .Ok => 0,
         .Err(reason) => { _ := sys.eprint(reason); 1 },
     }

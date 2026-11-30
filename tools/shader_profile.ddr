@@ -1,0 +1,165 @@
+// Offline reflection for the portable shader profile.
+import gfx.shaders
+import std.bytes as bytes
+import std.json as json
+
+pub enum Stage { Vertex, Fragment, Compute }
+
+pub struct Interface {
+    attributes: []shaders.VertexInput,
+    resources: []shaders.Resource,
+    color_count: i32,
+    local_size: [i32; 3],
+}
+
+fn components(name: string) -> i32 {
+    match name { "float" => 1, "vec2" => 2, "vec3" => 3, "vec4" => 4, _ => 0 }
+}
+
+fn kind(key: string) -> Option<shaders.ResourceKind> {
+    match key {
+        "ubos" => .Some(.UniformBuffer),
+        "ssbos" => .Some(.StorageBuffer),
+        "textures" => .Some(.SampledImage),
+        _ => .None,
+    }
+}
+
+fn parse_resource(doc: &json.Doc, row: i32, kind: shaders.ResourceKind, stage: Stage) -> Result<shaders.Resource, string> {
+    binding := doc.get_i64(row, "binding").unwrap_or(-1)
+    if doc.get_i64(row, "set").unwrap_or(-1) != 0 || binding < 0 || binding >= i64(shaders.MAX_BINDINGS) || doc.field(row, "array") >= 0 {
+        return .Err("shader resources must be non-array descriptors in set 0 at bindings 0..15")
+    }
+    mut minimum: i64 = 0
+    mut read := true
+    mut write := false
+    if kind == .SampledImage {
+        if doc.get_str(row, "type").unwrap_or_default() != "sampler2D" { return .Err("only combined sampler2D images are supported") }
+    } else {
+        minimum = doc.get_i64(row, "block_size").unwrap_or(-1)
+        if minimum < 0 || minimum > 2147483647 || (kind == .UniformBuffer && minimum == 0) {
+            return .Err("invalid buffer block size")
+        }
+        if kind == .StorageBuffer {
+            read = !doc.as_bool(doc.field(row, "writeonly")).unwrap_or(false)
+            write = !doc.as_bool(doc.field(row, "readonly")).unwrap_or(false)
+            if stage != .Compute && write { return .Err("graphics storage buffers must be declared readonly") }
+            if !read && !write { return .Err("storage buffers must be readable or writable") }
+        }
+    }
+    .Ok(shaders.Resource { binding: i32(binding), kind: kind, vertex: stage == .Vertex, fragment: stage == .Fragment,
+        compute: stage == .Compute, read: read, write: write, min_bytes: i32(minimum) })
+}
+
+fn parse_attributes(doc: &json.Doc) -> Result<[]shaders.VertexInput, string> {
+    mut locations: [i32; shaders.MAX_ATTRIBUTES] = [0; shaders.MAX_ATTRIBUTES]
+    for row in doc.children(doc.field(doc.root, "inputs")) {
+        location := doc.get_i64(row, "location").unwrap_or(-1)
+        size := components(doc.get_str(row, "type").unwrap_or_default())
+        if location < 0 || location >= i64(shaders.MAX_ATTRIBUTES) || size == 0 ||
+            doc.field(row, "array") >= 0 || doc.field(row, "component") >= 0 {
+            return .Err("vertex inputs must be float, vec2, vec3 or vec4 at locations 0..15")
+        }
+        if locations[i32(location)] > 0 { return .Err("duplicate shader vertex input location") }
+        locations[i32(location)] = size
+    }
+    mut result: []shaders.VertexInput = []
+    for i in 0..shaders.MAX_ATTRIBUTES {
+        if locations[i] > 0 { result.push(shaders.VertexInput { location: i, components: locations[i] }) }
+    }
+    .Ok(result)
+}
+
+fn parse_colors(doc: &json.Doc) -> Result<i32, string> {
+    mut colors: [bool; shaders.MAX_COLOR_ATTACHMENTS] = [false; shaders.MAX_COLOR_ATTACHMENTS]
+    mut count := 0
+    for row in doc.children(doc.field(doc.root, "outputs")) {
+        location := doc.get_i64(row, "location").unwrap_or(-1)
+        if location < 0 || location >= i64(shaders.MAX_COLOR_ATTACHMENTS) ||
+            doc.get_str(row, "type").unwrap_or_default() != "vec4" || doc.field(row, "array") >= 0 ||
+            doc.field(row, "component") >= 0 || doc.field(row, "index") >= 0 {
+            return .Err("fragment outputs must be vec4 at consecutive locations 0..3")
+        }
+        if colors[i32(location)] { return .Err("duplicate shader color output location") }
+        colors[i32(location)] = true
+        count += 1
+    }
+    if count == 0 { return .Err("fragment shader must declare a color output") }
+    for i in 0..count { if !colors[i] { return .Err("fragment color locations must be consecutive starting at 0") } }
+    .Ok(count)
+}
+
+fn parse_local(doc: &json.Doc, entry: i32) -> Result<[i32; 3], string> {
+    dimensions := doc.field(entry, "workgroup_size")
+    spec := doc.field(entry, "workgroup_size_is_spec_constant_id")
+    if doc.count(dimensions) != 3 { return .Err("compute program must declare a literal local size") }
+    mut size: [i32; 3] = [0; 3]
+    for i in 0..3 {
+        value := doc.as_i64(doc.at(dimensions, i)).unwrap_or(-1)
+        if value < 1 || value > 128 || doc.as_bool(doc.at(spec, i)).unwrap_or(false) {
+            return .Err("compute program must declare a literal local size")
+        }
+        size[i] = i32(value)
+    }
+    if !shaders.valid_local_size(&size) { return .Err("compute local size exceeds the portable profile") }
+    .Ok(size)
+}
+
+pub fn reflect(source: string, stage: Stage) -> Result<Interface, string> {
+    doc := json.Doc::parse_text(source)
+    if !doc.ok { return .Err("invalid shader reflection") }
+    entries := doc.field(doc.root, "entryPoints")
+    entry := doc.at(entries, 0)
+    mode := match stage { .Vertex => "vert", .Fragment => "frag", .Compute => "comp" }
+    if doc.count(entries) != 1 || doc.get_str(entry, "name").unwrap_or_default() != "main" ||
+        doc.get_str(entry, "mode").unwrap_or_default() != mode { return .Err("shader stage must expose one main entry point") }
+    mut slots: [Option<shaders.Resource>; shaders.MAX_BINDINGS] = [.None; shaders.MAX_BINDINGS]
+    for (key, node) in doc.members(doc.root) {
+        if key == "entryPoints" || key == "types" || key == "inputs" || key == "outputs" { continue }
+        resource_kind := match kind(key) {
+            .Some(found) => found,
+            .None => { return .Err("unsupported shader resource or feature: " + key) },
+        }
+        for row in doc.children(node) {
+            binding := parse_resource(&doc, row, resource_kind, stage)?
+            if slots[binding.binding].is_some() { return .Err("duplicate shader resource binding " + binding.binding.str()) }
+            slots[binding.binding] = .Some(binding)
+        }
+    }
+    mut resources: []shaders.Resource = []
+    for slot in slots { match slot { .Some(binding) => { resources.push(binding) }, .None => {} } }
+    attributes: []shaders.VertexInput = if stage == .Vertex { parse_attributes(&doc)? } else { [] }
+    local_size: [i32; 3] = if stage == .Compute { parse_local(&doc, entry)? } else { [0; 3] }
+    colors := if stage == .Fragment { parse_colors(&doc)? } else { 0 }
+    .Ok(Interface { attributes: move attributes, resources: move resources, color_count: colors, local_size: local_size })
+}
+
+pub fn join_resources(vertex: &[]shaders.Resource, fragment: &[]shaders.Resource) -> Result<[]shaders.Resource, string> {
+    mut slots: [Option<shaders.Resource>; shaders.MAX_BINDINGS] = [.None; shaders.MAX_BINDINGS]
+    for item in vertex { slots[item.binding] = .Some(item.clone()) }
+    for item in fragment {
+        slots[item.binding] = match slots[item.binding] {
+            .Some(prior) => {
+                if prior.kind != item.kind { return .Err("shader stages disagree on resource kind at binding " + item.binding.str()) }
+                .Some(shaders.Resource { binding: item.binding, kind: item.kind, vertex: true, fragment: true, compute: false,
+                    read: item.read || prior.read, write: item.write || prior.write, min_bytes: item.min_bytes.max(prior.min_bytes) })
+            },
+            .None => .Some(item.clone()),
+        }
+    }
+    mut combined: []shaders.Resource = []
+    for slot in slots { match slot { .Some(binding) => { combined.push(binding) }, .None => {} } }
+    .Ok(combined)
+}
+
+pub fn append_tables(out: &mut []u8, attributes: &[]shaders.VertexInput, resources: &[]shaders.Resource) {
+    for attr in attributes {
+        bytes.append_le(&mut out, i64(attr.location), 4)
+        bytes.append_le(&mut out, i64(attr.components), 4)
+    }
+    for item in resources {
+        kind := match item.kind { .UniformBuffer => 1, .StorageBuffer => 2, .SampledImage => 3 }
+        flags := i64(item.vertex) + i64(item.fragment) * 2 + i64(item.compute) * 4 + i64(item.read) * 8 + i64(item.write) * 16
+        for word in [i64(item.binding), i64(kind), flags, i64(item.min_bytes)] { bytes.append_le(&mut out, word, 4) }
+    }
+}

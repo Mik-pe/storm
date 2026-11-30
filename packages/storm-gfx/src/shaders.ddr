@@ -1,5 +1,7 @@
 // Portable artifact produced by tools/shader.ddr. Stage payloads are
 // prepared together so the game can embed one file for every device.
+import .shader_spirv as spirv
+import .shader_msl as msl
 import std.bytes as bytes
 
 pub struct Stage { words: []u32, source: string }
@@ -72,4 +74,261 @@ pub struct Compute {
     compute: Stage,
     resources: []Resource,
     local_size: [i32; 3],
+}
+
+const V2_HEADER: i32 = 52
+const ATTRIBUTE_SIZE: i32 = 8
+const RESOURCE_SIZE: i32 = 16
+const MAX_STAGE_BYTES: i64 = 4194304
+
+enum ProgramKind { Graphics = 1, Compute = 2 }
+
+struct Profile {
+    stage_start: i32,
+    stage_split: i32,
+    first_code: i32,
+    second_code: i32,
+    attributes: []VertexInput,
+    resources: []Resource,
+    color_count: i32,
+    local_size: [i32; 3],
+}
+
+pub fn valid_local_size(size: &[i32; 3]) -> bool {
+    size[0] > 0 && size[1] > 0 && size[2] > 0 &&
+        size[0] <= 128 && size[1] <= 128 && size[2] <= 64 &&
+        size[0] * size[1] * size[2] <= 128
+}
+
+fn resource(data: &[]u8, offset: i32, program: ProgramKind) -> Result<Resource, string> {
+    binding := bytes.u32_le(data, offset)
+    min_bytes := bytes.u32_le(data, offset + 12)
+    if binding >= i64(MAX_BINDINGS) || min_bytes > 2147483647 { return .Err("shader resource metadata is out of range") }
+    kind := match bytes.u32_le(data, offset + 4) {
+        1 => ResourceKind.UniformBuffer,
+        2 => ResourceKind.StorageBuffer,
+        3 => ResourceKind.SampledImage,
+        _ => { return .Err("unknown shader resource kind") },
+    }
+    flags := u32(bytes.u32_le(data, offset + 8))
+    vertex := flags.bit_and(1) != 0
+    fragment := flags.bit_and(2) != 0
+    compute := flags.bit_and(4) != 0
+    read := flags.bit_and(8) != 0
+    write := flags.bit_and(16) != 0
+    if flags > 31 || (!read && !write) { return .Err("invalid shader resource access") }
+    if program == .Graphics {
+        if compute || (!vertex && !fragment) || write { return .Err("invalid graphics resource stage or access") }
+    } else if vertex || fragment || !compute { return .Err("invalid compute resource stage") }
+    if kind != .StorageBuffer && (write || !read) { return .Err("sampled images and uniform buffers are read-only") }
+    if (kind == .SampledImage && min_bytes != 0) || (kind == .UniformBuffer && min_bytes == 0) {
+        return .Err("invalid shader resource byte range")
+    }
+    .Ok(Resource { binding: i32(binding), kind: kind, vertex: vertex, fragment: fragment, compute: compute,
+        read: read, write: write, min_bytes: i32(min_bytes) })
+}
+
+fn profile(data: &[]u8, kind: ProgramKind) -> Result<Profile, string> {
+    if data.len < V2_HEADER || !bytes.equals_text(data, 0, 4, "STSH") || bytes.u32_le(data, 4) != 2 {
+        return .Err("unknown Storm shader format")
+    }
+    if bytes.u32_le(data, 8) != i64(i32(kind)) { return .Err("wrong Storm shader program kind") }
+    attribute_count := bytes.u32_le(data, 12)
+    resource_count := bytes.u32_le(data, 16)
+    colors := bytes.u32_le(data, 20)
+    if attribute_count > i64(MAX_ATTRIBUTES) || resource_count > i64(MAX_BINDINGS) || colors > i64(MAX_COLOR_ATTACHMENTS) {
+        return .Err("shader metadata exceeds the portable profile")
+    }
+    x := bytes.u32_le(data, 24)
+    y := bytes.u32_le(data, 28)
+    z := bytes.u32_le(data, 32)
+    if x > 128 || y > 128 || z > 64 { return .Err("shader local size exceeds the portable profile") }
+    workgroup: [i32; 3] = [i32(x), i32(y), i32(z)]
+    first_code := bytes.u32_le(data, 36)
+    first_source := bytes.u32_le(data, 40)
+    second_code := bytes.u32_le(data, 44)
+    second_source := bytes.u32_le(data, 48)
+    if first_code > MAX_STAGE_BYTES || first_source > MAX_STAGE_BYTES || second_code > MAX_STAGE_BYTES || second_source > MAX_STAGE_BYTES {
+        return .Err("shader stage exceeds the portable byte limit")
+    }
+    if kind == .Graphics {
+        if colors == 0 || x != 0 || y != 0 || z != 0 { return .Err("invalid graphics shader metadata") }
+        if second_code < 20 || second_source == 0 { return .Err("graphics shader has no fragment stage") }
+    } else {
+        if attribute_count != 0 || colors != 0 || !valid_local_size(&workgroup) || second_code != 0 || second_source != 0 {
+            return .Err("invalid compute shader metadata")
+        }
+    }
+    start := i64(V2_HEADER) + attribute_count * i64(ATTRIBUTE_SIZE) + resource_count * i64(RESOURCE_SIZE)
+    split := start + first_code + first_source
+    if first_code < 20 || first_source == 0 || split + second_code + second_source != i64(data.len) {
+        return .Err("inconsistent shader section lengths")
+    }
+    mut attributes: []VertexInput = []
+    mut previous := -1
+    for i in 0..i32(attribute_count) {
+        offset := V2_HEADER + i * ATTRIBUTE_SIZE
+        location := bytes.u32_le(data, offset)
+        components := bytes.u32_le(data, offset + 4)
+        if location <= i64(previous) || location >= i64(MAX_ATTRIBUTES) || components < 1 || components > 4 {
+            return .Err("invalid or unordered shader attribute")
+        }
+        previous = i32(location)
+        attributes.push(VertexInput { location: i32(location), components: i32(components) })
+    }
+    mut resources: []Resource = []
+    previous = -1
+    for i in 0..i32(resource_count) {
+        binding := resource(data, V2_HEADER + i32(attribute_count) * ATTRIBUTE_SIZE + i * RESOURCE_SIZE, kind)?
+        if binding.binding <= previous { return .Err("duplicate or unordered shader resource binding") }
+        previous = binding.binding
+        resources.push(binding)
+    }
+    .Ok(Profile { stage_start: i32(start), stage_split: i32(split), first_code: i32(first_code), second_code: i32(second_code),
+        attributes: move attributes, resources: move resources, color_count: i32(colors), local_size: workgroup })
+}
+
+// Verify the declared execution model before handing module bytes to a driver.
+// One module contains one entry point. Compute uses literal, portable dimensions.
+fn execution(words: &[]u32, model: u32, local: &[i32; 3]) -> Result<(), string> {
+    if words.len < 5 || i64(words.len) * 4 > MAX_STAGE_BYTES || words[0] != 0x07230203 ||
+        words[1] != 0x00010000 || words[4] != 0 { return .Err("invalid shader instruction header") }
+    mut entry: u32 = 0
+    mut group_entry: u32 = 0
+    mut entry_defined := false
+    mut cursor := 5
+    while cursor < words.len {
+        instruction := words[cursor]
+        count := i32(instruction / 65536)
+        opcode := instruction.bit_and(65535)
+        if count == 0 || count > words.len - cursor { return .Err("truncated shader instruction") }
+        if opcode == 15 {
+            // OpEntryPoint has its execution model, function ID and UTF-8 name.
+            if count < 5 || entry != 0 || words[cursor + 1] != model || words[cursor + 2] == 0 ||
+                words[cursor + 2] >= words[3] || words[cursor + 3] != 1852399981 || words[cursor + 4] != 0 { return .Err("invalid shader entry point") }
+            entry = words[cursor + 2]
+        }
+        if opcode == 16 && count >= 3 && words[cursor + 2] == 17 {
+            if model != 5 || count != 6 || group_entry != 0 || words[cursor + 1] == 0 ||
+                words[cursor + 3] != u32(local[0]) || words[cursor + 4] != u32(local[1]) ||
+                words[cursor + 5] != u32(local[2]) { return .Err("compute local size differs from shader metadata") }
+            group_entry = words[cursor + 1]
+        }
+        if opcode == 54 && count == 5 && entry == words[cursor + 2] { entry_defined = true }
+        cursor += count
+    }
+    if entry == 0 || !entry_defined || (model == 5 && entry != group_entry) { return .Err("shader module is missing its entry point or local size") }
+    .Ok
+}
+
+fn resource_kind(kind: ResourceKind) -> i32 {
+    match kind { .UniformBuffer => 1, .StorageBuffer => 2, .SampledImage => 3 }
+}
+
+fn validate_resources(resources: &[]Resource, vertex: &[]spirv.Binding, fragment: &[]spirv.Binding,
+    compute: &[]spirv.Binding) -> Result<(), string> {
+    mut cursor := 0
+    mut vi := 0
+    mut fi := 0
+    mut ci := 0
+    for slot in 0..MAX_BINDINGS {
+        vs := vi < vertex.len && vertex[vi].slot == slot
+        fs := fi < fragment.len && fragment[fi].slot == slot
+        cs := ci < compute.len && compute[ci].slot == slot
+        if !vs && !fs && !cs { continue }
+        if cursor >= resources.len { return .Err("shader resource metadata is missing binding " + slot.str()) }
+        row := &resources[cursor]
+        if row.binding != slot || row.vertex != vs || row.fragment != fs || row.compute != cs {
+            return .Err("shader resource stage metadata differs at binding " + slot.str())
+        }
+        mut minimum := 0
+        mut read := false
+        mut write := false
+        kind := resource_kind(row.kind)
+        if vs {
+            found := &vertex[vi]
+            if found.kind != kind { return .Err("shader resource metadata differs at binding " + slot.str()) }
+            minimum = minimum.max(found.min_bytes)
+            read = read || found.read
+            write = write || found.write
+            vi += 1
+        }
+        if fs {
+            found := &fragment[fi]
+            if found.kind != kind { return .Err("shader resource metadata differs at binding " + slot.str()) }
+            minimum = minimum.max(found.min_bytes)
+            read = read || found.read
+            write = write || found.write
+            fi += 1
+        }
+        if cs {
+            found := &compute[ci]
+            if found.kind != kind { return .Err("shader resource metadata differs at binding " + slot.str()) }
+            minimum = minimum.max(found.min_bytes)
+            read = read || found.read
+            write = write || found.write
+            ci += 1
+        }
+        if row.min_bytes != minimum || row.read != read || row.write != write {
+            return .Err("shader resource access or minimum byte size differs at binding " + slot.str())
+        }
+        cursor += 1
+    }
+    if resources.len != cursor { return .Err("shader resource metadata contains undeclared bindings") }
+    .Ok
+}
+
+pub fn validate_graphics(program: &Graphics) -> Result<(), string> {
+    if program.color_count < 1 || program.color_count > MAX_COLOR_ATTACHMENTS ||
+        program.attributes.len > MAX_ATTRIBUTES || program.resources.len > MAX_BINDINGS {
+        return .Err("graphics shader exceeds the portable profile")
+    }
+    empty: [i32; 3] = [0; 3]
+    execution(&program.vertex.words, 0, &empty)?
+    execution(&program.fragment.words, 4, &empty)?
+    vertex := spirv.reflect(&program.vertex.words, 0)?
+    fragment := spirv.reflect(&program.fragment.words, 4)?
+    if fragment.colors != program.color_count || vertex.attributes.len != program.attributes.len {
+        return .Err("shader color or vertex counts differ from the shader metadata")
+    }
+    if i64(program.vertex.source.len) > MAX_STAGE_BYTES || i64(program.fragment.source.len) > MAX_STAGE_BYTES { return .Err("shader source exceeds the portable byte limit") }
+    msl.validate(program.vertex.source.clone(), "storm_vertex", &vertex)?
+    msl.validate(program.fragment.source.clone(), "storm_fragment", &fragment)?
+    for i in 0..vertex.attributes.len {
+        actual := &vertex.attributes[i]
+        declared := &program.attributes[i]
+        if actual.location != declared.location || actual.components != declared.components {
+            return .Err("shader vertex attribute differs from the shader metadata")
+        }
+    }
+    validate_resources(&program.resources, &vertex.bindings, &fragment.bindings, &[])
+}
+
+pub fn validate_compute(program: &Compute) -> Result<(), string> {
+    if !valid_local_size(&program.local_size) || program.resources.len > MAX_BINDINGS {
+        return .Err("compute shader exceeds the portable profile")
+    }
+    execution(&program.compute.words, 5, &program.local_size)?
+    actual := spirv.reflect(&program.compute.words, 5)?
+    if i64(program.compute.source.len) > MAX_STAGE_BYTES { return .Err("shader source exceeds the portable byte limit") }
+    msl.validate(program.compute.source.clone(), "storm_compute", &actual)?
+    validate_resources(&program.resources, &[], &[], &actual.bindings)
+}
+
+pub fn decode_graphics(data: &[]u8) -> Result<Graphics, string> {
+    meta := profile(data, .Graphics)?
+    vertex := stage(data, meta.stage_start, meta.first_code, meta.stage_split)?
+    fragment := stage(data, meta.stage_split, meta.second_code, data.len)?
+    program := Graphics { vertex: move vertex, fragment: move fragment, color_count: meta.color_count,
+        attributes: move meta.attributes, resources: move meta.resources }
+    validate_graphics(&program)?
+    .Ok(move program)
+}
+
+pub fn decode_compute(data: &[]u8) -> Result<Compute, string> {
+    meta := profile(data, .Compute)?
+    compute := stage(data, meta.stage_start, meta.first_code, data.len)?
+    program := Compute { compute: move compute, resources: move meta.resources, local_size: meta.local_size }
+    validate_compute(&program)?
+    .Ok(move program)
 }
