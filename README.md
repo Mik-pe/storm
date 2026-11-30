@@ -6,7 +6,7 @@ Linux, iOS och Android. **Storm Studio** är motorns arbetsyta för scenredigeri
 eller stegas från en agent. Räven Vallmo och hennes glänta hör till spelet
 [Blomsterskogen](https://github.com/Mik-pe/blomsterskogen).
 
-![Storm Studio med Graphite, materialstudien och den valda mässingsringen](docs/studio-graphite.png)
+![Storm Studio med den rörliga lampan, kalkstenssockeln och turkost indirekt ljus på porslinet](docs/studio-graphite.png)
 
 ## Kom igång
 
@@ -26,6 +26,11 @@ dunder run -- --capture a.ppm      # Spara en fönsterlös bild
 dunder run --example scene         # Prova ECS, glTF och text utan fönster
 dunder run -- --help
 ```
+
+I startscenen sveper en lampa över en kalkstenssockel. Titta på undersidan
+av det vita porslinsklotet. När ljusfläcken passerar under klotet får
+porslinet en turkos ton från stenen. Tryck **Q** eller **Pause light**
+för att stanna lampan. Du kan också flytta **Light shuttle** i inspektören.
 
 ### Styrning
 
