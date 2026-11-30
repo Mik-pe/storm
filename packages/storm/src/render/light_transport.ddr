@@ -1,9 +1,12 @@
 import ..math as core
 import ..scene
 import gfx
+import std.array
 import std.math as _
 
-const RAY_COUNT: i32 = 96
+pub const RAY_COUNT: i32 = 96
+pub const DENSE_RAY_COUNT: i32 = 256
+const SUN_WORDS: i32 = (DENSE_RAY_COUNT + 31) / 32
 const RAY_LIMIT: f32 = 3.402823466e38
 const PI: f32 = 3.14159265359
 
@@ -19,14 +22,32 @@ pub struct Probe {
 // can change without invalidating the first hits or distance moments.
 pub opaque struct ProbeSamples {
     position: core.Vec3,
-    hits: [Hit; RAY_COUNT],
+    hits: ProbeHits,
     mean_distance: [f32; 6],
     mean_squared_distance: [f32; 6],
     sun_direction: Option<core.Vec3>,
-    sun_visible: [u32; 3],
+    sun_visible: [u32; SUN_WORDS],
 }
 
-struct Surface {
+enum ProbeHits { Standard([Hit; RAY_COUNT]), Dense([]Hit) }
+
+impl ProbeSamples {
+    pub fn ray_count(&self) -> i32 {
+        match &self.hits {
+            .Standard(_) => RAY_COUNT,
+            .Dense(hits) => hits.len,
+        }
+    }
+
+    fn record(&self, index: i32) -> Hit {
+        match &self.hits {
+            .Standard(hits) => hits[index],
+            .Dense(hits) => hits[index],
+        }
+    }
+}
+
+pub struct Surface {
     diffuse: core.Vec3,
     emission: core.Vec3,
 }
@@ -35,11 +56,17 @@ struct Bounds { low: core.Vec3, high: core.Vec3 }
 
 struct Triangle {
     a: core.Vec3,
+    b: core.Vec3,
+    c: core.Vec3,
     edge_ab: core.Vec3,
     edge_ac: core.Vec3,
     normal: core.Vec3,
-    bounds: Bounds,
-    surface: i32,
+}
+
+pub opaque struct TriangleRef { instance: i32, triangle: i32 }
+
+impl TriangleRef {
+    pub fn id(&self) -> [i32; 2] { [self.instance, self.triangle] }
 }
 
 enum Node {
@@ -48,17 +75,47 @@ enum Node {
 }
 
 struct BvhNode { bounds: Bounds, node: Node }
+struct Entry { bounds: Bounds, index: i32 }
+struct Hierarchy { nodes: []BvhNode, order: []i32 }
+
+struct Mesh {
+    triangles: []Triangle,
+    hierarchy: Hierarchy,
+    users: i32,
+}
+
+struct Inverse {
+    rows: [core.Vec3; 3],
+    normal_rows: [core.Vec3; 3],
+}
+
+enum Pose {
+    Empty,
+    Translated(core.Vec3),
+    Affine(Inverse),
+    Baked(Mesh),
+}
+
+struct Instance {
+    mesh: i32,
+    model: core.Mat4,
+    surface: Surface,
+    opaque: bool,
+    pose: Pose,
+    bounds: Option<Bounds>,
+}
 
 pub opaque struct WorldBuilder {
-    triangles: []Triangle,
-    surfaces: []Surface,
+    meshes: []Mesh,
+    instances: []Instance,
 }
 
 pub opaque struct World {
-    triangles: []Triangle,
-    surfaces: []Surface,
-    nodes: []BvhNode,
-    directions: [DirectionSample; RAY_COUNT],
+    meshes: []Mesh,
+    instances: []Instance,
+    hierarchy: Hierarchy,
+    directions: []DirectionSample,
+    dense_directions: []DirectionSample,
 }
 
 fn greater(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
@@ -78,17 +135,142 @@ fn component(v: core.Vec3, axis: i32) -> f32 {
     if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
 }
 
-fn vertex_position(vertices: &[]f32, offset: i32, model: &core.Mat4) -> core.Vec3 {
+fn vertex_position(vertices: &[]f32, offset: i32) -> core.Vec3 {
     vertex := gfx.vertex_at(vertices, offset)
-    core.transform_point(model, core.vec3(vertex.x, vertex.y, vertex.z))
+    core.vec3(vertex.x, vertex.y, vertex.z)
 }
 
-fn normal_orientation(model: &core.Mat4) -> f32 {
+fn push_triangle(triangles: &mut []Triangle, entries: &mut []Entry, a: core.Vec3, b: core.Vec3, c: core.Vec3) {
+    if !finite(a) || !finite(b) || !finite(c) { return }
+    ab := core.sub(b, a)
+    ac := core.sub(c, a)
+    perpendicular := core.cross(ab, ac)
+    area := core.length(perpendicular)
+    if area == 0.0 || !area.is_finite() { return }
+    bounds := Bounds { low: min_position(a, min_position(b, c)), high: max_position(a, max_position(b, c)) }
+    entries.push(Entry { bounds: bounds, index: triangles.len })
+    triangles.push(Triangle { a: a, b: b, c: c, edge_ab: ab, edge_ac: ac, normal: core.scale(perpendicular, 1.0 / area) })
+}
+
+fn build_mesh(vertices: &[]f32) -> Mesh {
+    mut triangles: []Triangle = []
+    mut entries: []Entry = []
+    stride := 3 * gfx.VERTEX_FLOATS
+    if vertices.len % stride == 0 {
+        triangles.reserve(vertices.len / stride)
+        entries.reserve(vertices.len / stride)
+        for i in 0..vertices.len / stride {
+            a := vertex_position(vertices, i * stride)
+            b := vertex_position(vertices, i * stride + gfx.VERTEX_FLOATS)
+            c := vertex_position(vertices, i * stride + 2 * gfx.VERTEX_FLOATS)
+            push_triangle(&mut triangles, &mut entries, a, b, c)
+        }
+    }
+    Mesh { triangles: move triangles, hierarchy: hierarchy(move entries, 8), users: 1 }
+}
+
+fn bake_mesh(mesh: &Mesh, model: &core.Mat4) -> Mesh {
+    mut triangles: []Triangle = []
+    mut entries: []Entry = []
+    for triangle in &mesh.triangles {
+        a := core.transform_point(model, triangle.a)
+        b := core.transform_point(model, triangle.b)
+        c := core.transform_point(model, triangle.c)
+        push_triangle(&mut triangles, &mut entries, a, b, c)
+    }
+    Mesh { triangles: move triangles, hierarchy: hierarchy(move entries, 8), users: 1 }
+}
+
+// Invert the linear part in f64 so scale does not overflow the determinant.
+// No transformed ray is normalized, so its hit parameter is still in world units.
+fn invert(model: &core.Mat4) -> Option<Inverse> {
     m := &model.m
-    determinant := f64(m[0]) * (f64(m[5]) * f64(m[10]) - f64(m[6]) * f64(m[9])) +
-    f64(m[1]) * (f64(m[6]) * f64(m[8]) - f64(m[4]) * f64(m[10])) +
-    f64(m[2]) * (f64(m[4]) * f64(m[9]) - f64(m[5]) * f64(m[8]))
-    if determinant < 0.0 { -1.0 } else { 1.0 }
+    x := [f64(m[0]), f64(m[1]), f64(m[2])]
+    y := [f64(m[4]), f64(m[5]), f64(m[6])]
+    z := [f64(m[8]), f64(m[9]), f64(m[10])]
+    a := [y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]]
+    b := [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
+    c := [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    det := x[0] * a[0] + x[1] * a[1] + x[2] * a[2]
+    if det == 0.0 || !det.is_finite() { return .None }
+    rows: [core.Vec3; 3] = [core.vec3(f32(a[0] / det), f32(a[1] / det), f32(a[2] / det)),
+        core.vec3(f32(b[0] / det), f32(b[1] / det), f32(b[2] / det)),
+        core.vec3(f32(c[0] / det), f32(c[1] / det), f32(c[2] / det))]
+    if !finite(rows[0]) || !finite(rows[1]) || !finite(rows[2]) { return .None }
+
+    // Scaling the inverse-transpose by a positive scalar preserves its
+    // direction and keeps later normal normalization in the finite range.
+    mut scale: f64 = 0.0
+    for i in 0..3 {
+        for value in [a[i], b[i], c[i]] {
+            if value.abs() > scale { scale = value.abs() }
+        }
+    }
+    if det < 0.0 { scale = -scale }
+    normal_rows: [core.Vec3; 3] = [core.vec3(f32(a[0] / scale), f32(b[0] / scale), f32(c[0] / scale)),
+        core.vec3(f32(a[1] / scale), f32(b[1] / scale), f32(c[1] / scale)),
+        core.vec3(f32(a[2] / scale), f32(b[2] / scale), f32(c[2] / scale))]
+    .Some(Inverse { rows: rows, normal_rows: normal_rows })
+}
+
+fn affine_extent(bounds: &Bounds, model: &core.Mat4, row: i32) -> [f32; 2] {
+    m := &model.m
+    ax := m[row] * bounds.low.x
+    ay := m[row + 4] * bounds.low.y
+    az := m[row + 8] * bounds.low.z
+    bx := m[row] * bounds.high.x
+    by := m[row + 4] * bounds.high.y
+    bz := m[row + 8] * bounds.high.z
+    offset := m[row + 12]
+    [lesser(ax, bx) + lesser(ay, by) + lesser(az, bz) + offset,
+        greater(ax, bx) + greater(ay, by) + greater(az, bz) + offset]
+}
+
+fn transform_bounds(bounds: &Bounds, model: &core.Mat4) -> Option<Bounds> {
+    x := affine_extent(bounds, model, 0)
+    y := affine_extent(bounds, model, 1)
+    z := affine_extent(bounds, model, 2)
+    low := core.vec3(x[0], y[0], z[0])
+    high := core.vec3(x[1], y[1], z[1])
+    if !finite(low) || !finite(high) { return .None }
+    .Some(Bounds { low: low, high: high })
+}
+
+fn translation(model: &core.Mat4) -> core.Vec3 { core.vec3(model.m[12], model.m[13], model.m[14]) }
+
+fn place(instance: &mut Instance, mesh: &Mesh) {
+    instance.bounds = .None
+    instance.pose = .Empty
+    if !instance.opaque || mesh.hierarchy.nodes.len == 0 { return }
+    model := &instance.model
+    offset := translation(model)
+    if !finite(offset) { return }
+    m := &model.m
+    bounds := &mesh.hierarchy.nodes[0].bounds
+    if m[0] == 1.0 && m[5] == 1.0 && m[10] == 1.0 &&
+    m[1] == 0.0 && m[2] == 0.0 && m[4] == 0.0 && m[6] == 0.0 && m[8] == 0.0 && m[9] == 0.0 {
+        low := core.add(bounds.low, offset)
+        high := core.add(bounds.high, offset)
+        if !finite(low) || !finite(high) { return }
+        instance.bounds = .Some(Bounds { low: low, high: high })
+        instance.pose = .Translated(offset)
+        return
+    }
+    match invert(model) {
+        .Some(inverse) => {
+            instance.bounds = transform_bounds(bounds, model)
+            instance.pose = .Affine(inverse)
+        },
+        .None => {
+            // A zero axis can still leave faces with area. Trace their baked
+            // triangle positions instead of assigning an inverse that does not exist.
+            baked := bake_mesh(mesh, model)
+            if baked.hierarchy.nodes.len > 0 {
+                instance.bounds = .Some(baked.hierarchy.nodes[0].bounds.clone())
+                instance.pose = .Baked(move baked)
+            }
+        },
+    }
 }
 
 fn surface_for(material: &scene.Material) -> Surface {
@@ -102,33 +284,35 @@ fn surface_for(material: &scene.Material) -> Surface {
 }
 
 impl WorldBuilder {
-    pub fn new() -> Self { Self { triangles: [], surfaces: [] } }
+    pub fn new() -> Self { Self { meshes: [], instances: [] } }
 
     pub fn add_triangles(&mut self, vertices: &[]f32, model: &core.Mat4, material: &scene.Material) {
-        surface := self.surfaces.len
-        self.surfaces.push(surface_for(material))
-        if material.base.a < 0.999 { return }
-        stride := 3 * gfx.VERTEX_FLOATS
-        if vertices.len == 0 || vertices.len % stride != 0 { return }
-        orientation := normal_orientation(model)
-        for i in 0..vertices.len / stride {
-            a := vertex_position(vertices, i * stride, model)
-            b := vertex_position(vertices, i * stride + gfx.VERTEX_FLOATS, model)
-            c := vertex_position(vertices, i * stride + 2 * gfx.VERTEX_FLOATS, model)
-            if !finite(a) || !finite(b) || !finite(c) { continue }
-            ab := core.sub(b, a)
-            ac := core.sub(c, a)
-            perpendicular := core.cross(ab, ac)
-            area := core.length(perpendicular)
-            if area == 0.0 || !area.is_finite() { continue }
-            bounds := Bounds { low: min_position(a, min_position(b, c)), high: max_position(a, max_position(b, c)) }
-            self.triangles.push(Triangle { a: a, edge_ab: ab, edge_ac: ac, normal: core.scale(perpendicular, orientation / area), bounds: bounds, surface: surface })
+        index := self.meshes.len
+        self.meshes.push(build_mesh(vertices))
+        self.add_instance(index, model, material)
+    }
+
+    pub fn share_triangles(&mut self, existing_slot: i32, model: &core.Mat4, material: &scene.Material) {
+        index := self.instances[existing_slot].mesh
+        self.meshes[index].users += 1
+        self.add_instance(index, model, material)
+    }
+
+    fn add_instance(&mut self, index: i32, model: &core.Mat4, material: &scene.Material) {
+        mut instance := Instance {
+            mesh: index, model: model.clone(), surface: surface_for(material),
+            opaque: material.base.a >= 0.999, pose: .Empty, bounds: .None
         }
+        place(&mut instance, &self.meshes[index])
+        self.instances.push(move instance)
     }
 
     pub fn build(move self) -> World {
-        mut world := World { triangles: move self.triangles, surfaces: move self.surfaces, nodes: [], directions: probe_directions() }
-        if world.triangles.len > 0 { _ := build_bvh(&mut world.triangles, &mut world.nodes, 0, world.triangles.len) }
+        mut world := World {
+            meshes: move self.meshes, instances: move self.instances, hierarchy: Hierarchy { nodes: [], order: [] },
+            directions: probe_directions(RAY_COUNT), dense_directions: probe_directions(DENSE_RAY_COUNT),
+        }
+        world.rebuild_instances()
         move world
     }
 }
@@ -137,26 +321,26 @@ fn longest_axis(v: core.Vec3) -> i32 {
     if v.x >= v.y && v.x >= v.z { 0 } else if v.y >= v.z { 1 } else { 2 }
 }
 
-fn center(triangle: &Triangle) -> core.Vec3 {
-    core.add(core.scale(triangle.bounds.low, 0.5), core.scale(triangle.bounds.high, 0.5))
+fn center(entry: &Entry) -> core.Vec3 {
+    core.add(core.scale(entry.bounds.low, 0.5), core.scale(entry.bounds.high, 0.5))
 }
 
-fn center_coordinate(triangle: &Triangle, axis: i32) -> f32 {
-    component(triangle.bounds.low, axis) * 0.5 + component(triangle.bounds.high, axis) * 0.5
+fn center_coordinate(entry: &Entry, axis: i32) -> f32 {
+    component(entry.bounds.low, axis) * 0.5 + component(entry.bounds.high, axis) * 0.5
 }
 
-fn partition_median(triangles: &mut []Triangle, start: i32, end: i32, middle: i32, axis: i32) {
+fn partition_median(entries: &mut []Entry, start: i32, end: i32, middle: i32, axis: i32) {
     mut low := start
     mut high := end - 1
     while low < high {
-        pivot := center_coordinate(&triangles[low + (high - low) / 2], axis)
+        pivot := center_coordinate(&entries[low + (high - low) / 2], axis)
         mut left := low
         mut right := high
         while left <= right {
-            while center_coordinate(&triangles[left], axis) < pivot { left += 1 }
-            while center_coordinate(&triangles[right], axis) > pivot { right -= 1 }
+            while center_coordinate(&entries[left], axis) < pivot { left += 1 }
+            while center_coordinate(&entries[right], axis) > pivot { right -= 1 }
             if left <= right {
-                triangles.swap(left, right)
+                entries.swap(left, right)
                 left += 1
                 right -= 1
             }
@@ -167,32 +351,44 @@ fn partition_median(triangles: &mut []Triangle, start: i32, end: i32, middle: i3
     }
 }
 
-fn build_bvh(triangles: &mut []Triangle, nodes: &mut []BvhNode, start: i32, end: i32) -> i32 {
-    mut bounds := triangles[start].bounds.clone()
-    mut centers := Bounds { low: center(&triangles[start]), high: center(&triangles[start]) }
+fn build_bvh(entries: &mut []Entry, nodes: &mut []BvhNode, start: i32, end: i32, leaf_size: i32) -> i32 {
+    mut bounds := entries[start].bounds.clone()
+    mut centers := Bounds { low: center(&entries[start]), high: center(&entries[start]) }
     for i in start + 1..end {
-        bounds.low = min_position(bounds.low, triangles[i].bounds.low)
-        bounds.high = max_position(bounds.high, triangles[i].bounds.high)
-        point := center(&triangles[i])
+        bounds.low = min_position(bounds.low, entries[i].bounds.low)
+        bounds.high = max_position(bounds.high, entries[i].bounds.high)
+        point := center(&entries[i])
         centers.low = min_position(centers.low, point)
         centers.high = max_position(centers.high, point)
     }
     index := nodes.len
     nodes.push(BvhNode { bounds: bounds, node: .Leaf(start, end) })
-    if end - start > 8 {
+    if end - start > leaf_size {
         middle := start + (end - start) / 2
-        partition_median(&mut triangles, start, end, middle, longest_axis(core.sub(centers.high, centers.low)))
-        left := build_bvh(&mut triangles, &mut nodes, start, middle)
-        right := build_bvh(&mut triangles, &mut nodes, middle, end)
+        partition_median(&mut entries, start, end, middle, longest_axis(core.sub(centers.high, centers.low)))
+        left := build_bvh(&mut entries, &mut nodes, start, middle, leaf_size)
+        right := build_bvh(&mut entries, &mut nodes, middle, end, leaf_size)
         nodes[index].node = .Branch(left, right)
     }
     index
 }
 
+fn hierarchy(mut move entries: []Entry, leaf_size: i32) -> Hierarchy {
+    mut nodes: []BvhNode = []
+    mut order: []i32 = []
+    if entries.len > 0 {
+        _ := build_bvh(&mut entries, &mut nodes, 0, entries.len, leaf_size)
+        order.reserve(entries.len)
+        for entry in &entries { order.push(entry.index) }
+    }
+    Hierarchy { nodes: move nodes, order: move order }
+}
+
 struct Ray { origin: core.Vec3, direction: core.Vec3, inverse: core.Vec3 }
-struct Hit { distance: f32, triangle: i32 }
+pub opaque struct Hit { distance: f32, instance: i32, triangle: i32 }
 struct Interval { near: f32, far: f32 }
-enum RayPurpose { Probe, Shadow(i32) }
+enum RayPurpose { Probe, From(i32, i32, bool) }
+struct TraceFilter { instance: i32, triangle: i32, any: bool }
 
 struct DirectionSample {
     direction: core.Vec3,
@@ -240,64 +436,325 @@ fn intersection(triangle: &Triangle, ray: &Ray, limit: f32) -> f32 {
     if distance > 0.0 && distance < limit { distance } else { limit }
 }
 
-impl World {
-    // The material order is the order of add_triangles calls. Only the
-    // factors can change here. Geometry or opacity changes need a new world.
-    pub fn replace_surfaces(&mut self, materials: &[]scene.Material) -> bool {
-        if materials.len != self.surfaces.len { return false }
-        for i in 0..materials.len { self.surfaces[i] = surface_for(&materials[i]) }
-        true
-    }
+fn linear(rows: &[core.Vec3; 3], value: core.Vec3) -> core.Vec3 {
+    core.vec3(core.dot(rows[0], value), core.dot(rows[1], value), core.dot(rows[2], value))
+}
 
-    fn trace(&self, ray: &Ray, purpose: RayPurpose) -> Hit {
-        mut hit := Hit { distance: RAY_LIMIT, triangle: -1 }
-        if self.nodes.len > 0 && box_entry(&self.nodes[0].bounds, ray, hit.distance) < hit.distance {
-            excluded := match purpose { .Probe => -1, .Shadow(index) => index }
-            self.visit(0, ray, &mut hit, excluded)
-        }
-        hit
-    }
+struct VisitOrder { near: i32, far: i32, near_distance: f32, far_distance: f32 }
 
-    fn visit(&self, index: i32, ray: &Ray, hit: &mut Hit, excluded: i32) {
-        match self.nodes[index].node {
+struct CellQuery {
+    bounds: Bounds,
+    limit: i32,
+    triangles: []TriangleRef,
+}
+
+fn overlaps(a: &Bounds, b: &Bounds) -> bool {
+    a.low.x <= b.high.x && a.high.x >= b.low.x && a.low.y <= b.high.y && a.high.y >= b.low.y && a.low.z <= b.high.z && a.high.z >= b.low.z
+}
+
+fn world_bounds(instance: &Instance, bounds: &Bounds) -> Option<Bounds> {
+    match &instance.pose {
+        .Translated(offset) => .Some(Bounds { low: core.add(bounds.low, offset), high: core.add(bounds.high, offset) }),
+        .Affine(_) => transform_bounds(bounds, &instance.model),
+        .Baked(_) => .Some(bounds.clone()),
+        .Empty => .None,
+    }
+}
+
+fn world_position(instance: &Instance, point: core.Vec3) -> core.Vec3 {
+    match &instance.pose {
+        .Translated(offset) => core.add(point, offset),
+        .Affine(_) => core.transform_point(&instance.model, point),
+        _ => point,
+    }
+}
+
+fn children(tree: &Hierarchy, left: i32, right: i32, ray: &Ray, limit: f32) -> VisitOrder {
+    a := box_entry(&tree.nodes[left].bounds, ray, limit)
+    b := box_entry(&tree.nodes[right].bounds, ray, limit)
+    if a <= b { VisitOrder { near: left, far: right, near_distance: a, far_distance: b } }
+    else { VisitOrder { near: right, far: left, near_distance: b, far_distance: a } }
+}
+
+impl Mesh {
+    fn visit(&self, index: i32, ray: &Ray, slot: i32, filter: &TraceFilter, hit: &mut Hit) {
+        match self.hierarchy.nodes[index].node {
             .Leaf(first, last) => {
+                excluded := if slot == filter.instance { filter.triangle } else { -1 }
                 for i in first..last {
-                    if i == excluded { continue }
-                    distance := intersection(&self.triangles[i], ray, hit.distance)
+                    triangle := self.hierarchy.order[i]
+                    if triangle == excluded { continue }
+                    distance := intersection(&self.triangles[triangle], ray, hit.distance)
                     if distance < hit.distance {
                         hit.distance = distance
-                        hit.triangle = i
-                        if excluded >= 0 { return }
+                        hit.instance = slot
+                        hit.triangle = triangle
+                        if filter.any { return }
                     }
                 }
             },
             .Branch(left, right) => {
-                left_entry := box_entry(&self.nodes[left].bounds, ray, hit.distance)
-                right_entry := box_entry(&self.nodes[right].bounds, ray, hit.distance)
-                left_first := left_entry <= right_entry
-                near := if left_first { left } else { right }
-                far := if left_first { right } else { left }
-                if lesser(left_entry, right_entry) < hit.distance { self.visit(near, ray, &mut hit, excluded) }
-                if excluded >= 0 && hit.triangle >= 0 { return }
-                if greater(left_entry, right_entry) < hit.distance { self.visit(far, ray, &mut hit, excluded) }
+                order := children(&self.hierarchy, left, right, ray, hit.distance)
+                if order.near_distance < hit.distance { self.visit(order.near, ray, slot, filter, &mut hit) }
+                if filter.any && hit.instance >= 0 { return }
+                if order.far_distance < hit.distance { self.visit(order.far, ray, slot, filter, &mut hit) }
             },
         }
+    }
+
+    fn cell_candidates(&self, index: i32, instance: &Instance, slot: i32, query: &mut CellQuery) -> bool {
+        node := &self.hierarchy.nodes[index]
+        match world_bounds(instance, &node.bounds) {
+            .Some(bounds) => { if !overlaps(&query.bounds, &bounds) { return true } },
+            .None => { return true },
+        }
+        match node.node {
+            .Leaf(first, last) => {
+                for i in first..last {
+                    triangle := self.hierarchy.order[i]
+                    source := &self.triangles[triangle]
+                    a := world_position(instance, source.a)
+                    b := world_position(instance, source.b)
+                    c := world_position(instance, source.c)
+                    bounds := Bounds { low: min_position(a, min_position(b, c)), high: max_position(a, max_position(b, c)) }
+                    if overlaps(&query.bounds, &bounds) {
+                        if query.triangles.len == query.limit { return false }
+                        query.triangles.push(TriangleRef { instance: slot, triangle: triangle })
+                    }
+                }
+                true
+            },
+            .Branch(left, right) => self.cell_candidates(left, instance, slot, &mut query) && self.cell_candidates(right, instance, slot, &mut query),
+        }
+    }
+}
+
+impl World {
+    // Slots retain the order of builder calls. A transform change can reuse
+    // the mesh tree, including across rigid instances of the same mesh.
+    pub fn update_instance(&mut self, slot: i32, model: &core.Mat4) {
+        instance := &mut self.instances[slot]
+        if instance.model.m == model.m { return }
+        instance.model = model.clone()
+        place(&mut instance, &self.meshes[instance.mesh])
+    }
+
+    pub fn update_deform(&mut self, slot: i32, vertices: &[]f32) {
+        instance := &mut self.instances[slot]
+        old := instance.mesh
+        mesh := build_mesh(vertices)
+        if self.meshes[old].users > 1 {
+            self.meshes[old].users -= 1
+            instance.mesh = self.meshes.len
+            self.meshes.push(move mesh)
+        } else {
+            self.meshes[old] = move mesh
+        }
+        place(&mut instance, &self.meshes[instance.mesh])
+    }
+
+    // Repartition the small set of instance bounds after a batch of updates,
+    // so widely moving objects cannot degrade the hierarchy's quality.
+    pub fn rebuild_instances(&mut self) {
+        mut entries: []Entry = []
+        entries.reserve(self.instances.len)
+        for i in 0..self.instances.len {
+            match self.instances[i].bounds {
+                .Some(bounds) => { entries.push(Entry { index: i, bounds: bounds }) },
+                .None => {},
+            }
+        }
+        self.hierarchy = hierarchy(move entries, 2)
+    }
+
+    pub fn replace_surfaces(&mut self, materials: &[]scene.Material) -> bool {
+        if materials.len != self.instances.len { return false }
+        for i in 0..materials.len {
+            if (materials[i].base.a >= 0.999) != self.instances[i].opaque { return false }
+        }
+        for i in 0..materials.len { self.instances[i].surface = surface_for(&materials[i]) }
+        true
+    }
+
+    fn trace(&self, ray: &Ray, purpose: RayPurpose) -> Hit {
+        mut hit := Hit { distance: RAY_LIMIT, instance: -1, triangle: -1 }
+        if self.hierarchy.nodes.len > 0 && box_entry(&self.hierarchy.nodes[0].bounds, ray, hit.distance) < hit.distance {
+            filter := match purpose {
+                .Probe => TraceFilter { instance: -1, triangle: -1, any: false },
+                .From(slot, triangle, any) => TraceFilter { instance: slot, triangle: triangle, any: any },
+            }
+            self.visit(0, ray, &filter, &mut hit)
+        }
+        hit
+    }
+
+    fn visit(&self, index: i32, ray: &Ray, filter: &TraceFilter, hit: &mut Hit) {
+        match self.hierarchy.nodes[index].node {
+            .Leaf(first, last) => {
+                for i in first..last {
+                    slot := self.hierarchy.order[i]
+                    self.visit_instance(slot, ray, filter, &mut hit)
+                    if filter.any && hit.instance >= 0 { return }
+                }
+            },
+            .Branch(left, right) => {
+                order := children(&self.hierarchy, left, right, ray, hit.distance)
+                if order.near_distance < hit.distance { self.visit(order.near, ray, filter, &mut hit) }
+                if filter.any && hit.instance >= 0 { return }
+                if order.far_distance < hit.distance { self.visit(order.far, ray, filter, &mut hit) }
+            },
+        }
+    }
+
+    fn visit_instance(&self, slot: i32, world_ray: &Ray, filter: &TraceFilter, hit: &mut Hit) {
+        instance := &self.instances[slot]
+        match &instance.bounds {
+            .Some(bounds) => { if box_entry(bounds, world_ray, hit.distance) >= hit.distance { return } },
+            .None => { return },
+        }
+        match &instance.pose {
+            .Empty => {},
+            .Translated(offset) => {
+                local := Ray { origin: core.sub(world_ray.origin, offset), direction: world_ray.direction, inverse: world_ray.inverse }
+                self.meshes[instance.mesh].visit(0, &local, slot, filter, &mut hit)
+            },
+            .Affine(inverse) => {
+                relative := core.sub(world_ray.origin, translation(&instance.model))
+                local := ray(linear(&inverse.rows, relative), linear(&inverse.rows, world_ray.direction))
+                mesh := &self.meshes[instance.mesh]
+                if box_entry(&mesh.hierarchy.nodes[0].bounds, &local, hit.distance) < hit.distance {
+                    mesh.visit(0, &local, slot, filter, &mut hit)
+                }
+            },
+            .Baked(mesh) => { mesh.visit(0, world_ray, slot, filter, &mut hit) },
+        }
+    }
+
+    // A conservative broad phase. If a cell would need more than limit
+    // triangles, None tells the caller to use its coarser visibility estimate.
+    pub fn cell_candidates(&self, low: core.Vec3, high: core.Vec3, limit: i32) -> Option<[]TriangleRef> {
+        if limit < 0 { return .None }
+        mut query := CellQuery { bounds: Bounds { low: low, high: high }, limit: limit, triangles: [] }
+        if self.hierarchy.nodes.len > 0 && !self.gather_cell(0, &mut query) { return .None }
+        .Some(move query.triangles)
+    }
+
+    fn gather_cell(&self, index: i32, query: &mut CellQuery) -> bool {
+        node := &self.hierarchy.nodes[index]
+        if !overlaps(&query.bounds, &node.bounds) { return true }
+        match node.node {
+            .Leaf(first, last) => {
+                for position in first..last {
+                    slot := self.hierarchy.order[position]
+                    instance := &self.instances[slot]
+                    if !self.mesh(slot).cell_candidates(0, instance, slot, &mut query) { return false }
+                }
+                true
+            },
+            .Branch(left, right) => self.gather_cell(left, &mut query) && self.gather_cell(right, &mut query),
+        }
+    }
+
+    fn mesh(&self, slot: i32) -> &Mesh from self {
+        match &self.instances[slot].pose {
+            .Baked(mesh) => mesh,
+            _ => &self.meshes[self.instances[slot].mesh],
+        }
+    }
+
+    pub fn triangle_vertices(&self, reference: &TriangleRef) -> [core.Vec3; 3] {
+        triangle := &self.mesh(reference.instance).triangles[reference.triangle]
+        instance := &self.instances[reference.instance]
+        [world_position(instance, triangle.a), world_position(instance, triangle.b), world_position(instance, triangle.c)]
+    }
+
+    pub fn hit_normal(&self, hit: &Hit) -> core.Vec3 {
+        normal := self.mesh(hit.instance).triangles[hit.triangle].normal
+        match &self.instances[hit.instance].pose {
+            .Affine(inverse) => core.normalize(linear(&inverse.normal_rows, normal)),
+            _ => normal,
+        }
+    }
+
+    pub fn hit_position(&self, hit: &Hit, origin: core.Vec3, direction: core.Vec3) -> core.Vec3 {
+        instance := &self.instances[hit.instance]
+        a := world_position(instance, self.mesh(hit.instance).triangles[hit.triangle].a)
+        position := core.add(origin, core.scale(direction, hit.distance))
+        normal := self.hit_normal(hit)
+        // Snap round-off from the primary ray back onto its hit plane.
+        core.sub(position, core.scale(normal, core.dot(core.sub(position, a), normal)))
+    }
+
+    pub fn hit_surface(&self, hit: &Hit) -> &Surface from self { &self.instances[hit.instance].surface }
+
+    pub fn cast(&self, origin: core.Vec3, direction: core.Vec3) -> Option<Hit> {
+        hit := self.trace(&ray(origin, direction), .Probe)
+        if hit.instance >= 0 { .Some(hit) } else { .None }
+    }
+
+    pub fn cast_from(&self, hit: &Hit, origin: core.Vec3, direction: core.Vec3) -> Option<Hit> {
+        next := self.trace(&ray(origin, direction), .From(hit.instance, hit.triangle, false))
+        if next.instance >= 0 { .Some(next) } else { .None }
+    }
+
+    pub fn blocked_from(&self, hit: &Hit, origin: core.Vec3, direction: core.Vec3) -> bool {
+        self.trace(&ray(origin, direction), .From(hit.instance, hit.triangle, true)).instance >= 0
+    }
+
+    pub fn sample_hit(&self, samples: &ProbeSamples, index: i32) -> Option<Hit> {
+        hit := samples.record(index)
+        if hit.instance >= 0 { .Some(hit) } else { .None }
+    }
+
+    pub fn sample_position(&self, samples: &ProbeSamples) -> core.Vec3 { samples.position }
+
+    fn directions_for(&self, samples: &ProbeSamples) -> &[]DirectionSample from self {
+        match &samples.hits {
+            .Standard(_) => &self.directions,
+            .Dense(_) => &self.dense_directions,
+        }
+    }
+
+    pub fn sample_direction(&self, samples: &ProbeSamples, index: i32) -> core.Vec3 {
+        self.directions_for(samples)[index].direction
+    }
+
+    pub fn sample_lobes(&self, samples: &ProbeSamples, index: i32) -> ([i32; 3], [f32; 3]) {
+        direction := &self.directions_for(samples)[index]
+        (direction.axes.clone(), direction.light_weights.clone())
     }
 
     // Transport sees the entire scene. Only the visibility moments saturate
     // at moment_distance, since they compare against nearby receivers.
     pub fn sample_probe(&self, position: core.Vec3, moment_distance: f32) -> ProbeSamples {
-        mut result := ProbeSamples {
-            position: position, hits: [Hit { distance: RAY_LIMIT, triangle: -1 }; RAY_COUNT],
-            mean_distance: [0.0; 6], mean_squared_distance: [0.0; 6], sun_direction: .None, sun_visible: [0; 3],
+        self.sample_probe_profile(position, moment_distance, .One)
+    }
+
+    pub fn sample_probe_profile(&self, position: core.Vec3, moment_distance: f32, bounces: scene.DiffuseBounces) -> ProbeSamples {
+        miss := Hit { distance: RAY_LIMIT, instance: -1, triangle: -1 }
+        initial := match bounces {
+            .One => ProbeHits.Standard([miss; RAY_COUNT]),
+            .Two => {
+                mut hits: []Hit = []
+                array.resize(&mut hits, DENSE_RAY_COUNT, miss)
+                ProbeHits.Dense(move hits)
+            },
         }
-        for i in 0..RAY_COUNT {
-            s := &self.directions[i]
+        mut result := ProbeSamples {
+            position: position, hits: move initial,
+            mean_distance: [0.0; 6], mean_squared_distance: [0.0; 6], sun_direction: .None, sun_visible: [0; SUN_WORDS],
+        }
+        directions := self.directions_for(&result)
+        for i in 0..directions.len {
+            s := &directions[i]
             probe_ray := Ray { origin: position, direction: s.direction, inverse: s.inverse }
             hit := self.trace(&probe_ray, .Probe)
             // Back faces still block visibility. Only fronts emit towards the probe.
-            if hit.triangle >= 0 && core.dot(self.triangles[hit.triangle].normal, s.direction) < 0.0 {
-                result.hits[i] = hit
+            if hit.instance >= 0 && core.dot(self.hit_normal(&hit), s.direction) < 0.0 {
+                match &mut result.hits {
+                    .Standard(hits) => { hits[i] = hit },
+                    .Dense(hits) => { hits[i] = hit },
+                }
             }
             distance := lesser(hit.distance, moment_distance)
             for j in 0..3 {
@@ -316,21 +773,24 @@ impl World {
             .None => {},
         }
         samples.sun_direction = .Some(sun)
-        samples.sun_visible = [0; 3]
-        for i in 0..RAY_COUNT {
-            hit := &samples.hits[i]
-            if hit.triangle < 0 { continue }
-            triangle := &self.triangles[hit.triangle]
-            if core.dot(triangle.normal, sun) <= 0.0 { continue }
-            position := core.add(samples.position, core.scale(self.directions[i].direction, hit.distance))
-            // Snap round-off from the primary ray back onto its hit plane.
-            // The shadow ray ignores that triangle explicitly.
-            plane_error := core.dot(core.sub(position, triangle.a), triangle.normal)
-            shadow := ray(core.sub(position, core.scale(triangle.normal, plane_error)), sun)
-            if self.trace(&shadow, .Shadow(hit.triangle)).triangle < 0 {
-                samples.sun_visible[i / 32] = samples.sun_visible[i / 32].bit_or(u32(1).shl(i % 32))
+        mut visible: [u32; SUN_WORDS] = [0; SUN_WORDS]
+        directions := self.directions_for(samples)
+        for i in 0..directions.len {
+            hit := samples.record(i)
+            if hit.instance < 0 || core.dot(self.hit_normal(&hit), sun) <= 0.0 { continue }
+            position := self.hit_position(&hit, samples.position, directions[i].direction)
+            if !self.blocked_from(&hit, position, sun) {
+                visible[i / 32] = visible[i / 32].bit_or(u32(1).shl(i % 32))
             }
         }
+        samples.sun_visible = visible
+    }
+
+    pub fn hit_radiance(&self, hit: &Hit, sun: core.Vec3, sun_color: core.Vec3, sun_visible: bool) -> core.Vec3 {
+        surface := self.hit_surface(hit)
+        if !sun_visible { return surface.emission }
+        bounce := core.vec3(surface.diffuse.x * sun_color.x, surface.diffuse.y * sun_color.y, surface.diffuse.z * sun_color.z)
+        core.add(surface.emission, core.scale(bounce, greater(core.dot(self.hit_normal(hit), sun), 0.0)))
     }
 
     pub fn shade_probe(&self, samples: &mut ProbeSamples, sky: &gfx.Sky) -> Probe {
@@ -338,17 +798,13 @@ impl World {
         self.refresh_sun_visibility(&mut samples, sun)
         sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), greater(sky.sun[3], 0.0))
         mut irradiance := [core.vec3(0.0, 0.0, 0.0); 6]
-        for i in 0..RAY_COUNT {
-            hit := &samples.hits[i]
-            if hit.triangle < 0 { continue }
-            triangle := &self.triangles[hit.triangle]
-            surface := &self.surfaces[triangle.surface]
-            mut light := surface.emission
-            if samples.sun_visible[i / 32].bit_and(u32(1).shl(i % 32)) != 0 {
-                bounce := core.vec3(surface.diffuse.x * sun_color.x, surface.diffuse.y * sun_color.y, surface.diffuse.z * sun_color.z)
-                light = core.add(light, core.scale(bounce, core.dot(triangle.normal, sun)))
-            }
-            s := &self.directions[i]
+        directions := self.directions_for(samples)
+        for i in 0..directions.len {
+            hit := samples.record(i)
+            if hit.instance < 0 { continue }
+            visible := samples.sun_visible[i / 32].bit_and(u32(1).shl(i % 32)) != 0
+            light := self.hit_radiance(&hit, sun, sun_color, visible)
+            s := &directions[i]
             for j in 0..3 {
                 axis := s.axes[j]
                 irradiance[axis] = core.add(irradiance[axis], core.scale(light, s.light_weights[j]))
@@ -358,22 +814,21 @@ impl World {
     }
 }
 
-fn probe_directions() -> [DirectionSample; RAY_COUNT] {
+fn probe_directions(count: i32) -> []DirectionSample {
     zero := core.vec3(0.0, 0.0, 0.0)
-    mut directions := [DirectionSample {
-        direction: zero, inverse: zero, axes: [0; 3],
-        light_weights: [0.0; 3], distance_weights: [0.0; 3]
-    }; RAY_COUNT]
+    mut directions: []DirectionSample = []
+    directions.reserve(count)
     mut total_light_weight := [0.0; 6]
     mut total_distance_weight := [0.0; 6]
-    for i in 0..RAY_COUNT {
-        y := 1.0 - 2.0 * (f32(i) + 0.5) / f32(RAY_COUNT)
+    for i in 0..count {
+        y := 1.0 - 2.0 * (f32(i) + 0.5) / f32(count)
         radial := (1.0 - y * y).sqrt()
         phi := f32(i) * 2.39996322973
         direction := core.vec3(radial * phi.cos(), y, radial * phi.sin())
-        s := &mut directions[i]
-        s.direction = direction
-        s.inverse = ray(zero, direction).inverse
+        mut s := DirectionSample {
+            direction: direction, inverse: ray(zero, direction).inverse, axes: [0; 3],
+            light_weights: [0.0; 3], distance_weights: [0.0; 3],
+        }
         for j in 0..3 {
             c := component(direction, j)
             axis := 2 * j + if c < 0.0 { 1 } else { 0 }
@@ -388,8 +843,9 @@ fn probe_directions() -> [DirectionSample; RAY_COUNT] {
             total_light_weight[axis] += cosine
             total_distance_weight[axis] += weight
         }
+        directions.push(s)
     }
-    for i in 0..RAY_COUNT {
+    for i in 0..count {
         s := &mut directions[i]
         for j in 0..3 {
             axis := s.axes[j]
