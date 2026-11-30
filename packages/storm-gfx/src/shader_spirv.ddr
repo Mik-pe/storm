@@ -4,7 +4,7 @@ import std.array as array
 import std.map as map
 
 pub struct Binding { slot: i32, kind: i32, read: bool, write: bool, declared_bytes: i32, min_bytes: i32 }
-pub struct Interface { bindings: []Binding, attributes: []Attribute, colors: i32, packed_arrays: bool }
+pub struct Interface { bindings: []Binding, attributes: []Attribute, colors: i32, packed_arrays: bool, length_bindings: u32 }
 pub struct Attribute { location: i32, components: i32 }
 
 struct Decoration {
@@ -24,6 +24,7 @@ struct Index {
     definitions: []i32,
     decorations: []Decoration,
     members: map.Map<i64, Decoration>,
+    lengths: []i32,
 }
 
 fn apply(decoration: &mut Decoration, kind: u32, value: i32) -> Result<(), string> {
@@ -71,7 +72,7 @@ fn make_index(words: &[]u32) -> Result<Index, string> {
         return .Err("invalid shader instruction header")
     }
     limit := i32(words[3])
-    mut index := Index { definitions: [], decorations: [], members: map.Map<i64, Decoration>::new() }
+    mut index := Index { definitions: [], decorations: [], members: map.Map<i64, Decoration>::new(), lengths: [] }
     array.resize(&mut index.definitions, limit, -1)
     array.resize(&mut index.decorations, limit, no_decoration())
     mut at := 5
@@ -109,7 +110,12 @@ fn make_index(words: &[]u32) -> Result<Index, string> {
         if (op >= 48 && op <= 52) || (op >= 73 && op <= 75) || (op >= 331 && op <= 332) {
             return .Err("shader specialization and grouped decorations are outside the portable profile")
         }
-        if op == 68 { return .Err("storage buffer runtime lengths must be supplied explicitly") }
+        if op == 68 {
+            if size != 5 || words[at + 2] == 0 || words[at + 2] >= u32(limit) {
+                return .Err("invalid shader array length instruction")
+            }
+            index.lengths.push(at)
+        }
         at += size
     }
     .Ok(move index)
@@ -277,6 +283,48 @@ fn buffer_access(words: &[]u32, index: &Index, id: u32, declared: &Decoration) -
     .Ok([read && !declared.nonreadable, write && !declared.nonwritable])
 }
 
+fn storage_block(storage: u32, record: &Decoration) -> bool {
+    (storage == 2 && record.buffer_block && !record.block) || (storage == 12 && record.block && !record.buffer_block)
+}
+
+fn array_length_bindings(words: &[]u32, index: &Index) -> Result<u32, string> {
+    mut slots: u32 = 0
+    for at in &index.lengths {
+        result := definition(words, index, words[at + 1])?
+        if opcode(words, result) != 21 || count(words, result) != 4 || words[result + 2] != 32 || words[result + 3] != 0 {
+            return .Err("shader array length must produce a 32-bit unsigned integer")
+        }
+        variable_id := words[at + 3]
+        variable := definition(words, index, variable_id)?
+        if opcode(words, variable) != 59 || count(words, variable) < 4 {
+            return .Err("shader array length must directly name a storage buffer")
+        }
+        storage := words[variable + 3]
+        pointer := definition(words, index, words[variable + 1])?
+        if opcode(words, pointer) != 32 || count(words, pointer) != 4 || words[pointer + 2] != storage {
+            return .Err("invalid storage buffer pointer for shader array length")
+        }
+        record_id := words[pointer + 3]
+        record := definition(words, index, record_id)?
+        if !storage_block(storage, &index.decorations[i32(record_id)]) ||
+            opcode(words, record) != 30 || count(words, record) < 3 {
+            return .Err("shader array length requires a storage block")
+        }
+        member := count(words, record) - 3
+        if words[at + 4] != u32(member) { return .Err("shader array length must name the final storage block member") }
+        tail := definition(words, index, words[record + member + 2])?
+        if opcode(words, tail) != 29 || count(words, tail) != 3 {
+            return .Err("shader array length must name a runtime-sized array")
+        }
+        binding := &index.decorations[i32(variable_id)]
+        if binding.descriptor_set != 0 || binding.slot < 0 || binding.slot >= 16 {
+            return .Err("the runtime array length must name a portable shader binding")
+        }
+        slots = slots.bit_or(u32(1).shl(binding.slot))
+    }
+    .Ok(slots)
+}
+
 fn binding(words: &[]u32, index: &Index, value_id: u32, storage: u32, target: u32, mode: u32) -> Result<(Binding, bool), string> {
     decorated := &index.decorations[i32(value_id)]
     if decorated.descriptor_set != 0 || decorated.slot < 0 || decorated.slot >= 16 {
@@ -288,7 +336,7 @@ fn binding(words: &[]u32, index: &Index, value_id: u32, storage: u32, target: u3
     }
     _ := definition(words, index, target)?
     record := &index.decorations[i32(target)]
-    is_storage := (storage == 2 && record.buffer_block && !record.block) || (storage == 12 && record.block && !record.buffer_block)
+    is_storage := storage_block(storage, record)
     if !is_storage && !(storage == 2 && record.block && !record.buffer_block) { return .Err("shader buffer must declare a block type") }
     layout := block_layout(words, index, target, is_storage, 0)?
     if is_storage {
@@ -346,7 +394,8 @@ pub fn reflect(words: &[]u32, mode: u32) -> Result<Interface, string> {
         }
     }
     for i in 0..color_count { if !colors[i] { return .Err("shader color locations must be consecutive starting at 0") } }
-    mut result := Interface { bindings: [], attributes: [], colors: color_count, packed_arrays: packed_arrays }
+    mut result := Interface { bindings: [], attributes: [], colors: color_count,
+        packed_arrays: packed_arrays, length_bindings: array_length_bindings(words, &index)? }
     for value in bindings { match value { .Some(found) => { result.bindings.push(found) }, .None => {} } }
     for i in 0..attributes.len {
         if attributes[i] > 0 { result.attributes.push(Attribute { location: i, components: attributes[i] }) }

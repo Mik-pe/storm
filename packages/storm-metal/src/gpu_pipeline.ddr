@@ -13,10 +13,11 @@ pub const VERTEX_STREAM: u64 = 30
 pub struct Raster {
     id: i64, state: ptr, cull: enums.CullMode, depth: gfx.PipelineDepth,
     outputs: gfx.ColorOutputs, stride: i32, vertex_bytes: i32, resources: gfx.BindingLayout,
+    sizes: shaders.GraphicsArrayLengths,
 }
 
 pub struct Compute {
-    id: i64, state: ptr, local: [i32; 3], resources: gfx.BindingLayout,
+    id: i64, state: ptr, local: [i32; 3], resources: gfx.BindingLayout, sizes: bool,
 }
 
 unsafe fn binding_layout(rt: &objc.Runtime, state: ptr, resources: &[]shaders.Resource) -> Result<gfx.BindingLayout, string> {
@@ -51,7 +52,7 @@ unsafe fn set_color(rt: &objc.Runtime, attachments: ptr, index: u64, format: enu
 }
 
 unsafe fn raster_state(rt: &objc.Runtime, gpu: ptr, spec: &gfx.RasterDesc, code: &shaders.Graphics,
-    resources: &mut []shaders.Resource) -> Result<ptr, string> {
+    sizes: shaders.GraphicsArrayLengths, resources: &mut []shaders.Resource) -> Result<ptr, string> {
     vertex := device.shader_library(rt, gpu, code.vertex.source)?
     defer { rt.release(vertex) }
     fragment := device.shader_library(rt, gpu, code.fragment.source)?
@@ -78,7 +79,7 @@ unsafe fn raster_state(rt: &objc.Runtime, gpu: ptr, spec: &gfx.RasterDesc, code:
     mut error: ptr = ptr(0)
     state := create(gpu, selector, descriptor, enums.pipeline_option(.BindingAndBufferInfo), addr(&mut reflection), addr(&mut error))
     if state == ptr(0) { return .Err("raster pipeline creation failed: " + device.reason(rt, error)) }
-    match gpu_reflection.raster(rt, reflection, VERTEX_STREAM, spec.vertices.stride, resources) {
+    match gpu_reflection.raster(rt, reflection, VERTEX_STREAM, spec.vertices.stride, sizes, resources) {
         .Ok => .Ok(state),
         .Err(reason) => { rt.release(state); .Err(reason) },
     }
@@ -86,7 +87,7 @@ unsafe fn raster_state(rt: &objc.Runtime, gpu: ptr, spec: &gfx.RasterDesc, code:
 
 pub unsafe fn create_raster(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Raster, spec: &gfx.RasterDesc,
     code: &shaders.Graphics) -> Result<gfx.RasterPipeline, string> {
-    shaders.validate_graphics(code)?
+    sizes := shaders.graphics_array_lengths(code)?
     gfx.validate_raster(spec, code)?
     mut slot := 0
     while slot < pipelines.len && pipelines[slot].id != 0 { slot += 1 }
@@ -95,7 +96,7 @@ pub unsafe fn create_raster(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Raste
     pool := rt.poolPush()
     defer { rt.poolPop(pool) }
     mut resources := code.resources.clone()
-    state := raster_state(rt, gpu, spec, code, &mut resources)?
+    state := raster_state(rt, gpu, spec, code, sizes, &mut resources)?
     layout := binding_layout(rt, state, &resources)?
     cull: enums.CullMode = match spec.state.cull { .None => .None, .Front => .Front, .Back => .Back }
     mut last_byte := 0
@@ -105,7 +106,7 @@ pub unsafe fn create_raster(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Raste
     }
     pipeline := Raster {
         id: id, state: state, cull: cull, depth: spec.state.depth, outputs: spec.outputs.clone(),
-        stride: spec.vertices.stride, vertex_bytes: last_byte, resources: layout,
+        stride: spec.vertices.stride, vertex_bytes: last_byte, resources: layout, sizes: sizes,
     }
     if slot == pipelines.len { pipelines.push(move pipeline) } else { pipelines[slot] = move pipeline }
     .Ok(gfx.RasterPipeline { id: id })
@@ -123,13 +124,13 @@ pub unsafe fn release_raster(rt: &objc.Runtime, pipelines: &mut []Raster, handle
     slot := raster_slot(&pipelines, handle)?
     rt.release(pipelines[slot].state)
     pipelines[slot] = Raster {
-        id: 0, state: ptr(0), cull: .None, depth: .Off, outputs: .Scene, stride: 0, vertex_bytes: 0, resources: zeroed(),
+        id: 0, state: ptr(0), cull: .None, depth: .Off, outputs: .Scene, stride: 0, vertex_bytes: 0, resources: zeroed(), sizes: shaders.GraphicsArrayLengths { vertex: false, fragment: false },
     }
     .Ok
 }
 
 unsafe fn compute_state(rt: &objc.Runtime, gpu: ptr, code: &shaders.Compute,
-    resources: &mut []shaders.Resource) -> Result<ptr, string> {
+    sizes: bool, resources: &mut []shaders.Resource) -> Result<ptr, string> {
     library := device.shader_library(rt, gpu, code.compute.source)?
     defer { rt.release(library) }
     function := objc.send_to(rt, library, rt.sel.new_function, objc.nsstring(rt, "storm_compute"))
@@ -150,7 +151,7 @@ unsafe fn compute_state(rt: &objc.Runtime, gpu: ptr, code: &shaders.Compute,
         rt.release(state)
         return .Err("compute local size exceeds the device's threadgroup limit")
     }
-    match gpu_reflection.compute(rt, reflection, resources) {
+    match gpu_reflection.compute(rt, reflection, sizes, resources) {
         .Ok => .Ok(state),
         .Err(reason) => { rt.release(state); .Err(reason) },
     }
@@ -158,7 +159,7 @@ unsafe fn compute_state(rt: &objc.Runtime, gpu: ptr, code: &shaders.Compute,
 
 pub unsafe fn create_compute(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Compute,
     code: &shaders.Compute) -> Result<gfx.ComputePipeline, string> {
-    shaders.validate_compute(code)?
+    sizes := shaders.compute_array_lengths(code)?
     mut slot := 0
     while slot < pipelines.len && pipelines[slot].id != 0 { slot += 1 }
     if slot == resource_id.CAPACITY { return .Err("the compute pipeline table is full") }
@@ -166,9 +167,9 @@ pub unsafe fn create_compute(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Comp
     pool := rt.poolPush()
     defer { rt.poolPop(pool) }
     mut resources := code.resources.clone()
-    state := compute_state(rt, gpu, code, &mut resources)?
+    state := compute_state(rt, gpu, code, sizes, &mut resources)?
     layout := binding_layout(rt, state, &resources)?
-    pipeline := Compute { id: id, state: state, local: code.local_size.clone(), resources: layout }
+    pipeline := Compute { id: id, state: state, local: code.local_size.clone(), resources: layout, sizes: sizes }
     if slot == pipelines.len { pipelines.push(move pipeline) } else { pipelines[slot] = move pipeline }
     .Ok(gfx.ComputePipeline { id: id })
 }
@@ -184,7 +185,7 @@ pub fn compute_slot(pipelines: &[]Compute, handle: gfx.ComputePipeline) -> Resul
 pub unsafe fn release_compute(rt: &objc.Runtime, pipelines: &mut []Compute, handle: gfx.ComputePipeline) -> Result<(), string> {
     slot := compute_slot(&pipelines, handle)?
     rt.release(pipelines[slot].state)
-    pipelines[slot] = Compute { id: 0, state: ptr(0), local: [0; 3], resources: zeroed() }
+    pipelines[slot] = Compute { id: 0, state: ptr(0), local: [0; 3], resources: zeroed(), sizes: false }
     .Ok
 }
 

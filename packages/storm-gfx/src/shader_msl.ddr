@@ -28,13 +28,64 @@ fn declared(meta: &spirv.Interface, slot: Slot, index: i32) -> bool {
     false
 }
 
-pub fn validate(source: string, entry: string, meta: &spirv.Interface) -> Result<(), string> {
+const SIZE_TABLE: string = "spvBufferSizeConstants"
+
+fn identifier(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn identifier_at(data: &[]u8, at: i32, symbol: string) -> bool {
+    end := at + symbol.len
+    (at == 0 || !identifier(data[at - 1])) && bytes.equals_text(data, at, end, symbol) &&
+        (end == data.len || !identifier(data[end]))
+}
+
+fn slot_number(data: &[]u8, open: i32, closing: u8) -> Result<(i32, i32), string> {
+    start := whitespace(data, open + 1)
+    mut end := start
+    mut number := 0
+    while end < data.len && data[end] >= 48 && data[end] <= 57 {
+        number = number * 10 + i32(data[end] - 48)
+        if number > 31 { return .Err("translated shader slot is out of range") }
+        end += 1
+    }
+    close := whitespace(data, end)
+    if start == end || close >= data.len || data[close] != closing { return .Err("translated shader slot must be a literal") }
+    .Ok((number, close))
+}
+
+// Recognize just the compiler's implicit size-table interface. User slots
+// and the native vertex stream cannot authorize this reserved argument.
+pub fn validate(source: string, entry: string, meta: &spirv.Interface, size_slot: i32) -> Result<(), string> {
     if !text.find(source.clone(), entry + "(").is_some() { return .Err("translated shader entry point is missing") }
     data := bytes.from_text(source)
     if bytes.find_byte(&data, 0, data.len, 0).is_some() { return .Err("translated shader source contains a null byte") }
+    declaration := "constant uint* " + SIZE_TABLE + " [[buffer(" + size_slot.str() + ")]]"
+    mut has_table := false
+    mut table_annotations := 0
+    mut length_bindings: u32 = 0
     mut annotation := false
     mut at := 0
     while at + 1 < data.len {
+        if data[at] == 115 && identifier_at(&data, at, SIZE_TABLE) {
+            open := whitespace(&data, at + SIZE_TABLE.len)
+            if meta.length_bindings == 0 || open >= data.len || data[open] != 91 {
+                return .Err("the translated shader does not have an authorized size table")
+            }
+            if open + 1 < data.len && data[open + 1] == 91 {
+                start := at - "constant uint* ".len
+                if has_table || start < 0 || !bytes.equals_text(&data, start, start + declaration.len, declaration) {
+                    return .Err("translated shader size table has an incompatible declaration")
+                }
+                has_table = true
+            } else {
+                (index, close) := slot_number(&data, open, 93)?
+                bit := u32(1).shl(index)
+                if meta.length_bindings.bit_and(bit) == 0 { return .Err("translated shader size table uses an undeclared resource") }
+                length_bindings = length_bindings.bit_or(bit)
+                at = close
+            }
+        }
         if data[at] == 91 && data[at + 1] == 91 {
             annotation = true
             at += 2
@@ -47,22 +98,19 @@ pub fn validate(source: string, entry: string, meta: &spirv.Interface) -> Result
                 if !bytes.equals_text(&data, at, at + label.len, label) { continue }
                 open := whitespace(&data, at + label.len)
                 if open >= data.len || data[open] != 40 { continue }
-                start := whitespace(&data, open + 1)
-                mut end := start
-                mut number := 0
-                while end < data.len && data[end] >= 48 && data[end] <= 57 {
-                    number = number * 10 + i32(data[end] - 48)
-                    if number > 31 { return .Err("translated shader slot is out of range") }
-                    end += 1
-                }
-                close := whitespace(&data, end)
-                if start == end || close >= data.len || data[close] != 41 || !declared(meta, slot, number) {
+                (number, close) := slot_number(&data, open, 41)?
+                if slot == .Buffer && number == size_slot && meta.length_bindings != 0 {
+                    table_annotations += 1
+                } else if !declared(meta, slot, number) {
                     return .Err("translated shader uses an undeclared " + name(slot) + " slot " + number.str())
                 }
                 at = close
             }
         }
         at += 1
+    }
+    if meta.length_bindings != 0 && (!has_table || table_annotations != 1 || length_bindings != meta.length_bindings) {
+        return .Err("translated shader size table differs from SPIR-V runtime array lengths")
     }
     .Ok
 }
