@@ -29,9 +29,10 @@ dunder run -- --help
 
 ### Styrning
 
-- **Studio.** WASD flyttar kameran. Mellanslag och Ctrl styr höjden,
-  Skift ökar farten och höger musknapp låter dig titta runt. Gå in i
-  de lysande kloten under **Collectibles** för att samla dem.
+- **Studio.** Dra med vänster musknapp i 3D-vyn för att rotera runt en
+  punkt. Skrolla med två fingrar eller mushjulet för att zooma. Håll
+  Skift och dra för att panorera, eller dra med höger- eller mittenknappen.
+  Tryck C för att sätta rotationspunkten i det valda objektet.
 - **Urval.** Klicka på ett objekt i 3D-vyn eller välj dess rad i
   **Outliner**. Sökningen hittar även noder i stängda grenar. I smala
   fönster kan du växla mellan vyn, hierarkin och inspektören.

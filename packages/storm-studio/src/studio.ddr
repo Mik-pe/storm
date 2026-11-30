@@ -4,6 +4,7 @@ capability filesystem, stdio
 import .editor
 import .editor.arrange
 import .editor.history_keys
+import .editor.orbit
 import .editor.picking
 import .editor.preferences
 import .agent
@@ -200,7 +201,7 @@ pub fn launch_mode(argv: &[]string, fallback: runtime.Launch) -> runtime.Launch 
 }
 
 struct Workspace {
-    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, camera: input.Camera, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
+    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, reference: core.Vec3, orbit: orbit.Orbit, glass_visible: bool, collectibles: ecs.Entity, agent: agent.Session,
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture, geometry: []gfx.GeometryHandle,
     authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
     settings: preferences.Storage, particle_clock: time.FixedClock, exact_particles: bool,
@@ -209,10 +210,12 @@ struct Workspace {
 impl Workspace {
     fn empty(directory: string, headless: bool) -> Self {
         missing := ecs.Entity { index: -1, generation: 0 }
+        reference := core.vec3(0.0, 0.9, 0.0)
+        baseline := input.Camera::new(core.vec3(0.0, 0.0, 0.0))
         Self { graph: scenegraph.Graph::new(),
             study: gallery.Study { hub: missing, floor: missing, ring: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
-            baseline: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), camera: input.Camera::new(core.vec3(0.0, 0.0, 0.0)), glass_visible: true, collectibles: missing,
+            baseline: baseline.clone(), reference: reference, orbit: orbit.Orbit::new(move baseline, reference), glass_visible: true, collectibles: missing,
             agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
             authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study",
             settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true
@@ -247,7 +250,7 @@ impl Workspace {
         self.particle_clock = time.FixedClock::new()
         self.exact_particles = true
         self.first_frame = true
-        self.camera = self.initial_camera()
+        self.orbit = orbit.Orbit::new(self.initial_camera(), self.reference)
         self.title = filepath.basename(path)
         self.agent.epoch += 1
         editor.reset_document(&mut self.editor, &self.graph)
@@ -291,7 +294,8 @@ pub fn camera(argv: &[]string) -> input.Camera {
 
 fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
     workspace.baseline = camera(argv)
-    workspace.camera = workspace.baseline.clone()
+    if args.triple(argv, "--eye").is_some() { workspace.reference = args.triple(argv, "--at").unwrap_or(workspace.reference) }
+    workspace.orbit = orbit.Orbit::new(workspace.baseline.clone(), workspace.reference)
     workspace.editor.glass = !args.flag(argv, "--no-glass")
     workspace.editor.shadows = !args.flag(argv, "--no-shadows")
     workspace.editor.effects = args.flag(argv, "--effects") && !args.flag(argv, "--no-post")
@@ -309,7 +313,7 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
         width := f32(size.width)
         height := f32(size.height)
         aperture := editor.viewport(&workspace.editor, width, height)
-        projected := editor.projection(&workspace.camera, &aperture, width, height)
+        projected := editor.projection(&workspace.orbit.camera, &aperture, width, height)
         padded := aperture.inset(arrange.min(20.0, aperture.w * 0.08), arrange.min(14.0, aperture.h * 0.08))
         top := aperture.y + arrange.min(46.0, aperture.h * 0.16)
         area := View { left: padded.x, top: top, right: padded.x + padded.w, bottom: padded.y + padded.h }
@@ -389,7 +393,6 @@ impl runtime.Workspace for Workspace {
         labels
     }
     fn output(&mut self, frame: &gfx.Frame, dt: f64) -> runtime.Output {
-        mut camera := self.camera.clone()
         initial := replace(&mut self.first_frame, false)
         elapsed := if initial && dt == 0.0 { 0.016 } else if dt > 0.1 { 0.1 } else { dt }
         keys := &frame.input
@@ -399,22 +402,19 @@ impl runtime.Workspace for Workspace {
             for _ in 0..steps { self.graph.step_particle_effects() }
             if steps > 0 { self.exact_particles = false }
         }
-        if !shortcut && !editor.captures_input(&self.editor) {
-            over_view := editor.in_viewport(&self.editor, keys.mouse.x, keys.mouse.y, f32(frame.width), f32(frame.height))
-            camera.update(keys, f32(elapsed), over_view && keys.button_down(.Right))
-            if !keys.down(.Ctrl) {
-                if keys.hit(.R) {
-                    camera = self.initial_camera()
-                    self.graph.reset_particle_effects()
-                    self.particle_clock = time.FixedClock::new()
-                    self.exact_particles = true
-                    if self.gallery_active { reset_collectibles(&mut self) }
-                }
-                if keys.hit(.F) { self.editor.focus = !self.editor.focus }
-                if keys.hit(.T) { self.editor.glass = !self.editor.glass }
-                if keys.hit(.G) { self.editor.shadows = !self.editor.shadows }
-                if keys.hit(.E) { self.editor.effects = !self.editor.effects }
+        enabled := !shortcut && !frame.closed && !editor.captures_input(&self.editor)
+        if enabled && !keys.down(.Ctrl) {
+            if keys.hit(.R) {
+                self.orbit = orbit.Orbit::new(self.initial_camera(), self.reference)
+                self.graph.reset_particle_effects()
+                self.particle_clock = time.FixedClock::new()
+                self.exact_particles = true
+                if self.gallery_active { reset_collectibles(&mut self) }
             }
+            if keys.hit(.F) { self.editor.focus = !self.editor.focus }
+            if keys.hit(.T) { self.editor.glass = !self.editor.glass }
+            if keys.hit(.G) { self.editor.shadows = !self.editor.shadows }
+            if keys.hit(.E) { self.editor.effects = !self.editor.effects }
         }
         if self.gallery_active && self.glass_visible != self.editor.glass {
             for pane in [self.study.left, self.study.right] {
@@ -426,15 +426,20 @@ impl runtime.Workspace for Workspace {
             self.graph.set_rotation(self.study.hub, self.graph.local(self.study.hub).rotation_y + f32(elapsed) * 0.10)
         }
         self.graph.propagate()
-        if self.gallery_active { _ := game.collect_orbs(&mut self.graph, camera.position) }
-        self.camera = camera.clone()
-        aspect := f32(frame.width) / f32(frame.height)
-        mut result := runtime.Output::new(&camera, aspect, lighting(&self.lighting))
+        if enabled && !keys.down(.Ctrl) && keys.hit(.C) && self.graph.is_alive(self.editor.selected) {
+            world := self.graph.world(self.editor.selected).matrix
+            self.orbit.center(core.vec3(world.m[12], world.m[13], world.m[14]))
+        }
         aperture := editor.viewport(&self.editor, f32(frame.width), f32(frame.height))
-        projected := editor.projection(&camera, &aperture, f32(frame.width), f32(frame.height))
+        click := self.orbit.update(keys, &aperture, enabled)
+        camera := &self.orbit.camera
+        if self.gallery_active { _ := game.collect_orbs(&mut self.graph, camera.position) }
+        aspect := f32(frame.width) / f32(frame.height)
+        mut result := runtime.Output::new(camera, aspect, lighting(&self.lighting))
+        projected := editor.projection(camera, &aperture, f32(frame.width), f32(frame.height))
         result.view.projection = projected.forward
         result.view.inverse_projection = projected.inverse
-        if !shortcut { picking.apply_click(&mut self.editor, &self.graph, &camera, &result.view.inverse_projection, frame) }
+        if click { picking.select_at(&mut self.editor, &self.graph, camera, &result.view.inverse_projection, frame) }
         result.shadows = self.editor.shadows
         result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
         result
