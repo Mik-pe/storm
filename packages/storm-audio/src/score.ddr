@@ -1,6 +1,7 @@
 // Text scores are parsed and sized before any audio is allocated.
 import .audio
 import .score.instrument
+import .score.notation
 import std.array
 import std.parse
 import std.text
@@ -10,14 +11,22 @@ pub const MAX_BYTES: i32 = 262144
 const MAX_FRAMES: i32 = 8640000
 const MAX_NOTE_FRAMES: i64 = 48000000
 
+pub struct Part { name: string, start_frame: i32, end_frame: i32 }
+
 pub opaque struct Cue {
-    name: string, mode: Mode, bpm: i32, division: i32,
-    grid_frames: i32, tail_end: i32, notes: []instrument.Note,
+    name: string, variant: i32, mode: Mode, bpm: i32, division: i32,
+    grid_frames: i32, tail_end: i32, notes: []instrument.Note, parts: []Part,
 }
 
 impl Cue {
     pub fn name(&self) -> string { self.name.clone() }
+    pub fn variant(&self) -> i32 { self.variant }
     pub fn mode(&self) -> Mode { self.mode }
+    pub fn tempo(&self) -> i32 { self.bpm }
+    pub fn steps_per_beat(&self) -> i32 { self.division }
+    pub fn note_count(&self) -> i32 { self.notes.len }
+    pub fn parts(&self) -> &[]Part from self { &self.parts }
+
     pub fn frames(&self) -> i32 {
         if self.mode == .Loop { self.grid_frames } else { self.grid_frames.max(self.tail_end) }
     }
@@ -44,29 +53,6 @@ impl Cue {
     }
 }
 
-fn pitch(name: string) -> Result<i32, string> {
-    if name.len < 2 || name.len > 3 { return .Err("expected note name A–G and octave 1–7: " + name) }
-    mut semitone := match i32(name[0]) { 67 => 0, 68 => 2, 69 => 4, 70 => 5, 71 => 7, 65 => 9, 66 => 11, _ => -99 }
-    if semitone < 0 { return .Err("invalid note " + name) }
-    if name.len == 3 {
-        if name[1] == 35 { semitone += 1 } else if name[1] == 98 { semitone -= 1 }
-        else { return .Err("invalid accidental in " + name) }
-    }
-    octave := i32(name[name.len - 1]) - 48
-    if octave < 1 || octave > 7 { return .Err("note octave must be 1–7: " + name) }
-    .Ok(12 * (octave + 1) + semitone)
-}
-
-fn words(line: string) -> []string {
-    mut out: []string = []
-    for word in text.split(text.replace(text.trim(line), "\t", " "), " ") {
-        if word.len == 0 { continue }
-        if word[0] == 35 { break }
-        out.push(word.clone())
-    }
-    out
-}
-
 fn header(row: &[]string) -> Result<Cue, string> {
     if row.len != 5 { return .Err("expected cue NAME once|loop BPM STEPS_PER_BEAT") }
     mode := match row[2] { "once" => Mode.Once, "loop" => Mode.Loop, _ => { return .Err("expected once or loop") } }
@@ -75,39 +61,130 @@ fn header(row: &[]string) -> Result<Cue, string> {
     if !bpm.ok || bpm.value < 30 || bpm.value > 360 || !division.ok || division.value < 1 || division.value > 16 {
         return .Err("tempo must be 30–360 BPM and steps per beat 1–16")
     }
-    .Ok(Cue { name: row[1].clone(), mode: mode, bpm: i32(bpm.value), division: i32(division.value), grid_frames: 0, tail_end: 0, notes: [] })
+    .Ok(Cue { name: row[1].clone(), variant: 1, mode: mode, bpm: i32(bpm.value), division: i32(division.value), grid_frames: 0, tail_end: 0, notes: [], parts: [] })
 }
 
-fn track(cue: &mut Cue, row: &[]string) -> Result<i64, string> {
-    if row.len < 5 || row[3] != "|" { return .Err("expected INSTRUMENT GAIN PAN | NOTES") }
-    kind := instrument.named(row[0])?
-    gain := parse.value<f32>(row[1])?
-    pan := parse.value<f32>(row[2])?
-    if !gain.is_finite() || gain < 0.0 || gain > 1.0 || !pan.is_finite() || pan.abs() > 1.0 {
-        return .Err("expected gain 0..1 and pan -1..1")
+struct Phrase { name: string, line: i32, steps: i32, tracks: i32, notes: []notation.Note }
+struct Draft { cue: Cue, line: i32, plain: Phrase, sections: []Phrase, order: []notation.Counted, order_line: i32 }
+struct Budget { frames: i64, note_frames: i64 }
+
+fn phrase(name: string, line: i32, steps: i32) -> Phrase {
+    Phrase { name: name.clone(), line: line, steps: steps, tracks: 0, notes: [] }
+}
+
+impl Draft {
+    fn limit(&self) -> i32 { i32(i64(MAX_FRAMES) * i64(self.cue.bpm * self.cue.division) / (60 * i64(audio.RATE))) }
+
+    fn section(&self, name: string) -> i32 {
+        for i in 0..self.sections.len { if self.sections[i].name == name { return i } }
+        -1
     }
-    mut cells: []string = []
-    for i in 4..row.len { if row[i] != "|" { cells.push(row[i].clone()) } }
-    if cells.len == 0 { return .Err("empty track") }
-    cue.grid_frames = cue.grid_frames.max(cue.frame(cells.len)?)
-    mut i := 0
-    mut work: i64 = 0
-    while i < cells.len {
-        if cells[i] == "." { i += 1; continue }
-        if cells[i] == "-" { return .Err("a tie needs a preceding note or chord") }
-        start := i
-        i += 1
-        while i < cells.len && cells[i] == "-" { i += 1 }
-        at := cue.frame(start)?
-        held := cue.frame(i)? - at
-        for key in text.split(cells[start], "+") {
-            n := instrument.Note { kind: kind, midi: pitch(key)?, at: at, held: held, gain: gain, pan: pan }
-            work += i64(n.length())
-            cue.tail_end = cue.tail_end.max(at + n.length())
-            cue.notes.push(n)
+
+    fn add(&mut self, row: &[]string, line: i32) -> Result<(), string> {
+        limit := self.limit()
+        if row[0] == "section" {
+            if row.len != 3 { return .Err("expected section NAME BEATS") }
+            if self.plain.tracks > 0 { return .Err("place all tracks inside sections when arranging a cue") }
+            name := row[1].clone()
+            if name.len > 64 || text.contains(name, "*") { return .Err("section names allow 1..64 bytes and no '*'") }
+            if self.section(name) >= 0 { return .Err("duplicate section '" + name + "'") }
+            beats := parse.integer(row[2])
+            if !beats.ok || beats.value < 1 || beats.value > i64(limit / self.cue.division) {
+                return .Err("section length must be a positive number of beats within the frame budget")
+            }
+            if self.sections.len >= 256 { return .Err("too many sections in cue") }
+            self.sections.push(phrase(name, line, i32(beats.value) * self.cue.division))
+            return .Ok
         }
+        if row[0] == "arrange" {
+            if row.len < 2 { return .Err("expected arrange SECTION [SECTION*N ...]") }
+            if self.order_line != 0 { return .Err("duplicate arrange in cue '" + self.cue.name + "'") }
+            if self.plain.tracks > 0 { return .Err("arrange requires named sections") }
+            for i in 1..row.len { self.order.push(notation.counted(row[i], "*", limit)?) }
+            self.order_line = line
+            return .Ok
+        }
+        track := notation.track(row, limit)?
+        if self.sections.len == 0 {
+            if self.order_line != 0 { return .Err("expected a section before this track") }
+            self.plain.steps = self.plain.steps.max(track.steps)
+            self.plain.tracks += 1
+            for note in &track.notes { self.plain.notes.push(note) }
+        } else {
+            part := &mut self.sections[self.sections.len - 1]
+            if track.steps != part.steps {
+                return .Err("section '" + part.name + "', " + row[0] + " has " + track.steps.str() +
+                    " steps; expected " + part.steps.str())
+            }
+            part.tracks += 1
+            for note in &track.notes { part.notes.push(note) }
+        }
+        .Ok
     }
-    .Ok(work)
+}
+
+pub struct Diagnostic { source: string, line: i32, message: string }
+
+impl Diagnostic {
+    pub fn describe(&self) -> string {
+        if self.line > 0 { return self.source + ":" + self.line.str() + ": " + self.message }
+        self.source + ": " + self.message
+    }
+}
+
+fn diagnostic(source: string, line: i32, message: string) -> Diagnostic {
+    Diagnostic { source: source.clone(), line: line, message: message.clone() }
+}
+
+fn place(cue: &mut Cue, phrase: &Phrase, start: i32, budget: &mut Budget) -> Result<(), string> {
+    end := cue.frame(start + phrase.steps)?
+    if budget.frames + i64(end) > i64(MAX_FRAMES) { return .Err("score exceeds its rendering budget") }
+    if phrase.name.len > 0 { cue.parts.push(Part { name: phrase.name.clone(), start_frame: cue.grid_frames, end_frame: end }) }
+    cue.grid_frames = end
+    for n in &phrase.notes {
+        at := cue.frame(start + n.step)?
+        held := cue.frame(start + n.step + n.length)? - at
+        note := instrument.Note { kind: n.kind, midi: n.midi, at: at, held: held, gain: n.gain, pan: n.pan }
+        budget.note_frames += i64(note.length())
+        if budget.note_frames > MAX_NOTE_FRAMES { return .Err("score exceeds its rendering budget") }
+        cue.tail_end = cue.tail_end.max(at + note.length())
+        cue.notes.push(note)
+    }
+    .Ok
+}
+
+impl Draft {
+    fn finish(move mut self, source: string, budget: &mut Budget) -> Result<Cue, Diagnostic> {
+        if self.sections.len == 0 && self.order_line == 0 {
+            if self.plain.tracks == 0 { return .Err(diagnostic(source, self.line, "empty cue " + self.cue.name)) }
+            match place(&mut self.cue, &self.plain, 0, &mut budget) {
+                .Err(why) => { return .Err(diagnostic(source, self.line, why)) }, .Ok => {},
+            }
+        } else {
+            if self.order_line == 0 { return .Err(diagnostic(source, self.line, "cue '" + self.cue.name + "' needs an arrange line")) }
+            for part in &self.sections {
+                if part.tracks == 0 { return .Err(diagnostic(source, part.line, "empty section '" + part.name + "'")) }
+            }
+            mut step := 0
+            for item in &self.order {
+                id := self.section(item.name)
+                if id < 0 { return .Err(diagnostic(source, self.order_line, "unknown section '" + item.name + "'")) }
+                part := &self.sections[id]
+                if i64(step) + i64(part.steps) * i64(item.count) > i64(self.limit()) {
+                    return .Err(diagnostic(source, self.order_line, "arrangement exceeds the score frame budget"))
+                }
+                for _ in 0..item.count {
+                    match place(&mut self.cue, part, step, &mut budget) {
+                        .Err(why) => { return .Err(diagnostic(source, self.order_line, why)) }, .Ok => {},
+                    }
+                    step += part.steps
+                }
+            }
+        }
+        budget.frames += i64(self.cue.frames())
+        if budget.frames > i64(MAX_FRAMES) { return .Err(diagnostic(source, self.line, "score exceeds its rendering budget")) }
+        .Ok(move self.cue)
+    }
 }
 
 pub opaque struct Score { cues: []Cue }
@@ -117,35 +194,40 @@ impl Score {
     pub fn cue(&self, index: i32) -> &Cue from self { &self.cues[index] }
 }
 
-pub fn read(source: string, contents: string) -> Result<Score, string> {
-    if contents.len > MAX_BYTES { return .Err(source + ": score exceeds size limit") }
-    mut score := Score { cues: [] }
+pub fn validate(source: string, contents: string) -> Result<Score, Diagnostic> {
+    if contents.len > MAX_BYTES { return .Err(diagnostic(source, 0, "score exceeds size limit")) }
+    mut drafts: []Draft = []
     mut lines := text.lines(contents.as_str())
     mut number := 0
-    mut work: i64 = 0
-    mut total: i64 = 0
     while lines.advance() {
         number += 1
-        row := words(lines.current().to_string())
+        row := notation.words(lines.current().to_string())
         if row.len == 0 { continue }
-        prefix := source + ":" + number.str() + ": "
         if row[0] == "cue" {
-            cue := match header(&row) { .Ok(value) => move value, .Err(why) => { return .Err(prefix + why) } }
-            for other in &score.cues {
-                if other.name == cue.name && (other.mode == .Loop || cue.mode == .Loop) { return .Err(prefix + "duplicate music name " + cue.name) }
+            mut cue := match header(&row) { .Ok(value) => move value, .Err(why) => { return .Err(diagnostic(source, number, why)) } }
+            for other in &drafts {
+                if other.cue.name != cue.name { continue }
+                if other.cue.mode == .Loop || cue.mode == .Loop {
+                    return .Err(diagnostic(source, number, "duplicate music name " + cue.name))
+                }
+                cue.variant += 1
             }
-            if score.cues.len >= 256 { return .Err(prefix + "too many cues") }
-            score.cues.push(move cue)
+            if drafts.len >= 256 { return .Err(diagnostic(source, number, "too many cues")) }
+            drafts.push(Draft { cue: move cue, line: number, plain: phrase("", number, 0), sections: [], order: [], order_line: 0 })
         } else {
-            if score.cues.len == 0 { return .Err(prefix + "track outside cue") }
-            cue := &mut score.cues[score.cues.len - 1]
-            before := cue.frames()
-            match track(&mut cue, &row) { .Ok(cost) => { work += cost }, .Err(why) => { return .Err(prefix + why) } }
-            total += i64(cue.frames() - before)
-            if total > i64(MAX_FRAMES) || work > MAX_NOTE_FRAMES { return .Err(prefix + "score exceeds its rendering budget") }
+            if drafts.len == 0 { return .Err(diagnostic(source, number, "track outside cue")) }
+            match drafts[drafts.len - 1].add(&row, number) {
+                .Err(why) => { return .Err(diagnostic(source, number, why)) }, .Ok => {},
+            }
         }
     }
-    if score.cues.len == 0 { return .Err(source + ": expected at least one cue") }
-    for cue in &score.cues { if cue.grid_frames == 0 { return .Err(source + ": empty cue " + cue.name) } }
+    if drafts.len == 0 { return .Err(diagnostic(source, 0, "expected at least one cue")) }
+    mut budget := Budget { frames: 0, note_frames: 0 }
+    mut score := Score { cues: [] }
+    for draft in move drafts { score.cues.push(draft.finish(source, &mut budget)?) }
     .Ok(move score)
+}
+
+pub fn read(source: string, contents: string) -> Result<Score, string> {
+    match validate(source, contents) { .Ok(value) => .Ok(move value), .Err(e) => .Err(e.describe()) }
 }
