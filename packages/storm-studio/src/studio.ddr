@@ -205,6 +205,7 @@ struct Workspace {
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture, geometry: []gfx.GeometryHandle,
     authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
     settings: preferences.Storage, particle_clock: time.FixedClock, exact_particles: bool,
+    study_seconds: f32,
 }
 
 impl Workspace {
@@ -213,12 +214,13 @@ impl Workspace {
         reference := core.vec3(0.0, 0.9, 0.0)
         baseline := input.Camera::new(core.vec3(0.0, 0.0, 0.0))
         Self { graph: scenegraph.Graph::new(),
-            study: gallery.Study { hub: missing, floor: missing, ring: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
+            study: gallery.Study { hub: missing, floor: missing, ring: missing, plinth: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
             baseline: baseline.clone(), reference: reference, orbit: orbit.Orbit::new(move baseline, reference), glass_visible: true, collectibles: missing,
             agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
             authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study",
-            settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true
+            settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true,
+            study_seconds: 0.0,
         }
     }
 
@@ -285,6 +287,10 @@ pub fn camera(argv: &[]string) -> input.Camera {
     start := args.aim(argv, core.vec3(0.0, 0.9, 0.0)).unwrap_or(args.Aim {
         position: core.vec3(0.0, 4.0, 10.8), yaw: 0.0, pitch: -0.22,
     })
+    aimed_camera(&start)
+}
+
+fn aimed_camera(start: &args.Aim) -> input.Camera {
     mut camera := input.Camera::new(start.position)
     camera.yaw = start.yaw
     camera.pitch = start.pitch
@@ -293,21 +299,23 @@ pub fn camera(argv: &[]string) -> input.Camera {
 }
 
 fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
-    workspace.baseline = camera(argv)
+    document := args.value(argv, "--document")
+    glb := args.value(argv, "--glb")
+    workspace.baseline = if document.len == 0 && glb.len == 0 && !args.flag(argv, "--eye") {
+        aimed_camera(&args.Aim { position: core.vec3(0.0, 3.75, 9.65), yaw: 0.0, pitch: -0.23 })
+    } else { camera(argv) }
     if args.triple(argv, "--eye").is_some() { workspace.reference = args.triple(argv, "--at").unwrap_or(workspace.reference) }
     workspace.orbit = orbit.Orbit::new(workspace.baseline.clone(), workspace.reference)
     workspace.editor.glass = !args.flag(argv, "--no-glass")
     workspace.editor.shadows = !args.flag(argv, "--no-shadows")
     workspace.editor.effects = args.flag(argv, "--effects") && !args.flag(argv, "--no-post")
     workspace.editor.antialias = !args.flag(argv, "--no-aa")
-    document := args.value(argv, "--document")
     if document.len > 0 { return workspace.open_document(&mut window, document) }
     workspace.study = gallery.build(&mut workspace.graph)
     reset_collectibles(&mut workspace)
     workspace.graph.propagate()
     texture_path := args.value(argv, "--texture")
     if texture_path.len > 0 { load_ground(&mut window, &mut workspace, texture_path)? }
-    glb := args.value(argv, "--glb")
     mut selected := workspace.study.ring
     if glb.len > 0 {
         width := f32(size.width)
@@ -321,6 +329,11 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
             core.vec3(0.0, gallery.PLINTH_TOP, 0.0), &projected.forward, &area, width, height)?
         gallery.clear_pieces(&mut workspace.graph, &workspace.study)
         workspace.geometry = assets.retain_scene_geometry(&mut window, &mut workspace.graph)?
+    } else {
+        lamp := gallery.light_study(&mut workspace.graph, &workspace.study)
+        workspace.editor.study_motion = .Some(editor.StudyMotion { node: lamp, running: !workspace.headless })
+        workspace.lighting = .Some(gallery.studio_light())
+        selected = lamp
     }
     workspace.graph.propagate()
     workspace.editor.selected = selected
@@ -415,6 +428,7 @@ impl runtime.Workspace for Workspace {
             if keys.hit(.T) { self.editor.glass = !self.editor.glass }
             if keys.hit(.G) { self.editor.shadows = !self.editor.shadows }
             if keys.hit(.E) { self.editor.effects = !self.editor.effects }
+            if keys.hit(.Q) { editor.toggle_study_motion(&mut self.editor) }
         }
         if self.gallery_active && self.glass_visible != self.editor.glass {
             for pane in [self.study.left, self.study.right] {
@@ -422,8 +436,19 @@ impl runtime.Workspace for Workspace {
             }
             self.glass_visible = self.editor.glass
         }
-        if self.gallery_active && self.graph.is_alive(self.study.hub) {
+        if self.gallery_active && self.editor.study_motion.is_none() && self.graph.is_alive(self.study.hub) {
             self.graph.set_rotation(self.study.hub, self.graph.local(self.study.hub).rotation_y + f32(elapsed) * 0.10)
+        }
+        if !self.headless && !initial {
+            match self.editor.study_motion {
+                .Some(motion) => if motion.running {
+                    next := self.study_seconds + f32(elapsed)
+                    wrapped := if next >= gallery.LIGHT_PERIOD { next - gallery.LIGHT_PERIOD } else { next }
+                    gallery.move_light(&mut self.graph, motion.node, self.study_seconds, wrapped)
+                    self.study_seconds = wrapped
+                },
+                .None => {},
+            }
         }
         self.graph.propagate()
         if enabled && !keys.down(.Ctrl) && keys.hit(.C) && self.graph.is_alive(self.editor.selected) {

@@ -30,16 +30,19 @@ enum Action {
     Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity), Rename(ecs.Entity),
     Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
     Role(ecs.Entity), ClearRole(ecs.Entity), Collider(ecs.Entity, ColliderShape), Dimension(ecs.Entity, ColliderDimension),
-    Setting(Setting), Panel(arrange.Panel), Section(Section), Focus, Play, Search, ClearSearch, Undo, Redo,
+    Setting(Setting), Panel(arrange.Panel), Section(Section), Focus, Motion, Play, Search, ClearSearch, Undo, Redo,
     Workspace(bool), Theme(preferences.Theme), Density(preferences.Density),
     PaneVisibility(PaneWidth), Width(PaneWidth), ResetWorkspace,
 }
+
+pub struct StudyMotion { node: ecs.Entity, running: bool }
 
 pub struct State {
     controls: view.State,
     selected: ecs.Entity,
     focus: bool,
     play_requested: bool,
+    study_motion: Option<StudyMotion>,
     compact_panel: arrange.Panel,
     inspector_sections: [bool; 4],
     workspace: preferences.Settings,
@@ -62,10 +65,24 @@ pub struct State {
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
     State { controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
+        study_motion: .None,
         inspector_sections: [true, true, false, false], workspace: preferences.defaults(), settings_open: false,
         settings_scroll: layout.Scroll::new(), settings_notice: "",
         tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true,
         history: commands.History::new(), dragging: false, labels_changed: false }
+}
+
+pub fn toggle_study_motion(state: &mut State) {
+    match &mut state.study_motion { .Some(motion) => { motion.running = !motion.running }, .None => {} }
+}
+
+fn pause_if_edited(state: &mut State, entity: ecs.Entity) {
+    match &mut state.study_motion {
+        .Some(motion) => {
+            if motion.node.index == entity.index && motion.node.generation == entity.generation { motion.running = false }
+        },
+        .None => {},
+    }
 }
 
 pub struct Frame {
@@ -186,7 +203,7 @@ fn toolbar_button(out: &mut view.View<Action>, buttons: &mut layout.Stack, bar: 
     if bounds.visible_in(bar) { out.button_icon(bounds, key, label, icon, style, move action) }
 }
 
-fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, frame: &Frame, style: &theme.Theme) {
+fn toolbar(out: &mut view.View<Action>, state: &State, graph: &scene.Graph, boxes: &arrange.Dock, frame: &Frame, style: &theme.Theme) {
     bar := &boxes.toolbar
     colors := &style.colors
     out.fill(bar.clone(), colors.chrome.clone())
@@ -194,10 +211,16 @@ fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, fra
     text_controls := bar.w >= 640.0
     workspace_text := bar.w >= 350.0
     focus_width: f32 = if text_controls { 89.0 } else { 36.0 }
+    motion := match &state.study_motion {
+        .Some(motion) => if graph.is_alive(motion.node) { .Some(motion.running) } else { .None },
+        .None => Option<bool>.None,
+    }
+    motion_width: f32 = if motion.is_some() && text_controls { 148.0 } else if motion.is_some() && bar.w >= 350.0 { 36.0 } else { 0.0 }
     workspace_width: f32 = if workspace_text { 120.0 } else { 36.0 }
     play_width: f32 = if !frame.can_play { 0.0 } else if text_controls { 79.0 } else { 36.0 }
     gap: f32 = if bar.w < 400.0 { 4.0 } else { 7.0 }
     right := bar.w - 11.0 - (72.0 + focus_width + workspace_width + play_width +
+        (if motion_width > 0.0 { motion_width + gap } else { 0.0 }) +
         gap * (if frame.can_play { 6.0 } else { 5.0 }))
     bounds := layout.rect(right, bar.y + 6.0, bar.w - right - 11.0, bar.h - 12.0)
     mut buttons := layout.Stack::new(bounds, .Row, gap)
@@ -206,6 +229,12 @@ fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, fra
     toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 1), "", .Redo,
         if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
     _ := buttons.next(gap)
+    if motion_width > 0.0 {
+        running := motion.unwrap_or(false)
+        label := if !text_controls { "" } else if running { "Pause light (Q)" } else { "Resume light (Q)" }
+        toolbar_button(&mut out, &mut buttons, bar, motion_width, view.key(1, 6), label,
+            if running { .Pause } else { .Play }, .Outline, .Motion)
+    }
     toolbar_button(&mut out, &mut buttons, bar, focus_width, view.key(1, 1),
         if !text_controls { "" } else if state.focus { "Edit" } else { "Focus" },
         .Focus, if state.focus { .Selected } else { .Outline }, .Focus)
@@ -665,6 +694,7 @@ pub fn remove(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity) ->
 pub fn edit(state: &mut State, graph: &mut scene.Graph, entity: ecs.Entity, patch: &commands.Patch) -> Result<(), string> {
     state.dragging = false
     state.history.edit(&mut graph, entity, patch)?
+    if patch.position.is_some() || patch.rotation.is_some() || patch.scale.is_some() { pause_if_edited(&mut state, entity) }
     state.controls.cancel_edit()
     if patch.name.is_some() { state.labels_changed = true }
     .Ok
@@ -781,6 +811,7 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
             state.controls.set_focus(search_key())
         },
         .Focus => { state.focus = !state.focus },
+        .Motion => { toggle_study_motion(&mut state) },
         .Play => { state.play_requested = true },
         _ => {},
     }
@@ -793,6 +824,7 @@ fn slide(state: &mut State, graph: &mut scene.Graph, action: Action, value: f32)
         },
         .Transform(entity, field) => {
             state.dragging = state.history.slide(&mut graph, entity, .Transform(field), value, state.dragging)
+            if state.dragging { pause_if_edited(&mut state, entity) }
         },
         .Width(pane) => {
             width := f32(i32(value + 0.5))
@@ -855,7 +887,7 @@ pub fn draw(state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas, graph
     style := base.with_density(if state.workspace.density == .Comfortable { .Comfortable } else { .Compact })
     boxes := arrange.dock(state.focus, state.compact_panel, frame.w, frame.h, &state.workspace)
     mut composition := view.View<Action>::new()
-    toolbar(&mut composition, state, &boxes, frame, &style)
+    toolbar(&mut composition, state, &graph, &boxes, frame, &style)
     navigator(&mut composition, state, &boxes.navigator, frame, &style)
     stage(&mut composition, &boxes, state, &graph, atlas, &style)
     if boxes.tree.w > 0.0 { tree(&mut composition, &mut state, &graph, &boxes.tree, pointer, frame, &style) }
