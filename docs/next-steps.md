@@ -137,8 +137,8 @@ den befintliga solen.
 
 Motorn bygger om miljökartorna när ljusproben ändras. De innehåller
 himmel och en markton. Mät kostnaden över tid för en rörlig sol.
-Mät hur snabbt ett rörligt föremål får rätt tvåstudsljus när bara en
-liten del av en stor probvolym förändras. På täta ytor används ännu
+Mät tidsfelet när flera ljuskällor och skymmande objekt rör sig oberoende
+i samma probvolym. På täta ytor används ännu
 avståndsmoment för synlighet. Lokala speglingar kräver en provscen där
 geometri syns i reflektionen.
 [Tvåkammarprovet](../examples/lighting/indirect.storm.json) · [Ljusschaktet](../examples/lighting/ljusschakt.storm.json)

@@ -31,6 +31,7 @@ I startscenen sveper en lampa över en kalkstenssockel. Titta på undersidan
 av det vita porslinsklotet. När ljusfläcken passerar under klotet får
 porslinet en turkos ton från stenen. Tryck **Q** eller **Pause light**
 för att stanna lampan. Du kan också flytta **Light shuttle** i inspektören.
+[Jämför porslinet med och utan den andra studsen](docs/startscen-tvastudsljus.png)
 
 ### Styrning
 
