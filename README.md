@@ -27,19 +27,19 @@ dunder run --example scene         # Prova ECS, glTF och text utan fönster
 dunder run -- --help
 ```
 
-I startscenen sveper en lampa över en kalkstenssockel. Titta på undersidan
-av det vita porslinsklotet. När ljusfläcken passerar under klotet får
-porslinet en turkos ton från stenen. Tryck **Q** eller **Pause light**
-för att stanna lampan. Du kan också flytta **Light shuttle** i inspektören.
+Klicka på **Animate light** i startscenens 3D-vy eller tryck **Q** för att
+låta lampan svepa över kalkstenssockeln. När ljusfläcken passerar under
+porslinsklotet får undersidan en turkos ton från stenen. **Pause light**
+stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
 
 ### Styrning
 
 - **Studio.** Dra med vänster musknapp i 3D-vyn för att rotera runt en
   punkt. Skrolla med två fingrar eller mushjulet för att zooma. Håll
   Skift och dra för att panorera, eller dra med höger- eller mittenknappen.
-  Tryck C för att sätta rotationspunkten i det valda objektet.
+  Klicka på **Center selection** eller tryck C för att centrera det valda objektet.
 - **Urval.** Klicka på ett objekt i 3D-vyn eller välj dess rad i
-  **Outliner**. Sökningen hittar även noder i stängda grenar. I smala
+  **Outliner**. Hörnmarkeringarna i 3D-vyn visar urvalet. Sökresultaten visar objektens plats i hierarkin, även i stängda grenar. I smala
   fönster kan du växla mellan vyn, hierarkin och inspektören.
 - **Redigering.** Byt namn i **Inspector**. Dra ett reglage för att prova
   dig fram eller klicka på talet för att skriva ett exakt värde.
@@ -47,12 +47,15 @@ för att stanna lampan. Du kan också flytta **Light shuttle** i inspektören.
   Ctrl+Z på Linux. Lägg till Skift för att göra om. Knapparna finns också
   i verktygsraden. Tabb och Skift+Tabb flyttar fokus och piltangenterna
   ändrar ett fokuserat reglage.
-- **Musik.** Klicka på **Music** i verktygsraden. Välj en låt i **Library**
-  eller bläddra till en egen WAV eller `.stormscore` under **Files**.
-  **Preview** provspelar valet. Ange scenens filnamn och klicka på **Save scene**.
-  Stäng panelen och tryck **Play** för att starta spelet med scenens musik.
+- **Scenen.** **Open** och **Save** bredvid scennamnet öppnar en filväljare.
+  **Play scene** startar den öppna scenen med de senaste ändringarna.
+  I provspelningen styr WASD kameran och högerdrag vrider den.
+  **Stop** eller Esc tar dig tillbaka till redigeringen.
+- **Musik.** Välj **Scene music**, klicka på en låt i **Library** och
+  provlyssna med **Preview**. **Audio files** visar egna WAV- och
+  `.stormscore`-filer. Stäng musikpanelen och spara scenen med **Save**.
   [Musik i din egen bana](docs/spelutveckling.md#musik-på-banan)
-- **Arbetsyta.** Öppna **Workspace** för att välja Graphite eller Paper,
+- **Arbetsyta.** Öppna **Layout** för att välja Graphite eller Paper,
   täthet och sidopanelernas synlighet och bredd. Studio sparar valen
   automatiskt. **Reset defaults** återställer arbetsytan.
 - **Vy.** T växlar glas, G skuggor, E färgtoning och glöd, F fokusläge

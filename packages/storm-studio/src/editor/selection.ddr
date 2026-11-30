@@ -1,0 +1,119 @@
+// Cache local extents. Orbiting, moving a parent, and resizing then project only eight corners.
+import gfx
+import storm.ecs
+import storm.input
+import storm.math
+import storm.render.frame as render
+import storm.scene
+import storm.ui.layout
+
+struct Bounds { lo: math.Vec3, hi: math.Vec3 }
+struct Part { node: ecs.Entity, bounds: Bounds }
+pub struct Marker { node: ecs.Entity, geometry: i64, hierarchy: i64, parts: []Part, posed: []f32 }
+
+fn bounds(vertices: &[]f32) -> Bounds {
+    mut lo := math.vec3(0.0, 0.0, 0.0)
+    mut hi := lo
+    for i in 0..vertices.len / gfx.VERTEX_FLOATS {
+        j := i * gfx.VERTEX_FLOATS
+        p := math.vec3(vertices[j], vertices[j+1], vertices[j+2])
+        if i == 0 { lo = p; hi = p }
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    Bounds { lo: lo, hi: hi }
+}
+
+impl Marker {
+    pub fn new() -> Self {
+        Self { node: ecs.Entity { index: -1, generation: 0 }, geometry: -1, hierarchy: -1, parts: [], posed: [] }
+    }
+
+    fn rebuild(&mut self, graph: &scene.Graph, entity: ecs.Entity) {
+        self.node = entity
+        self.geometry = graph.geometry_revision()
+        self.hierarchy = graph.hierarchy_revision()
+        self.parts.clear()
+        mut depth := -1
+        for row in graph.hierarchy() {
+            if row.entity.index == entity.index { depth = row.depth }
+            else if depth < 0 { continue }
+            else if row.depth <= depth { break }
+            local := match graph.shape(row.entity) {
+                .Some(.Mesh) => bounds(graph.mesh_vertices(row.entity)),
+                .Some(kind) => bounds(&render.primitive_vertices(kind)),
+                .None => { continue },
+            }
+            self.parts.push(Part { node: row.entity, bounds: local })
+        }
+        if self.parts.len == 0 { self.parts.push(Part { node: entity, bounds: bounds(&[]) }) }
+    }
+
+    fn corners(&mut self, graph: &scene.Graph, entity: ecs.Entity) -> []math.Vec3 {
+        if !graph.is_alive(entity) || !graph.world(entity).visible { return [] }
+        if entity.index != self.node.index || entity.generation != self.node.generation ||
+            self.geometry != graph.geometry_revision() || self.hierarchy != graph.hierarchy_revision() {
+            self.rebuild(graph, entity)
+        }
+        mut points: []math.Vec3 = []
+        for part in &self.parts {
+            world := graph.world(part.node)
+            if !world.visible { continue }
+            skinned := graph.has_skin(part.node)
+            local := if skinned {
+                graph.posed_vertices(part.node, &mut self.posed)
+                bounds(&self.posed)
+            } else { part.bounds }
+            for i in 0..8 {
+                p := math.vec3(if i.bit_and(1) == 0 { local.lo.x } else { local.hi.x },
+                    if i.bit_and(2) == 0 { local.lo.y } else { local.hi.y }, if i.bit_and(4) == 0 { local.lo.z } else { local.hi.z })
+                points.push(if skinned { p } else { math.transform_point(&world.matrix, p) })
+            }
+        }
+        points
+    }
+
+    pub fn center(&mut self, graph: &scene.Graph, entity: ecs.Entity) -> math.Vec3 {
+        points := self.corners(graph, entity)
+        if points.len == 0 { return math.transform_point(&graph.world(entity).matrix, math.vec3(0.0, 0.0, 0.0)) }
+        mut lo := points[0]
+        mut hi := lo
+        for p in &points {
+            if p.x < lo.x { lo.x = p.x }
+            if p.y < lo.y { lo.y = p.y }
+            if p.z < lo.z { lo.z = p.z }
+            if p.x > hi.x { hi.x = p.x }
+            if p.y > hi.y { hi.y = p.y }
+            if p.z > hi.z { hi.z = p.z }
+        }
+        math.scale(math.add(lo, hi), 0.5)
+    }
+
+    pub fn project(&mut self, graph: &scene.Graph, entity: ecs.Entity, vp: &math.Mat4,
+        camera: &input.Camera, w: f32, h: f32) -> Option<layout.Rect> {
+        mut x0 := w
+        mut y0 := h
+        mut x1: f32 = 0.0
+        mut y1: f32 = 0.0
+        mut first := true
+        forward := camera.forward()
+        for p in self.corners(graph, entity) {
+            depth := math.dot(math.sub(p, camera.position), forward)
+            if depth < camera.near_clip || depth > camera.far_clip { continue }
+            clip := math.transform_point(vp, p)
+            x := (1.0 + clip.x / depth) * w * 0.5
+            y := (1.0 + clip.y / depth) * h * 0.5
+            if first || x < x0 { x0 = x }
+            if first || y < y0 { y0 = y }
+            if first || x > x1 { x1 = x }
+            if first || y > y1 { y1 = y }
+            first = false
+        }
+        if first { return .None }
+        .Some(layout.rect(x0 - 5.0, y0 - 5.0, x1 - x0 + 10.0, y1 - y0 + 10.0))
+    }
+}

@@ -68,7 +68,7 @@ modal dialog. Klippgränsen styr ritning, pekarträffar och tangentbordsfokus.
 
 ## Arbetsytan i Studio
 
-**Workspace** sparar tema, täthet, bredd och synlighet för sidopanelerna.
+**Layout** sparar tema, täthet, bredd och synlighet för sidopanelerna.
 Scendokumentet kan delas med någon som föredrar en annan layout.
 På macOS finns filen i `~/Library/Application Support/Storm/studio-settings.json`.
 På Linux används `$XDG_CONFIG_HOME/storm/studio-settings.json` eller

@@ -1970,3 +1970,18 @@ fn main() -> i32 {
 ljud sitt variantnummer när partituret läses, så att JSON och uppspelning
 använder samma nummer. Typkontrollen bör avvisa `insert` med två argument
 på en map eller ge metoden dokumenterad betydelse med uppslag av värdet.
+
+**159. En repetitionsliteral som argument till en dynamisk array får längden ett.**
+I Dunder 1.1.0 på arm64-macOS skriver följande program `1`. I Studios
+test av ett skinnat objekt fick scenen en enda ledvikt för fyra hörn.
+
+```dunder
+capability stdio
+struct Item { x: i32 }
+fn report(values: []Item) { print(values.len.str()) }
+fn main() -> i32 { item := Item { x: 7 }; report([item; 4]); 0 }
+```
+
+Fyra uttryckliga element, `[item, item, item, item]`, ger rätt längd.
+Kompilatorn bör bevara repetitionsantalet vid konverteringen eller ge
+ett typfel om den fasta arrayen behöver konverteras uttryckligen.

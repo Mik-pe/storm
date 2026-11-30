@@ -5,6 +5,7 @@ import .editor
 import .editor.arrange
 import .editor.history_keys
 import .editor.orbit
+import .editor.selection
 import .editor.picking
 import .editor.preferences
 import .agent
@@ -24,6 +25,7 @@ import std.json as json
 import std.path as filepath
 import storm.input
 import storm.app as runtime
+import storm.app.scene_play
 import storm.app.args as args
 import storm.scene as scenegraph
 import storm.scene.file as scene_file
@@ -205,7 +207,7 @@ struct Workspace {
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture, geometry: []gfx.GeometryHandle,
     authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
     settings: preferences.Storage, particle_clock: time.FixedClock, exact_particles: bool,
-    study_seconds: f32,
+    study_seconds: f32, marker: selection.Marker,
 }
 
 impl Workspace {
@@ -220,7 +222,7 @@ impl Workspace {
             agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
             authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study",
             settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true,
-            study_seconds: 0.0,
+            study_seconds: 0.0, marker: selection.Marker::new(),
         }
     }
 
@@ -249,6 +251,7 @@ impl Workspace {
         self.lighting = move document.sky
         self.authored_camera = document.camera
         self.graph = move document.graph
+        self.marker = selection.Marker::new()
         self.particle_clock = time.FixedClock::new()
         self.exact_particles = true
         self.first_frame = true
@@ -256,7 +259,8 @@ impl Workspace {
         self.title = filepath.basename(path)
         self.agent.epoch += 1
         editor.reset_document(&mut self.editor, &self.graph)
-        self.editor.music.document(path)
+        self.editor.document.saved(path, self.editor.history.version())
+        self.editor.music.directory = filepath.dirname(self.editor.document.current)
         .Ok
     }
 
@@ -266,7 +270,8 @@ impl Workspace {
             .None => Option<ecs.Entity>.None,
         }
         scene_file.save_graph(&self.graph, &self.lighting, camera, path)?
-        self.editor.music.document(path)
+        self.editor.document.saved(path, self.editor.history.version())
+        self.editor.music.directory = filepath.dirname(self.editor.document.current)
         self.title = filepath.basename(path)
         .Ok
     }
@@ -337,7 +342,7 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
         workspace.geometry = assets.retain_scene_geometry(&mut window, &mut workspace.graph)?
     } else {
         lamp := gallery.light_study(&mut workspace.graph, &workspace.study)
-        workspace.editor.study_motion = .Some(editor.StudyMotion { node: lamp, running: !workspace.headless })
+        workspace.editor.study_motion = .Some(editor.StudyMotion { node: lamp, running: false })
         workspace.lighting = .Some(gallery.studio_light())
         selected = lamp
     }
@@ -373,15 +378,15 @@ fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool 
         .None => {},
     }
     workspace.editor.music.service()
-    match replace(&mut workspace.editor.music.request, .None) {
-        .Some(action) => {
-            filename := workspace.editor.music.filename.clone()
-            result := match action {
+    match replace(&mut workspace.editor.document.request, .None) {
+        .Some(request) => {
+            filename := request.path.clone()
+            result := match request.operation {
                 .Save => workspace.save_document(filename),
-                .Load => workspace.open_document(&mut window, filename),
+                .Open => workspace.open_document(&mut window, filename),
             }
-            workspace.editor.music.notice = match result {
-                .Ok => (if action == .Save { "Saved " } else { "Opened " }) + filepath.basename(filename),
+            workspace.editor.document.notice = match result {
+                .Ok => (if request.operation == .Save { "Saved " } else { "Opened " }) + filepath.basename(filename),
                 .Err(why) => why.clone(),
             }
             workspace.editor.labels_changed = true
@@ -424,6 +429,7 @@ impl runtime.Workspace for Workspace {
     fn particle_alpha(&self) -> f32 { if self.exact_particles { 1.0 } else { self.particle_clock.alpha() } }
     fn labels(&self) -> []string {
         mut labels: []string = [self.title.clone(), self.editor.query.clone(), editor.draft(&self.editor)]
+        for label in self.editor.document.labels() { labels.push(label.clone()) }
         for label in self.editor.music.labels() { labels.push(label.clone()) }
         for node in self.graph.nodes() { labels.push(self.graph.name(node)) }
         labels
@@ -459,9 +465,6 @@ impl runtime.Workspace for Workspace {
             }
             self.glass_visible = self.editor.glass
         }
-        if self.gallery_active && self.editor.study_motion.is_none() && self.graph.is_alive(self.study.hub) {
-            self.graph.set_rotation(self.study.hub, self.graph.local(self.study.hub).rotation_y + f32(elapsed) * 0.10)
-        }
         if !self.headless && !initial {
             match self.editor.study_motion {
                 .Some(motion) => if motion.running {
@@ -474,25 +477,30 @@ impl runtime.Workspace for Workspace {
             }
         }
         self.graph.propagate()
-        if enabled && !keys.down(.Ctrl) && keys.hit(.C) && self.graph.is_alive(self.editor.selected) {
-            world := self.graph.world(self.editor.selected).matrix
-            self.orbit.center(core.vec3(world.m[12], world.m[13], world.m[14]))
+        if (replace(&mut self.editor.center_requested, false) || (enabled && !keys.down(.Ctrl) && keys.hit(.C))) && self.graph.is_alive(self.editor.selected) {
+            self.orbit.center(self.marker.center(&self.graph, self.editor.selected))
         }
         aperture := editor.viewport(&self.editor, f32(frame.width), f32(frame.height))
         click := self.orbit.update(keys, &aperture, enabled)
         camera := &self.orbit.camera
-        if self.gallery_active { _ := game.collect_orbs(&mut self.graph, camera.position) }
         aspect := f32(frame.width) / f32(frame.height)
         mut result := runtime.Output::new(camera, aspect, lighting(&self.lighting))
         projected := editor.projection(camera, &aperture, f32(frame.width), f32(frame.height))
         result.view.projection = projected.forward
         result.view.inverse_projection = projected.inverse
         if click { picking.select_at(&mut self.editor, &self.graph, camera, &result.view.inverse_projection, frame) }
+        self.editor.selection_bounds = self.marker.project(&self.graph, self.editor.selected, &result.view.projection, camera, f32(frame.width), f32(frame.height))
         result.shadows = self.editor.shadows
         result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
         result
     }
-    fn supplies_scene_music(&self) -> bool { !self.gallery_active || self.graph.music().is_some() }
+    fn document_generation(&self) -> i64 { i64(self.agent.epoch) }
+    fn play_scene(&self) -> Option<scene_play.Start> {
+        camera := if self.authored_camera.is_some() { self.initial_camera() } else { self.orbit.camera.clone() }
+        .Some(scene_play.Start { graph: self.graph.clone(), camera: move camera, title: self.title.clone(),
+            sky: lighting(&self.lighting), shadows: self.editor.shadows,
+            finish: gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } } })
+    }
     fn wants_play(&mut self) -> bool {
         if !replace(&mut self.editor.play_requested, false) { return false }
         self.editor.music.close()

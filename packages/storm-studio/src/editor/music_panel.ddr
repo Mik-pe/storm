@@ -1,4 +1,4 @@
-capability filesystem, process
+capability filesystem
 import audio.music
 import audio.music_library
 import storm.scene.music_file
@@ -11,39 +11,28 @@ import storm.ui.layout
 import storm.ui.theme
 import storm.ui.view
 import storm.ui.widgets
-import std.array
+import .files as browser
 import std.fs
-import std.process
 import std.path
-import std.text
 
-pub enum Command { Open, Close, Library, Files, Pick(i32), Preview, Clear, Filename, Save, Load }
+pub enum Command { Open, Close, Library, Files, Pick(i32), Preview, Clear }
 enum Item { Folder(string), File(string), Song(music.Track) }
 struct Row { name: string, item: Item }
 
-pub enum DocumentAction { Save, Load }
-
 pub struct Panel {
     open: bool, files: bool, directory: string, location: string, rows: []Row, scroll: layout.Scroll,
-    preview: music_player.Player, notice: string, filename: string, request: Option<DocumentAction>, current_file: string, confirm_file: string,
+    preview: music_player.Player, notice: string,
 }
 
 impl Panel {
     pub fn new() -> Self {
         Self { open: false, files: false, directory: "", location: "", rows: [], scroll: layout.Scroll::new(),
-            preview: music_player.Player::new(), notice: "", filename: "", request: .None, current_file: "", confirm_file: "" }
-    }
-
-    pub fn document(&mut self, filename: string) {
-        self.current_file = filename.clone()
-        self.confirm_file = ""
-        self.filename = filename.clone()
-        self.directory = path.dirname(filename)
+            preview: music_player.Player::new(), notice: "" }
     }
 
     pub fn labels(&self) -> []string {
         if !self.open { return [] }
-        mut labels: []string = [self.filename.clone(), self.location.clone(), self.notice.clone()]
+        mut labels: []string = [self.location.clone(), self.notice.clone()]
         for row in &self.rows { labels.push(row.name.clone()) }
         labels
     }
@@ -52,14 +41,6 @@ impl Panel {
 
     pub fn service(&mut self) {
         match self.preview.service(false) { .Err(why) => { self.notice = why.clone() }, .Ok => {} }
-    }
-
-    fn default_file(&mut self) {
-        if self.filename.len > 0 { return }
-        cwd := fs.cwd()
-        self.directory = if cwd.ok && cwd.value != "/" { cwd.value.clone() }
-            else { process.env("HOME").unwrap_or(".") }
-        self.filename = path.join(self.directory, "level.storm.json")
     }
 
     fn library(&mut self) {
@@ -75,25 +56,11 @@ impl Panel {
     fn browse(&mut self, directory: string) -> Result<(), string> {
         real := fs.realpath(directory)
         if !real.ok { return .Err("Cannot open folder: " + directory) }
-        mut names := match fs.list_dir(real.value) { .Ok(v) => move v, .Err(e) => { return .Err(e.message()) } }
-        array.sort(&mut names)
-        mut folders: []Row = []
-        mut files: []Row = []
-        parent := path.dirname(real.value)
-        if parent != real.value { folders.push(Row { name: "..", item: .Folder(parent.clone()) }) }
-        for name in &names {
-            if text.starts_with(name, ".") { continue }
-            file := path.join(real.value, name)
-            match fs.metadata(file) {
-                .Ok(info) => {
-                    if info.is_dir { folders.push(Row { name: name + "/", item: .Folder(file.clone()) }) }
-                    else if info.is_file && music_file.supported(name) { files.push(Row { name: name.clone(), item: .File(file.clone()) }) }
-                },
-                .Err(_) => {},
-            }
+        entries := browser.list(real.value, music_file.supported)?
+        self.rows.clear()
+        for row in &entries {
+            self.rows.push(Row { name: row.name.clone(), item: if row.folder { .Folder(row.path.clone()) } else { .File(row.path.clone()) } })
         }
-        for row in move files { folders.push(move row) }
-        self.rows = move folders
         self.directory = real.value.clone()
         self.location = real.value.clone()
         self.files = true
@@ -131,33 +98,17 @@ impl Panel {
 
     pub fn command(&mut self, action: Command, graph: &mut scene.Graph, history: &mut commands.History) -> Result<(), string> {
         self.notice = ""
-        match action { .Save => {}, _ => { self.confirm_file = "" } }
         match action {
-            .Open => { self.open = true; self.default_file(); self.library() },
+            .Open => { self.open = true; self.library() },
             .Close => self.close(),
             .Library => self.library(),
-            .Files => { self.browse(if self.directory.len == 0 { "." } else { self.directory.clone() })? },
+            .Files => { self.browse(if self.directory.len == 0 { browser.start_directory() } else { self.directory.clone() })? },
             .Pick(i) => { self.pick(&mut graph, &mut history, i)? },
             .Preview => {
                 if self.preview.active() { self.preview.stop() }
                 else { match graph.music() { .Some(song) => { music_file.play(song, &mut self.preview)? }, .None => {} } }
             },
             .Clear => self.choose(&mut graph, &mut history, .None),
-            .Save => {
-                if text.trim(self.filename).len == 0 { return .Err("Enter a scene filename") }
-                if self.filename != self.current_file && fs.metadata(self.filename).is_ok() && self.confirm_file != self.filename {
-                    self.confirm_file = self.filename.clone()
-                    self.notice = "File exists. Press Replace to overwrite."
-                    return .Ok
-                }
-                self.request = .Some(.Save)
-                self.confirm_file = ""
-            },
-            .Load => {
-                if text.trim(self.filename).len == 0 { return .Err("Enter the scene file to open") }
-                self.request = .Some(.Load)
-            },
-            .Filename => {},
         }
         .Ok
     }
@@ -171,7 +122,6 @@ fn track_title(track: &music.Track) -> string {
     track.cue.clone()
 }
 
-pub fn filename_key() -> view.Key { view.key(50, 8) }
 pub fn close_key() -> view.Key { view.key(50, 0) }
 
 pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene.Graph, w: f32, h: f32,
@@ -179,7 +129,7 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
     screen := layout.rect(0.0, 0.0, w, h)
     out.fill(screen, ui.rgba(0.04, 0.03, 0.025, 0.68))
     width := arrange.min(w - 16.0, 540.0)
-    height := arrange.min(h - 12.0, if panel.files { 470.0 } else { 321.0 })
+    height := arrange.min(h - 12.0, if panel.files { 470.0 } else { 260.0 })
     bounds := layout.rect((w - width) * 0.5, (h - height) * 0.5, width, height)
     mut body := view.View<A>::new()
     body.fill(bounds.clone(), style.colors.border.clone())
@@ -191,7 +141,7 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
     body.button_icon(layout.rect(x + inner - 32.0, y + 3.0, 32.0, 32.0), close_key(), "", .Close, .Outline, action(.Close))
     chosen := match graph.music() {
         .Some(track) => track_title(track),
-        .None => "No track selected",
+        .None => "No background music",
     }
     body.label(layout.rect(x, y + 39.0, inner - 181.0, 32.0), chosen, .Normal, .Start)
     enabled := graph.music().is_some()
@@ -199,11 +149,11 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
         if panel.preview.active() { "Stop" } else { "Preview" }, if enabled { .Outline } else { .Disabled }, action(.Preview))
     body.button(layout.rect(x + inner - 70.0, y + 39.0, 70.0, 32.0), view.key(50, 2), "Clear",
         if enabled { .Outline } else { .Disabled }, action(.Clear))
-    body.tab(layout.rect(x, y + 79.0, 90.0, 30.0), view.key(50, 3), "Library", !panel.files, action(.Library))
-    body.tab(layout.rect(x + 94.0, y + 79.0, 75.0, 30.0), view.key(50, 4), "Files", panel.files, action(.Files))
+    body.tab(layout.rect(x, y + 79.0, 98.0, 30.0), view.key(50, 3), "Library", !panel.files, action(.Library))
+    body.tab(layout.rect(x + 102.0, y + 79.0, 116.0, 30.0), view.key(50, 4), "Audio files", panel.files, action(.Files))
     if panel.files { body.label(layout.rect(x, y + 111.0, inner, 23.0), panel.location, .Quiet, .Start) }
     top: f32 = if panel.files { 137.0 } else { 115.0 }
-    area := layout.rect(x, y + top, inner, if height > top + 89.0 { height - top - 89.0 } else { 0.0 })
+    area := layout.rect(x, y + top, inner, if height > top + 34.0 { height - top - 34.0 } else { 0.0 })
     row_h := style.metrics.row_height
     panel.scroll.wheel(&area, pointer.x, pointer.y, wheel, row_h)
     panel.scroll.limit(&area, f32(panel.rows.len) * row_h)
@@ -216,15 +166,11 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
             .File(file) => match graph.music() { .Some(song) => match &song.source { .File(name) => file == name, _ => false }, .None => false },
             _ => false,
         }
-        list.button(layout.rect(area.x, area.y + f32(i) * row_h, area.w, row_h), view.key(51, i64(i)),
-            row.name, if selected { .Selected } else { .Row }, action(.Pick(i)))
+        list.button_icon(layout.rect(area.x, area.y + f32(i) * row_h, area.w, row_h), view.key(51, i64(i)),
+            row.name, match &row.item { .Folder(_) => .Folder, _ => .Music }, if selected { .Selected } else { .Row }, action(.Pick(i)))
     }
     body.scroll(area, &panel.scroll, move list)
-    base := bounds.y + bounds.h - 82.0
-    body.label(layout.rect(x, base, inner, 22.0), "Scene file", .Quiet, .Start)
-    body.field(layout.rect(x, base + 23.0, inner - 188.0, 30.0), filename_key(), panel.filename, "level.storm.json", action(.Filename))
-    body.button(layout.rect(x + inner - 183.0, base + 23.0, 68.0, 30.0), view.key(50, 9), "Open", .Outline, action(.Load))
-    body.button(layout.rect(x + inner - 111.0, base + 23.0, 111.0, 30.0), view.key(50, 6), if panel.confirm_file.len > 0 { "Replace" } else { "Save scene" }, .Primary, action(.Save))
-    body.label(layout.rect(x, base + 54.0, inner, 24.0), panel.notice, .Quiet, .Start)
+    body.label(layout.rect(x, bounds.y + bounds.h - 30.0, inner, 26.0),
+        if panel.notice.len > 0 { panel.notice.clone() } else { "The selected track plays when this scene starts." }, .Quiet, .Start)
     out.modal(bounds, move body)
 }
