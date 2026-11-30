@@ -2,6 +2,7 @@
 // from the GUI, then applies it to the editor and scene.
 import storm.math as core
 import .editor.arrange
+import .editor.document
 import .editor.music_panel
 import .editor.commands
 import .editor.preferences
@@ -28,6 +29,7 @@ enum ColliderShape { None, Sphere, Box }
 enum ColliderDimension { Radius, HalfX, HalfY, HalfZ }
 struct Reveal { node: ecs.Entity, children: bool }
 enum Action {
+    Document(document.Command), Center,
     Music(music_panel.Command),
     Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity), Rename(ecs.Entity),
     Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
@@ -38,6 +40,7 @@ enum Action {
 }
 
 pub struct State {
+    document: document.Dialog, center_requested: bool, selection_bounds: Option<layout.Rect>,
     music: music_panel.Panel,
     controls: view.State,
     selected: ecs.Entity,
@@ -64,8 +67,8 @@ pub struct State {
 }
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
-    State { music: music_panel.Panel::new(), controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
-        inspector_sections: [true, true, false, false], workspace: preferences.defaults(), settings_open: false,
+    State { document: document.Dialog::new(), center_requested: false, selection_bounds: .None, music: music_panel.Panel::new(), controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
+        inspector_sections: [true, false, false, false], workspace: preferences.defaults(), settings_open: false,
         settings_scroll: layout.Scroll::new(), settings_notice: "",
         tree_scroll: layout.Scroll::new(), query: "", folded: [], reveal: .None, inspector_scroll: layout.Scroll::new(), glass: glass, shadows: shadows, effects: effects, antialias: true,
         history: commands.History::new(), dragging: false, labels_changed: false }
@@ -81,7 +84,7 @@ pub fn viewport(state: &State, width: f32, height: f32) -> layout.Rect {
 }
 
 pub fn in_viewport(state: &State, x: f32, y: f32, width: f32, height: f32) -> bool {
-    !state.music.open && !state.settings_open && viewport(state, width, height).contains(x, y)
+    !state.document.opened() && !state.music.open && !state.settings_open && viewport(state, width, height).contains(x, y)
 }
 
 // Map the camera's view into the editor aperture in full-frame clip space.
@@ -113,7 +116,7 @@ pub fn typing(state: &State) -> bool { state.controls.editing() || state.control
 
 pub fn draft(state: &State) -> string { state.controls.edit_text() }
 
-pub fn escape_is_handled(state: &State) -> bool { state.music.open || state.settings_open || typing(state) }
+pub fn escape_is_handled(state: &State) -> bool { state.document.opened() || state.music.open || state.settings_open || typing(state) }
 
 pub fn captures_input(state: &State) -> bool { escape_is_handled(state) || state.controls.pointer.key.is_some() }
 
@@ -191,48 +194,35 @@ fn toolbar_button(out: &mut view.View<Action>, buttons: &mut layout.Stack, bar: 
 
 fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, frame: &Frame, style: &theme.Theme) {
     bar := &boxes.toolbar
-    colors := &style.colors
-    out.fill(bar.clone(), colors.chrome.clone())
-    out.fill(layout.rect(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0), colors.border.clone())
-    text_controls := bar.w >= 640.0
-    workspace_text := bar.w >= 350.0
-    focus_width: f32 = if text_controls { 89.0 } else { 36.0 }
-    workspace_width: f32 = if workspace_text { 120.0 } else { 36.0 }
-    play_width: f32 = if !frame.can_play { 0.0 } else if text_controls { 79.0 } else { 36.0 }
-    gap: f32 = if bar.w < 400.0 { 4.0 } else { 7.0 }
-    right := bar.w - 11.0 - (72.0 + focus_width + workspace_width + play_width +
-        gap * (if frame.can_play { 6.0 } else { 5.0 }))
-    bounds := layout.rect(right, bar.y + 6.0, bar.w - right - 11.0, bar.h - 12.0)
-    mut buttons := layout.Stack::new(bounds, .Row, gap)
-    toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 0), "", .Undo,
-        if state.history.can_undo() { .Outline } else { .Disabled }, .Undo)
-    toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 1), "", .Redo,
-        if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
-    _ := buttons.next(gap)
-    toolbar_button(&mut out, &mut buttons, bar, focus_width, view.key(1, 1),
-        if !text_controls { "" } else if state.focus { "Edit" } else { "Focus" },
-        .Focus, if state.focus { .Selected } else { .Outline }, .Focus)
-    toolbar_button(&mut out, &mut buttons, bar, workspace_width, workspace_key(),
-        if workspace_text { "Workspace" } else { "" }, .Workspace, .Outline, .Workspace(true))
+    out.fill(bar.clone(), style.colors.chrome.clone())
+    out.fill(layout.rect(0.0, bar.h - 1.0, bar.w, 1.0), style.colors.border.clone())
+    tiny := bar.w < 560.0
+    gap: f32 = if tiny { 3.0 } else { 6.0 }
+    inset: f32 = if tiny { 4.0 } else { 10.0 }
+    bounds := layout.rect(inset, 7.0, bar.w - 2.0 * inset, bar.h - 14.0)
+    mut left := layout.Stack::new(bounds.clone(), .Row, gap)
+    if bar.w >= 790.0 {
+        out.icon(left.next(23.0).inset(0.0, 8.0), .Storm, style.colors.accent.clone())
+        title := if state.history.version() != state.document.saved_revision { frame.title + " *" } else { frame.title.clone() }
+        out.label(left.next(arrange.min(248.0, bar.w - 650.0)), title, .Heading, .Start)
+    }
+    out.button(left.next(if tiny { 48.0 } else { 64.0 }), view.key(54, 0), "Open", .Outline, .Document(.Show(.Open)))
+    out.button(left.next(if tiny { 48.0 } else { 64.0 }), view.key(54, 1), "Save", .Outline, .Document(.Show(.Save)))
+    out.button(left.next(if tiny { 55.0 } else { 109.0 }), view.key(50, 7), if tiny { "Music" } else { "Scene music" }, .Outline, .Music(.Open))
+    play_w: f32 = if !frame.can_play { 0.0 } else if tiny { 54.0 } else { 105.0 }
+    layout_w: f32 = if tiny { 60.0 } else { 95.0 }
+    history_w: f32 = if tiny { 0.0 } else { 84.0 }
+    right := bar.w - inset - play_w - layout_w - gap - history_w
+    mut buttons := layout.Stack::new(layout.rect(right, bounds.y, bar.w - right, bounds.h), .Row, gap)
+    if !tiny {
+        toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 0), "", .Undo,
+            if state.history.can_undo() { .Outline } else { .Disabled }, .Undo)
+        toolbar_button(&mut out, &mut buttons, bar, 36.0, view.key(8, 1), "", .Redo,
+            if state.history.can_redo() { .Outline } else { .Disabled }, .Redo)
+    }
+    out.button(buttons.next(layout_w), workspace_key(), "Layout", .Outline, .Workspace(true))
     if frame.can_play {
-        toolbar_button(&mut out, &mut buttons, bar, play_width, view.key(1, 2),
-            if text_controls { "Play" } else { "" }, .Play, .Primary, .Play)
-    }
-
-    music_w: f32 = if right >= 180.0 { 110.0 } else { 35.0 }
-    music_x := (if right - music_w - gap > 2.0 { right - music_w - gap } else { 2.0 })
-    out.button_icon(layout.rect(music_x, bar.y + 6.0, music_w, bar.h - 12.0), view.key(50, 7),
-        if music_w > 35.0 { "Music" } else { "" }, .Music, .Outline, .Music(.Open))
-    title_edge := music_x - 4.0
-    if title_edge >= 38.0 && bar.h >= 24.0 {
-        out.icon(layout.rect(13.0, (bar.h - 24.0) * 0.5, 24.0, 24.0), .Storm, colors.accent.clone())
-    }
-    if title_edge >= 94.0 {
-        out.label(layout.rect(44.0, bar.y, arrange.min(64.0, title_edge - 48.0), bar.h), "Storm", .Heading, .Start)
-    }
-    if !boxes.compact && title_edge >= 175.0 {
-        out.fill(layout.rect(116.0, bar.y + 15.0, 1.0, bar.h - 30.0), colors.border.clone())
-        out.label(layout.rect(132.0, bar.y, title_edge - 145.0, bar.h), frame.title, .Normal, .Start)
+        out.button(buttons.next(play_w), view.key(1, 2), if tiny { "Play" } else { "Play scene" }, .Primary, .Play)
     }
 }
 
@@ -249,7 +239,7 @@ fn navigator(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame:
     }
 }
 
-fn stage(out: &mut view.View<Action>, boxes: &arrange.Dock, state: &State, graph: &scene.Graph, atlas: &text.Atlas,
+fn stage(out: &mut view.View<Action>, boxes: &arrange.Dock, state: &State, graph: &scene.Graph,
     style: &theme.Theme) {
     body := &boxes.body
     aperture := &boxes.viewport
@@ -265,24 +255,38 @@ fn stage(out: &mut view.View<Action>, boxes: &arrange.Dock, state: &State, graph
     out.fill(layout.rect(aperture.x - 1.0, bottom, aperture.w + 2.0, 1.0), colors.border.clone())
     out.fill(layout.rect(aperture.x - 1.0, aperture.y, 1.0, aperture.h), colors.border.clone())
     out.fill(layout.rect(right, aperture.y, 1.0, aperture.h), colors.border.clone())
-    if aperture.w >= 240.0 && aperture.h >= 120.0 {
-        chip := layout.rect(aperture.x + 13.0, aperture.y + 13.0, 112.0, 26.0)
-        out.rounded(chip.clone(), 5.0, colors.chrome.clone())
-        out.icon(layout.rect(chip.x + 7.0, chip.y + 5.0, 16.0, 16.0), .Camera, colors.quiet.clone())
-        out.label(layout.rect(chip.x + 30.0, chip.y, chip.w - 34.0, chip.h), "Perspective", .Quiet, .Start)
+    match &state.selection_bounds {
+        .Some(mark) => {
+            mut corners := view.View<Action>::new()
+            for horizontal in [false, true] {
+                for vertical in [false, true] {
+                    dx := arrange.min(mark.w * 0.4, 13.0)
+                    dy := arrange.min(mark.h * 0.4, 13.0)
+                    x := if horizontal { mark.x + mark.w - 2.0 } else { mark.x }
+                    y := if vertical { mark.y + mark.h - 2.0 } else { mark.y }
+                    hx := if horizontal { x + 2.0 - dx } else { x }
+                    vy := if vertical { y + 2.0 - dy } else { y }
+                    corners.fill(layout.rect(hx - 1.0, y - 1.0, dx + 2.0, 4.0), colors.chrome.clone())
+                    corners.fill(layout.rect(x - 1.0, vy - 1.0, 4.0, dy + 2.0), colors.chrome.clone())
+                    corners.fill(layout.rect(hx, y, dx, 2.0), colors.accent.clone())
+                    corners.fill(layout.rect(x, vy, 2.0, dy), colors.accent.clone())
+                }
+            }
+            out.clipped(aperture.clone(), move corners)
+        },
+        .None => {},
     }
-    if boxes.tree.empty() && boxes.inspector.empty() && aperture.w >= 340.0 && aperture.h >= 120.0 &&
-        graph.is_alive(state.selected) {
-        label := name(graph, state.selected)
-        ink_width := ui.Canvas::text_width(atlas, label, style.type_scale.body / ui.RASTER_SIZE)
-        width := arrange.min(arrange.min(220.0, aperture.w * 0.48), 44.0 + ink_width)
-        selected := layout.rect(right - width - 13.0, aperture.y + 13.0, width, 26.0)
-        out.rounded(selected.clone(), 5.0, colors.chrome.clone())
-        out.icon(layout.rect(selected.x + 8.0, selected.y + 5.0, 16.0, 16.0),
-            object_icon(graph, state.selected), colors.accent.clone())
-        out.label(layout.rect(selected.x + 31.0, selected.y, selected.w - 40.0, selected.h),
-            label, .Normal, .Start)
+    if aperture.w >= 180.0 && aperture.h >= 80.0 {
+        width: f32 = if aperture.w < 310.0 { 112.0 } else { 140.0 }
+        button := layout.rect(aperture.x + 8.0, aperture.y + 8.0, width, 31.0)
+        out.button(button, view.key(1, 8), "Center selection",
+            if graph.is_alive(state.selected) { .Outline } else { .Disabled }, .Center)
+        if aperture.w >= 260.0 {
+            out.button(layout.rect(right - 112.0, aperture.y + 8.0, 104.0, 31.0), view.key(1, 1),
+                if state.focus { "Show panels" } else { "Hide panels" }, .Outline, .Focus)
+        }
     }
+
 }
 
 fn panel_shell(out: &mut view.View<Action>, panel: &layout.Rect, style: &theme.Theme) {
@@ -328,7 +332,8 @@ fn tree(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, pan
     rows := tree_rows(state, graph)
     total := if state.query.len == 0 { graph.len().str() } else { rows.len.str() + " / " + graph.len().str() }
     out.label(layout.rect(panel.x + 110.0, panel.y, panel.w - 123.0, 40.0), total, .Quiet, .End)
-    row_height := style.metrics.row_height
+    searching := state.query.len > 0
+    row_height := style.metrics.row_height + (if searching { 17.0 } else { 0.0 })
     field_h := style.metrics.field_height
     clear_width := if state.query.len > 0 { 38.0 } else { 0.0 }
     field := layout.rect(panel.x + 10.0, panel.y + 49.0, panel.w - 20.0 - clear_width, field_h)
@@ -343,7 +348,7 @@ fn tree(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, pan
     footer_y := panel.y + panel.h - foot_h - 9.0
     list_y := field.y + field.h + 9.0
     list := layout.rect(panel.x + 7.0, list_y, panel.w - 14.0, footer_y - list_y - 8.0)
-    if !state.settings_open && !state.music.open {
+    if !state.document.opened() && !state.settings_open && !state.music.open {
         state.tree_scroll.wheel(&list, pointer.x, pointer.y, frame.wheel, row_height)
         navigate_tree(&mut state, graph, &rows, frame.vertical)
     }
@@ -380,8 +385,19 @@ fn tree(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph, pan
         items.icon(entity, object_icon(graph, id), if selected { style.colors.accent.clone() } else { style.colors.quiet.clone() })
         eye := selected || !shown
         text_x := open_x + 44.0
-        items.label(layout.rect(text_x, bounds.y, bounds.x + bounds.w - text_x - (if eye { 29.0 } else { 8.0 }), bounds.h),
+        items.label(layout.rect(text_x, bounds.y, bounds.x + bounds.w - text_x - (if eye { 29.0 } else { 8.0 }), if searching { 24.0 } else { bounds.h }),
             name(graph, id), if shown { .Normal } else { .Quiet }, .Start)
+        if searching {
+            mut parent := graph.parent_of(id)
+            mut trail := ""
+            while parent.is_some() {
+                ancestor := parent.unwrap()
+                trail = name(graph, ancestor) + (if trail.len == 0 { "" } else { " / " + trail })
+                parent = graph.parent_of(ancestor)
+            }
+            items.label(layout.rect(text_x, bounds.y + 23.0, bounds.x + bounds.w - text_x - 8.0, 20.0),
+                if trail.len > 0 { trail } else { "Scene root" }, .Quiet, .Start)
+        }
         if eye {
             items.button_icon(layout.rect(bounds.x + bounds.w - 26.0, bounds.y + 1.0, 24.0, bounds.h - 2.0),
                 view.key(9, entity_id(id)), "", if shown { .Eye } else { .EyeOff }, .Row, .Visibility(id))
@@ -452,11 +468,12 @@ fn gameplay(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scene
     clear_space := if role.is_some() { clear_width + 5.0 } else { 0.0 }
     out.label(layout.rect(row.x, row.y, label_w, row.h), "Game role", .Quiet, .Start)
     out.input_field(layout.rect(row.x + label_w, row.y, row.w - label_w - clear_space, row.h),
-        view.key(32, id), role.clone().unwrap_or_default(), "None", .ValidatedText(scene.ROLE_MAX_BYTES, role_input), .Role(node))
+        view.key(32, id), role.clone().unwrap_or_default(), "e.g. actor.player", .ValidatedText(scene.ROLE_MAX_BYTES, role_input), .Role(node))
     if role.is_some() {
         out.button(layout.rect(row.x + row.w - clear_width, row.y, clear_width, row.h),
             view.key(33, id), "Clear", .Outline, .ClearRole(node))
     }
+    out.label(stack.next(style.metrics.row_height - 4.0), "Game code reads this ID, e.g. actor.player", .Quiet, .Start)
     out.label(stack.next(style.metrics.row_height - 4.0), "Local collider", .Quiet, .Start)
     choices := [ColliderShape.None, .Sphere, .Box]
     labels := ["None", "Sphere", "Box"]
@@ -498,10 +515,6 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
             view.key(30, id), graph.name(node), "Object name", 128, .Rename(node))
         controls.toggle(stack.next(row_height), view.key(4, id), "Visible", graph.local(node).visible, .Visibility(node))
         _ := stack.next(3.0)
-        if disclose(&mut controls, stack.next(row_height + 2.0), .Gameplay, "Gameplay", state, style) {
-            gameplay(&mut controls, &mut stack, graph, node, style)
-        }
-        _ := stack.next(3.0)
         if disclose(&mut controls, stack.next(row_height + 2.0), .Transform, "Transform", state, style) {
             transform(&mut controls, &mut stack, graph, node, row_height - 2.0)
         }
@@ -521,6 +534,10 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
                 }
             }
         }
+        _ := stack.next(3.0)
+        if disclose(&mut controls, stack.next(row_height + 2.0), .Gameplay, "Gameplay", state, style) {
+            gameplay(&mut controls, &mut stack, graph, node, style)
+        }
     } else {
         controls.label(stack.next(34.0), "Select an object", .Quiet, .Center)
     }
@@ -533,7 +550,7 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
             controls.toggle(stack.next(row_height - 2.0), view.key(5, i64(i)), labels[i], values[i], .Setting(settings[i]))
         }
     }
-    if !state.settings_open && !state.music.open {
+    if !state.document.opened() && !state.settings_open && !state.music.open {
         state.inspector_scroll.wheel(&visible, pointer.x, pointer.y, frame.wheel, row_height)
         group := focused_group(state)
         if frame.vertical != 0 && (group == 4 || group == 5 || (group >= 10 && group <= 39)) {
@@ -549,7 +566,9 @@ fn footer(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &F
     out.fill(r.clone(), style.colors.chrome.clone())
     out.fill(layout.rect(r.x, r.y, r.w, 1.0), style.colors.border.clone())
     start_text := if state.settings_notice.len > 0 { state.settings_notice.clone() }
-        else if r.w >= 385.0 { frame.device + "  /  " + frame.passes.str() + " passes" } else { frame.device.clone() }
+        else if state.history.version() != state.document.saved_revision { "Unsaved changes" }
+        else if state.document.notice.len > 0 && !state.document.opened() { state.document.notice.clone() }
+        else if state.document.current.len == 0 { "Unsaved scene" } else { "Saved scene" }
     out.label(layout.rect(r.x + 13.0, r.y, r.w - 110.0, r.h), start_text, .Quiet, .Start)
     if r.w >= 940.0 && state.settings_notice.len == 0 {
         out.label(layout.rect(r.x + r.w * 0.35, r.y, r.w * 0.65 - 105.0, r.h),
@@ -573,15 +592,15 @@ fn preferences_tabs(out: &mut view.View<Action>, row: layout.Rect, label: string
 
 fn workspace_settings(out: &mut view.View<Action>, state: &mut State, pointer: &widgets.Pointer, frame: &Frame, style: &theme.Theme) {
     screen := layout.rect(0.0, 0.0, frame.w, frame.h)
-    out.fill(screen.clone(), ui.rgba(0.04, 0.03, 0.025, 0.68))
-    width := arrange.min(460.0, frame.w - 20.0)
+    width := arrange.min(390.0, screen.w - 12.0)
     ideal: f32 = if state.workspace.density == .Compact { 292.0 } else { 322.0 }
-    height := arrange.min(ideal, frame.h - 16.0)
-    bounds := layout.rect((frame.w - width) * 0.5, (frame.h - height) * 0.5, width, height)
+    height := arrange.min(ideal, frame.h - arrange.BAR - 10.0)
+    bounds := layout.rect(frame.w - width - 6.0, arrange.BAR + 3.0, width, height)
+    if pointer.pressed && !bounds.contains(pointer.x, pointer.y) { workspace_open(&mut state, false); return }
     mut dialog := view.View<Action>::new()
     panel_shell(&mut dialog, &bounds, style)
     dialog.icon(layout.rect(bounds.x + 13.0, bounds.y + 13.0, 18.0, 18.0), .Workspace, style.colors.accent.clone())
-    dialog.label(layout.rect(bounds.x + 41.0, bounds.y, bounds.w - 89.0, 44.0), "Workspace", .Heading, .Start)
+    dialog.label(layout.rect(bounds.x + 41.0, bounds.y, bounds.w - 89.0, 44.0), "Workspace layout", .Heading, .Start)
     dialog.button_icon(layout.rect(bounds.x + bounds.w - 43.0, bounds.y + 5.0, 34.0, 34.0),
         close_settings_key(), "", .Close, .Outline, .Workspace(false))
     dialog.fill(layout.rect(bounds.x + 1.0, bounds.y + 43.0, bounds.w - 2.0, 1.0), style.colors.border.clone())
@@ -614,10 +633,9 @@ fn workspace_settings(out: &mut view.View<Action>, state: &mut State, pointer: &
         dialog.fill(layout.rect(bounds.x + 1.0, end_y, bounds.w - 2.0, 1.0), style.colors.border.clone())
         dialog.button(layout.rect(bounds.x + bounds.w - 150.0, end_y + 4.0, 136.0, 38.0),
             view.key(44, 0), "Reset defaults", .Outline, .ResetWorkspace)
-        if state.settings_notice.len > 0 {
-            dialog.label(layout.rect(bounds.x + 15.0, end_y + 1.0, bounds.w - 170.0, 42.0),
-                state.settings_notice, .Quiet, .Start)
-        }
+        dialog.label(layout.rect(bounds.x + 15.0, end_y + 1.0, bounds.w - 170.0, 42.0),
+            if state.settings_notice.len > 0 { state.settings_notice.clone() } else { frame.device + " / " + frame.passes.str() + " passes" },
+            .Quiet, .Start)
     }
     out.modal(bounds, move dialog)
 }
@@ -706,10 +724,27 @@ pub fn reset_document(state: &mut State, graph: &scene.Graph) {
     state = move fresh
 }
 
+fn document_action(command: document.Command) -> Action { .Document(command) }
+
 fn music_action(command: music_panel.Command) -> Action { .Music(command) }
 
 fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
     match action {
+        .Center => { state.center_requested = true },
+        .Document(command) => {
+            mode := state.document.mode
+            dirty := state.document.saved_revision != state.history.version()
+            match state.document.command(command, dirty) {
+                .Err(why) => { state.document.notice = why.clone() }, .Ok => {},
+            }
+            match command {
+                .Show(_) => { state.controls.set_focus(document.name_key()) },
+                .Close => { state.controls.set_focus(view.key(54, if mode == .Some(.Open) { 0 } else { 1 })) },
+                .Pick(_) => { state.controls.cancel_edit() },
+                _ => {},
+            }
+            state.labels_changed = true
+        },
         .Music(command) => {
             match state.music.command(command, &mut graph, &mut state.history) {
                 .Err(why) => { state.music.notice = why.clone() }, .Ok => {},
@@ -773,7 +808,7 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
             state.compact_panel = if state.compact_panel == panel { arrange.Panel.Closed } else { panel }
             if state.compact_panel == .Scene { state.controls.set_focus(search_key()) }
             if state.compact_panel == .Inspector {
-                section := if graph.is_alive(state.selected) { Section.Gameplay } else { Section.Rendering }
+                section := if graph.is_alive(state.selected) { Section.Transform } else { Section.Rendering }
                 state.controls.set_focus(view.key(31, i64(i32(section))))
             }
         },
@@ -828,7 +863,7 @@ fn slide(state: &mut State, graph: &mut scene.Graph, action: Action, value: f32)
 
 fn commit_text(state: &mut State, graph: &mut scene.Graph, action: Action, value: string) {
     match action {
-        .Music(.Filename) => { state.music.filename = value.clone() },
+        .Document(.Name) => { state.document.name = value.clone(); state.document.confirm = "" },
         .Search => { _ := search(&mut state, value) },
         .Rename(entity) => {
             mut patch := commands.Patch::new()
@@ -879,17 +914,18 @@ pub fn draw(state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas, graph
     mut composition := view.View<Action>::new()
     toolbar(&mut composition, state, &boxes, frame, &style)
     navigator(&mut composition, state, &boxes.navigator, frame, &style)
-    stage(&mut composition, &boxes, state, &graph, atlas, &style)
+    stage(&mut composition, &boxes, state, &graph, &style)
     if boxes.tree.w > 0.0 { tree(&mut composition, &mut state, &graph, &boxes.tree, pointer, frame, &style) }
     if boxes.inspector.w > 0.0 { inspector(&mut composition, &mut state, &graph, &boxes.inspector, pointer, frame, &style) }
     footer(&mut composition, state, &boxes.footer, frame, &style)
     if state.settings_open { workspace_settings(&mut composition, &mut state, pointer, frame, &style) }
+    if state.document.opened() { document.dialog<Action>(&mut composition, &mut state.document, frame.w, frame.h, pointer, frame.wheel, &style, document_action) }
     if state.music.open {
         music_panel.dialog<Action>(&mut composition, &mut state.music, graph, frame.w, frame.h, pointer, frame.wheel, &style, music_action)
     }
-    editing_filename := state.controls.editing() && state.controls.focused(music_panel.filename_key())
+    editing_filename := state.controls.editing() && state.controls.focused(document.name_key())
     previous := draft(state)
-    closing := (state.music.open || state.settings_open) && frame.navigation == .Dismiss && !state.controls.editing()
+    closing := (state.document.opened() || state.music.open || state.settings_open) && frame.navigation == .Dismiss && !state.controls.editing()
     event := view.frame_themed(&composition, &mut state.controls, &mut canvas, atlas, pointer, &style, frame.navigation, &frame.entry)
     current := draft(state)
     if previous != current {
@@ -898,14 +934,15 @@ pub fn draw(state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas, graph
         }
     }
     if closing {
-        if state.music.open { press(&mut state, &mut graph, .Music(.Close)) }
+        if state.document.opened() { press(&mut state, &mut graph, .Document(.Close)) }
+        else if state.music.open { press(&mut state, &mut graph, .Music(.Close)) }
         else { workspace_open(&mut state, false) }
         return
     }
     if !pointer.down || pointer.pressed || frame.navigation != .None { state.dragging = false }
     match event {
         .Some(.Press(action)) => {
-            if editing_filename { match action { .Music(.Save) => { state.music.filename = previous.clone() }, .Music(.Load) => { state.music.filename = previous.clone() }, _ => {} } }
+            if editing_filename { match action { .Document(.Submit) => { state.document.name = previous.clone() }, _ => {} } }
             press(&mut state, &mut graph, action)
         },
         .Some(.Slide(action, value)) => { slide(&mut state, &mut graph, action, value) },
