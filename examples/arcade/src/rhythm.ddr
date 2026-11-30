@@ -1,0 +1,306 @@
+import .controls
+import storm.app
+import storm.app.canvas
+import storm.draw2d
+import storm.text
+import storm.ui
+import storm.ui.layout
+import gfx
+
+const STRIKE: f32 = 465.0
+const TRAVEL_TICKS: i32 = 126
+const PERFECT: i32 = 2
+const GOOD: i32 = 5
+
+// Masks name the three lanes at each eighth note. Chords share atlas tick.
+const NIGHT: []i32 = [
+    1, 0, 2, 0, 4, 0, 2, 1, 4, 0, 1, 2, 4, 0, 5, 0,
+    2, 0, 4, 2, 1, 0, 4, 1, 2, 0, 3, 0, 4, 2, 1, 0,
+    1, 2, 4, 2, 1, 0, 6, 0, 1, 4, 1, 2, 4, 0, 5, 0,
+    2, 1, 4, 0, 3, 0, 4, 2, 1, 2, 4, 0, 7,
+]
+const SWITCHBACK: []i32 = [
+    2, 0, 1, 4, 2, 0, 6, 0, 1, 2, 4, 2, 1, 0, 5, 0,
+    4, 2, 1, 2, 4, 1, 2, 0, 3, 0, 4, 1, 6, 0, 1, 4,
+    2, 4, 1, 2, 4, 2, 1, 0, 7, 0, 4, 1, 2, 4, 2, 1,
+    4, 2, 1, 4, 2, 1, 5, 0, 3, 0, 6, 0, 7,
+]
+
+pub enum Mode { Ready, Playing, Results }
+pub enum Grade { Waiting, Perfect, Good, Miss, Empty }
+
+pub struct Note { tick: i32, lane: i32 }
+struct Chart { name: string, bpm: i32, notes: []Note }
+struct Flash { grade: Grade, until: i32 }
+
+pub struct Game {
+    chart: Chart,
+    chart_index: i32,
+    mode: Mode,
+    tick: i32,
+    grades: []Grade,
+    flashes: [Flash; 3],
+    score: i32,
+    judged: i32,
+    perfect: i32,
+    good: i32,
+    misses: i32,
+    stray: i32,
+    chain: i32,
+    best: i32,
+}
+
+fn from_steps(name: string, bpm: i32, lead: i32, step: i32, masks: &[]i32) -> Chart {
+    mut notes: []Note = []
+    for i in 0..masks.len {
+        for lane in 0..3 {
+            if masks[i].bit_and(i32(1).shl(lane)) != 0 {
+                notes.push(Note { tick: lead + i * step, lane: lane })
+            }
+        }
+    }
+    Chart { name: name.clone(), bpm: bpm, notes: move notes }
+}
+
+fn chart(index: i32) -> Chart {
+    if index == 0 { return from_steps("Night Transit", 120, 120, 15, &NIGHT) }
+    from_steps("Switchback", 150, 96, 12, &SWITCHBACK)
+}
+
+pub fn new() -> Game {
+    mut game := Game {
+        chart: chart(0), chart_index: 0, mode: .Ready, tick: 0,
+        grades: [], flashes: [Flash { grade: .Waiting, until: 0 }; 3], score: 0,
+        judged: 0, perfect: 0, good: 0, misses: 0, stray: 0, chain: 0, best: 0,
+    }
+    game.reset()
+    move game
+}
+
+impl Game {
+    pub fn count(&self) -> i32 { self.chart.notes.len }
+    pub fn bpm(&self) -> i32 { self.chart.bpm }
+    pub fn note(&self, index: i32) -> Note { self.chart.notes[index] }
+
+    pub fn accuracy(&self) -> i32 {
+        attempts := self.judged + self.stray
+        if attempts == 0 { return 100 }
+        (100 * self.perfect + 60 * self.good) / attempts
+    }
+
+    fn reset(&mut self) {
+        self.mode = .Ready
+        self.tick = 0
+        self.grades.clear()
+        for _ in 0..self.chart.notes.len { self.grades.push(.Waiting) }
+        self.flashes = [Flash { grade: .Waiting, until: 0 }; 3]
+        self.score = 0
+        self.judged = 0
+        self.perfect = 0
+        self.good = 0
+        self.misses = 0
+        self.stray = 0
+        self.chain = 0
+        self.best = 0
+    }
+
+    fn judge(&mut self, note: i32, grade: Grade) {
+        self.grades[note] = grade
+        self.judged += 1
+        lane := self.chart.notes[note].lane
+        self.flashes[lane] = Flash { grade: grade, until: self.tick + 19 }
+        if grade == .Miss {
+            self.misses += 1
+            self.chain = 0
+        } else {
+            if grade == .Perfect { self.perfect += 1; self.score += 100 }
+            else { self.good += 1; self.score += 60 }
+            self.chain += 1
+            if self.chain > self.best { self.best = self.chain }
+        }
+    }
+
+    fn strike(&mut self, lane: i32) {
+        mut choice := -1
+        mut closest := GOOD + 1
+        for i in 0..self.chart.notes.len {
+            cue := &self.chart.notes[i]
+            if cue.tick > self.tick + GOOD { break }
+            if cue.lane != lane || self.grades[i] != .Waiting { continue }
+            distance := (self.tick - cue.tick).abs()
+            if distance < closest { closest = distance; choice = i }
+        }
+        if choice < 0 {
+            self.stray += 1
+            self.chain = 0
+            self.flashes[lane] = Flash { grade: .Empty, until: self.tick + 19 }
+        } else {
+            self.judge(choice, if closest <= PERFECT { .Perfect } else { .Good })
+        }
+    }
+
+    pub fn step(&mut self, keys: &gfx.Input) {
+        if keys.hit(.R) { self.reset(); return }
+        if self.mode != .Playing {
+            if keys.hit(.Tab) {
+                self.chart_index = 1 - self.chart_index
+                self.chart = chart(self.chart_index)
+                self.reset()
+            }
+            if keys.hit(.Space) { self.reset(); self.mode = .Playing }
+            return
+        }
+        self.tick += 1
+        // Expired notes break the chain before today's simultaneous strikes.
+        for i in 0..self.chart.notes.len {
+            if self.chart.notes[i].tick + GOOD >= self.tick { break }
+            if self.grades[i] == .Waiting { self.judge(i, .Miss) }
+        }
+        if keys.hit(.A) || keys.hit(.Left) { self.strike(0) }
+        if keys.hit(.S) || keys.hit(.Down) { self.strike(1) }
+        if keys.hit(.D) || keys.hit(.Right) { self.strike(2) }
+        if self.tick >= self.chart.notes[self.chart.notes.len - 1].tick + 30 { self.mode = .Results }
+    }
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    mut keys := gfx.Input::empty()
+    if tick == 0 { keys.pressed = u32(1).shl(i32(gfx.Key.Space)); return keys }
+    if tick < 120 || (tick - 120) % 15 != 0 { return keys }
+    step := (tick - 120) / 15
+    if step >= NIGHT.len { return keys }
+    bindings := [gfx.Key.A, gfx.Key.S, gfx.Key.D]
+    for i in 0..3 {
+        if NIGHT[step].bit_and(i32(1).shl(i)) != 0 { keys.pressed = keys.pressed.bit_or(u32(1).shl(i32(bindings[i]))) }
+    }
+    keys.held = keys.pressed
+    keys
+}
+
+fn pale() -> ui.Color { ui.rgb(0.909, 0.928, 0.970) }
+fn quiet() -> ui.Color { ui.rgb(0.52, 0.61, 0.72) }
+fn rule() -> ui.Color { ui.rgb(0.178, 0.216, 0.289) }
+fn lane_colors() -> [ui.Color; 3] { [ui.rgb(0.45, 0.89, 0.96), ui.rgb(0.82, 0.94, 0.48), ui.rgb(0.98, 0.60, 0.73)] }
+
+fn center(viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas, title: string, x: f32, y: f32, size: f32, color: &ui.Color) {
+    w := ui.Canvas::text_width(atlas, title, size / ui.RASTER_SIZE)
+    viewport.text(&mut canvas, atlas, title, x - 0.5 * w, y, size, color)
+}
+
+fn grade_name(grade: Grade) -> string {
+    match grade { .Perfect => "PERFECT", .Good => "GOOD", .Miss => "MISS", .Empty => "EMPTY", .Waiting => "" }
+}
+
+fn grade_color(grade: Grade, lane: ui.Color) -> ui.Color {
+    if grade == .Miss || grade == .Empty { ui.rgb(0.98, 0.47, 0.49) } else { lane }
+}
+
+fn statistic(viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas, title: string, value: string, x: f32) {
+    viewport.text(&mut canvas, atlas, title, x, 39.0, 12.0, &quiet())
+    viewport.text(&mut canvas, atlas, value, x, 59.0, 30.0, &pale())
+}
+
+fn header(game: &Game, viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas) {
+    colors := lane_colors()
+    viewport.rect(&mut canvas, layout.rect(39.0, 39.0, 4.0, 51.0), &colors[1])
+    viewport.text(&mut canvas, atlas, "Pulse Relay", 56.0, 36.0, 46.0, &pale())
+    viewport.text(&mut canvas, atlas, game.chart.name, 57.0, 94.0, 16.0, &quiet())
+    statistic(viewport, &mut canvas, atlas, "SCORE", game.score.str(), 569.0)
+    statistic(viewport, &mut canvas, atlas, "ACCURACY", game.accuracy().str() + "%", 694.0)
+    statistic(viewport, &mut canvas, atlas, "CHAIN", game.chain.str(), 840.0)
+    viewport.line(&mut canvas, [39.0, 125.0], [921.0, 125.0], 1.0, &rule())
+}
+
+fn guide(game: &Game, viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas) {
+    colors := lane_colors()
+    viewport.text(&mut canvas, atlas, "TEMPO", 43.0, 164.0, 12.0, &quiet())
+    viewport.text(&mut canvas, atlas, game.chart.bpm.str() + " BPM", 43.0, 184.0, 27.0, &pale())
+    viewport.text(&mut canvas, atlas, "NOTES", 43.0, 257.0, 12.0, &quiet())
+    viewport.text(&mut canvas, atlas, game.judged.str() + " / " + game.chart.notes.len.str(), 43.0, 277.0, 25.0, &pale())
+    viewport.rounded_rect(&mut canvas, layout.rect(43.0, 321.0, 166.0, 5.0), 2.0, &rule())
+    if game.judged > 0 {
+        viewport.rounded_rect(&mut canvas, layout.rect(43.0, 321.0, 166.0 * f32(game.judged) / f32(game.chart.notes.len), 5.0), 2.0, &colors[1])
+    }
+    viewport.text(&mut canvas, atlas, "BEST CHAIN", 43.0, 374.0, 12.0, &quiet())
+    viewport.text(&mut canvas, atlas, game.best.str(), 43.0, 394.0, 28.0, &pale())
+    viewport.text(&mut canvas, atlas, "TAP AT THE LINE", 746.0, 165.0, 13.0, &pale())
+    viewport.text(&mut canvas, atlas, "A  /  S  /  D", 746.0, 195.0, 24.0, &colors[1])
+    viewport.text(&mut canvas, atlas, "or Left / Down / Right", 746.0, 231.0, 14.0, &quiet())
+    viewport.line(&mut canvas, [746.0, 268.0], [917.0, 268.0], 1.0, &rule())
+    viewport.text(&mut canvas, atlas, "PERFECT", 746.0, 290.0, 12.0, &colors[0])
+    viewport.text(&mut canvas, atlas, "within 33 ms", 746.0, 310.0, 17.0, &pale())
+    viewport.text(&mut canvas, atlas, "GOOD", 746.0, 359.0, 12.0, &colors[2])
+    viewport.text(&mut canvas, atlas, "within 83 ms", 746.0, 379.0, 17.0, &pale())
+    viewport.text(&mut canvas, atlas, "R   Restart", 746.0, 488.0, 14.0, &quiet())
+}
+
+fn board(game: &Game, viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas) {
+    viewport.rounded_rect(&mut canvas, layout.rect(270.0, 144.0, 420.0, 386.0), 15.0, &ui.rgb(0.074, 0.095, 0.143))
+    colors := lane_colors()
+    labels: [string; 3] = ["A", "S", "D"]
+    for lane in 0..3 {
+        x := 282.0 + 132.0 * f32(lane)
+        viewport.rounded_rect(&mut canvas, layout.rect(x, 151.0, 132.0, 372.0), 6.0, &ui.rgb(0.096, 0.123, 0.185))
+        if lane > 0 { viewport.line(&mut canvas, [x, 160.0], [x, 508.0], 1.0, &rule()) }
+        active := game.flashes[lane].until > game.tick
+        ink := if active { grade_color(game.flashes[lane].grade, colors[lane]) } else { colors[lane] }
+        viewport.rounded_rect(&mut canvas, layout.rect(x + 46.0, 484.0, 40.0, 36.0), 7.0, &ink)
+        center(viewport, &mut canvas, atlas, labels[lane], x + 66.0, 491.0, 20.0, &ui.rgb(0.055, 0.071, 0.109))
+        if active { center(viewport, &mut canvas, atlas, grade_name(game.flashes[lane].grade), x + 66.0, 165.0, 12.0, &ink) }
+    }
+    beat := 3600 / game.chart.bpm
+    for i in 0..7 {
+        time := (game.tick / beat + i) * beat
+        y := STRIKE - f32(time - game.tick) * 2.36
+        if y >= 153.0 && y <= 479.0 { viewport.line(&mut canvas, [270.0, y], [690.0, y], 1.0, &rule()) }
+    }
+    for i in 0..game.chart.notes.len {
+        note := &game.chart.notes[i]
+        delta := note.tick - game.tick
+        if delta > TRAVEL_TICKS { break }
+        if delta < -GOOD || game.grades[i] != .Waiting { continue }
+        y := STRIKE - f32(delta) * 2.36
+        x := 298.0 + 132.0 * f32(note.lane)
+        viewport.rounded_rect(&mut canvas, layout.rect(x, y - 9.0, 100.0, 18.0), 6.0, &colors[note.lane])
+        viewport.rounded_rect(&mut canvas, layout.rect(x + 8.0, y - 2.0, 31.0, 4.0), 1.5, &ui.rgb(0.17, 0.24, 0.32))
+    }
+    viewport.line(&mut canvas, [271.0, STRIKE], [689.0, STRIKE], 2.0, &pale())
+    viewport.disc(&mut canvas, 271.0, STRIKE, 3.0, &pale())
+    viewport.disc(&mut canvas, 689.0, STRIKE, 3.0, &pale())
+}
+
+fn overlay(game: &Game, viewport: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas, paused: bool) {
+    if game.mode == .Playing && !paused { return }
+    colors := lane_colors()
+    viewport.rounded_rect(&mut canvas, layout.rect(292.0, 288.0, 376.0, 112.0), 12.0, &ui.rgb(0.06, 0.078, 0.126))
+    if paused {
+        center(viewport, &mut canvas, atlas, "Paused", 480.0, 304.0, 32.0, &colors[1])
+        center(viewport, &mut canvas, atlas, "Q  Resume", 480.0, 355.0, 16.0, &pale())
+    } else if game.mode == .Ready {
+        center(viewport, &mut canvas, atlas, "Ready", 480.0, 304.0, 32.0, &colors[1])
+        center(viewport, &mut canvas, atlas, "Space  Start     Tab  Next chart", 480.0, 355.0, 16.0, &pale())
+    } else {
+        center(viewport, &mut canvas, atlas, "Chart complete", 480.0, 304.0, 30.0, &colors[1])
+        center(viewport, &mut canvas, atlas, game.perfect.str() + " perfect  /  " + game.good.str() + " good  /  " + game.misses.str() + " missed",
+            480.0, 352.0, 16.0, &pale())
+    }
+}
+
+impl canvas.Game for Game {
+    fn canvas_background(&self) -> ui.Color { ui.rgb(0.052, 0.067, 0.105) }
+    fn fixed_update(&mut self, keys: &gfx.Input) { self.step(keys) }
+    fn restart(&mut self) { self.reset() }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 46.0 }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        viewport := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), 960.0, 600.0)
+        header(&self, &viewport, &mut canvas, atlas)
+        guide(&self, &viewport, &mut canvas, atlas)
+        board(&self, &viewport, &mut canvas, atlas)
+        overlay(&self, &viewport, &mut canvas, atlas, frame.paused)
+        hint := if self.mode == .Results { "Space  Replay     Tab  Next chart     Esc  Leave" } else { "Q  Pause     Esc  Leave" }
+        center(&viewport, &mut canvas, atlas, hint, 480.0, 550.0, 15.0, &quiet())
+        .Idle
+    }
+}
