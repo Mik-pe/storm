@@ -1,0 +1,198 @@
+import ..math
+import gfx
+import gfx.shaders
+import std.bytes as bytes
+import std.math as _
+
+const PARTICLE_BYTES: i32 = 48
+const PARAMETER_BYTES: i32 = 208
+const MAX_PARTICLES: i32 = 1048576
+const QUAD_VERTICES: i32 = 6
+
+pub struct Desc {
+    count: i32,
+    seed: u32,
+    center: math.Vec3,
+    // Half extents in the plane of the vortex, then along its axis.
+    extent: math.Vec3,
+}
+
+pub struct Step {
+    // Simulated seconds (up to 0.125 per dispatch), ambient time, and a one-frame reset.
+    dt: f32,
+    time: f32,
+    reset: bool,
+    attractor: math.Vec3,
+    axis: math.Vec3,
+    attraction: f32,
+    swirl: f32,
+    burst: f32,
+}
+
+pub struct View {
+    projection: math.Mat4,
+    aspect: f32,
+    // World-space billboard radius.
+    radius: f32,
+    // Linear RGB and intensity in alpha.
+    color: [f32; 4],
+}
+
+@resource
+pub opaque struct Field {
+    desc: Desc,
+    state: gfx.Buffer,
+    parameters: Option<gfx.Buffer>,
+    compute: gfx.ComputePipeline,
+    raster: gfx.RasterPipeline,
+    groups: i32,
+}
+
+fn finite(v: math.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+pub fn create<B: gfx.Device>(device: &mut B, desc: &Desc) -> Result<Field, string> {
+    if desc.count < 1 || desc.count > MAX_PARTICLES {
+        return .Err("GPU particle count must be between 1 and " + MAX_PARTICLES.str())
+    }
+    if !finite(desc.center) || !finite(desc.extent) || desc.extent.x <= 0.0 || desc.extent.y <= 0.0 || desc.extent.z <= 0.0 {
+        return .Err("GPU particle field requires a finite center and positive half extents")
+    }
+    compute_bytes: []u8 = @embed_bytes("src/particles/field/update.stormshader")
+    raster_bytes: []u8 = @embed_bytes("src/particles/field/motes.stormshader")
+    update := shaders.decode_compute(&compute_bytes)?
+    motes := shaders.decode_graphics(&raster_bytes)?
+    pipeline := gfx.RasterDesc {
+        state: gfx.PipelineDesc { depth: .Read, cull: .None, surface: .Additive },
+        vertices: gfx.VertexLayout { stride: 0, attributes: [] },
+        outputs: .Scene,
+    }
+    compute := device.create_compute_pipeline(&update)?
+    raster := match device.create_raster_pipeline(&pipeline, &motes) {
+        .Ok(pipeline) => pipeline,
+        .Err(reason) => { _ := device.release_compute_pipeline(compute); return .Err(reason) },
+    }
+    empty: []u8 = []
+    buffer := gfx.BufferDesc { size: desc.count * PARTICLE_BYTES, usage: gfx.storage_buffer() }
+    state := match device.create_buffer(&buffer, &empty) {
+        .Ok(handle) => handle,
+        .Err(reason) => {
+            _ := device.release_raster_pipeline(raster)
+            _ := device.release_compute_pipeline(compute)
+            return .Err(reason)
+        },
+    }
+    local := update.local_size[0]
+    .Ok(Field {
+        desc: desc.clone(), state: state, parameters: .None, compute: compute, raster: raster,
+        groups: (desc.count + local - 1) / local
+    })
+}
+
+fn append_vec(data: &mut []u8, v: math.Vec3, w: f32) {
+    for value in [v.x, v.y, v.z, w] { bytes.append_le(&mut data, i64(value.to_bits()), 4) }
+}
+
+fn parameters(desc: &Desc, step: &Step, view: &View) -> Result<[]u8, string> {
+    axis_length := math.length(step.axis)
+    if !axis_length.is_finite() || axis_length <= 0.0 || !finite(step.attractor) ||
+    !step.dt.is_finite() || step.dt < 0.0 || !step.time.is_finite() || !step.attraction.is_finite() ||
+    !step.swirl.is_finite() || !step.burst.is_finite() || step.burst < 0.0 {
+        return .Err("GPU particle step requires finite inputs, a nonzero axis, and nonnegative time step and impulse")
+    }
+    for component in &view.projection.m {
+        if !component.is_finite() { return .Err("GPU particle projection must be finite") }
+    }
+    projection := &view.projection.m
+    x_scale := math.length(math.vec3(projection[0], projection[4], projection[8]))
+    clip_radius := view.radius * x_scale
+    if !view.aspect.is_finite() || view.aspect <= 0.0 || !clip_radius.is_finite() || clip_radius <= 0.0 {
+        return .Err("GPU particle view requires a positive aspect ratio and projected radius")
+    }
+    for component in &view.color {
+        if !component.is_finite() || component < 0.0 { return .Err("GPU particle color must be finite and nonnegative") }
+    }
+    if view.color[3] > 1.0 { return .Err("GPU particle intensity must be at most one") }
+
+    axis := math.scale(step.axis, 1.0 / axis_length)
+    reference := if axis.x.abs() < 0.9 { math.vec3(1.0, 0.0, 0.0) } else { math.vec3(0.0, 1.0, 0.0) }
+    horizontal := math.normalize(math.sub(reference, math.scale(axis, math.dot(reference, axis))))
+    right := math.scale(horizontal, desc.extent.x)
+    up := math.scale(math.cross(axis, horizontal), desc.extent.y)
+    phase := step.time * 0.075
+    c := phase.cos()
+    s := phase.sin()
+    basis_x := math.add(math.scale(right, c), math.scale(up, s))
+    basis_y := math.add(math.scale(right, -s), math.scale(up, c))
+    basis_z := math.scale(axis, desc.extent.z)
+    span := if desc.extent.x < desc.extent.y { desc.extent.x } else { desc.extent.y }
+    influence: f32 = if span < 0.05 { 0.024 } else { span * 0.48 }
+
+    // FieldParameters in layout.glsl, in std140 order.
+    mut data: []u8 = []
+    data.reserve(PARAMETER_BYTES)
+    for value in &view.projection.m { bytes.append_le(&mut data, i64(value.to_bits()), 4) }
+    for value in &view.color { bytes.append_le(&mut data, i64(value.to_bits()), 4) }
+    append_vec(&mut data, desc.center, clip_radius)
+    append_vec(&mut data, basis_x, view.aspect)
+    append_vec(&mut data, basis_y, if step.dt > 0.125 { 0.125 } else { step.dt })
+    append_vec(&mut data, basis_z, influence)
+    append_vec(&mut data, axis, step.attraction)
+    append_vec(&mut data, step.attractor, step.swirl)
+    append_vec(&mut data, math.vec3(step.burst, 0.0, 0.0), 0.0)
+    bytes.append_le(&mut data, i64(desc.seed), 4)
+    bytes.append_le(&mut data, if step.reset { 1 } else { 0 }, 4)
+    bytes.append_le(&mut data, 0, 8)
+    .Ok(move data)
+}
+
+impl Field {
+    // Publish a small immutable snapshot between frames. Prior submissions
+    // retain their own buffer, so changing the inputs never drains the queue.
+    pub fn prepare<B: gfx.Device>(&mut self, device: &mut B, step: &Step, view: &View) -> Result<(), string> {
+        data := parameters(&self.desc, step, view)?
+        desc := gfx.BufferDesc { size: PARAMETER_BYTES, usage: gfx.uniform_buffer() }
+        snapshot := device.create_buffer(&desc, &data)?
+        match self.parameters {
+            .Some(previous) => match device.release_buffer(previous) {
+                .Ok => {},
+                .Err(reason) => { _ := device.release_buffer(snapshot); return .Err(reason) },
+            },
+            .None => {},
+        }
+        self.parameters = .Some(snapshot)
+        .Ok
+    }
+
+    // After acquiring a frame, before opening a render pass.
+    pub fn simulate<B: gfx.Device>(&self, device: &mut B) -> Result<(), string> {
+        bindings := self.bindings()?
+        device.dispatch(self.compute, [self.groups, 1, 1], &bindings)
+    }
+
+    // Inside the scene pass, after opaque geometry has filled the depth buffer.
+    pub fn draw<B: gfx.Device>(&self, device: &mut B) -> Result<(), string> {
+        draw := gfx.RasterDraw {
+            pipeline: self.raster, vertices: gfx.Buffer { id: 0 }, indices: .None,
+            first: 0, count: self.desc.count * QUAD_VERTICES, bindings: self.bindings()?
+        }
+        device.draw_raster(&draw)
+    }
+
+    fn bindings(&self) -> Result<[]gfx.Binding, string> {
+        match self.parameters {
+            .Some(snapshot) => .Ok([gfx.bind_buffer(0, self.state), gfx.bind_buffer(1, snapshot)]),
+            .None => .Err("prepare the GPU particle field before recording"),
+        }
+    }
+
+    pub fn release<B: gfx.Device>(move self, device: &mut B) -> Result<(), string> {
+        parameters := match self.parameters { .Some(buffer) => device.release_buffer(buffer), .None => .Ok }
+        state := device.release_buffer(self.state)
+        raster := device.release_raster_pipeline(self.raster)
+        compute := device.release_compute_pipeline(self.compute)
+        parameters?
+        state?
+        raster?
+        compute
+    }
+}
