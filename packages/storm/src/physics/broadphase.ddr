@@ -40,6 +40,30 @@ fn intersects(a: &Bounds, b: &Bounds) -> bool {
         a.lo.z <= b.hi.z && a.hi.z >= b.lo.z
 }
 
+fn segment_bounds(start: math.Vec3, end: math.Vec3) -> Bounds {
+    Bounds {
+        lo: math.vec3(min(start.x, end.x), min(start.y, end.y), min(start.z, end.z)),
+        hi: math.vec3(max(start.x, end.x), max(start.y, end.y), max(start.z, end.z)),
+    }
+}
+
+fn magnitude(v: math.Vec3) -> f32 { max(v.x.abs(), max(v.y.abs(), v.z.abs())) }
+
+fn inverse_step(step: f32) -> f64 { if step == 0.0 { 0.0 } else { 1.0 / f64(step) } }
+
+fn clip_axis(origin: f64, inverse: f64, lo: f32, hi: f32, slack: f64, enter: &mut f64, leave: &mut f64) -> bool {
+    low := f64(lo) - origin - slack
+    high := f64(hi) - origin + slack
+    if inverse == 0.0 { return low <= 0.0 && high >= 0.0 }
+    a := low * inverse
+    b := high * inverse
+    near := if a < b { a } else { b }
+    far := if a < b { b } else { a }
+    if near > enter { enter = near }
+    if far < leave { leave = far }
+    enter <= leave
+}
+
 fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
 
@@ -165,6 +189,63 @@ impl Tree {
         out.clear()
         bounds := Bounds { lo: lo, hi: hi }
         if valid(bounds) { self.collect(&bounds, NONE, &mut out) }
+    }
+
+    // Return the closest known fraction in [0, 1] from visit. Equal fractions
+    // remain candidates, including other shapes overlapping the start at zero.
+    pub fn cast_segment(&self, origin: math.Vec3, motion: math.Vec3, visit: &mut FnMut(i32) -> f32) {
+        if self.root == NONE || !finite(origin) || !finite(motion) { return }
+        end := math.add(origin, motion)
+        if !finite(end) { return }
+        extents := segment_bounds(origin, end)
+        root := &self.nodes[self.root].proxy
+        // Body-local projections and the reported hit fraction round to f32.
+        scale := max(max(magnitude(origin), magnitude(motion)), max(magnitude(root.lo), magnitude(root.hi)))
+        slack := f64(scale) * (32.0 / 16777216.0) + f64(f32.from_bits(1))
+        // With at most one moving axis the segment fills its bounding box.
+        if (motion.x == 0.0 && motion.y == 0.0) || (motion.x == 0.0 && motion.z == 0.0) ||
+            (motion.y == 0.0 && motion.z == 0.0) {
+            mut clipped := extents
+            mut limit: f32 = 1.0
+            mut index := self.root
+            while index != NONE {
+                node := &self.nodes[index]
+                if intersects(&node.proxy, &clipped) {
+                    if node.left != NONE { index = node.left; continue }
+                    if intersects(&node.exact, &extents) {
+                        fraction := visit(node.id)
+                        if fraction >= 0.0 && fraction < limit {
+                            limit = fraction
+                            bounds := segment_bounds(origin, math.add(origin, math.scale(motion, limit)))
+                            clipped = padded(&bounds, f32(slack))
+                        }
+                    }
+                }
+                index = self.after(index)
+            }
+            return
+        }
+        ix := inverse_step(motion.x)
+        iy := inverse_step(motion.y)
+        iz := inverse_step(motion.z)
+        mut limit: f64 = 1.0
+        mut index := self.root
+        while index != NONE {
+            node := &self.nodes[index]
+            bounds := &node.proxy
+            mut enter: f64 = 0.0
+            mut leave := limit
+            if clip_axis(f64(origin.x), ix, bounds.lo.x, bounds.hi.x, slack, &mut enter, &mut leave) &&
+                clip_axis(f64(origin.y), iy, bounds.lo.y, bounds.hi.y, slack, &mut enter, &mut leave) &&
+                clip_axis(f64(origin.z), iz, bounds.lo.z, bounds.hi.z, slack, &mut enter, &mut leave) {
+                if node.left != NONE { index = node.left; continue }
+                if intersects(&node.exact, &extents) {
+                    fraction := visit(node.id)
+                    if fraction >= 0.0 && f64(fraction) < limit { limit = f64(fraction) }
+                }
+            }
+            index = self.after(index)
+        }
     }
 
     // Find other proxies overlapping this proxy, ordered by ID. Pair caches

@@ -1,0 +1,148 @@
+capability stdio, unsafe
+
+import storm.math as math
+import storm.physics as physics
+import storm.physics.world as physics_world
+import std.array as array
+import std.math as _
+import std.time as time
+
+const SIDE: i32 = 16
+const SPACING: f32 = 4.0
+const HALF: f32 = 0.5
+const DIAGONAL_START: i32 = -2
+const DIAGONAL_END: i32 = SIDE + 1
+const LANE_SHIFT: i32 = 5
+const CLOCK: time.MonotonicClock = .Raw
+
+enum Fixture { Vertical, Forward, Reverse, Miss }
+
+struct Probe {
+    origin: math.Vec3,
+    motion: math.Vec3,
+    expected: i32,
+    fraction: f32,
+}
+
+fn grid(x: i32, y: i32, z: i32) -> math.Vec3 {
+    math.vec3(f32(x) * SPACING, f32(y) * SPACING, f32(z) * SPACING)
+}
+
+fn slot(x: i32, y: i32, z: i32) -> i32 { (x * SIDE + y) * SIDE + z }
+
+fn spherical(x: i32, y: i32, z: i32) -> bool { (x + y + z) % 2 == 0 }
+
+fn populate(world: &mut physics_world.World) -> []physics_world.BodyId {
+    mut ids: []physics_world.BodyId = []
+    ids.reserve(SIDE * SIDE * SIDE)
+    half := math.vec3(HALF, HALF, HALF)
+    for x in 0..SIDE {
+        for y in 0..SIDE {
+            for z in 0..SIDE {
+                center := grid(x, y, z)
+                body := if spherical(x, y, z) { physics.sphere(center, HALF, 0.0) } else { physics.box_body(center, half, 0.0) }
+                ids.push(world.spawn(move body))
+            }
+        }
+    }
+    ids
+}
+
+fn vertical_probes() -> []Probe {
+    mut probes: []Probe = []
+    probes.reserve(SIDE * SIDE * SIDE)
+    for x in 0..SIDE {
+        for y in 0..SIDE {
+            for z in 0..SIDE {
+                center := grid(x, y, z)
+                probes.push(Probe {
+                    origin: math.add(center, math.vec3(0.0, 1.5, 0.0)),
+                    motion: math.vec3(0.0, -SPACING, 0.0),
+                    expected: slot(x, y, z),
+                    fraction: (1.5 - HALF) / SPACING,
+                })
+            }
+        }
+    }
+    probes
+}
+
+fn diagonal_probes(fixture: Fixture) -> []Probe {
+    mut probes: []Probe = []
+    reverse := fixture == .Reverse
+    miss := fixture == .Miss
+    start := if reverse { DIAGONAL_END } else { DIAGONAL_START }
+    end := if reverse { DIAGONAL_START } else { DIAGONAL_END }
+    delta := grid(end - start, end - start, end - start)
+    distance := f32(DIAGONAL_END - DIAGONAL_START) * SPACING
+    for y in -LANE_SHIFT..(LANE_SHIFT + 1) {
+        for z in -LANE_SHIFT..(LANE_SHIFT + 1) {
+            // The miss is 1.5 m off the corresponding lane in Y. On that line
+            // y - x never comes within a box's combined 1 m X/Y half-widths.
+            lane := grid(start, start + y, start + z)
+            origin := if miss { math.add(lane, math.vec3(0.0, 1.5, 0.0)) } else { lane }
+            first := if reverse { (SIDE - 1).min(SIDE - 1 - y).min(SIDE - 1 - z) } else { 0.max(-y).max(-z) }
+            support := if spherical(first, first + y, first + z) { HALF / f32(3.0).sqrt() } else { HALF }
+            probes.push(Probe {
+                origin: origin,
+                motion: delta,
+                expected: if miss { -1 } else { slot(first, first + y, first + z) },
+                fraction: (f32((first - start).abs()) * SPACING - support) / distance,
+            })
+        }
+    }
+    probes
+}
+
+fn mix(hash: i64, value: i64) -> i64 { (16777619 * hash + value) % 4294967291 }
+
+fn percentile(samples: &[]i64, percent: i32) -> string {
+    (f64(samples[(samples.len * percent + 99) / 100 - 1]) / 1000.0).str()
+}
+
+fn measure(world: &physics_world.World, ids: &[]physics_world.BodyId, name: string, probes: &[]Probe, rounds: i32) {
+    mut samples: []i64 = []
+    samples.reserve(probes.len * rounds)
+    mut hit_count := 0
+    mut id_checksum: i64 = 17
+    mut fraction_checksum: i64 = 17
+    for probe in probes { _ := world.raycast(probe.origin, probe.motion) }
+    for _ in 0..rounds {
+        for probe in probes {
+            start := CLOCK.now_ns()
+            hit := world.raycast(probe.origin, probe.motion)
+            finish := CLOCK.now_ns()
+            assert(start >= 0 && finish >= start)
+            samples.push(finish - start)
+            match hit {
+                .Some(value) => {
+                    assert(probe.expected >= 0 && value.body == ids[probe.expected])
+                    assert(!value.started_overlapping && (value.fraction - probe.fraction).abs() < 0.000002)
+                    id_checksum = mix(id_checksum, i64(value.body.index) + 1)
+                    fraction_checksum = mix(fraction_checksum, i64(value.fraction.to_bits()).bit_and(4294967295))
+                    hit_count += 1
+                },
+                .None => {
+                    assert(probe.expected == -1)
+                    id_checksum = mix(id_checksum, 0)
+                    fraction_checksum = mix(fraction_checksum, 0)
+                },
+            }
+        }
+    }
+    array.sort(&mut samples)
+    print(name + " n=" + samples.len.str() + " median_us=" + percentile(&samples, 50) + " p95_us=" +
+        percentile(&samples, 95) + " hits=" + hit_count.str() +
+        " id_checksum=" + id_checksum.str() + " fraction_checksum=" + fraction_checksum.str())
+}
+
+fn main() -> i32 {
+    mut world := physics_world.World::new(math.vec3(0.0, 0.0, 0.0))
+    ids := populate(&mut world)
+    print("shapes=" + ids.len.str() + " clock=CLOCK_MONOTONIC_RAW resolution_ns=" + CLOCK.resolution_ns().str())
+    measure(&world, &ids, "short-vertical", &vertical_probes(), 1)
+    measure(&world, &ids, "long-diagonal-forward", &diagonal_probes(.Forward), 16)
+    measure(&world, &ids, "long-diagonal-reverse", &diagonal_probes(.Reverse), 16)
+    measure(&world, &ids, "long-diagonal-miss", &diagonal_probes(.Miss), 16)
+    0
+}

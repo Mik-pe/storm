@@ -1,0 +1,163 @@
+import ..src.math
+import ..src.math.quat
+import ..src.physics
+import ..src.physics.sweep
+import ..src.physics.world
+
+struct Shape {
+    id: world.BodyId,
+    body: physics.Body,
+    orientation: quat.Quat,
+}
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.vec3(x, y, z) }
+
+fn same(a: math.Vec3, b: math.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+fn sample(state: &mut i64, scale: f32) -> f32 {
+    state = (1664525 * state + 1013904223) % 4294967296
+    f32((state / 256) % 2049 - 1024) * (scale / 1024.0)
+}
+
+fn vector(state: &mut i64, scale: f32) -> math.Vec3 {
+    at(sample(&mut state, scale), sample(&mut state, scale), sample(&mut state, scale))
+}
+
+fn exhaustive(shapes: &[]Shape, origin: math.Vec3, motion: math.Vec3) -> Option<world.RayHit> {
+    mut best: Option<world.RayHit> = .None
+    for shape in shapes {
+        match sweep.ray_oriented(origin, motion, &shape.body, shape.orientation) {
+            .None => {},
+            .Some(hit) => {
+                match &best {
+                    .Some(previous) => {
+                        if previous.fraction < hit.fraction ||
+                        (previous.fraction == hit.fraction && previous.body.index < shape.id.index) { continue }
+                    },
+                    .None => {},
+                }
+                best = .Some(world.RayHit {
+                    body: shape.id, fraction: hit.fraction, point: hit.point, normal: hit.normal,
+                    started_overlapping: hit.started_overlapping,
+                })
+            },
+        }
+    }
+    best
+}
+
+fn check_segment(w: &world.World, shapes: &[]Shape, start: math.Vec3, end: math.Vec3) -> bool {
+    motion := math.sub(end, start)
+    actual := w.raycast(start, motion)
+    match exhaustive(shapes, start, motion) {
+        .None => {
+            assert(actual.is_none())
+            false
+        },
+        .Some(expected) => {
+            hit := actual.unwrap()
+            assert(hit.body == expected.body && hit.fraction.to_bits() == expected.fraction.to_bits())
+            assert(hit.started_overlapping == expected.started_overlapping)
+            assert(same(hit.point, expected.point) && same(hit.normal, expected.normal))
+            true
+        },
+    }
+}
+
+@test fn raycast_matches_exhaustive_oriented_geometry_in_both_directions() {
+    mut w := world.World::new(at(0.0, 0.0, 0.0))
+    mut shapes: []Shape = []
+    mut state: i64 = 918727
+    for i in 0..192 {
+        center := vector(&mut state, 12.0)
+        extent := math.add(at(0.9, 0.9, 0.9), vector(&mut state, 0.7))
+        orientation := quat.from_axis(math.add(vector(&mut state, 1.0), at(0.0, 1.5, 0.0)), sample(&mut state, 3.0))
+        body := if i % 3 == 0 { physics.sphere(center, extent.x, 0.0) } else { physics.box_body(center, extent, 0.0) }
+        id := w.spawn_rigid(body.clone(), orientation)
+        shapes.push(Shape { id: id, body: body, orientation: w.orientation(id).unwrap() })
+    }
+
+    mut hits := 0
+    mut misses := 0
+    for i in 0..384 {
+        start := vector(&mut state, 18.0)
+        end := if i % 2 == 0 { shapes[i / 2].body.position } else { vector(&mut state, 18.0) }
+        if check_segment(&w, &shapes, start, end) { hits += 1 } else { misses += 1 }
+        if check_segment(&w, &shapes, end, start) { hits += 1 } else { misses += 1 }
+    }
+    assert(hits >= 384 && misses > 0)
+
+    for axis in [at(4.0, 0.0, 0.0), at(0.0, 4.0, 0.0), at(0.0, 0.0, 4.0)] {
+        for shape in &shapes {
+            start := math.sub(shape.body.position, axis)
+            end := math.add(shape.body.position, axis)
+            assert(check_segment(&w, &shapes, start, end))
+            assert(check_segment(&w, &shapes, end, start))
+        }
+    }
+}
+
+@test fn zero_motion_reports_only_shapes_containing_the_start() {
+    zero := at(0.0, 0.0, 0.0)
+    mut w := world.World::new(zero)
+    sphere := w.spawn(physics.sphere(zero, 1.0, 0.0))
+    center := at(8.0, 0.0, 0.0)
+    orientation := quat.from_axis(at(0.0, 1.0, 0.0), 0.65)
+    box := w.spawn_rigid(physics.box_body(center, at(0.6, 0.3, 0.9), 0.0), orientation)
+    sphere_hit := w.raycast(zero, zero).unwrap()
+    assert(sphere_hit.body == sphere && sphere_hit.fraction == 0.0 && sphere_hit.started_overlapping)
+    box_hit := w.raycast(center, zero).unwrap()
+    assert(box_hit.body == box && box_hit.fraction == 0.0 && box_hit.started_overlapping)
+    boundary := w.raycast(at(1.0, 0.0, 0.0), zero).unwrap()
+    assert(boundary.body == sphere && boundary.fraction == 0.0 && !boundary.started_overlapping)
+    assert(w.raycast(at(0.9, 0.9, 0.0), zero).is_none())
+    assert(w.raycast(at(4.0, 0.0, 0.0), zero).is_none())
+}
+
+@test fn raycast_keeps_tangencies_and_segment_endpoints_inclusive() {
+    zero := at(0.0, 0.0, 0.0)
+    mut w := world.World::new(zero)
+    sphere := w.spawn(physics.sphere(zero, 1.0, 0.0))
+    box := w.spawn(physics.box_body(at(8.0, 0.0, 0.0), at(1.0, 1.0, 1.0), 0.0))
+    tangent := w.raycast(at(-2.0, 1.0, 0.0), at(4.0, 0.0, 0.0)).unwrap()
+    assert(tangent.body == sphere && tangent.fraction == 0.5 && !tangent.started_overlapping)
+    assert(same(tangent.point, at(0.0, 1.0, 0.0)) && same(tangent.normal, at(0.0, 1.0, 0.0)))
+    assert(w.raycast(at(-2.0, 1.0001, 0.0), at(4.0, 0.0, 0.0)).is_none())
+    endpoint := w.raycast(at(-2.0, 0.0, 0.0), at(1.0, 0.0, 0.0)).unwrap()
+    assert(endpoint.body == sphere && endpoint.fraction == 1.0 && same(endpoint.point, at(-1.0, 0.0, 0.0)))
+    assert(w.raycast(at(-2.0, 0.0, 0.0), at(0.9999, 0.0, 0.0)).is_none())
+    corner := w.raycast(at(6.0, 0.0, 0.0), at(2.0, 2.0, 0.0)).unwrap()
+    assert(corner.body == box && corner.fraction == 0.5 && same(corner.point, at(7.0, 1.0, 0.0)))
+}
+
+@test fn equal_fraction_prefers_the_lowest_live_slot_after_reuse() {
+    zero := at(0.0, 0.0, 0.0)
+    motion := at(8.0, 0.0, 0.0)
+    mut w := world.World::new(zero)
+    tangent := physics.sphere(at(4.0, 1.0, 0.0), 1.0, 0.0)
+    original := w.spawn(tangent.clone())
+    other := w.spawn(physics.box_body(at(5.0, 0.0, 0.0), at(1.0, 0.5, 0.5), 0.0))
+    assert(w.remove(original))
+    box_hit := w.raycast(zero, motion).unwrap()
+    assert(box_hit.body == other && box_hit.fraction == 0.5)
+    reused := w.spawn(move tangent)
+    assert(reused.index == original.index && reused.index < other.index && reused.generation != original.generation)
+    hit := w.raycast(zero, motion).unwrap()
+    assert(hit.body == reused && hit.fraction == box_hit.fraction && same(hit.normal, at(0.0, -1.0, 0.0)))
+}
+
+@test fn raycast_rejects_nonfinite_inputs_and_overflowing_segment_ends() {
+    zero := at(0.0, 0.0, 0.0)
+    huge := f32.from_bits(0x7f7fffff)
+    mut w := world.World::new(zero)
+    box := w.spawn(physics.box_body(zero, at(huge, 1.0, 1.0), 0.0))
+    assert(w.contains(box))
+    for invalid in [f32.from_bits(0x7fc00000), f32.from_bits(0x7f800000), f32.from_bits(0xff800000)] {
+        assert(w.raycast(at(invalid, 0.0, 0.0), zero).is_none())
+        assert(w.raycast(zero, at(0.0, invalid, 0.0)).is_none())
+    }
+    start := at(huge * 0.5, 0.0, 0.0)
+    finite_segment := w.raycast(start, at(huge * 0.25, 0.0, 0.0)).unwrap()
+    assert(finite_segment.body == box && finite_segment.started_overlapping)
+    assert(w.raycast(start, at(huge, 0.0, 0.0)).is_none())
+}
