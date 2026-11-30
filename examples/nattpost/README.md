@@ -63,17 +63,32 @@ läst kvittensen. Ett val får ha flera villkor. En scen utan utgående val
 
 ```sh
 dunder run --locked tools/story.ddr -- check content
+dunder run --locked tools/story.ddr -- audit content
 dunder run --locked tools/story.ddr -- show content kaj.marta
 dunder run --locked tools/story.ddr -- walk content kaj.piren kaj.marta
 dunder run --locked -- --route 2,1 --capture /tmp/marta.ppm
 dunder test --locked
 ```
 
-`check` hittar brutna länkar och räknar de slut som går att nå om man
-följer länkarna. `walk` spelar däremot från början med samma villkor och
-beslut som fönsterspelet. Kampanjtestet provar alla kombinationer som
-faktiskt kan uppstå och kontrollerar att spelaren alltid har en väg till
+`check` hittar brutna länkar och räknar de slut som nås genom länkarnas
+struktur. `audit` börjar med tomma flaggor och följer valvillkoren i
+manuset. Varje kombination av scen och satta flaggor räknas som ett
+tillstånd. Rapporten listar möjliga slut och visar scen-id och flaggor
+om alla val har spärrats eller om en väg kan fortsätta utan att nå slut.
+Rapporten visar upp till tio exempel med högst tio flaggnamn per
+exempel och räknar även resten. I båda fallen avslutas kommandot med
+status 1. Kampanjtestet använder
+samma analys och kontrollerar att varje nåbart tillstånd har en väg till
 ett av de fyra sluten. [Kampanjtest](tests/campaign.ddr)
+
+För ett eget manus anger du katalog och startscen. Standardgränsen är
+100 000 nåbara tillstånd. Om gränsen överskrids får du en diagnos om att
+analysen är ofullständig och status 1. Ange `--max-states` för att ändra
+gränsen. Använd `walk` för att provspela en viss följd av scen-id.
+
+```sh
+dunder run --locked tools/story.ddr -- audit /tmp/mitt-manus bod.dorr --max-states 20000
+```
 
 ## Använd berättelsen i ett annat spel
 

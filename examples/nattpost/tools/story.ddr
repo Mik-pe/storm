@@ -1,15 +1,25 @@
 capability filesystem, stdio
 
+import std.array
+import std.map
+import std.parse
 import storm.story
+import storm.story.audit as analysis
 import ..src.content
 import sys
+
+struct AuditOptions { start: string, limit: i32 }
+const ISSUE_EXAMPLES: i32 = 10
+const FLAG_EXAMPLES: i32 = 10
 
 fn usage() -> string {
     "Kontrollera och provspela Nattposts manus från examples/nattpost\n\n" +
     "dunder run --locked tools/story.ddr -- check KATALOG [START]\n" +
+    "dunder run --locked tools/story.ddr -- audit KATALOG [START] [--max-states N]\n" +
     "dunder run --locked tools/story.ddr -- show KATALOG NOD\n" +
     "dunder run --locked tools/story.ddr -- walk KATALOG [MÅL ...]\n\n" +
-    "check räknar strukturellt nåbara slut. show börjar med tomma flaggor.\n" +
+    "check räknar strukturellt nåbara slut. audit följer valvillkor och börjar med tomma flaggor.\n" +
+    "show visar en scen med tomma flaggor.\n" +
     "walk börjar vid " + content.START + " och följer valen med spelets villkor."
 }
 
@@ -32,6 +42,94 @@ fn check(graph: &story.Graph, start: string) -> Result<(), string> {
     print(endings.len.str() + " strukturellt nåbara slut från " + start)
     for id in &endings { print("  " + id) }
     .Ok
+}
+
+fn audit_options() -> Result<AuditOptions, string> {
+    mut start := ""
+    mut limit := analysis.DEFAULT_MAX_STATES
+    mut limit_seen := false
+    mut at := 3
+    while at < sys.arg_count() {
+        value := sys.arg(at)
+        at += 1
+        if value == "--max-states" {
+            if at >= sys.arg_count() || limit_seen { return .Err("--max-states tar ett värde och får anges en gång") }
+            parsed := parse.integer(sys.arg(at))
+            at += 1
+            if !parsed.ok || parsed.value < 1 || parsed.value > 2147483647 { return .Err("--max-states kräver ett positivt heltal") }
+            limit = i32(parsed.value)
+            limit_seen = true
+        } else {
+            if (value.len >= 2 && value[0..2] == "--") || value.len == 0 || start.len > 0 {
+                return .Err("Oväntat argument för audit: " + value)
+            }
+            start = value
+        }
+    }
+    .Ok(AuditOptions { start: if start.len == 0 { content.START } else { start }, limit: limit })
+}
+
+fn describe(preview: &analysis.Preview) -> string {
+    mut description := preview.current.clone()
+    if preview.flags.len == 0 { return description + " [inga flaggor]" }
+    mut flags := preview.flags.clone()
+    array.sort(&mut flags)
+    description += " ["
+    for i in 0..flags.len {
+        if i > 0 { description += ", " }
+        description += flags[i]
+    }
+    if preview.omitted_flags > 0 { description += " och " + preview.omitted_flags.str() + " till" }
+    description + "]"
+}
+
+fn audit(graph: &story.Graph) -> Result<(), string> {
+    opts := audit_options()?
+    report := match analysis.analyze(graph, opts.start, opts.limit) {
+        .Ok(result) => move result,
+        .Err(.UnknownStart(node)) => { return .Err("Okänd startnod " + node) },
+        .Err(.InvalidLimit) => { return .Err("--max-states kräver ett positivt heltal") },
+        .Err(.Limit(limit)) => { return .Err("Analysen är ofullständig. Gränsen på " + limit.str() + " tillstånd överskreds. Höj --max-states för att fortsätta.") },
+    }
+    mut ending_seen := map.Map<string, bool>::new()
+    mut endings: []string = []
+    mut blocked := 0
+    mut trapped := 0
+    for i in 0..report.len() {
+        match report.outcome(i) {
+            .Ending => {
+                id := report.node_id(i)
+                if ending_seen.put_new(id.clone(), true) { endings.push(move id) }
+            },
+            .Blocked => { blocked += 1 },
+            .Trapped => { trapped += 1 },
+            .Finishable => {},
+        }
+    }
+    array.sort(&mut endings)
+    print(report.len().str() + " nåbara tillstånd i " + report.node_count().str() + " av " + graph.node_count().str() + " scener från " + opts.start)
+    print(if endings.len == 1 { "1 möjligt slut" } else { endings.len.str() + " möjliga slut" })
+    for id in &endings { print("  " + id) }
+    locked := if blocked == 1 { "1 blockerat tillstånd" } else { blocked.str() + " blockerade tillstånd" }
+    other := if trapped == 1 { "1 övrigt tillstånd" } else { trapped.str() + " övriga tillstånd" }
+    print(locked + ", " + other + " utan väg till slut")
+    if blocked == 0 && trapped == 0 { return .Ok }
+    mut shown := 0
+    for outcome in [analysis.Outcome.Blocked, analysis.Outcome.Trapped] {
+        reason := if outcome == .Blocked { "alla val spärrade" } else { "ingen väg till ett slut" }
+        for i in 0..report.len() {
+            if report.outcome(i) != outcome { continue }
+            print("  " + describe(&report.preview(i, FLAG_EXAMPLES)) + " – " + reason)
+            shown += 1
+            if shown == ISSUE_EXAMPLES { break }
+        }
+        if shown == ISSUE_EXAMPLES { break }
+    }
+    remaining := blocked + trapped - shown
+    if remaining > 0 {
+        print(if remaining == 1 { "  1 ytterligare tillstånd" } else { "  " + remaining.str() + " ytterligare tillstånd" })
+    }
+    .Err("Manuset har nåbara tillstånd utan väg till ett slut.")
 }
 
 fn show(graph: &story.Graph, state: &story.State) {
@@ -91,6 +189,7 @@ fn run(command: string) -> Result<(), string> {
     graph := content.load(sys.arg(2))?
     match command {
         "check" => check(&graph, if sys.arg_count() == 4 { sys.arg(3) } else { content.START }),
+        "audit" => audit(&graph),
         "show" => {
             state := graph.start(sys.arg(3))?
             show(&graph, &state)
@@ -109,7 +208,7 @@ fn main() -> i32 {
         return 0
     }
     if count < 3 || (command == "check" && count > 4) || (command == "show" && count != 4) ||
-    (command != "check" && command != "show" && command != "walk") {
+    (command != "check" && command != "audit" && command != "show" && command != "walk") {
         _ := sys.eprint(usage())
         return 2
     }

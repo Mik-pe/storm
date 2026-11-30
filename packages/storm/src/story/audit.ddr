@@ -1,0 +1,179 @@
+import std.map
+import ..story
+
+pub const DEFAULT_MAX_STATES: i32 = 100000
+
+pub enum Outcome { Ending, Finishable, Blocked, Trapped }
+pub enum Failure { UnknownStart(string), InvalidLimit, Limit(i32) }
+pub struct Preview { current: string, flags: []string, omitted_flags: i32 }
+
+struct Position { node: i32, flag_set: i32, first_incoming: i32, outcome: Outcome }
+struct Incoming { origin: i32, next: i32 }
+struct Branch { children: [i32; 2], count: i32 }
+
+pub opaque struct Report {
+    positions: []Position,
+    node_ids: []string,
+    flag_names: []string,
+    branches: []Branch,
+    flag_height: i32,
+    reachable_nodes: i32,
+}
+
+impl Report {
+    pub fn len(&self) -> i32 { self.positions.len }
+    pub fn node_count(&self) -> i32 { self.reachable_nodes }
+
+    pub fn outcome(&self, index: i32) -> Outcome { self.positions[index].outcome }
+    pub fn node_id(&self, index: i32) -> string { self.node_ids[self.positions[index].node].clone() }
+
+    pub fn snapshot(&self, index: i32) -> story.Snapshot {
+        preview := self.preview(index, self.branches[self.positions[index].flag_set].count)
+        story.Snapshot { current: move preview.current, flags: move preview.flags }
+    }
+
+    pub fn preview(&self, index: i32, max_flags: i32) -> Preview {
+        p := &self.positions[index]
+        mut flags: []string = []
+        collect(&self.branches, &self.flag_names, p.flag_set, self.flag_height, 0, max_flags, &mut flags)
+        omitted := self.branches[p.flag_set].count - flags.len
+        Preview { current: self.node_id(index), flags: move flags, omitted_flags: omitted }
+    }
+}
+
+// Interning the pairs gives each persistent flag set an exact, constant-size
+// identity. A choice that changes one flag shares the other tree branches.
+// Index 0 is an empty subtree and index 1 is a set flag at a leaf.
+struct FlagSets { branches: []Branch, interned: map.Map<u64, i32>, height: i32 }
+
+fn pair(left: i32, right: i32) -> u64 { u64(left).shl(32).bit_or(u64(right)) }
+
+fn contains(sets: &FlagSets, start: i32, flag: i32) -> bool {
+    mut root := start
+    mut level := sets.height
+    while level > 0 && root != 0 {
+        level -= 1
+        root = sets.branches[root].children[flag.shr(level).bit_and(1)]
+    }
+    root != 0
+}
+
+fn include(sets: &mut FlagSets, root: i32, height: i32, flag: i32) -> i32 {
+    if height == 0 { return 1 }
+    level := height - 1
+    arm := flag.shr(level).bit_and(1)
+    mut children := sets.branches[root].children
+    children[arm] = include(&mut sets, children[arm], level, flag)
+    key := pair(children[0], children[1])
+    match sets.interned.get(key) {
+        .Some(existing) => existing,
+        .None => {
+            index := sets.branches.len
+            sets.interned.put(key, index)
+            count := sets.branches[children[0]].count + sets.branches[children[1]].count
+            sets.branches.push(Branch { children: children, count: count })
+            index
+        },
+    }
+}
+
+fn collect(branches: &[]Branch, names: &[]string, root: i32, height: i32, base: i32, max_flags: i32, flags: &mut []string) {
+    if root == 0 || flags.len >= max_flags { return }
+    if height == 0 { flags.push(names[base].clone()); return }
+    level := height - 1
+    branch := &branches[root].children
+    collect(branches, names, branch[0], level, base, max_flags, &mut flags)
+    collect(branches, names, branch[1], level, base + i32(1).shl(level), max_flags, &mut flags)
+}
+
+fn enabled(sets: &FlagSets, flags: i32, choice: &story.Choice) -> bool {
+    for flag in &choice.requires { if !contains(sets, flags, flag) { return false } }
+    for flag in &choice.sets { if contains(sets, flags, flag) { return false } }
+    true
+}
+
+fn position(node: i32, flags: i32) -> Position {
+    Position { node: node, flag_set: flags, first_incoming: -1, outcome: .Blocked }
+}
+
+fn propagate(positions: &mut []Position, incoming: &[]Incoming, pending: &mut []i32) {
+    mut head := 0
+    while head < pending.len {
+        mut edge := positions[pending[head]].first_incoming
+        head += 1
+        while edge >= 0 {
+            from := incoming[edge].origin
+            if positions[from].outcome == .Trapped {
+                positions[from].outcome = .Finishable
+                pending.push(from)
+            }
+            edge = incoming[edge].next
+        }
+    }
+}
+
+// Starts with no flags and follows legal manuscript choices. The report owns
+// its IDs and outcomes. An exceeded limit returns no partial report.
+pub fn analyze(graph: &story.Graph, start: string, max_states: i32) -> Result<Report, Failure> {
+    if max_states < 1 { return .Err(.InvalidLimit) }
+    first := match graph.index(start) { .Some(index) => index, .None => { return .Err(.UnknownStart(start.clone())) } }
+    mut highest := graph.flag_count() - 1
+    mut height := 0
+    while highest > 0 { height += 1; highest = highest.shr(1) }
+    mut sets := FlagSets {
+        branches: [Branch { children: [0, 0], count: 0 }, Branch { children: [0, 0], count: 1 }],
+        interned: map.Map<u64, i32>::new(), height: height
+    }
+    mut visited := map.Map<u64, i32>::new()
+    visited.put(pair(first, 0), 0)
+    mut positions: []Position = [position(first, 0)]
+    mut nodes: []bool = []
+    nodes.reserve(graph.node_count())
+    for _ in 0..graph.node_count() { nodes.push(false) }
+    mut reachable_nodes := 0
+    mut incoming: []Incoming = []
+    mut endings: []i32 = []
+    mut head := 0
+    while head < positions.len {
+        current := positions[head].node
+        flags := positions[head].flag_set
+        if !nodes[current] { nodes[current] = true; reachable_nodes += 1 }
+        node := graph.node(current)
+        if node.choices.len == 0 {
+            positions[head].outcome = .Ending
+            endings.push(head)
+        }
+        for choice in &node.choices {
+            if !enabled(&sets, flags, &choice) { continue }
+            positions[head].outcome = .Trapped
+            mut next_flags := flags
+            for flag in &choice.sets { next_flags = include(&mut sets, next_flags, height, flag) }
+            key := pair(choice.target, next_flags)
+            target := match visited.get(key) {
+                .Some(existing) => existing,
+                .None => {
+                    if positions.len == max_states { return .Err(.Limit(max_states)) }
+                    number := positions.len
+                    visited.put(key, number)
+                    positions.push(position(choice.target, next_flags))
+                    number
+                },
+            }
+            incoming.push(Incoming { origin: head, next: positions[target].first_incoming })
+            positions[target].first_incoming = incoming.len - 1
+        }
+        head += 1
+    }
+
+    propagate(&mut positions, &incoming, &mut endings)
+    mut node_ids: []string = []
+    node_ids.reserve(graph.node_count())
+    for i in 0..graph.node_count() { node_ids.push(graph.node(i).id.clone()) }
+    mut names: []string = []
+    names.reserve(graph.flag_count())
+    for i in 0..graph.flag_count() { names.push(graph.flag_name(i)) }
+    .Ok(Report {
+        positions: move positions, node_ids: move node_ids, flag_names: move names,
+        branches: move sets.branches, flag_height: height, reachable_nodes: reachable_nodes
+    })
+}

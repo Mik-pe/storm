@@ -2,29 +2,9 @@ capability filesystem
 
 import std.map
 import storm.story
+import storm.story.audit
 import storm.story.save
 import ..src.content
-
-struct Edge { from_state: i32, to_state: i32 }
-
-fn identify(snapshot: &story.Snapshot) -> string {
-    mut key := snapshot.current.clone()
-    for flag in &snapshot.flags { key += "/" + flag }
-    key
-}
-
-fn remember(known: &mut map.Map<string, i32>, pending: &mut []story.Snapshot, move snapshot: story.Snapshot) -> i32 {
-    key := identify(&snapshot)
-    match known.get(key) {
-        .Some(index) => index,
-        .None => {
-            index := pending.len
-            known.put(move key, index)
-            pending.push(move snapshot)
-            index
-        },
-    }
-}
 
 fn early_flags(graph: &story.Graph, state: &story.State) -> i32 {
     (if state.flag(graph, "vittne") { 1 } else { 0 }) +
@@ -51,73 +31,71 @@ fn ending(graph: &story.Graph, state: &story.State, id: string) -> i32 {
     }
 }
 
-fn resume(graph: &story.Graph, state: &story.State) -> story.State {
+fn verify_saved_choices(graph: &story.Graph, state: &story.State) {
     data := save.encode(content.CAMPAIGN, graph, state).unwrap()
     restored := save.decode(content.CAMPAIGN, graph, data).unwrap()
-    assert(identify(&state.snapshot(graph)) == identify(&restored.snapshot(graph)))
-    restored
+    assert(state.position() == restored.position())
+    node := graph.node(state.position())
+    for flag in &state.snapshot(graph).flags { assert(restored.flag(graph, flag)) }
+    for choice in 0..node.choices.len { assert(state.available(graph, choice) == restored.available(graph, choice)) }
 }
 
 @test fn shipped_campaign_can_be_finished_from_every_reachable_position() {
     graph := content.load("content").unwrap()
-    mut states: []story.Snapshot = []
-    mut known := map.Map<string, i32>::new()
-    first := graph.start(content.START).unwrap()
-    _ := remember(&mut known, &mut states, first.snapshot(&graph))
-
-    mut chapters: []bool = []
-    for _ in 0..graph.node_count() { chapters.push(false) }
+    report := audit.analyze(&graph, content.START, audit.DEFAULT_MAX_STATES).unwrap()
+    assert(report.node_count() == graph.node_count())
     mut crossings: [bool; 8] = [false; 8]
     mut ending_seen: [bool; 4] = [false; 4]
-    mut endings: []i32 = []
-    mut edges: []Edge = []
-    mut index := 0
-    while index < states.len {
-        state := graph.restore(&states[index]).unwrap()
-        node := graph.node(state.position())
-        chapters[state.position()] = true
-        if node.id == "sund.start" { crossings[early_flags(&graph, &state)] = true }
-        if node.choices.len == 0 {
-            result := ending(&graph, &state, node.id)
+    for i in 0..report.len() {
+        outcome := report.outcome(i)
+        assert(outcome == .Ending || outcome == .Finishable)
+        id := report.node_id(i)
+        if outcome == .Ending {
+            state := graph.restore(&report.snapshot(i)).unwrap()
+            result := ending(&graph, &state, id)
             assert(result >= 0)
             ending_seen[result] = true
-            endings.push(index)
-        } else {
-            // Continue through the actual save format at the two deciding junctions.
-            mut continued := false
-            for choice in 0..node.choices.len {
-                if !state.available(&graph, choice) { continue }
-                mut next := if node.id == "sund.start" || node.id == "gryning.start" { resume(&graph, &state) }
-                else { graph.restore(&states[index]).unwrap() }
-                assert(next.choose(&graph, choice).is_ok())
-                destination := remember(&mut known, &mut states, next.snapshot(&graph))
-                edges.push(Edge { from_state: index, to_state: destination })
-                continued = true
-            }
-            assert(continued)
         }
-        index += 1
+        if id == "sund.start" || id == "gryning.start" {
+            state := graph.restore(&report.snapshot(i)).unwrap()
+            verify_saved_choices(&graph, &state)
+            if id == "sund.start" { crossings[early_flags(&graph, &state)] = true }
+        }
     }
-
-    for visited in chapters { assert(visited) }
     for crossed in crossings { assert(crossed) }
     for reached in ending_seen { assert(reached) }
+}
 
-    // A reachable cycle with no exit would pass the outgoing-choice check.
-    mut finishable: []bool = []
-    for _ in 0..states.len { finishable.push(false) }
-    for index in endings { finishable[index] = true }
-    mut changed := true
-    while changed {
-        changed = false
-        for edge in &edges {
-            if !finishable[edge.from_state] && finishable[edge.to_state] {
-                finishable[edge.from_state] = true
-                changed = true
-            }
+fn snapshot_key(snapshot: &story.Snapshot) -> string {
+    mut key := snapshot.current.clone()
+    for flag in &snapshot.flags { key += "/" + flag }
+    key
+}
+
+@test fn manuscript_audit_matches_every_reachable_state_from_normal_play() {
+    graph := content.load("content").unwrap()
+    report := audit.analyze(&graph, content.START, audit.DEFAULT_MAX_STATES).unwrap()
+    mut expected := map.Map<string, bool>::new()
+    for i in 0..report.len() { assert(expected.put_new(snapshot_key(&report.snapshot(i)), true)) }
+
+    initial := graph.start(content.START).unwrap().snapshot(&graph)
+    mut seen := map.Map<string, bool>::new()
+    seen.put(snapshot_key(&initial), true)
+    mut pending: []story.Snapshot = [move initial]
+    mut head := 0
+    while head < pending.len {
+        assert(expected.get(snapshot_key(&pending[head])).unwrap_or(false))
+        state := graph.restore(&pending[head]).unwrap()
+        for choice in 0..graph.node(state.position()).choices.len {
+            if !state.available(&graph, choice) { continue }
+            mut successor := graph.restore(&pending[head]).unwrap()
+            assert(successor.choose(&graph, choice).is_ok())
+            snapshot := successor.snapshot(&graph)
+            if seen.put_new(snapshot_key(&snapshot), true) { pending.push(move snapshot) }
         }
+        head += 1
     }
-    for can_finish in finishable { assert(can_finish) }
+    assert(pending.len == report.len())
 }
 
 @test fn without_saved_decisions_the_shortcuts_and_special_endings_are_closed() {
@@ -132,4 +110,59 @@ fn resume(graph: &story.Graph, state: &story.State) -> story.State {
         }
         assert(state.position() == graph.index(start).unwrap() && state.snapshot(&graph).flags.len == 0)
     }
+}
+
+@test fn manuscript_audit_finds_flag_locks_and_cycles_without_miscounting_endings() {
+    source := story.Source {
+        name: "audit.story", text: "@ start\n> end | Open\n> locked | Shut | +seal\n> loop | Enter\n" +
+        "@ locked\n> end | Shut again | +seal\n@ loop\n> loop | Stay\n@ end\n@ unseen\n"
+    }
+    graph := story.compile(&[source]).unwrap()
+    result := audit.analyze(&graph, "start", 4).unwrap()
+    assert(result.len() == 4 && result.node_count() == 4)
+    for i in 0..result.len() {
+        outcome := result.outcome(i)
+        snapshot := result.snapshot(i)
+        state := graph.restore(&snapshot).unwrap()
+        match snapshot.current {
+            "start" => assert(outcome == .Finishable && state.available(&graph, 0)),
+            "end" => assert(outcome == .Ending),
+            "locked" => assert(outcome == .Blocked && state.flag(&graph, "seal") && !state.available(&graph, 0)),
+            "loop" => assert(outcome == .Trapped && state.available(&graph, 0)),
+            _ => assert(false),
+        }
+    }
+    match audit.analyze(&graph, "start", 3) {
+        .Err(.Limit(maximum)) => assert(maximum == 3),
+        _ => assert(false),
+    }
+}
+
+@test fn different_flag_orders_merge_into_the_same_reachable_state() {
+    source := story.Source {
+        name: "merge.story", text: "@ start\n> a | One | +alpha\n> b | Two | +beta\n" +
+        "@ a\n> finish | Finish | +beta\n@ b\n> finish | Finish | +alpha\n@ finish\n> end | Pass | ?alpha | ?beta\n@ end\n"
+    }
+    graph := story.compile(&[source]).unwrap()
+    result := audit.analyze(&graph, "start", 5).unwrap()
+    assert(result.len() == 5 && result.node_count() == 5)
+    last := graph.restore(&result.snapshot(4)).unwrap()
+    assert(last.position() == graph.index("end").unwrap())
+    assert(last.flag(&graph, "alpha") && last.flag(&graph, "beta"))
+}
+
+fn report_with_many_flags() -> audit.Report {
+    source := story.Source {
+        name: "flags.story", text: "@ start\n> end | Finish | +a | +b | +c | +d | +e | +f | +g | +h | +i | +j | +k | +l\n@ end\n"
+    }
+    graph := story.compile(&[source]).unwrap()
+    audit.analyze(&graph, "start", 2).unwrap()
+}
+
+@test fn reports_hold_stable_ids_and_support_bounded_flag_examples() {
+    report := report_with_many_flags()
+    clipped := report.preview(1, 10)
+    assert(report.outcome(1) == .Ending && report.node_id(1) == "end")
+    assert(clipped.current == "end" && clipped.flags.len == 10 && clipped.omitted_flags == 2)
+    assert(report.snapshot(1).flags.len == 12)
 }
