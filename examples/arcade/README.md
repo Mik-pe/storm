@@ -46,8 +46,8 @@ Använd värdet med `--game ID --tick N --capture bild.ppm`.
 ## Banor
 
 `--game ID --level FIL` läser en egen textbana till Signal Snake,
-Signal Leap, Parcel Works eller Prism Breakout. Beacon läser i stället
-ett Storm-dokument med namngivna spelobjekt. Relativa sökvägar utgår från
+Signal Leap, Parcel Works eller Prism Breakout. Beacon och Marble läser
+Storm-dokument med spelroller och kollisionsformer. Relativa sökvägar utgår från
 katalogen där programmet startar. De medföljande banorna byggs in i
 binären. Rally och Vindöar bygger banorna från koordinater i Dunder.
 [Filformat, tecken och redigering i Studio](banor.md)
@@ -55,7 +55,38 @@ binären. Rally och Vindöar bygger banorna från koordinater i Dunder.
 ```sh
 dunder run --locked -- --game sokoban --level levels/parcel-dispatch.txt
 dunder run --locked -- --game beacon --level levels/beacon.storm.json
+dunder run --locked -- --game marble --level levels/marble.storm.json
 ```
+
+## Egna knappar och inspelade omgångar
+
+Rostrally, Vindöar och Night Orchard kan byta knapp för en handling med
+`--bind handling=knapp`. Upprepa flaggan för fler handlingar. Varje
+ombindning ersätter handlingens standardknappar.
+
+| Spel | Handlingsnamn |
+| --- | --- |
+| Rostrally | `forward`, `backward`, `left`, `right`, `assist` (handbroms) |
+| Vindöar | `forward`, `backward`, `left`, `right`, `assist` (boost) |
+| Night Orchard | `beacon`, `bramble`, `left`, `right`, `up`, `down`, `plant`, `start`, `click` |
+
+Använd till exempel `G`, `Up`, `Enter`, `Space`, `mouse-left` eller
+`mouse-right` som knapp. R, Q och Esc styr fortfarande omstart, paus och
+avslut.
+
+```sh
+dunder run --locked -- --game rally --bind forward=G --record /tmp/rally.actions
+dunder run --locked -- --game rally --replay /tmp/rally.actions --capture /tmp/rally.ppm
+dunder run --locked -- --game defense --bind click=mouse-right
+```
+
+`--record` sparar senaste omgången när spelet stängs. Inspelningen
+börjar från spelstart. R börjar om från första tick, och paus lägger
+inga spelsteg på bandet. I Night Orchard
+ingår klick på spelets omstartsknapp i inspelningen. Klick lagras som
+ruta eller spelval så samma omgång kan spelas upp vid en annan
+fönsterstorlek. `--replay` kör inspelningen från spelstart före visning.
+Ange `--tick N` för att stanna efter N spelsteg i inspelningen.
 
 ## Verifiera
 

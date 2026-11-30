@@ -2,12 +2,14 @@ import gfx
 import storm.app
 import storm.app.canvas
 import storm.draw2d
+import storm.input.actions
 import storm.text
 import storm.ui
 import storm.ui.layout as ui_layout
 import std.math as _
 import .controls
 import .defense.rules
+import .defense.input as command
 
 const NIGHT: ui.Color = ui.Color { r: 0.09, g: 0.13, b: 0.11, a: 1.0 }
 const PANEL: ui.Color = ui.Color { r: 0.13, g: 0.18, b: 0.15, a: 1.0 }
@@ -47,30 +49,50 @@ fn tile_at(l: &Layout, x: f32, y: f32) -> i32 {
     rules.cell(i32((x - l.board.x) / l.cell), i32((y - l.board.y) / l.cell))
 }
 
-pub struct Game { state: rules.State, width: f32, height: f32, hover: i32, alpha: f32 }
-
-pub fn new() -> Game {
-    Game { state: rules.new(), width: 960.0, height: 600.0, hover: -1, alpha: 1.0 }
+pub struct Game {
+    state: rules.State, width: f32, height: f32, hover: i32, alpha: f32,
+    bindings: [actions.Binding; 9], recording: actions.Recording<command.Intent>, custom_controls: bool,
 }
 
-pub fn click(game: &mut Game, px: f32, py: f32) {
+pub fn new() -> Game {
+    Game { state: rules.new(), width: 960.0, height: 600.0, hover: -1, alpha: 1.0,
+        bindings: command.bindings(), recording: actions.Recording<command.Intent>::new(), custom_controls: false }
+}
+
+impl Game {
+    pub fn rebind(&mut self, action: command.Action, button: actions.Button) {
+        self.bindings[i32(action)] = actions.Binding::new(button)
+        self.custom_controls = true
+    }
+
+    pub fn apply(&mut self, intent: &command.Intent) {
+        command.apply(&mut self.state, intent)
+        rules.step(&mut self.state)
+    }
+}
+
+fn hit_target(game: &Game, px: f32, py: f32) -> Option<command.Target> {
     l := layout(game.width, game.height)
-    p := match l.view.unproject(px, py) { .Some(point) => point, .None => { return } }
+    p := match l.view.unproject(px, py) { .Some(point) => point, .None => { return .None } }
     x := p[0]
     y := p[1]
-    if l.reset.contains(x, y) { game.state = rules.new(); return }
-    if game.state.phase == .Won || game.state.phase == .Lost { return }
-    if l.start.contains(x, y) { rules.start(&mut game.state); return }
-    if l.beacon.contains(x, y) { game.state.tool = .Beacon; return }
-    if l.bramble.contains(x, y) { game.state.tool = .Bramble; return }
-    rules.plant(&mut game.state, tile_at(&l, x, y))
+    if l.reset.contains(x, y) { return .Some(.Restart) }
+    if l.start.contains(x, y) { return .Some(.Start) }
+    if l.beacon.contains(x, y) { return .Some(.Beacon) }
+    if l.bramble.contains(x, y) { return .Some(.Bramble) }
+    tile := tile_at(&l, x, y)
+    if tile >= 0 { return .Some(.Tile(tile)) }
+    .None
 }
 
 impl canvas.Game for Game {
     fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
     fn hud(&self) -> app.Hud { .Text }
     fn font_raster_size(&self) -> f32 { 50.0 }
-    fn restart(&mut self) { self.state = rules.new() }
+    fn restart(&mut self) {
+        self.state = rules.new()
+        self.recording.restart()
+    }
     fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
         self.width = f32(frame.width)
         self.height = f32(frame.height)
@@ -81,15 +103,16 @@ impl canvas.Game for Game {
         }
     }
     fn fixed_update(&mut self, input: &gfx.Input) {
-        rules.keys(&mut self.state, input)
-        if input.button_hit(.Left) { click(&mut self, input.mouse.x, input.mouse.y) }
-        rules.step(&mut self.state)
+        mut intent := command.resolve(&self.bindings, input)
+        if self.bindings[i32(command.Action.Click)].hit(input) { intent.aim(hit_target(self, input.mouse.x, input.mouse.y)) }
+        self.recording.record(intent)
+        self.apply(&intent)
     }
     fn interpolate(&mut self, alpha: f32) { self.alpha = alpha }
     fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
         canvas.rect(0.0, 0.0, frame.width, frame.height, &NIGHT)
         l := layout(frame.width, frame.height)
-        draw(&mut canvas, atlas, &l, &self.state, self.hover, self.alpha, frame.paused)
+        draw(&mut canvas, atlas, &l, &self.state, self.hover, self.alpha, frame.paused, self.custom_controls)
         .Idle
     }
 }
@@ -214,7 +237,7 @@ fn selection(canvas: &mut ui.Canvas, l: &Layout, state: &rules.State, tile: i32,
     }
 }
 
-fn card(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, b: &ui_layout.Rect, state: &rules.State, tool: rules.Tool) {
+fn card(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, b: &ui_layout.Rect, state: &rules.State, tool: rules.Tool, custom_controls: bool) {
     active := state.tool == tool
     accent := if tool == .Beacon { AMBER } else { LEAF }
     fill := if active { MOSS } else { PANEL }
@@ -222,7 +245,8 @@ fn card(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, b: &ui_layout.Re
     if active { rect(&mut canvas, l, &ui_layout.rect(b.x, b.y + 10.0, 4.0, b.h - 20.0), 2.0, &accent) }
     plant_glyph(&mut canvas, l, [b.x + 34.0, b.y + b.h * 0.53], tool, false)
     l.view.text(&mut canvas, atlas, if tool == .Beacon { "Scent beacon" } else { "Bramble snare" }, b.x + 65.0, b.y + 14.0, 19.0, &CREAM)
-    l.view.text(&mut canvas, atlas, if tool == .Beacon { "Repels pests  ·  [E]" } else { "Slows pests  ·  [F]" },
+    l.view.text(&mut canvas, atlas, if tool == .Beacon { if custom_controls { "Repels pests" } else { "Repels pests  ·  [E]" } }
+        else { if custom_controls { "Slows pests" } else { "Slows pests  ·  [F]" } },
         b.x + 65.0, b.y + 47.0, 12.0, &FADE)
     l.view.text(&mut canvas, atlas, rules.cost(tool).str(), b.x + b.w - 38.0, b.y + 17.0, 19.0, &accent)
 }
@@ -240,7 +264,7 @@ fn hint(state: &rules.State) -> string {
     }
 }
 
-fn draw(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, state: &rules.State, hover: i32, alpha: f32, paused: bool) {
+fn draw(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, state: &rules.State, hover: i32, alpha: f32, paused: bool, custom_controls: bool) {
     l.view.text(&mut canvas, atlas, "GARDEN DEFENSE", 28.0, 16.0, 11.0, &FADE)
     l.view.text(&mut canvas, atlas, "Night Orchard", 26.0, 33.0, 50.0, &CREAM)
     if l.wide { l.view.text(&mut canvas, atlas, "Guide the orchard through three waves.", 29.0, 98.0, 14.0, &FADE) }
@@ -273,8 +297,8 @@ fn draw(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, state: &rules.St
     }
     for pest in &state.pests { pest_sprite(&mut canvas, l, pest, alpha) }
     if l.wide { l.view.text(&mut canvas, atlas, "PLANTING BENCH", 810.0, 146.0, 12.0, &FADE) }
-    card(&mut canvas, atlas, l, &l.beacon, state, .Beacon)
-    card(&mut canvas, atlas, l, &l.bramble, state, .Bramble)
+    card(&mut canvas, atlas, l, &l.beacon, state, .Beacon, custom_controls)
+    card(&mut canvas, atlas, l, &l.bramble, state, .Bramble, custom_controls)
     side_x: f32 = if l.wide { 810.0 } else { 28.0 }
     notice_y: f32 = if l.wide { 409.0 } else { 590.0 }
     if state.phase == .Planning || state.phase == .Incoming {
@@ -290,7 +314,7 @@ fn draw(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, state: &rules.St
     start_text := if can_start { NIGHT } else { FADE }
     start_caption := if paused { "Paused   [Q to resume]" } else {
         match state.phase {
-            .Planning => if state.wave == 1 { "Start first wave   [Space]" } else { "Start next wave   [Space]" },
+            .Planning => if custom_controls { "Start wave" } else if state.wave == 1 { "Start first wave   [Space]" } else { "Start next wave   [Space]" },
             .Incoming => "Wave " + state.wave.str() + " underway",
             .Won => state.repelled.str() + " pests repelled",
             .Lost => "The garden closed",
@@ -313,28 +337,28 @@ fn draw(canvas: &mut ui.Canvas, atlas: &text.Atlas, l: &Layout, state: &rules.St
 }
 
 // Set up each wave with ordinary aim, tool and planting inputs.
-fn replay(tick: i32, start: i32, order: string) -> gfx.Input {
-    mut input := gfx.Input::empty()
+fn replay(tick: i32, start: i32, order: string) -> command.Intent {
+    mut intent := command.Intent::empty()
     offset := tick - start
-    if offset < 0 || offset % 2 != 0 { return input }
+    if offset < 0 || offset % 2 != 0 { return intent }
     keys := order.bytes()
     index := offset / 2
-    if index >= keys.len { return input }
-    key: gfx.Key = match keys[index] {
+    if index >= keys.len { return intent }
+    action: command.Action = match keys[index] {
         108 => .Left,
         114 => .Right,
         117 => .Up,
         100 => .Down,
-        66 => .E,
-        83 => .F,
-        115 => .Space,
-        _ => .Enter,
+        66 => .Beacon,
+        83 => .Bramble,
+        115 => .Start,
+        _ => .Plant,
     }
-    input.pressed = gfx.key_bit(key)
-    input
+    intent.press(action)
+    intent
 }
 
-pub fn demo(tick: i32) -> gfx.Input {
+pub fn demo(tick: i32) -> command.Intent {
     if tick <= 36 { return replay(tick, 20, "erueSlues") }
     if tick <= 480 { return replay(tick, 460, "Brrrderddes") }
     replay(tick, 956, "SllluuueBrrdderrdes")

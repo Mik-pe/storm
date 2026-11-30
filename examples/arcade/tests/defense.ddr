@@ -1,6 +1,8 @@
 import gfx
 import storm.app.canvas as _
 import ..src.defense
+import ..src.defense.input as orchard
+import ..src.replay
 import ..src.defense.rules
 
 fn key(key: gfx.Key) -> gfx.Input {
@@ -47,30 +49,84 @@ fn key(key: gfx.Key) -> gfx.Input {
     game.fixed_update(&key(.Space))
     for tick in 0..1800 { game.fixed_update(&gfx.Input::empty()) }
     assert(game.state.phase == .Lost && game.state.harvest == 0 && game.state.repelled == 0)
-    game.fixed_update(&key(.R))
+    game.restart()
     assert(game.state.phase == .Planning && game.state.wave == 1 && game.state.harvest == 10 && game.state.seeds == 96)
 }
 
-@test fn real_time_key_replay_protects_orchard_across_three_waves() {
+@test fn rebound_commands_and_replay_protect_the_orchard_across_three_waves() {
     mut game := defense.new()
-    for tick in 0..500 {
-        game.fixed_update(&defense.demo(tick))
-        if tick == 90 { assert(game.state.pests.len > 0 && game.state.harvest == 10 && game.state.phase == .Incoming) }
+    mut rebound := defense.new()
+    mut playback := defense.new()
+    commands: [orchard.Action; 8] = [.Beacon, .Bramble, .Left, .Right, .Up, .Down, .Plant, .Start]
+    defaults: [gfx.Key; 8] = [.E, .F, .Left, .Right, .Up, .Down, .Enter, .Space]
+    alternate: [gfx.Key; 8] = [.C, .T, .A, .D, .W, .S, .G, .Z]
+    for i in 0..commands.len { rebound.rebind(commands[i], .Key(alternate[i])) }
+    rebound.recording.begin()
+    for tick in 0..1800 {
+        intent := defense.demo(tick)
+        mut standard := gfx.Input::empty()
+        mut custom := gfx.Input::empty()
+        for i in 0..commands.len {
+            if intent.hit(commands[i]) {
+                standard.pressed = standard.pressed.bit_or(gfx.key_bit(defaults[i]))
+                custom.pressed = custom.pressed.bit_or(gfx.key_bit(alternate[i]))
+            }
+        }
+        game.fixed_update(&standard)
+        rebound.fixed_update(&custom)
+        if tick == 90 { assert(rebound.state.pests.len > 0 && rebound.state.harvest == 10 && rebound.state.phase == .Incoming) }
+        if tick == 499 { assert(rebound.state.wave == 2 && rebound.state.towers.len == 5) }
     }
-    assert(game.state.wave == 2 && game.state.towers.len == 5)
-    for tick in 500..1800 { game.fixed_update(&defense.demo(tick)) }
+    source := replay.encode("defense", &rebound.recording, orchard.replay_token).unwrap()
+    tape := replay.decode(source, "defense", orchard.read_token).unwrap()
+    assert(tape.len == 1800)
+    for intent in &tape { playback.apply(intent) }
     assert(game.state.phase == .Won && game.state.harvest == 10 && game.state.repelled == 36)
+    assert(rebound.state.phase == .Won && rebound.state.harvest == game.state.harvest && rebound.state.repelled == game.state.repelled)
+    assert(playback.state.phase == .Won && playback.state.harvest == game.state.harvest && playback.state.repelled == game.state.repelled)
     assert(game.state.wave == 3 && game.state.towers.len == 8)
+    assert(rebound.state.towers.len == game.state.towers.len && playback.state.towers.len == game.state.towers.len)
+    for i in 0..game.state.towers.len {
+        assert(game.state.towers[i].tile == rebound.state.towers[i].tile)
+        assert(game.state.towers[i].tile == playback.state.towers[i].tile)
+    }
 }
 
-@test fn narrow_pointer_selects_tool_and_places_on_visible_tile() {
+fn pointer(button: gfx.Button, x: f32, y: f32) -> gfx.Input {
+    mut input := gfx.Input::empty()
+    input.mouse.pressed = gfx.button_bit(button)
+    input.mouse.x = x
+    input.mouse.y = y
+    input
+}
+
+@test fn pointer_binding_records_tool_and_cell_across_viewport_changes() {
     mut game := defense.new()
+    mut remapped := defense.new()
+    mut playback := defense.new()
+    remapped.rebind(.Click, .Pointer(.Right))
+    game.recording.begin()
+    remapped.recording.begin()
     frame := gfx.Frame { width: 620, height: 730, scale: 1.0, time: 0.0, closed: false, resized: true, input: gfx.Input::empty() }
     game.sample(&frame, 0.0, false)
-    defense.click(&mut game, 415.0, 526.0)
-    assert(game.state.tool == .Bramble)
-    defense.click(&mut game, 239.5, 302.5)
-    assert(game.state.towers.len == 1 && game.state.towers[0].tile == 40 && game.state.seeds == 72)
+    remapped.sample(&frame, 0.0, false)
+    remapped.fixed_update(&pointer(.Left, 415.0, 526.0))
+    assert(remapped.state.tool == .Beacon)
+    remapped.recording.restart()
+    game.fixed_update(&pointer(.Left, 415.0, 526.0))
+    remapped.fixed_update(&pointer(.Right, 415.0, 526.0))
+    game.fixed_update(&pointer(.Left, 239.5, 302.5))
+    remapped.fixed_update(&pointer(.Right, 239.5, 302.5))
+    game.fixed_update(&pointer(.Left, 75.0, 651.0))
+    remapped.fixed_update(&pointer(.Right, 75.0, 651.0))
+    ordinary := replay.encode("defense", &game.recording, orchard.replay_token).unwrap()
+    custom := replay.encode("defense", &remapped.recording, orchard.replay_token).unwrap()
+    assert(ordinary == custom)
+    tape := replay.decode(custom, "defense", orchard.read_token).unwrap()
+    for intent in &tape { playback.apply(intent) }
+    assert(playback.state.towers.len == 1 && playback.state.towers[0].tile == 40)
+    assert(playback.state.towers[0].tool == .Bramble && playback.state.seeds == 72)
+    assert(playback.state.phase == .Incoming && playback.state.pests.len == 1)
 }
 
 @test fn bramble_slow_changes_actual_travel() {

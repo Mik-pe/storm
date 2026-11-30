@@ -1,9 +1,17 @@
+import gfx
+import storm.input.actions
 import std.parse
+import std.text
 import .catalog
+import .defense.input as orchard
+import .vehicles
 
 pub enum Page { Library, Game(catalog.Entry), List, Help }
+pub enum Binding { Vehicle(vehicles.Action, actions.Button), Orchard(orchard.Action, actions.Button) }
+
 pub struct Options {
     page: Page, level: string, shot: string, tick: i32, width: i32, height: i32,
+    tick_requested: bool, record: string, replay: string, bindings: []Binding,
 }
 
 fn integer(value: string, key: string, low: i64, high: i64) -> Result<i32, string> {
@@ -14,9 +22,50 @@ fn integer(value: string, key: string, low: i64, high: i64) -> Result<i32, strin
     .Ok(i32(n.value))
 }
 
+fn button(name: string) -> Option<actions.Button> {
+    key: gfx.Key = match text.lower(name) {
+        "a" => .A, "c" => .C, "d" => .D, "e" => .E, "f" => .F, "g" => .G,
+        "s" => .S, "t" => .T, "w" => .W, "z" => .Z,
+        "up" => .Up, "down" => .Down, "left" => .Left, "right" => .Right,
+        "space" => .Space, "enter" => .Enter, "tab" => .Tab, "backspace" => .Backspace,
+        "ctrl" => .Ctrl, "shift" => .Shift, "command" => .Command,
+        "mouse-left" => { return .Some(.Pointer(.Left)) },
+        "mouse-right" => { return .Some(.Pointer(.Right)) },
+        "mouse-middle" => { return .Some(.Pointer(.Middle)) },
+        _ => { return .None },
+    }
+    .Some(.Key(key))
+}
+
+fn binding(spec: string, game: catalog.Game) -> Result<Binding, string> {
+    split := text.find(spec, "=").unwrap_or(-1)
+    if split <= 0 || split >= spec.len - 1 { return .Err("--bind kräver HANDLING=KNAPP") }
+    action := spec[0..split]
+    source := spec[split + 1..spec.len]
+    physical := match button(source) {
+        .Some(physical) => physical,
+        .None => { return .Err("Okänd eller reserverad knapp: " + source) },
+    }
+    unknown := "Okänd spelhandling: " + action
+    if game == .Defense {
+        semantic: orchard.Action = match action {
+            "beacon" => .Beacon, "bramble" => .Bramble, "left" => .Left, "right" => .Right,
+            "up" => .Up, "down" => .Down, "plant" => .Plant, "start" => .Start, "click" => .Click,
+            _ => { return .Err(move unknown) },
+        }
+        return .Ok(.Orchard(semantic, physical))
+    }
+    semantic: vehicles.Action = match action {
+        "forward" => .Forward, "backward" => .Backward, "left" => .Left, "right" => .Right, "assist" => .Assist,
+        _ => { return .Err(move unknown) },
+    }
+    .Ok(.Vehicle(semantic, physical))
+}
+
 pub fn read(argv: &[]string) -> Result<Options, string> {
-    mut cfg := Options { page: .Library, level: "", shot: "", tick: 0, width: 960, height: 600 }
-    mut tick_requested := false
+    mut cfg := Options { page: .Library, level: "", shot: "", tick: 0, width: 960, height: 600,
+        tick_requested: false, record: "", replay: "", bindings: [] }
+    mut binds: []string = []
     mut i := 0
     while i < argv.len {
         key := argv[i].clone()
@@ -24,7 +73,8 @@ pub fn read(argv: &[]string) -> Result<Options, string> {
         if key == "--help" || key == "-h" { cfg.page = .Help; return .Ok(move cfg) }
         if key == "--list" { cfg.page = .List; continue }
         if key != "--game" && key != "--level" && key != "--capture" && key != "--tick" &&
-            key != "--width" && key != "--height" && key != "--frames" && key != "--font" {
+            key != "--width" && key != "--height" && key != "--frames" && key != "--font" &&
+            key != "--bind" && key != "--record" && key != "--replay" {
             return .Err("Okänt argument: " + key)
         }
         if i >= argv.len || argv[i].len == 0 || (argv[i].len >= 2 && argv[i][0..2] == "--") {
@@ -41,14 +91,30 @@ pub fn read(argv: &[]string) -> Result<Options, string> {
         else if key == "--capture" { cfg.shot = value.clone() }
         else if key == "--tick" {
             cfg.tick = integer(value, key, 0, 2147483647)?
-            tick_requested = true
+            cfg.tick_requested = true
         }
+        else if key == "--bind" { binds.push(move value) }
+        else if key == "--record" { cfg.record = value.clone() }
+        else if key == "--replay" { cfg.replay = value.clone() }
         else if key == "--width" { cfg.width = integer(value, key, 240, 3840)? }
         else if key == "--height" { cfg.height = integer(value, key, 180, 2160)? }
         else if key == "--frames" { _ := integer(value, key, 1, 2147483647)? }
     }
-    if cfg.level.len > 0 || tick_requested {
+    if cfg.level.len > 0 || cfg.tick_requested {
         match cfg.page { .Game(_) => {}, _ => { return .Err("--level och --tick används med --game") } }
+    }
+    if binds.len > 0 || cfg.record.len > 0 || cfg.replay.len > 0 {
+        entry := match &cfg.page {
+            .Game(game) => game.clone(),
+            _ => { return .Err("--bind, --record och --replay används med --game") },
+        }
+        if entry.game != .Rally && entry.game != .Glider && entry.game != .Defense {
+            return .Err(entry.id + " stöder inte --bind, --record eller --replay")
+        }
+        if cfg.record.len > 0 && (cfg.replay.len > 0 || cfg.tick_requested || cfg.shot.len > 0) {
+            return .Err("--record spelar in från start och kan inte kombineras med --replay, --tick eller --capture")
+        }
+        for spec in &binds { cfg.bindings.push(binding(spec, entry.game)?) }
     }
     .Ok(move cfg)
 }
@@ -60,6 +126,9 @@ pub fn usage() -> string {
         "--game ID            Öppna ett spel direkt\n" +
         "--level FIL          Läs en scen till Beacon eller Marble, eller en textbana till Snake, Breakout, Signal Leap eller Parcel Works\n" +
         "--tick N             Spela N fasta simuleringssteg med spelets demoinmatning före start (med --game)\n" +
+        "--bind HANDLING=KNAPP  Byt knapp i rally, glider eller defense (kan anges flera gånger)\n" +
+        "--record FIL         Spara en spelomgång från rally, glider eller defense när spelet stängs\n" +
+        "--replay FIL         Spela upp en inspelad omgång före visning (hela filen eller --tick N)\n" +
         "--capture FIL.ppm    Spara en bild och avsluta utan fönster\n" +
         "--width N --height N Välj fönstrets eller bildens storlek\n" +
         "--frames N           Avsluta efter N renderade bildrutor\n" +
