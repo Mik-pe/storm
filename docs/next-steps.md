@@ -1,22 +1,14 @@
 # Nästa steg
 
-Storm Arcade använder motorn i tolv spel. Följande tre steg kommer från
-arbete som spelen i dag själva utför eller som de ännu saknar.
-[Kör spelen](../examples/arcade/README.md) · [Bygg ett eget spel](spelutveckling.md)
+Storm Arcade använder motorn i tolv spel. Beacon och Marble läser
+spelroller och kollisionsformer från Studio. Rally, Vindöar och Night
+Orchard kan binda om knappar och spela upp logiska handlingar.
+[Redigera en bana](../examples/arcade/banor.md) · [Spela in en omgång](../examples/arcade/README.md#egna-knappar-och-inspelade-omgångar)
 
-1. **Ge rytmspel en ljudklocka.** Pulse Relay bedömer slag vid 60 Hz och visar
-   resultatet visuellt. Börja med uppspelning av ett kort ljud på en bestämd
-   samplingsposition. Mät avvikelsen mellan hörbart slag och registrerat
-   knapptryck på båda plattformarna, även efter paus och återupptagning.
-2. **Låt Studio redigera spelroller och kollisionsformer.** I Beacon ger
-   nodnamnen sfärer och sköldar sina roller. Marble skapar sin fysikvärld
-   från banans geometri i kod. Prova typade egenskaper i scendokumentet på
-   båda spelen. Flytta en sköld eller luta en ramp i Studio, spara, och
-   verifiera både den nya bilden och det ändrade utfallet i simuleringen.
-3. **Låt spelen binda och spela in handlingar.** Rally och glidflygning
-   lagrar tangentsekvenser för sina banor. Tornförsvaret använder både
-   pekare och tangenter. Prova ombindning och uppspelning genom att köra
-   samma styrsekvens med olika fysiska knappar och jämföra slutresultatet.
+**Ge Pulse Relay en ljudklocka.** Spelet bedömer slag vid 60 Hz och visar
+resultatet visuellt. Spela upp ett kort ljud på en bestämd samplingsposition
+och tidsstämpla knapptrycket så att det kan jämföras med ljudklockan. Mät
+avvikelsen på båda plattformarna, även efter paus och återupptagning.
 
 ## Längre kampanjer
 
@@ -46,11 +38,13 @@ Mät en från-scratch-byggnation med `dunder run tools/build-time.ddr` på
 Mikparchy. Budgeten är 20 sekunder. Skriv kompilatorversionen vid varje
 mätning och mät före och efter när ny kod nås från huvudprogrammet.
 
-Mätningen på `00829b8` med Dunder 1.0.0 gav **1 423 ms** för Storm på
-Mikparchy. Alla **614 egna tester** i roten, paketen och exempelprojekten
-passerade på både macOS och Linux. Arcades tolv slutlägen har dessutom
-verifierats med tre bilder per spel på vardera backenden.
-[Tidigare mätningar](https://github.com/Mik-pe/storm/blob/897b340/docs/next-steps.md#2-byggtid-och-verifiering) · [Kör om spelproven](../examples/arcade/README.md#verifiera)
+Med Dunder 1.0.0 tog bygget på Mikparchy **1 340 ms** före ändringarna
+(`b969a15`) och **1 265 ms** efter dem (`90e644c`). Alla **689 egna
+tester** passerade i elva sviter på både macOS och Linux. Samma
+Studio-sparade banor gav en blockerad puls i Beacon och ett fall i
+Marble på båda backendarna. Den konverterade Beacon-banan gav en
+byteidentisk bild med originalet på respektive plattform.
+[Kör om spelproven](../examples/arcade/README.md#verifiera)
 
 Grafikändringar behöver en bild från vardera backenden när de rör ett
 gemensamt pass. `dunder check --target x86_64-linux` från en Mac täcker
@@ -129,10 +123,6 @@ smalare internt indexformat tillför en meningsfull vinst.
 - Gör SDK-kontrollen för Metal-selektorer körbar som ett Dunder-verktyg
   i repot. SDK:ts deklarationer är referensen.
   [Metal-observationerna](dogfood.md#grafikobservationer-på-macos-metal)
-- Fortsätt låta Vulkan föra vidare koden från misslyckade anrop som
-  `Option<VkResult>` med stegets namn. Bildfabrikerna ska städa de
-  handtag de redan skapat om allocate eller bind faller.
-  [FFI-fynden i dogfoodloggen](dogfood.md)
 - Lägg till ett litet RHI-exempel som öppnar en presentationsyta och
   ritar en figur. Det fönsterlösa exemplet provar scen, ECS och text.
 
@@ -150,6 +140,11 @@ Lokala reflektioner kräver en provscen med geometri som syns i
 reflektionen.
 
 ## 8. Input
+
+Spelens inspelningar lagrar vilken ruta ett klick aktiverade. Värdens
+indataprov innehåller däremot den senaste pekarpositionen. Prova ett
+klick följt av en förflyttning innan nästa simuleringstick och bevara
+klickets position hela vägen från fönsterhändelsen.
 
 Lägg till handkontroll när en provbana har en definierad styrning och
 kan testas med en fysisk kontroll. Låt respektive `gfx.FrameSource`
@@ -169,9 +164,8 @@ spels system behöver behandla dem där.
 
 ## 10. Fysik
 
-384 vakna, fritt roterande lådor tar nu 20,65 ms p95 tidigt och
-19,95 ms sent på Mikparchy. För att nå 60 Hz behöver båda faserna komma
-under 16,67 ms. Profilera hastighetslösningen för den sammanhängande högen
-och kontrollera kontakternas impulser, inträngning och drift mot
+384 vakna, fritt roterande lådor överskrider fortfarande 16,67 ms
+p95 på Mikparchy. Profilera hastighetslösningen för den sammanhängande
+högen och kontrollera kontakternas impulser, inträngning och drift mot
 referensen. Kör även om det glesa provet och golvprovet med sömn.
 [Fysikens mätningar och kvalitetskrav](physics.md#384-vakna-lådor-med-fri-rotation)

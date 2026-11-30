@@ -105,9 +105,23 @@ Målet för `501ba69` var att sänka p95 för ett helt steg med minst 10 % i tid
 
 På Mikparchy sjönk tidig p95 med 9,6 % och 12,0 % i de två serierna. För sen p95 var minskningen 11,0 % och 7,3 %. Båda faserna överskrider fortfarande 16,67 ms. Det sena golvprovet med 1 024 sovande kroppar tog 0,053 µs p95. För 4 096 glesa vakna lådor steg p95 från 1,52 till 1,60 ms i kontrollserien.
 
-Kontaktlösaren avbryter bakåtsubstitutionen så snart en kontaktpunkt skulle behöva en negativ normalimpuls utanför toleransen. En lådas tre rotationsaxlar delar nu nio kvaternionprodukter. För en klippt kontaktyta med upp till åtta hörn ryms triangelareorna i 21 värden. Samma fyra punkter väljs i samma ordning.
+Vid `501ba69` avbröt kontaktlösaren bakåtsubstitutionen så snart en kontaktpunkt behövde en negativ normalimpuls utanför toleransen. En lådas tre rotationsaxlar delar nu nio kvaternionprodukter. För en klippt kontaktyta med upp till åtta hörn ryms triangelareorna i 21 värden. Samma fyra punkter väljs i samma ordning.
 
 Position, orientering och hastigheter för alla 385 kroppar, inklusive golvet, gav identiska flyttalsbitar för vart och ett av 241 tick på båda maskinerna. Alla sex lager höll, med samma största inträngning på 7,74 mm i den sena fasen. First light, Marble, Beacon och Breakout gav byteidentiska spelspår över 9 511 tick. Sju Metal-bilder matchade också.
+
+Vid `316b66e` kräver lösaren att varje aktiv normalimpuls är minst
+noll. Toleransen gäller separationshastigheten vid inaktiva kontakter.
+För en lätt kropp kunde den gamla impulstoleransen ge dubbla den
+avsedda hastighetsändringen. Vid tick 241 minskade största inträngningen
+från 7,74 till 2,82 mm och höjdavvikelsen från 11,26 till 8,40 mm.
+Största horisontella driften ökade från 53,43 till 59,55 mm. Alla sex
+lager hade kvar sina 64 lådor.
+
+Fem växlade körpar på Mikparchys logiska CPU 2 med Dunder 1.0.0 gav
+medianen 28,12 → 28,90 ms för tidig p95 och 27,06 → 27,59 ms för sen
+p95 mot `b969a15`. På Apple M5 gav nio par 5,98 → 5,91 ms tidigt och
+5,58 → 5,52 ms sent. Korrigeringen förbättrar kontaktlösningen.
+60 Hz-målet för högen på Mikparchy återstår.
 
 ## Fysiksteg och strålfrågor efter optimeringen
 
