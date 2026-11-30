@@ -1,0 +1,85 @@
+import std.json as json
+import ..story
+
+const FORMAT: string = "storm.story.save"
+const VERSION: i64 = 1
+pub const MAX_BYTES: i64 = 1048576
+
+pub fn encode(campaign: string, graph: &story.Graph, state: &story.State) -> Result<string, string> {
+    if campaign.len == 0 { return .Err("story save requires a campaign ID") }
+    if !state.belongs_to(graph) { return .Err("cannot save state from another story graph") }
+    snapshot := state.snapshot(graph)
+    mut out := json.Writer::new()
+    out.object()
+    out.key("format")
+    out.string(FORMAT)
+    out.key("version")
+    out.integer(VERSION)
+    out.key("campaign")
+    out.string(campaign)
+    out.key("current")
+    out.string(snapshot.current)
+    out.key("flags")
+    out.array()
+    for flag in &snapshot.flags { out.string(flag) }
+    out.end()
+    out.end()
+    match out.finish() {
+        .Ok(source) => {
+            if i64(source.len) > MAX_BYTES { return .Err("story save exceeds 1 MiB") }
+            .Ok(move source)
+        },
+        .Err(error) => .Err(error.str()),
+    }
+}
+
+fn validate_fields(doc: &json.Doc) -> Result<(), string> {
+    mut fields: u32 = 0
+    for index in 0..doc.count(doc.root) {
+        name := doc.key_at(doc.root, index).unwrap_or_default()
+        bit: u32 = match name {
+            "format" => 1,
+            "version" => 2,
+            "campaign" => 4,
+            "current" => 8,
+            "flags" => 16,
+            _ => { return .Err("unknown story save field '" + name + "'") },
+        }
+        if fields.bit_and(bit) != 0 { return .Err("duplicate story save field '" + name + "'") }
+        fields = fields.bit_or(bit)
+    }
+    if fields != 31 { return .Err("story save needs format, version, campaign, current and flags") }
+    .Ok
+}
+
+pub fn decode(campaign: string, graph: &story.Graph, source: string) -> Result<story.State, string> {
+    if campaign.len == 0 { return .Err("story save requires a campaign ID") }
+    if i64(source.len) > MAX_BYTES { return .Err("story save exceeds 1 MiB") }
+    doc := json.Doc::parse_text(source)
+    if !doc.ok { return .Err("invalid story save JSON at byte " + doc.offset.str() + ": " + doc.error) }
+    if doc.kind(doc.root) != .Object || doc.get_str(doc.root, "format").unwrap_or_default() != FORMAT {
+        return .Err("expected a Storm story save")
+    }
+    if doc.get_i64(doc.root, "version").unwrap_or(0) != VERSION {
+        return .Err("unsupported story save version")
+    }
+    validate_fields(&doc)?
+    saved_campaign := doc.get_str(doc.root, "campaign").unwrap_or_default()
+    if saved_campaign.len == 0 { return .Err("story save campaign must be a nonempty string") }
+    if saved_campaign != campaign {
+        return .Err("story save belongs to campaign '" + saved_campaign + "', expected '" + campaign + "'")
+    }
+    current := doc.get_str(doc.root, "current").unwrap_or_default()
+    if current.len == 0 { return .Err("story save current must be a nonempty node ID") }
+    flag_array := doc.field(doc.root, "flags")
+    if doc.kind(flag_array) != .Array { return .Err("story save flags must be an array") }
+    mut flags: []string = []
+    mut entries := doc.children(flag_array)
+    while true {
+        entry := match entries.next() { .Some(value) => value, .None => { break } }
+        flag := doc.as_str(entry).unwrap_or_default()
+        if flag.len == 0 { return .Err("story save flags must be nonempty IDs") }
+        flags.push(move flag)
+    }
+    graph.restore(&story.Snapshot { current: move current, flags: move flags })
+}

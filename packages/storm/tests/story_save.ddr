@@ -1,0 +1,146 @@
+capability filesystem
+
+import std.fs as fs
+import std.path
+import std.text
+import sys
+import ..src.story
+import ..src.story.save as codec
+import ..src.story.save_file as file
+
+const CAMPAIGN: string = "night-post"
+const FIRST: string = "@ dock\n= Dock\n> bridge | See the lookout | +stamp | +weather\n> shed | Fetch a parcel | +parcel\n@ shed\n= Shed\n> dock | Return\n"
+const SECOND: string = "@ bridge\n= Bridge\n> end | Keep going | ?stamp | ?weather\n@ end\n= End\n"
+const NEW_SECOND: string = "@ north\n= New route\n> dock | Take the shortcut | +shortcut\n@ bridge\n= Lookout\n> end | Keep going | ?weather | ?stamp\n@ end\n= End\n"
+
+const PREFIX: string = "{\"format\":\"storm.story.save\",\"version\":1,\"campaign\":\"night-post\","
+
+fn original() -> story.Graph {
+    story.compile(&[
+        story.Source { name: "opening.story", text: FIRST },
+        story.Source { name: "crossing.story", text: SECOND },
+    ]).unwrap()
+}
+
+fn revised() -> story.Graph {
+    story.compile(&[
+        story.Source { name: "crossing-renamed.story", text: NEW_SECOND },
+        story.Source { name: "opening.story", text: FIRST },
+    ]).unwrap()
+}
+
+@test fn save_rebinds_node_and_flags_after_chapters_are_reordered_and_extended() {
+    old := original()
+    mut state := old.start("dock").unwrap()
+    assert(state.choose(&old, 0).is_ok())
+    assert(old.node(state.position()).id == "bridge")
+    assert(state.available(&old, 0))
+    encoded := codec.encode(CAMPAIGN, &old, &state).unwrap()
+
+    updated := revised()
+    assert(updated.node_count() == old.node_count() + 1)
+    assert(updated.index("bridge").unwrap() != state.position())
+    assert(codec.encode(CAMPAIGN, &updated, &state).is_err())
+    mut restored := codec.decode(CAMPAIGN, &updated, encoded).unwrap()
+    assert(updated.node(restored.position()).id == "bridge")
+    assert(updated.node(restored.position()).title == "Lookout")
+    assert(restored.flag(&updated, "stamp"))
+    assert(restored.flag(&updated, "weather"))
+    assert(!restored.flag(&updated, "parcel"))
+    assert(!restored.flag(&updated, "shortcut"))
+    assert(restored.available(&updated, 0))
+    assert(restored.choose(&updated, 0).is_ok())
+    assert(updated.node(restored.position()).id == "end")
+}
+
+@test fn save_checks_campaign_even_when_two_games_share_all_node_names() {
+    graph := original()
+    state := graph.start("dock").unwrap()
+    encoded := codec.encode(CAMPAIGN, &graph, &state).unwrap()
+    wrong := codec.decode("summer-post", &graph, encoded).unwrap_err()
+    assert(text.contains(wrong, "belongs to campaign 'night-post'"))
+    assert(text.contains(wrong, "expected 'summer-post'"))
+    assert(codec.encode("", &graph, &state).is_err())
+    assert(codec.decode("", &graph, encoded).is_err())
+
+    opaque_id := "post/å & \"natt\""
+    escaped := codec.encode(opaque_id, &graph, &state).unwrap()
+    restored := codec.decode(opaque_id, &graph, escaped).unwrap()
+    assert(graph.node(restored.position()).id == "dock")
+}
+
+@test fn malformed_save_versions_and_unresolvable_progress_are_errors() {
+    graph := original()
+    valid := PREFIX + "\"current\":\"bridge\",\"flags\":[\"weather\",\"stamp\"]}"
+    assert(codec.decode(CAMPAIGN, &graph, valid).is_ok())
+    invalid := [
+        "",
+        "[]",
+        "{\"format\":\"storm.scene\",\"version\":1}",
+        "{\"format\":\"storm.story.save\",\"version\":2,\"campaign\":\"night-post\",\"current\":\"dock\",\"flags\":[]}",
+        "{\"format\":\"storm.story.save\",\"version\":1.0,\"campaign\":\"night-post\",\"current\":\"dock\",\"flags\":[]}",
+        PREFIX + "\"current\":\"dock\"}",
+        PREFIX + "\"current\":0,\"flags\":[]}",
+        PREFIX + "\"current\":\"\",\"flags\":[]}",
+        PREFIX + "\"current\":\"renamed-away\",\"flags\":[]}",
+        PREFIX + "\"current\":\"dock\",\"flags\":null}",
+        PREFIX + "\"current\":\"dock\",\"flags\":[true]}",
+        PREFIX + "\"current\":\"dock\",\"flags\":[\"\"]}",
+        PREFIX + "\"current\":\"dock\",\"flags\":[\"removed-flag\"]}",
+        PREFIX + "\"current\":\"dock\",\"flags\":[\"stamp\",\"stamp\"]}",
+        PREFIX + "\"current\":\"bridge\",\"cur\\u0072ent\":\"dock\",\"flags\":[]}",
+        PREFIX + "\"current\":\"dock\",\"flags\":[],\"position\":0}",
+        valid[0..valid.len - 1],
+        valid + " trailing bytes",
+    ]
+    for source in &invalid { assert(codec.decode(CAMPAIGN, &graph, source).is_err()) }
+}
+
+@test fn file_save_resumes_and_invalid_replacement_leaves_previous_bytes() {
+    root := fs.temp_dir("storm-story-save-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    filename := path.join(root.value, "campaign.json")
+    graph := original()
+    assert(file.load(filename, CAMPAIGN, &graph).unwrap().is_none())
+
+    mut state := graph.start("dock").unwrap()
+    assert(state.choose(&graph, 0).is_ok())
+    assert(file.save(filename, CAMPAIGN, &graph, &state).is_ok())
+    previous := sys.read_limit(filename, codec.MAX_BYTES).unwrap()
+
+    updated := revised()
+    assert(file.save(filename, CAMPAIGN, &updated, &state).is_err())
+    assert(sys.read_limit(filename, codec.MAX_BYTES).unwrap() == previous)
+    mut reopened := file.load(filename, CAMPAIGN, &updated).unwrap().unwrap()
+    assert(updated.node(reopened.position()).id == "bridge")
+    assert(reopened.choose(&updated, 0).is_ok())
+    assert(file.save(filename, CAMPAIGN, &updated, &reopened).is_ok())
+    newer := sys.read_limit(filename, codec.MAX_BYTES).unwrap()
+    assert(newer != previous)
+    again := file.load(filename, CAMPAIGN, &updated).unwrap().unwrap()
+    assert(updated.node(again.position()).id == "end")
+    assert(again.flag(&updated, "stamp"))
+    assert(file.load(filename, "summer-post", &updated).is_err())
+
+    blocked := path.join(root.value, "directory")
+    assert(sys.mkdir(blocked).ok)
+    assert(file.save(blocked, CAMPAIGN, &updated, &again).is_err())
+    assert(fs.metadata(blocked).unwrap().is_dir)
+    assert(sys.read_limit(filename, codec.MAX_BYTES).unwrap() == newer)
+}
+
+@test fn partial_files_are_errors_instead_of_new_games() {
+    root := fs.temp_dir("storm-story-partial-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    filename := path.join(root.value, "partial.json")
+    graph := original()
+    partial := PREFIX + "\"current\":\"bridge\",\"flags\":["
+    assert(fs.write_private_text_atomic(filename, partial).is_ok())
+    reason := file.load(filename, CAMPAIGN, &graph).unwrap_err()
+    assert(text.contains(reason, "partial.json"))
+    assert(text.contains(reason, "invalid story save JSON"))
+    assert(file.load(root.value, CAMPAIGN, &graph).is_err())
+    assert(file.load("", CAMPAIGN, &graph).is_err())
+}
