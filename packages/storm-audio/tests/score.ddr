@@ -1,0 +1,95 @@
+import ..src.audio
+import ..src.score
+import ..src.soundtrack
+import ..src.wav
+import std.array
+import std.text
+
+fn peak(samples: &[]audio.Sample, first: i32, end: i32) -> f32 {
+    mut value: f32 = 0.0
+    for i in first..end { if samples[i].left.abs() > value { value = samples[i].left.abs() } }
+    value
+}
+
+@test fn track_timing_uses_absolute_beats_and_preserves_a_one_shot_release() {
+    part := score.read("one", "cue chime once 137 4\npluck 0.6 -1 | . . | A4 - .\n").unwrap()
+    clip := part.cue(0).render()
+    start := (2 * 60 * audio.RATE + 274) / 548
+    assert(peak(clip.samples(), 0, start) == 0.0 && peak(clip.samples(), start, start + 300) > 0.05)
+    assert(clip.frames() == (5 * 60 * audio.RATE + 274) / 548)
+    assert(peak(clip.samples(), (4 * 60 * audio.RATE + 274) / 548, clip.frames()) > 0.05)
+    for s in clip.samples() { assert(s.right == 0.0) }
+}
+
+@test fn loop_wraps_the_previous_beat_release_into_the_first_rest() {
+    both := score.read("test", "cue loop loop 120 4\nbell 0.5 0 | . . . C5+Eb5+G5\ncue hit once 120 4\nbell 0.5 0 | . . . C5+D#5+G5").unwrap()
+    looped := both.cue(0).render()
+    hit := both.cue(1).render()
+    assert(looped.frames() == 24000 && hit.frames() == 42000)
+    assert(peak(looped.samples(), 0, 1000) > 0.02)
+    assert(peak(hit.samples(), 0, 18000) == 0.0)
+    for i in 0..18000 { assert(looped.samples()[i].left == hit.samples()[24000 + i].left) }
+    assert(looped.samples()[20000].left == hit.samples()[20000].left)
+}
+
+@test fn invalid_scores_report_source_location_and_reject_ambiguous_music() {
+    for row in ["unknown 1 0 | A2", "brush 4 0 | A2", "bass 1 2 | A2",
+        "pad 1 0 | . -", "bell 1 0 | H4", "bell 1 0 | C9", "pad 1 0 | C4+", "pad 1 0 | |"] {
+        match score.read("file", "# start\ncue signal once 120 4\n" + row) {
+            .Err(reason) => assert(text.starts_with(reason, "file:3:")), .Ok(_) => assert(false),
+        }
+    }
+    assert(score.read("file", "cue bg loop 120 4\nbass .5 0 | A2\ncue bg once 110 4").is_err())
+    assert(score.read("file", "cue bg loop 120 4").is_err())
+    assert(score.read("file", "cue bg loop 0 4").is_err())
+    assert(score.read("file", "bass 1 0 | A2").is_err())
+}
+
+fn take(bank: &mut soundtrack.Bank, frames: i32) -> []audio.Sample {
+    mut out: []audio.Sample = []
+    array.resize(&mut out, frames, &audio.SILENCE)
+    bank.render(&mut out)
+    out
+}
+
+fn clip(v: f32) -> audio.Clip { audio.Clip::new(audio.RATE, [audio.mono(v)]).unwrap() }
+
+@test fn effects_rotate_after_success_and_imported_wav_clips_use_the_same_event() {
+    mut bank := soundtrack.Bank::new()
+    step := bank.add_effect("step", clip(0.25)).unwrap()
+    _ := bank.add_effect("step", wav.decode(&wav.encode(&clip(-0.5)).unwrap()).unwrap()).unwrap()
+    assert(bank.music("step").is_err() && bank.add_music("step", clip(1.0)).is_err())
+    for expected in [0.25, -0.5, 0.25] {
+        _ := bank.trigger(step).unwrap()
+        out := take(&mut bank, 2)
+        assert((out[0].left - f32(expected)).abs() < 0.0001 && out[1].left == 0.0)
+    }
+}
+
+@test fn background_is_idempotent_and_crossfades_without_cutting_effects() {
+    mut bank := soundtrack.Bank::new()
+    first := bank.add_music("first", audio.Clip::new(audio.RATE, [audio.mono(0.25), audio.mono(0.5)]).unwrap()).unwrap()
+    second := bank.add_music("second", clip(0.0)).unwrap()
+    bell := bank.add_effect("win", clip(0.25)).unwrap()
+    bank.background(first, 0).unwrap()
+    assert(take(&mut bank, 1)[0].left == 0.25)
+    bank.background(first, 100).unwrap()
+    assert(take(&mut bank, 1)[0].left == 0.5)
+    assert(bank.background(second, -1).is_err())
+    bank.background(second, 2).unwrap()
+    _ := bank.trigger(bell).unwrap()
+    out := take(&mut bank, 3)
+    assert(out[0].left == 0.5 && out[1].left == 0.25 && out[2].left == 0.0)
+    bank.stop_music(0).unwrap()
+    bank.background(first, 2).unwrap()
+    ramp := take(&mut bank, 3)
+    assert(ramp[0].left == 0.0 && ramp[1].left == 0.25 && ramp[2].left == 0.25)
+}
+
+@test fn pcm_export_preserves_duration_signed_peaks_and_channel_order() {
+    original := audio.Clip::new(22050, [audio.Sample { left: -1.0, right: 1.0 }, audio.mono(0.125)]).unwrap()
+    decoded := wav.decode(&wav.encode(&original).unwrap()).unwrap()
+    assert(decoded.frames() == 2 && decoded.rate() == 22050)
+    assert(decoded.samples()[0].left == -1.0 && decoded.samples()[0].right > 0.9999)
+    assert((decoded.samples()[1].left - 0.125).abs() < 0.0001)
+}
