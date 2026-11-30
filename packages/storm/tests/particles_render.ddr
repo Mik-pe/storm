@@ -1,0 +1,272 @@
+import ..src.input
+import ..src.math
+import ..src.particles.render
+import ..src.particles.trail
+import gfx
+import gfx.shaders
+
+struct Draw { id: i64, vertices: []f32, parameters: [f32; 16] }
+
+struct Recorder {
+    creates: []gfx.PipelineSurface, frees: []i64, draws: []Draw, fail_additive: bool,
+}
+
+impl Recorder {
+    fn new() -> Self { Self { creates: [], frees: [], draws: [], fail_additive: false } }
+}
+
+impl gfx.Device for Recorder {
+    fn device_name(&self) -> string { "particle test device" }
+    fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        .Err("unexpected texture upload")
+    }
+    fn free_texture(&mut self, texture: gfx.Texture) {}
+    fn create_pipeline(&mut self, desc: &gfx.PipelineDesc, shader: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+        assert(desc.depth == .Read && desc.cull == .None)
+        assert(shader.vertex.words.len > 0 && shader.fragment.words.len > 0)
+        if desc.surface == .Additive && self.fail_additive { return .Err("test pipeline failure") }
+        self.creates.push(desc.surface)
+        .Ok(gfx.Pipeline { id: i64(self.creates.len) })
+    }
+    fn free_pipeline(&mut self, pipeline: gfx.Pipeline) { self.frees.push(pipeline.id) }
+    fn draw_pipeline(&mut self, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        assert(draw.texture.id == 0)
+        self.draws.push(Draw { id: draw.pipeline.id, vertices: vertices.clone(), parameters: draw.parameters })
+        .Ok
+    }
+    fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> { .Ok(.Ready) }
+    fn begin_scene(&mut self, filtered: bool) -> Result<(), string> { .Ok }
+    fn sky(&mut self, inv_view_projection: &[f32; 16]) -> Result<(), string> { .Ok }
+    fn ui_atlas(&mut self, pixels: []u8, width: i32, height: i32) -> Result<(), string> { .Ok }
+    fn end(&mut self) -> Result<i64, string> { .Ok(0) }
+    fn close(move self) {}
+}
+
+const QUAD_FLOATS: i32 = 6 * gfx.VERTEX_FLOATS
+
+fn camera() -> render.Camera { render.Camera::from_view(&input.Camera::new(math.vec3(0.0, 0.0, 0.0))) }
+
+fn sample(x: f32, z: f32) -> render.Sample {
+    render.Sample {
+        position: math.vec3(x, 0.0, z), velocity: math.vec3(0.0, 0.0, 0.0),
+        age: 0.25, size: 1.0, tint: [1.0; 4], spin: 0.0
+    }
+}
+
+fn close(actual: f32, expected: f32) { assert((actual - expected).abs() < 0.00001) }
+
+@test fn particle_ramps_hold_endpoints_and_interpolate_linear_values() {
+    curve := render.Curve::new([render.Key { time: 0.2, value: 2.0 }, render.Key { time: 0.6, value: 6.0 }]).unwrap()
+    close(curve.sample(0.0), 2.0)
+    close(curve.sample(0.4), 4.0)
+    close(curve.sample(1.0), 6.0)
+    assert(render.Curve::new([]).is_err())
+    assert(render.Curve::new([render.Key { time: 0.5, value: 1.0 }, render.Key { time: 0.5, value: 2.0 }]).is_err())
+    gradient := render.Gradient::new([render.ColorKey { time: 0.0, color: [2.0, 0.0, 0.0, 1.0] },
+        render.ColorKey { time: 1.0, color: [0.0, 2.0, 1.0, 0.0] }]).unwrap()
+    assert(gradient.sample(0.5) == [1.0, 1.0, 0.5, 0.5])
+    assert(render.Gradient::new([render.ColorKey { time: 1.1, color: [1.0; 4] }]).is_err())
+}
+
+@test fn particle_billboards_face_the_camera_and_use_lifetime_appearance() {
+    mut view := input.Camera::new(math.vec3(1.0, 2.0, 3.0))
+    view.yaw = 0.37; view.pitch = 0.29; view.roll = 0.6
+    camera := render.Camera::from_view(&view)
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    mut particle := sample(2.0, -6.0)
+    particle.age = 0.5
+    particle.tint = [0.5, 1.0, 4.0, 0.5]
+    particle.spin = 1.5707963
+    mut style := render.Style::soft()
+    style.size = render.Curve::new([render.Key { time: 0.0, value: 3.0 }, render.Key { time: 1.0, value: 1.0 }]).unwrap()
+    style.opacity = render.Curve::constant(0.5)
+    style.color = render.Gradient::constant([1.4, 0.7, 0.25, 0.8])
+    renderer.push(&camera, &particle, &style)
+    projection := view.view_projection(1.5)
+    renderer.draw(&mut device, &projection).unwrap()
+    assert(device.draws[0].parameters == projection.m)
+    vertices := &device.draws[0].vertices
+    bottom_left := gfx.vertex_at(vertices, 0)
+    bottom_right := gfx.vertex_at(vertices, gfx.VERTEX_FLOATS)
+    top_right := gfx.vertex_at(vertices, 2 * gfx.VERTEX_FLOATS)
+    a := math.vec3(bottom_left.x, bottom_left.y, bottom_left.z)
+    b := math.vec3(bottom_right.x, bottom_right.y, bottom_right.z)
+    c := math.vec3(top_right.x, top_right.y, top_right.z)
+    across := math.sub(b, a)
+    close(math.length(across), 4.0)
+    close(math.dot(across, view.forward()), 0.0)
+    close(math.dot(across, math.cross(view.right(), view.forward())), 4.0)
+    close(math.length(math.sub(math.scale(math.add(a, c), 0.5), particle.position)), 0.0)
+    close(bottom_left.tx, 0.7); close(bottom_left.ty, 0.7); close(bottom_left.tz, 1.0); close(bottom_left.tw, 0.2)
+}
+
+@test fn particle_batches_sort_alpha_stably_and_streaks_follow_full_velocity() {
+    camera := camera()
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    soft := render.Style::soft()
+    tail := render.Style::streak(0.5)
+    mut streak := sample(0.0, -5.0)
+    streak.velocity = math.vec3(9.0, 0.0, -3.0)
+    renderer.push(&camera, &streak, &tail)
+    renderer.push(&camera, &sample(0.0, -2.0), &soft)
+    renderer.push(&camera, &sample(0.0, -8.0), &soft)
+    renderer.push(&camera, &sample(4.0, -8.0), &soft)
+    streak.velocity = math.vec3(0.0, 0.0, -3.0)
+    renderer.push(&camera, &streak, &tail)
+    assert(renderer.mesh_bytes() == 5 * u64(QUAD_FLOATS) * 4)
+    renderer.draw(&mut device, &math.identity()).unwrap()
+    assert(device.draws.len == 2)
+    assert(device.creates[0] == .Blended && device.creates[1] == .Additive)
+    assert(device.draws[0].id == 1 && device.draws[1].id == 2)
+    alpha := &device.draws[0].vertices
+    assert(alpha.len == 3 * QUAD_FLOATS)
+    assert(gfx.vertex_at(alpha, 0).z == -8.0 && gfx.vertex_at(alpha, QUAD_FLOATS).x == 3.0)
+    assert(gfx.vertex_at(alpha, 2 * QUAD_FLOATS).z == -2.0)
+    add := &device.draws[1].vertices
+    first := gfx.vertex_at(add, 0)
+    head := gfx.vertex_at(add, gfx.VERTEX_FLOATS)
+    fallback := gfx.vertex_at(add, QUAD_FLOATS)
+    assert(add.len == 2 * QUAD_FLOATS)
+    assert(first.nx == 2.0 && first.x == -5.5 && first.z == -3.5)
+    assert(head.nx == 2.0 && head.x == 1.0 && head.z == -5.0)
+    assert(fallback.nx == 1.0 && fallback.x == -1.0 && fallback.z == -5.0)
+    renderer.clear()
+    assert(renderer.mesh_bytes() == 0)
+    renderer.draw(&mut device, &math.identity()).unwrap()
+    assert(device.draws.len == 2)
+}
+
+@test fn particle_pipeline_creation_rolls_back_and_can_retry() {
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    zero := math.identity()
+    assert(renderer.draw(&mut device, &zero).is_ok())
+    camera := camera()
+    style := render.Style::glow()
+    mut particle := sample(0.0, -6.0)
+    particle.age = 1.0
+    renderer.push(&camera, &particle, &style)
+    assert(renderer.mesh_bytes() == 0)
+    particle.age = 0.5
+    renderer.push(&camera, &particle, &style)
+    assert(renderer.draw(&mut device, &zero).is_err())
+    device.fail_additive = true
+    assert(renderer.prepare(&mut device).is_err() && device.frees == [1])
+    device.fail_additive = false
+    renderer.prepare(&mut device).unwrap()
+    renderer.prepare(&mut device).unwrap()
+    assert(device.creates.len == 3)
+    renderer.draw(&mut device, &zero).unwrap()
+    assert(device.draws.len == 1 && device.draws[0].id == 3)
+    renderer.release(&mut device)
+    renderer.release(&mut device)
+    assert(device.frees == [1, 2, 3])
+}
+
+fn track(capacity: i32, lifetime: f32) -> trail.Trail {
+    trail.Trail::new(trail.Settings { capacity: capacity, spacing: 1.0, lifetime: lifetime }).unwrap()
+}
+
+@test fn trail_distance_sampling_carries_across_input_segments() {
+    mut coarse := track(8, 8.0)
+    mut fine := track(8, 8.0)
+    coarse.advance(math.vec3(0.0, 0.0, 0.0), 0.0)
+    coarse.advance(math.vec3(3.75, 0.0, 0.0), 3.75)
+    fine.advance(math.vec3(0.0, 0.0, 0.0), 0.0)
+    fine.advance(math.vec3(0.25, 0.0, 0.0), 0.25)
+    fine.advance(math.vec3(1.5, 0.0, 0.0), 1.25)
+    fine.advance(math.vec3(2.75, 0.0, 0.0), 1.25)
+    fine.advance(math.vec3(3.75, 0.0, 0.0), 1.0)
+    assert(coarse.len() == 5 && fine.len() == coarse.len())
+    for i in 0..fine.len() {
+        a := coarse.point_at(i)
+        b := fine.point_at(i)
+        close(a.position.x, if i == 4 { 3.75 } else { f32(i) })
+        close(b.position.x, a.position.x)
+        close(b.age, a.age)
+        close(f32(b.distance), f32(a.distance))
+    }
+}
+
+@test fn trail_keeps_a_live_tip_and_bounded_history_through_long_steps_and_expiry() {
+    assert(trail.Trail::new(trail.Settings { capacity: 1, spacing: 1.0, lifetime: 1.0 }).is_err())
+    assert(trail.Trail::new(trail.Settings { capacity: 8, spacing: 0.0, lifetime: 1.0 }).is_err())
+    mut trail := track(4, 2.0)
+    trail.advance(math.vec3(0.0, 0.0, 0.0), 0.0)
+    trail.advance(math.vec3(1000000.0, 0.0, 0.0), 1.0)
+    assert(trail.len() == 4)
+    close(trail.point_at(0).position.x, 999997.0)
+    trail.advance(math.vec3(1000000.5, 0.0, 0.0), 0.5)
+    assert(trail.len() == 4)
+    close(trail.point_at(0).position.x, 999998.0)
+    close(trail.point_at(3).position.x, 1000000.5)
+    close(trail.point_at(3).age, 0.0)
+    trail.advance(math.vec3(1000000.5, 0.0, 0.0), 2.0)
+    assert(trail.len() == 1)
+    close(trail.point_at(0).position.x, 1000000.5)
+    trail.clear()
+    assert(trail.len() == 0)
+    trail.advance(math.vec3(-1.0, 0.0, 0.0), 0.0)
+    assert(trail.len() == 1 && trail.point_at(0).distance == 0.0)
+}
+
+@test fn ribbon_segments_share_both_mitered_corners_and_fade_with_age() {
+    camera := camera()
+    mut trail := track(8, 4.0)
+    trail.advance(math.vec3(0.0, 0.0, -4.0), 0.0)
+    trail.advance(math.vec3(1.0, 0.0, -4.0), 1.0)
+    trail.advance(math.vec3(1.0, 1.0, -4.0), 1.0)
+    trail.advance(math.vec3(2.0, 1.0, -4.0), 1.0)
+    mut style := render.TrailStyle::glow(0.2, [0.2, 1.0, 1.8, 1.0])
+    style.size = render.Curve::constant(1.0)
+    style.opacity = render.Curve::new([render.Key { time: 0.0, value: 1.0 }, render.Key { time: 1.0, value: 0.0 }]).unwrap()
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    renderer.push_trail(&camera, &trail, &style)
+    assert(renderer.mesh_bytes() == 3 * u64(QUAD_FLOATS) * 4)
+    renderer.draw(&mut device, &math.identity()).unwrap()
+    assert(device.draws.len == 1 && device.draws[0].id == 2)
+    vertices := &device.draws[0].vertices
+    low := gfx.vertex_at(vertices, gfx.VERTEX_FLOATS)
+    high := gfx.vertex_at(vertices, 2 * gfx.VERTEX_FLOATS)
+    low_next := gfx.vertex_at(vertices, QUAD_FLOATS)
+    high_next := gfx.vertex_at(vertices, QUAD_FLOATS + 5 * gfx.VERTEX_FLOATS)
+    close(low.x, 1.2); close(low.y, -0.2)
+    close(high.x, 0.8); close(high.y, 0.2)
+    assert(low.x == low_next.x && low.y == low_next.y && low.u == low_next.u && low.tw == low_next.tw)
+    assert(high.x == high_next.x && high.y == high_next.y && high.u == high_next.u && high.tw == high_next.tw)
+    close(gfx.vertex_at(vertices, 0).tw, 0.25)
+    close(gfx.vertex_at(vertices, 2 * QUAD_FLOATS + gfx.VERTEX_FLOATS).tw, 1.0)
+    close(high.u, 1.0 / 3.0)
+    assert(high.nx == 3.0)
+}
+
+@test fn ribbon_keeps_bounded_rails_across_view_axis_segments_and_reversals() {
+    camera := camera()
+    mut trail := track(8, 4.0)
+    trail.advance(math.vec3(0.0, 0.0, -4.0), 0.0)
+    trail.advance(math.vec3(1.0, 0.0, -4.0), 1.0)
+    trail.advance(math.vec3(1.0, 0.0, -5.0), 1.0)
+    trail.advance(math.vec3(0.0, 0.0, -5.0), 1.0)
+    mut style := render.TrailStyle::glow(0.1, [0.2, 1.0, 1.8, 1.0])
+    style.size = render.Curve::constant(1.0)
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    renderer.push_trail(&camera, &trail, &style)
+    renderer.draw(&mut device, &math.identity()).unwrap()
+    vertices := &device.draws[0].vertices
+    assert(vertices.len == 3 * QUAD_FLOATS)
+    for segment in 0..3 {
+        start := segment * QUAD_FLOATS
+        close(gfx.vertex_at(vertices, start).y, -0.1)
+        close(gfx.vertex_at(vertices, start + gfx.VERTEX_FLOATS).y, -0.1)
+        close(gfx.vertex_at(vertices, start + 2 * gfx.VERTEX_FLOATS).y, 0.1)
+        close(gfx.vertex_at(vertices, start + 5 * gfx.VERTEX_FLOATS).y, 0.1)
+    }
+}

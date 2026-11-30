@@ -1,0 +1,348 @@
+import ..input
+import ..math
+import .trail
+import gfx
+import gfx.shaders
+import std.array
+
+pub struct Key { time: f32, value: f32 }
+pub struct ColorKey { time: f32, color: [f32; 4] }
+
+pub opaque struct Curve { keys: []Key }
+pub opaque struct Gradient { keys: []ColorKey }
+
+fn valid_time(time: f32, previous: f32) -> bool {
+    time >= 0.0 && time <= 1.0 && time > previous
+}
+
+fn finite_color(color: &[f32; 4]) -> bool {
+    color[0].is_finite() && color[1].is_finite() && color[2].is_finite() && color[3].is_finite()
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+impl Curve {
+    pub fn constant(value: f32) -> Self { Self { keys: [Key { time: 0.0, value: value }] } }
+
+    pub fn new(move keys: []Key) -> Result<Self, string> {
+        if keys.len == 0 { return .Err("a particle curve needs at least one key") }
+        mut previous: f32 = -1.0
+        for key in &keys {
+            if !valid_time(key.time, previous) || !key.value.is_finite() {
+                return .Err("particle curve keys must be finite with strictly increasing times in [0, 1]")
+            }
+            previous = key.time
+        }
+        .Ok(Self { keys: move keys })
+    }
+
+    pub fn sample(&self, time: f32) -> f32 {
+        if !(time > self.keys[0].time) { return self.keys[0].value }
+        for i in 1..self.keys.len {
+            next := &self.keys[i]
+            if time <= next.time {
+                previous := &self.keys[i - 1]
+                return lerp(previous.value, next.value, (time - previous.time) / (next.time - previous.time))
+            }
+        }
+        self.keys[self.keys.len - 1].value
+    }
+}
+
+impl Gradient {
+    pub fn constant(color: [f32; 4]) -> Self { Self { keys: [ColorKey { time: 0.0, color: color }] } }
+
+    pub fn new(move keys: []ColorKey) -> Result<Self, string> {
+        if keys.len == 0 { return .Err("a particle gradient needs at least one key") }
+        mut previous: f32 = -1.0
+        for key in &keys {
+            if !valid_time(key.time, previous) || !finite_color(&key.color) {
+                return .Err("particle gradient keys must be finite with strictly increasing times in [0, 1]")
+            }
+            previous = key.time
+        }
+        .Ok(Self { keys: move keys })
+    }
+
+    pub fn sample(&self, time: f32) -> [f32; 4] {
+        if !(time > self.keys[0].time) { return self.keys[0].color }
+        for i in 1..self.keys.len {
+            next := &self.keys[i]
+            if time <= next.time {
+                previous := &self.keys[i - 1]
+                t := (time - previous.time) / (next.time - previous.time)
+                return [lerp(previous.color[0], next.color[0], t), lerp(previous.color[1], next.color[1], t),
+                    lerp(previous.color[2], next.color[2], t), lerp(previous.color[3], next.color[3], t)]
+            }
+        }
+        self.keys[self.keys.len - 1].color
+    }
+}
+
+pub enum Shape { SoftSprite, Glow, VelocityStreak(f32) }
+pub enum Blend { Alpha, Additive }
+
+pub struct Style {
+    shape: Shape, blend: Blend,
+    size: Curve, opacity: Curve, color: Gradient,
+}
+
+impl Style {
+    fn new(shape: Shape, blend: Blend) -> Self {
+        Self {
+            shape: shape, blend: blend, size: Curve::constant(1.0), color: Gradient::constant([1.0; 4]),
+            opacity: Curve {
+                keys: [Key { time: 0.0, value: 0.0 }, Key { time: 0.08, value: 1.0 },
+                    Key { time: 0.45, value: 0.85 }, Key { time: 1.0, value: 0.0 }]
+            }
+        }
+    }
+
+    pub fn soft() -> Self { Self::new(.SoftSprite, .Alpha) }
+    pub fn glow() -> Self { Self::new(.Glow, .Additive) }
+    pub fn streak(seconds: f32) -> Self { Self::new(.VelocityStreak(seconds), .Additive) }
+}
+
+pub struct TrailStyle {
+    radius: f32, size: Curve, opacity: Curve, color: Gradient, blend: Blend,
+}
+
+impl TrailStyle {
+    pub fn glow(radius: f32, tint: [f32; 4]) -> Self {
+        Self {
+            radius: radius, blend: .Additive, color: Gradient::constant(tint),
+            size: Curve { keys: [Key { time: 0.0, value: 1.0 }, Key { time: 0.65, value: 0.6 }, Key { time: 1.0, value: 0.12 }] },
+            opacity: Curve { keys: [Key { time: 0.0, value: 1.0 }, Key { time: 0.46, value: 0.77 }, Key { time: 1.0, value: 0.0 }] }
+        }
+    }
+}
+
+// A world-space sample. Size is the radius, age is normalized lifetime,
+// tint is straight linear RGBA, and spin rotates the billboard in radians.
+pub struct Sample {
+    position: math.Vec3, velocity: math.Vec3, age: f32,
+    size: f32, tint: [f32; 4], spin: f32,
+}
+
+pub opaque struct Camera { eye: math.Vec3, forward: math.Vec3, right: math.Vec3, up: math.Vec3 }
+
+impl Camera {
+    pub fn from_view(camera: &input.Camera) -> Self {
+        forward := camera.forward()
+        right := camera.right()
+        Self { eye: camera.position, forward: forward, right: right, up: math.cross(right, forward) }
+    }
+}
+
+enum Profile { Soft = 0, Glow = 1, Streak = 2, Trail = 3 }
+
+struct Section { position: math.Vec3, side: math.Vec3, color: [f32; 4], along: f32 }
+
+struct Quad {
+    low: Section, high: Section, profile: Profile, progress: f32, phase: f32, depth: f32, order: i32,
+}
+
+fn finite(point: math.Vec3) -> bool { point.x.is_finite() && point.y.is_finite() && point.z.is_finite() }
+
+fn unit(value: f32) -> f32 {
+    if value < 0.0 { return 0.0 }
+    if value > 1.0 { return 1.0 }
+    value
+}
+
+fn sprite(camera: &Camera, sample: &Sample, radius: f32, color: [f32; 4], profile: Profile) -> Quad {
+    c := sample.spin.cos()
+    s := sample.spin.sin()
+    across := math.add(math.scale(camera.right, c * radius), math.scale(camera.up, s * radius))
+    side := math.add(math.scale(camera.right, -s * radius), math.scale(camera.up, c * radius))
+    Quad {
+        low: Section { position: math.sub(sample.position, across), side: side, color: color, along: 0.0 },
+        high: Section { position: math.add(sample.position, across), side: side, color: color, along: 1.0 },
+        profile: profile, progress: unit(sample.age), phase: sample.spin,
+        depth: math.dot(math.sub(sample.position, camera.eye), camera.forward), order: 0,
+    }
+}
+
+fn streak(camera: &Camera, sample: &Sample, radius: f32, color: [f32; 4], seconds: f32) -> Quad {
+    if seconds.is_finite() && seconds > 0.0 && finite(sample.velocity) {
+        trail := math.scale(sample.velocity, seconds)
+        planar := math.sub(trail, math.scale(camera.forward, math.dot(trail, camera.forward)))
+        length := math.length(planar)
+        if length.is_finite() && length > radius * 0.05 && length > 0.0 {
+            direction := math.scale(planar, 1.0 / length)
+            cap := math.scale(direction, radius)
+            middle := math.sub(sample.position, math.scale(trail, 0.5))
+            side := math.scale(math.cross(direction, camera.forward), radius)
+            return Quad {
+                low: Section { position: math.sub(math.sub(sample.position, trail), cap), side: side, color: color, along: 0.0 },
+                high: Section { position: math.add(sample.position, cap), side: side, color: color, along: 1.0 },
+                profile: .Streak, progress: (length + radius) / (length + radius + radius), phase: 0.0,
+                depth: math.dot(math.sub(middle, camera.eye), camera.forward), order: 0,
+            }
+        }
+    }
+    sprite(camera, sample, radius, color, .Glow)
+}
+
+fn trail_side(camera: &Camera, from: math.Vec3, to: math.Vec3, previous: math.Vec3) -> math.Vec3 {
+    side := math.cross(math.sub(to, from), camera.forward)
+    length := math.length(side)
+    if !length.is_finite() || length <= 0.000001 { return previous }
+    direction := math.scale(side, 1.0 / length)
+    // At a reversal the rails can retain their orientation and avoid a twist.
+    if math.dot(previous, direction) < -0.98 { return math.scale(direction, -1.0) }
+    direction
+}
+
+fn trail_section(point: &trail.Point, incoming: math.Vec3, outgoing: math.Vec3, along: f32, style: &TrailStyle) -> Section {
+    bisector := math.normalize(math.add(incoming, outgoing))
+    projection := math.dot(bisector, outgoing)
+    // Bound the miter to two radii at arbitrarily sharp bends.
+    divisor := if projection > 0.5 { projection } else { 0.5 }
+    radius := style.radius * style.size.sample(point.age)
+    side := math.scale(bisector, if radius.is_finite() && radius > 0.0 { radius / divisor } else { 0.0 })
+    mut color := style.color.sample(point.age)
+    color[3] = unit(color[3] * style.opacity.sample(point.age))
+    Section { position: point.position, side: side, color: if finite_color(&color) { color } else { [0.0; 4] }, along: along }
+}
+
+fn far_first(a: &Quad, b: &Quad) -> Ordering {
+    if a.depth > b.depth { return .Less }
+    if a.depth < b.depth { return .Greater }
+    a.order.cmp(b.order)
+}
+
+const QUAD_FLOATS: i32 = 6 * gfx.VERTEX_FLOATS
+
+fn write_quad(vertices: &mut []f32, quad: &Quad, start: i32) {
+    mut corner := 0
+    for index in [0, 1, 2, 0, 2, 3] {
+        right := index == 1 || index == 2
+        top := index >= 2
+        end := if right { quad.high } else { quad.low }
+        p := if top { math.add(end.position, end.side) } else { math.sub(end.position, end.side) }
+        gfx.put_vertex(&mut vertices, start + corner * gfx.VERTEX_FLOATS,
+            &gfx.Vertex {
+                x: p.x, y: p.y, z: p.z, nx: f32(i32(quad.profile)), ny: quad.progress, nz: quad.phase,
+                u: end.along, v: if top { 1.0 } else { 0.0 },
+                tx: end.color[0], ty: end.color[1], tz: end.color[2], tw: end.color[3]
+            })
+        corner += 1
+    }
+}
+
+fn draw_batch<B: gfx.Device>(device: &mut B, scratch: &mut []f32, quads: &[]Quad, pipeline: gfx.Pipeline,
+    view_projection: &math.Mat4) -> Result<(), string> {
+    if quads.len == 0 { return .Ok }
+    count := quads.len * QUAD_FLOATS
+    if count > scratch.len { array.resize(&mut scratch, count, &f32(0.0)) }
+    for i in 0..quads.len { write_quad(&mut scratch, &quads[i], i * QUAD_FLOATS) }
+    device.draw_pipeline(&scratch[0..count], &gfx.PipelineDraw {
+        pipeline: pipeline, texture: gfx.no_texture(), parameters: view_projection.m,
+    })
+}
+
+@resource
+pub opaque struct Renderer {
+    pipelines: Option < [gfx.Pipeline; 2] >, alpha: []Quad, additive: []Quad, scratch: []f32,
+}
+
+impl Renderer {
+    pub fn new() -> Self { Self { pipelines: .None, alpha: [], additive: [], scratch: [] } }
+
+    pub fn prepare<B: gfx.Device>(&mut self, device: &mut B) -> Result<(), string> {
+        if self.pipelines.is_some() { return .Ok }
+        packed: []u8 = @embed_bytes("src/particles/shaders/particles.stormshader")
+        shader := shaders.decode(&packed)?
+        mut desc := gfx.PipelineDesc { depth: .Read, cull: .None, surface: .Blended }
+        alpha := device.create_pipeline(&desc, &shader)?
+        desc.surface = .Additive
+        match device.create_pipeline(&desc, &shader) {
+            .Ok(additive) => { self.pipelines = .Some([alpha, additive]); .Ok },
+            .Err(reason) => { device.free_pipeline(alpha); .Err(reason) },
+        }
+    }
+
+    pub fn release<B: gfx.Device>(&mut self, device: &mut B) {
+        match replace(&mut self.pipelines, .None) {
+            .Some(pipelines) => { for pipeline in pipelines { device.free_pipeline(pipeline) } },
+            .None => {},
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.alpha.clear()
+        self.additive.clear()
+    }
+
+    pub fn push(&mut self, camera: &Camera, sample: &Sample, style: &Style) {
+        if !finite(sample.position) || !sample.age.is_finite() || !sample.spin.is_finite() { return }
+        age := unit(sample.age)
+        radius := sample.size * style.size.sample(age)
+        if !(radius > 0.0) || !radius.is_finite() { return }
+        gradient := style.color.sample(age)
+        color: [f32; 4] = [gradient[0] * sample.tint[0], gradient[1] * sample.tint[1],
+            gradient[2] * sample.tint[2], unit(gradient[3] * sample.tint[3] * style.opacity.sample(age))]
+        if !(color[3] > 0.0) || !finite_color(&color) { return }
+        quad := match style.shape {
+            .SoftSprite => sprite(camera, sample, radius, color, .Soft),
+            .Glow => sprite(camera, sample, radius, color, .Glow),
+            .VelocityStreak(seconds) => streak(camera, sample, radius, color, seconds),
+        }
+        self.push_quad(quad, style.blend)
+    }
+
+    pub fn push_trail(&mut self, camera: &Camera, trail: &trail.Trail, style: &TrailStyle) {
+        count := trail.len()
+        if count < 2 || !style.radius.is_finite() || style.radius <= 0.0 { return }
+        first := trail.point_at(0)
+        distance := trail.point_at(count - 1).distance - first.distance
+        if distance <= 0.0 { return }
+        mut point := first
+        mut direction := trail_side(camera, first.position, trail.point_at(1).position, camera.right)
+        mut before := trail_section(&point, direction, direction, 0.0, style)
+        for i in 1..count {
+            point = trail.point_at(i)
+            following := if i + 1 < count { trail_side(camera, point.position, trail.point_at(i + 1).position, direction) } else { direction }
+            after := trail_section(&point, direction, following, f32((point.distance - first.distance) / distance), style)
+            if before.color[3] > 0.0 || after.color[3] > 0.0 {
+                center := math.add(math.scale(before.position, 0.5), math.scale(after.position, 0.5))
+                depth := math.dot(math.sub(center, camera.eye), camera.forward)
+                self.push_quad(Quad {
+                    low: before, high: after, profile: .Trail, progress: 0.0, phase: 0.0,
+                    depth: depth, order: 0
+                }, style.blend)
+            }
+            before = after
+            direction = following
+        }
+    }
+
+    fn push_quad(&mut self, mut quad: Quad, blend: Blend) {
+        if !finite(quad.low.position) || !finite(quad.high.position) || !finite(quad.low.side) || !finite(quad.high.side) ||
+        !quad.depth.is_finite() { return }
+        quad.order = self.alpha.len
+        match blend {
+            .Alpha => { self.alpha.push(quad) },
+            .Additive => { self.additive.push(quad) },
+        }
+    }
+
+    pub fn mesh_bytes(&self) -> u64 {
+        (u64(self.alpha.len) + u64(self.additive.len)) * u64(QUAD_FLOATS) * 4
+    }
+
+    // Record after opaque geometry, before any post-processing. Alpha sprites
+    // composite far to near, then all light-emitting particles draw together.
+    pub fn draw<B: gfx.Device>(&mut self, device: &mut B, view_projection: &math.Mat4) -> Result<(), string> {
+        if self.mesh_bytes() == 0 { return .Ok }
+        match self.pipelines {
+            .Some(pipelines) => {
+                array.sort_by(&mut self.alpha, &far_first)
+                draw_batch(&mut device, &mut self.scratch, &self.alpha, pipelines[0], view_projection)?
+                draw_batch(&mut device, &mut self.scratch, &self.additive, pipelines[1], view_projection)
+            },
+            .None => .Err("the particle renderer has not been prepared"),
+        }
+    }
+}
