@@ -34,6 +34,22 @@ spelregler, kollisionsdata och poäng i spelet, tillsammans med handtagen
 till de noder som ska följa simuleringen.
 [Beacons scenladdare](../examples/arcade/src/beacon_scene.ddr)
 
+### Förgrena en berättelse över flera banor
+
+Lägg kapiteltexten i separata filer. Låt `storm.story.compile` slå upp
+länkar mellan kapitlen vid laddning och starta sedan en `State` på ett
+stabilt scen-id. Kör `state.choose` när spelaren väljer en replik. Vill du
+koppla dialogen till en 3D-värld kan du sätta en flagga med `state.set_flag`
+när spelaren exempelvis lämnar ett brev till lotsen. Ett senare val med
+`?lotslofte` kräver att den flaggan är satt.
+
+Spara med `storm.story.save_file.save`. Sparfilen behåller scenens och
+flaggornas namn, så att du kan lägga till och flytta innehåll under
+utveckling. Nattpost använder samma mekanism för att byta till ett nytt
+manus i ett öppet fönster. Om den nya versionen saknar spelarens
+aktuella scen kan spelaren fortsätta i den föregående versionen.
+[Körbart exempel och manusformat](../examples/nattpost/README.md) · [Bytet av berättelse i Nattpost](../examples/nattpost/src/reload.ddr)
+
 ## 2. Stega spelet vid 60 Hz
 
 `fixed_update` är steget där spelet flyttar figurer, löser kollisioner

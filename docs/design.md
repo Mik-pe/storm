@@ -32,6 +32,14 @@ glTF-läsaren och bildkodningen ligger under `storm.assets`. Med
 `studio` som alias för `storm-studio` nås editorn som `studio.editor`
 och kommandona som `studio.editor.commands`.
 
+`storm.story` kompilerar namngivna kapitel i minnet. En oföränderlig graf
+delar nod- och flaggindex mellan spelsessioner. Varje session äger sin
+position och sina flaggor. `storm.story.save` använder de stabila namnen
+vid serialisering. `storm.story.save_file` lägger till filåtkomst och
+atomiskt utbyte av sparfilen. Förgrenade dialoger kan därmed testas eller
+köras som en del av ett 2D- eller 3D-spel.
+[Nattposts spel och författarverktyg](../examples/nattpost/README.md)
+
 ## 2. Gränssnitt och ägarskap
 
 1. Använd enumvärden för namngivna alternativ vid FFI-gränsen.

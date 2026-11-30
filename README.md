@@ -90,6 +90,24 @@ För att bygga ett eget spel kan du följa en bana från fil till första
 simuleringssteget, vidare till en spelbar scen och ett test som klarar banan.
 [Spelen och deras kontroller](examples/arcade/README.md) · [Bygg ett spel i Storm](docs/spelutveckling.md) · [Redigera en bana](examples/arcade/banor.md)
 
+## Spela och skriv Nattpost
+
+Nattpost är ett berättelsespel om den sista postturen efter en storm.
+Sex kapitel, 55 scener och 92 val leder till fyra olika slut. I spelet
+kan du spara mellan kapitlen och fortsätta på samma plats nästa gång.
+
+```sh
+cd examples/nattpost
+dunder run --locked
+```
+
+Ändra text eller lägg till en scen i en `.story`-fil och tryck **T** i
+spelfönstret. Din plats och dina tidigare beslut följer med. Samma
+kapitel går att provspela från terminalen.
+[Spela, ändra en scen och prova vägval](examples/nattpost/README.md) · [Byggtid och utvecklingstid](docs/berattelse-prestanda.md)
+
+![Nattpost med kajen, berättelsen och tre spelbara vägval](docs/nattpost.jpg)
+
 ## Använd motorn i ett spel
 
 Ett spel väljer de moduler det använder ur `storm`. Det behöver också
@@ -105,7 +123,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "00829b82bef35155226ff70b58c951d2ff268f3f", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "be71bc853aacc78ab19c67f5f25fca186991c28b", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik

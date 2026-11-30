@@ -18,6 +18,20 @@ arbete som spelen i dag själva utför eller som de ännu saknar.
    pekare och tangenter. Prova ombindning och uppspelning genom att köra
    samma styrsekvens med olika fysiska knappar och jämföra slutresultatet.
 
+## Längre kampanjer
+
+Nattpost läser sex kapitel från disk och håller hela berättelsegrafen i
+minnet. Köp inte kortare laddtid med mer komplexitet förrän en faktisk
+kampanj behöver det. Kör `dunder run tools/bench-story.ddr` från reporoten
+för att skilja kompilering av manuset från kostnaden per vägval.
+
+Nästa spelprov är ett uppdrag i en 3D-bana som kan klaras i två ordningar.
+Låt ett möte i världen sätta en berättelseflagga, byt bana, spara och
+återuppta före nästa möte. Kontrollera att dialogen och den synliga världen
+återger samma beslut. Prova också en uppdatering där den scen spelaren
+sparat i har ersatts. I dagens format behöver utgivaren bevara scen-id:t.
+[Nattposts manus och sparformat](../examples/nattpost/README.md)
+
 ## 1. Scenredigering
 
 Studio sparar en graf som ett versionsmärkt scendokument och kan öppna

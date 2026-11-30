@@ -1470,6 +1470,12 @@ import std.json as json
 
 `dunder check --tests` godkänner filen och `dunder test` ger `FAIL …::children_should_visit_both (exit 104)` tre av tre gånger. Om funktionen körs som `main` och returnerar summan ger `dunder run` utgång 3. Ett explicit `next()`-anrop på en separat iterator före testets loop gör även den ursprungliga `for`-loopen grön. Storm går över samma barn med en muterbar iterator och `next()` direkt. Lägg reprotestet i Dunders testkörning och kontrollera att den implicita `Iterator::next` följer med vid kodgenerering även när modulen saknar explicita anrop. Se även fynd 134 om `Doc.members`.
 
+Nattposts sparfil återgav samma fel med en array av två booleska värden.
+Dunders testbyggare följde explicita funktionsanrop men missade det
+implicita anropet till en importerad iterators `next`. Felet är rättat på
+Dunders `main`. Den självbyggda kompilatorn besökte båda barnen med både
+`run` och `test` på macOS och Linux. [Kompilatorändring och regressionstest](https://github.com/Mik-pe/dunder/commit/a58a6e311868a0aac24599c028297e64b1925de7)
+
 **136. `print` accepterar `f32` och `f64` utan att skriva dem (Dunder 1.0.0, macOS arm64).** Storms README-exempel anropade `print` med resultatet av skalärprodukten. Typkontrollen gav utgång 0 utan varningar. Programmet gav utgång 0 med tom stdout mellan två markörrader. Samma beteende är reproducerat för `f64`.
 
 ```dunder
@@ -1709,3 +1715,12 @@ Programmet körs med utgång 0 när de två sista armarna ersätts med
 Storm prövar på motsvarande sätt reglagets presentationsläge efter den
 yttre matchningen. Kompilatorn bör först kontrollera den yttre varianten
 och därefter beräkna mönstertäckningen för dess egna fält.
+
+**146. Två flyttar ur lånade strängar markeras som samma hela arrayliteral.** I mätprogrammet för Nattpost byggdes argumentlistor från lånade strängparametrar. Dunder 1.0.0 på macOS arm64 och Linux x86-64 gav två identiska `error[E4003]: cannot move out of a borrowed value` på rad 1, kolumn 60. Båda markeringarna täcker hela `[compiler, "-o", output]`, så utvecklaren får gissa vilka av de tre elementen diagnostiken gäller. Minimal reproduktion med `dunder check`:
+
+```ddr
+fn options(compiler: string, output: string) -> []string { [compiler, "-o", output] }
+fn main() { _ := options("dunder", "app") }
+```
+
+Byt till `[compiler.clone(), "-o", output.clone()]` när hjälpfunktionen ska låna parametrarna och ändå returnera en ägd lista. Det kontrollerades på båda plattformarna. Markera den enskilda operanden och namnge värdet i respektive E4003.
