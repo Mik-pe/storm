@@ -1,10 +1,49 @@
 import ..math as core
 import ..ecs
 import gfx
+import std.array as array
 
 pub struct Skin {
     palette: []ecs.Entity, influences: []core.Influence,
     first: []i32, next: []i32,
+    groups: []InfluenceGroup, vertices: []i32,
+}
+
+struct InfluenceKey { bits: [i32; 8], vertex: i32 }
+struct InfluenceGroup { start: i32, end: i32 }
+
+fn compare(a: &InfluenceKey, b: &InfluenceKey) -> Ordering {
+    for i in 0..8 {
+        if a.bits[i] < b.bits[i] { return .Less }
+        if a.bits[i] > b.bits[i] { return .Greater }
+    }
+    .Equal
+}
+
+// A joint blend and its normal transform depend only on the bound joint weights.
+fn group_influences(influences: &[]core.Influence, first: &[]i32) -> ([]InfluenceGroup, []i32) {
+    mut order: []InfluenceKey = []
+    order.reserve(influences.len)
+    for i in 0..influences.len {
+        if first[i] < 0 { continue }
+        inf := &influences[i]
+        bits: [i32; 8] = [inf.joints[0], inf.joints[1], inf.joints[2], inf.joints[3],
+            inf.weights[0].to_bits(), inf.weights[1].to_bits(), inf.weights[2].to_bits(), inf.weights[3].to_bits()]
+        order.push(InfluenceKey { bits: bits, vertex: i })
+    }
+    array.sort_by(&mut order, compare)
+    mut groups: []InfluenceGroup = []
+    mut begin := 0
+    for i in 1..order.len {
+        if compare(&order[begin], &order[i]) == .Equal { continue }
+        groups.push(InfluenceGroup { start: begin, end: i })
+        begin = i
+    }
+    if order.len > 0 { groups.push(InfluenceGroup { start: begin, end: order.len }) }
+    mut vertices: []i32 = []
+    vertices.reserve(order.len)
+    for key in &order { vertices.push(key.vertex) }
+    (groups, vertices)
 }
 
 pub fn binding(move joints: []ecs.Entity, move influences: []core.Influence, indices: &[]i32) -> Option<Skin> {
@@ -26,7 +65,8 @@ pub fn binding(move joints: []ecs.Entity, move influences: []core.Influence, ind
         next.push(first[v])
         first[v] = i
     }
-    .Some(Skin { palette: move joints, influences: move influences, first: move first, next: move next })
+    (groups, vertices) := group_influences(&influences, &first)
+    .Some(Skin { palette: move joints, influences: move influences, first: move first, next: move next, groups: move groups, vertices: move vertices })
 }
 
 fn influence_matrix(palette: &[]core.Mat4, inf: &core.Influence) -> core.Mat4 {
@@ -44,34 +84,35 @@ fn influence_matrix(palette: &[]core.Mat4, inf: &core.Influence) -> core.Mat4 {
 // A split mesh can repeat a vertex for hundreds of draw indices. Deform each
 // glTF vertex once and scatter its result to both the shadow and color stream.
 pub fn deform(s: &Skin, palette: &[]core.Mat4, bind: &[]f32, out: &mut []f32) {
-    for i in 0..s.first.len {
-        mut slot := s.first[i]
-        if slot < 0 { continue }
-        source := gfx.vertex_at(bind, slot * gfx.VERTEX_FLOATS)
-        m := influence_matrix(palette, &s.influences[i])
-        p := core.transform_point(&m, core.vec3(source.x, source.y, source.z))
+    for group in &s.groups {
+        representative := s.vertices[group.start]
+        m := influence_matrix(palette, &s.influences[representative])
         a := core.vec3(m.m[0], m.m[1], m.m[2])
         b := core.vec3(m.m[4], m.m[5], m.m[6])
         c := core.vec3(m.m[8], m.m[9], m.m[10])
-        co := core.cross(b, c)
-        mut n := core.normalize(core.add(core.scale(co, source.nx),
-            core.add(core.scale(core.cross(c, a), source.ny), core.scale(core.cross(a, b), source.nz))))
-        if core.dot(a, co) < 0.0 { n = core.scale(n, -1.0) }
-        // The tangent bends with the joint through the same cofactor columns
-        // as the normal (Filament's skinNormalTangent): it is dp/du, a
-        // direction in the surface, so a sheared or rotated joint carries it
-        // along and it is renormalised. Its w is a handedness, not a
-        // direction: it passes through as bound. Without this, a normal map
-        // on a posed mesh is read in the bind pose's frame.
-        t := core.normalize(core.add(core.scale(co, source.tx),
-            core.add(core.scale(core.cross(c, a), source.ty), core.scale(core.cross(a, b), source.tz))))
-        moved := gfx.Vertex {
-            x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z,
-            u: source.u, v: source.v, tx: t.x, ty: t.y, tz: t.z, tw: source.tw
-        }
-        while slot >= 0 {
-            gfx.put_vertex(&mut out, slot * gfx.VERTEX_FLOATS, &moved)
-            slot = s.next[slot]
+        co_a := core.cross(b, c)
+        co_b := core.cross(c, a)
+        co_c := core.cross(a, b)
+        reflected := core.dot(a, co_a) < 0.0
+        for row in group.start..group.end {
+            i := s.vertices[row]
+            mut slot := s.first[i]
+            source := gfx.vertex_at(bind, slot * gfx.VERTEX_FLOATS)
+            p := core.transform_point(&m, core.vec3(source.x, source.y, source.z))
+            mut n := core.normalize(core.add(core.scale(co_a, source.nx),
+                core.add(core.scale(co_b, source.ny), core.scale(co_c, source.nz))))
+            if reflected { n = core.scale(n, -1.0) }
+            // The tangent uses the same cofactor transform. Its handedness is scalar.
+            t := core.normalize(core.add(core.scale(co_a, source.tx),
+                core.add(core.scale(co_b, source.ty), core.scale(co_c, source.tz))))
+            moved := gfx.Vertex {
+                x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z,
+                u: source.u, v: source.v, tx: t.x, ty: t.y, tz: t.z, tw: source.tw
+            }
+            while slot >= 0 {
+                gfx.put_vertex(&mut out, slot * gfx.VERTEX_FLOATS, &moved)
+                slot = s.next[slot]
+            }
         }
     }
 }
