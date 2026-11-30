@@ -1,0 +1,168 @@
+import ..math as core
+import ..scene
+import .light_transport as transport
+import std.bytes
+import std.map
+
+const CANDIDATES: i32 = 32
+const MAX_ATLAS_HEIGHT: i32 = 4096
+const PAD: f32 = 0.04
+// Keep the products of three shader-space coordinates finite during intersection.
+const MAX_GRID_COORDINATE: f64 = 1.0e12
+
+struct Cell { low: core.Vec3, high: core.Vec3 }
+
+fn cell_head(index: i32) -> i32 { 4 * (1 + 2 * index) }
+fn lower(index: i32) -> f32 { f32(index) - PAD - if index == 0 { 0.5 } else { 0.0 } }
+fn upper(index: i32, count: i32) -> f32 { f32(index + 1) + PAD + if index + 1 == count { 0.5 } else { 0.0 } }
+
+fn cell_bounds(volume: &scene.ProbeVolume, counts: [i32; 3], x: i32, y: i32, z: i32) -> Cell {
+    low := core.vec3(lower(x), lower(y), lower(z))
+    high := core.vec3(upper(x, counts[0]), upper(y, counts[1]), upper(z, counts[2]))
+    Cell {
+        low: core.add(volume.origin, core.scale(low, volume.spacing)),
+        high: core.add(volume.origin, core.scale(high, volume.spacing))
+    }
+}
+
+fn set_word(output: &mut []u8, offset: i32, word: i32) {
+    for i in 0..4 { output[offset + i] = u8(word.shr(i * 8).bit_and(255)) }
+}
+
+fn position(value: f32, origin: f32, spacing: f32) -> Option<f32> {
+    coordinate := (f64(value) - f64(origin)) / f64(spacing)
+    if coordinate.abs() <= MAX_GRID_COORDINATE { .Some(f32(coordinate)) } else { .None }
+}
+
+fn grid_vertex(vertex: core.Vec3, volume: &scene.ProbeVolume) -> Option<core.Vec3> {
+    x := match position(vertex.x, volume.origin.x, volume.spacing) { .Some(x) => x, .None => return .None }
+    y := match position(vertex.y, volume.origin.y, volume.spacing) { .Some(y) => y, .None => return .None }
+    z := match position(vertex.z, volume.origin.z, volume.spacing) { .Some(z) => z, .None => return .None }
+    .Some(core.vec3(x, y, z))
+}
+
+fn write_triangle(out: &mut []u8, corners: [core.Vec3; 3], volume: &scene.ProbeVolume) -> bool {
+    mut grid: [core.Vec3; 3] = [core.vec3(0.0, 0.0, 0.0); 3]
+    for i in 0..3 {
+        match grid_vertex(corners[i], volume) {
+            .Some(point) => { grid[i] = point },
+            .None => return false,
+        }
+    }
+    for point in grid {
+        bytes.append_le(&mut out, i64(point.x.to_bits()), 4)
+        bytes.append_le(&mut out, i64(point.y.to_bits()), 4)
+        bytes.append_le(&mut out, i64(point.z.to_bits()), 4)
+    }
+    true
+}
+
+struct Pack {
+    directory: []u8,
+    data: []u8,
+    locations: map.Map<u64, i32>,
+    data_base: i32,
+    max_texels: i32,
+}
+
+fn triangle_key(reference: &transport.TriangleRef) -> u64 {
+    id := reference.id()
+    u64(id[0]).shl(32).bit_or(u64(id[1]))
+}
+
+impl Pack {
+    fn cursor(&self) -> i32 { self.data_base + self.data.len / 4 }
+
+    fn add(&mut self, index: i32, cell: &Cell, world: &transport.World, volume: &scene.ProbeVolume) -> bool {
+        head := cell_head(index)
+        refs := match world.cell_candidates(cell.low, cell.high, CANDIDATES) {
+            .Some(refs) => move refs,
+            .None => { self.directory[head + 3] = 255; return true },
+        }
+        if refs.len == 0 { return true }
+        start := self.cursor()
+        if start + refs.len > self.max_texels { return false }
+        refs_offset := self.data.len
+        bytes.pad(&mut self.data, refs.len * 4)
+        for i in 0..refs.len {
+            reference := &refs[i]
+            key := triangle_key(reference)
+            mut record := self.locations.get_or(key, 0)
+            if record == 0 {
+                record = self.cursor()
+                if record + 9 > self.max_texels { return false }
+                if !write_triangle(&mut self.data, world.triangle_vertices(reference), volume) {
+                    self.directory[head + 3] = 255
+                    return true
+                }
+                self.locations.put(key, record)
+            }
+            set_word(&mut self.data, refs_offset + 4 * i, record)
+        }
+        set_word(&mut self.directory, head, start)
+        self.directory[head + 3] = u8(refs.len)
+        true
+    }
+}
+
+fn first_node(index: i32, cells: [i32; 3], counts: [i32; 3]) -> i32 {
+    row := index / cells[0]
+    index % cells[0] + counts[0] * (row % cells[1] + counts[1] * (row / cells[1]))
+}
+
+fn corner_offset(corner: i32, counts: [i32; 3]) -> i32 {
+    corner.bit_and(1) + counts[0] * (corner.shr(1).bit_and(1) + counts[1] * corner.shr(2))
+}
+
+fn add_corner_coverage(directory: &mut []u8, cells: [i32; 3], counts: [i32; 3]) {
+    cell_count := cells[0] * cells[1] * cells[2]
+    mut incomplete := bytes.zeroed(counts[0] * counts[1] * counts[2])
+    for cell in 0..cell_count {
+        if directory[cell_head(cell) + 3] == 255 {
+            first := first_node(cell, cells, counts)
+            for corner in 0..8 { incomplete[first + corner_offset(corner, counts)] = 1 }
+        }
+    }
+    for cell in 0..cell_count {
+        first := first_node(cell, cells, counts)
+        mut mask := 0
+        for corner in 0..8 {
+            if incomplete[first + corner_offset(corner, counts)] == 0 { mask = mask.bit_or(i32(1).shl(corner)) }
+        }
+        directory[cell_head(cell) + 4] = u8(mask)
+    }
+}
+
+// The existing irradiance and moment rows go first. `CELL` identifies the
+// directory, followed by cell-local references to shared triangle records.
+// The second texel of each cell records which corners share only complete
+// lists. Shared corner coverage makes transitions to distance moments continuous.
+pub fn pack(world: &transport.World, volume: &scene.ProbeVolume) -> []u8 {
+    if !volume.valid() { return [] }
+    width := 6 * volume.counts[0]
+    prefix_texels := width * 2 * volume.counts[1] * volume.counts[2]
+    counts: [i32; 3] = [volume.counts[0] - 1, volume.counts[1] - 1, volume.counts[2] - 1]
+    cell_count := counts[0] * counts[1] * counts[2]
+    directory_texels := 1 + 2 * cell_count
+    mut pack := Pack {
+        directory: bytes.zeroed(4 * directory_texels), data: [], locations: map.Map<u64, i32>::new(),
+        data_base: prefix_texels + directory_texels, max_texels: width * MAX_ATLAS_HEIGHT,
+    }
+    set_word(&mut pack.directory, 0, 0x4c4c4543)
+    mut index := 0
+    for z in 0..counts[2] {
+        for y in 0..counts[1] {
+            for x in 0..counts[0] {
+                bounds := cell_bounds(volume, counts, x, y, z)
+                if !pack.add(index, &bounds, world, volume) { return [] }
+                index += 1
+            }
+        }
+    }
+    add_corner_coverage(&mut pack.directory, counts, volume.counts)
+    texels := pack.cursor()
+    tail := (width - texels % width) % width
+    bytes.extend(&mut pack.directory, &pack.data)
+    bytes.pad(&mut pack.directory, 4 * tail)
+    pack.directory
+}

@@ -1,9 +1,12 @@
 import ..math as core
 import ..scene
 import .light_transport as transport
+import .probe_blockers as blockers
 import .probe_material
+import .secondary_transport as diffuse
 import gfx
 import std.array
+import std.bytes
 import std.math
 
 struct Shape {
@@ -11,6 +14,7 @@ struct Shape {
     shape: scene.Shape,
     mesh_index: i32,
     mesh_signature: u64,
+    joint_count: i32,
     model: [f32; 16],
 }
 
@@ -27,6 +31,7 @@ fn shape(world: &scene.Graph, item: &scene.Drawable) -> Shape {
         entity: [item.entity.index, item.entity.generation],
         shape: item.shape, mesh_index: item.mesh_index,
         mesh_signature: if item.shape == .Mesh { world.mesh_signature(item.entity) } else { 0 },
+        joint_count: if world.has_skin(item.entity) { world.skin(item.entity).palette.len } else { 0 },
         model: item.model.m.clone(),
     }
 }
@@ -40,7 +45,8 @@ fn surface(material: &scene.Material) -> Surface {
 }
 
 fn same_topology(a: &Shape, b: &Shape) -> bool {
-    a.entity == b.entity && a.shape == b.shape && a.mesh_index == b.mesh_index && a.mesh_signature == b.mesh_signature
+    a.entity == b.entity && a.shape == b.shape && a.mesh_index == b.mesh_index &&
+    a.mesh_signature == b.mesh_signature && a.joint_count == b.joint_count
 }
 
 fn same_surface(a: &Surface, b: &Surface) -> bool {
@@ -98,10 +104,10 @@ fn same_geometry(cached: &Geometry, world: &scene.Graph, items: &[]scene.Drawabl
     joint_index == cached.joints.len
 }
 
-fn topology_matches(a: &Geometry, b: &Geometry) -> bool {
-    if a.revision != b.revision || a.shapes.len != b.shapes.len { return false }
-    for i in 0..a.shapes.len {
-        if !same_topology(&a.shapes[i], &b.shapes[i]) { return false }
+fn topology_matches(cached: &Geometry, world: &scene.Graph, items: &[]scene.Drawable) -> bool {
+    if cached.revision != world.geometry_revision() || cached.shapes.len != items.len { return false }
+    for i in 0..items.len {
+        if !same_topology(&cached.shapes[i], &shape(world, &items[i])) { return false }
     }
     true
 }
@@ -109,6 +115,10 @@ fn topology_matches(a: &Geometry, b: &Geometry) -> bool {
 fn same_volume(a: &scene.ProbeVolume, b: &scene.ProbeVolume) -> bool {
     a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.origin.z == b.origin.z &&
     a.spacing == b.spacing && a.counts == b.counts
+}
+
+fn same_settings(a: &scene.IndirectLighting, b: &scene.IndirectLighting) -> bool {
+    a.bounces == b.bounces && same_volume(&a.volume, &b.volume)
 }
 
 fn byte_channel(value: f32) -> u8 {
@@ -150,16 +160,17 @@ const PROBES_PER_UPDATE: i32 = 24
 
 struct Sample {
     epoch: i64,
-    hit: transport.ProbeSamples,
+    hit: diffuse.ProbeSamples,
 }
 
 struct Atlas {
-    volume: scene.ProbeVolume,
+    settings: scene.IndirectLighting,
     samples: []Sample,
     pixels: []u8,
     epoch: i64,
     cursor: i32,
     remaining: i32,
+    unused_rays: i32,
 }
 
 fn sample_position(volume: &scene.ProbeVolume, index: i32) -> core.Vec3 {
@@ -169,13 +180,14 @@ fn sample_position(volume: &scene.ProbeVolume, index: i32) -> core.Vec3 {
 }
 
 impl Atlas {
-    fn new(volume: &scene.ProbeVolume, world: &transport.World, sky: &gfx.Sky) -> Self {
+    fn new(settings: &scene.IndirectLighting, world: &transport.World, sky: &gfx.Sky) -> Self {
+        volume := &settings.volume
         count := volume.counts[0] * volume.counts[1] * volume.counts[2]
-        mut atlas := Self { volume: volume.clone(), samples: [], pixels: [], epoch: 0, cursor: 0, remaining: 0 }
+        mut atlas := Self { settings: settings.clone(), samples: [], pixels: [], epoch: 0, cursor: 0, remaining: 0, unused_rays: 0 }
         atlas.samples.reserve(count)
         array.resize(&mut atlas.pixels, count * 6 * 2 * 4, 0)
         for i in 0..count {
-            hit := world.sample_probe(sample_position(volume, i), 2.0 * volume.spacing)
+            hit := diffuse.sample_probe(world, sample_position(volume, i), 2.0 * volume.spacing, settings.bounces)
             atlas.samples.push(Sample { epoch: atlas.epoch, hit: move hit })
             atlas.shade(world, sky, i)
         }
@@ -190,11 +202,12 @@ impl Atlas {
     }
 
     fn shade(&mut self, world: &transport.World, sky: &gfx.Sky, index: i32) {
-        probe := world.shade_probe(&mut self.samples[index].hit, sky)
-        width := self.volume.counts[0] * 6
-        row := 2 * (index / self.volume.counts[0])
-        column := 6 * (index % self.volume.counts[0])
-        range := 2.0 * self.volume.spacing
+        probe := diffuse.shade_probe(world, &mut self.samples[index].hit, sky)
+        volume := &self.settings.volume
+        width := volume.counts[0] * 6
+        row := 2 * (index / volume.counts[0])
+        column := 6 * (index % volume.counts[0])
+        range := 2.0 * volume.spacing
         for axis in 0..6 {
             at := 4 * (row * width + column + axis)
             radiance := radiance_bytes(probe.irradiance[axis])
@@ -206,11 +219,22 @@ impl Atlas {
         }
     }
 
+    fn batch_size(&mut self, complete: bool) -> i32 {
+        if complete || self.remaining == 0 { return self.remaining }
+        cost := diffuse.rays_per_probe(self.settings.bounces)
+        available := PROBES_PER_UPDATE * diffuse.rays_per_probe(.One) + self.unused_rays
+        // Carry the fraction of a probe forward so either mode uses its budget.
+        self.unused_rays = available % cost
+        budget := if available < cost { 1 } else { available / cost }
+        if self.remaining < budget { self.remaining } else { budget }
+    }
+
     fn update(&mut self, world: &transport.World, sky: &gfx.Sky, light_changed: bool, complete: bool) {
-        count := if complete || self.remaining < PROBES_PER_UPDATE { self.remaining } else { PROBES_PER_UPDATE }
+        count := self.batch_size(complete)
         for _ in 0..count {
             index := self.cursor
-            hit := world.sample_probe(sample_position(&self.volume, index), 2.0 * self.volume.spacing)
+            volume := &self.settings.volume
+            hit := diffuse.sample_probe(world, sample_position(volume, index), 2.0 * volume.spacing, self.settings.bounces)
             self.samples[index] = Sample { epoch: self.epoch, hit: move hit }
             self.cursor = (index + 1) % self.samples.len
             if !light_changed { self.shade(world, sky, index) }
@@ -229,9 +253,39 @@ struct Trace {
     world: transport.World,
     surfaces: []Surface,
     atlas: Option<Atlas>,
+    blockers: Option<Blockers>,
 }
 
+struct Blockers { volume: scene.ProbeVolume, pixels: []u8 }
+
 impl Trace {
+    fn update_poses(&mut self, world: &scene.Graph, items: &[]scene.Drawable, posed: &[]scene.Mesh) {
+        static_count := world.static_meshes().len
+        mut joint_index := 0
+        for slot in 0..items.len {
+            item := &items[slot]
+            cached := &mut self.geometry.shapes[slot]
+            if item.model.m != cached.model {
+                self.world.update_instance(slot, &item.model)
+                cached.model = item.model.m.clone()
+            }
+            if cached.joint_count == 0 { continue }
+            mut deformed := false
+            for joint in &world.skin(item.entity).palette {
+                matrix := world.skin_joint_matrix(joint).m
+                if matrix != self.geometry.joints[joint_index] {
+                    self.geometry.joints[joint_index] = matrix
+                    deformed = true
+                }
+                joint_index += 1
+            }
+            if deformed { self.world.update_deform(slot, &posed[item.mesh_index - static_count].vertices) }
+        }
+        self.world.rebuild_instances()
+        match &mut self.atlas { .Some(atlas) => atlas.invalidate_hits(), .None => {} }
+        self.blockers = .None
+    }
+
     fn prepare_surfaces<B: gfx.Device>(&mut self, device: &B, items: &[]scene.Drawable) -> Result<(), string> {
         if same_surfaces(&self.surfaces, items) { return .Ok }
         mut materials: []scene.Material = []
@@ -242,25 +296,40 @@ impl Trace {
         .Ok
     }
 
-    fn paint(&mut self, volume: &scene.ProbeVolume, sky: &gfx.Sky, light_changed: bool, complete: bool) -> []u8 {
+    fn paint(&mut self, settings: &scene.IndirectLighting, sky: &gfx.Sky, light_changed: bool, complete: bool) -> []u8 {
         match &mut self.atlas {
             .Some(atlas) => {
-                if same_volume(&atlas.volume, volume) {
+                if same_settings(&atlas.settings, settings) {
                     atlas.update(&self.world, sky, light_changed, complete)
                     return atlas.pixels.clone()
                 }
             },
             .None => {},
         }
-        atlas := Atlas::new(volume, &self.world, sky)
+        atlas := Atlas::new(settings, &self.world, sky)
         pixels := atlas.pixels.clone()
         self.atlas = .Some(move atlas)
         pixels
     }
+
+    fn append_blockers(&mut self, volume: &scene.ProbeVolume, pixels: &mut []u8) {
+        match &self.blockers {
+            .Some(previous) => {
+                if same_volume(&previous.volume, volume) {
+                    bytes.extend(&mut pixels, &previous.pixels)
+                    return
+                }
+            },
+            .None => {},
+        }
+        tail := blockers.pack(&self.world, volume)
+        bytes.extend(&mut pixels, &tail)
+        self.blockers = .Some(Blockers { volume: volume.clone(), pixels: move tail })
+    }
 }
 
 struct Lighting {
-    volume: scene.ProbeVolume,
+    settings: scene.IndirectLighting,
     sun: [f32; 4],
     sun_color: [f32; 4],
 }
@@ -278,24 +347,22 @@ impl Cache {
     }
 
     pub fn set_world(&mut self, world: &scene.Graph, items: &[]scene.Drawable, move traced: transport.World) {
-        geometry := snapshot(world, items)
-        match &mut self.trace {
-            .Some(trace) => {
-                if topology_matches(&trace.geometry, &geometry) {
-                    if !same_surfaces(&trace.surfaces, items) { self.lighting = .None }
-                    trace.geometry = move geometry
-                    trace.world = move traced
-                    trace.surfaces = surfaces(items)
-                    match &mut trace.atlas { .Some(atlas) => atlas.invalidate_hits(), .None => {} }
-                    return
-                }
-            },
-            .None => {},
-        }
         self.trace = .Some(Trace {
-            geometry: move geometry, world: move traced, surfaces: surfaces(items), atlas: .None,
+            geometry: snapshot(world, items), world: move traced, surfaces: surfaces(items), atlas: .None, blockers: .None,
         })
         self.lighting = .None
+    }
+
+    pub fn sync_geometry(&mut self, world: &scene.Graph, items: &[]scene.Drawable, posed: &[]scene.Mesh) -> bool {
+        match &mut self.trace {
+            .Some(trace) => {
+                if same_geometry(&trace.geometry, world, items) { return true }
+                if !topology_matches(&trace.geometry, world, items) { return false }
+                trace.update_poses(world, items, posed)
+                true
+            },
+            .None => false,
+        }
     }
 
     pub fn updating(&self) -> bool {
@@ -308,10 +375,10 @@ impl Cache {
         }
     }
 
-    pub fn lighting_matches(&self, volume: &scene.ProbeVolume, items: &[]scene.Drawable, sky: &gfx.Sky) -> bool {
+    pub fn lighting_matches(&self, settings: &scene.IndirectLighting, items: &[]scene.Drawable, sky: &gfx.Sky) -> bool {
         match &self.lighting {
             .Some(light) => {
-                if !same_volume(&light.volume, volume) || light.sun != sky.sun || light.sun_color != sky.sun_color { return false }
+                if !same_settings(&light.settings, settings) || light.sun != sky.sun || light.sun_color != sky.sun_color { return false }
                 match &self.trace {
                     .Some(trace) => same_surfaces(&trace.surfaces, items),
                     .None => false,
@@ -322,28 +389,30 @@ impl Cache {
     }
 
     pub fn compatible(&self, world: &scene.Graph, items: &[]scene.Drawable, sky: &gfx.Sky) -> bool {
-        match world.indirect_volume() {
-            .Some(volume) => self.lighting_matches(&volume, items, sky) && self.geometry_matches(world, items),
+        match world.indirect_lighting() {
+            .Some(settings) => self.lighting_matches(&settings, items, sky) && self.geometry_matches(world, items),
             .None => false,
         }
     }
 
-    pub fn publish<B: gfx.Device>(&mut self, device: &mut B, volume: &scene.ProbeVolume,
+    pub fn publish<B: gfx.Device>(&mut self, device: &mut B, settings: &scene.IndirectLighting,
         items: &[]scene.Drawable, sky: &gfx.Sky, complete: bool) -> Result<(), string> {
+        volume := &settings.volume
         width := 6 * volume.counts[0]
-        height := 2 * volume.counts[1] * volume.counts[2]
-        desc := gfx.TextureDesc {
-            extent: gfx.PixelSize { width: width, height: height }, encoding: .Linear,
-            sampler: gfx.Sampler { mag: .Nearest, min: .Nearest, mips: .None, wrap: .ClampToEdge }
-        }
-        light_changed := !self.lighting_matches(volume, items, sky)
+        light_changed := !self.lighting_matches(settings, items, sky)
         self.lighting = .None
         pixels := match &mut self.trace {
             .Some(trace) => {
                 trace.prepare_surfaces(&device, items)?
-                trace.paint(volume, sky, light_changed, complete)
+                mut pixels := trace.paint(settings, sky, light_changed, complete)
+                trace.append_blockers(volume, &mut pixels)
+                move pixels
             },
             .None => return .Err("probe geometry has not been prepared"),
+        }
+        desc := gfx.TextureDesc {
+            extent: gfx.PixelSize { width: width, height: pixels.len / (width * 4) }, encoding: .Linear,
+            sampler: gfx.Sampler { mag: .Nearest, min: .Nearest, mips: .None, wrap: .ClampToEdge }
         }
         previous := self.binding.atlas
         owned := previous.id != 0 && device.texture_live(previous)
@@ -353,7 +422,7 @@ impl Cache {
             origin: [volume.origin.x, volume.origin.y, volume.origin.z], spacing: volume.spacing,
             counts: volume.counts.clone(), atlas: texture,
         }
-        self.lighting = .Some(Lighting { volume: volume.clone(), sun: sky.sun.clone(), sun_color: sky.sun_color.clone() })
+        self.lighting = .Some(Lighting { settings: settings.clone(), sun: sky.sun.clone(), sun_color: sky.sun_color.clone() })
         .Ok
     }
 

@@ -4,12 +4,16 @@
 // the executor's decisions -- when a plan is rebuilt, when a frame is
 // skipped, what the request carries -- which no window can show.
 import ..src.render.frame as scene_renderer
+import ..src.render.light_transport as transport
+import ..src.render.probe_blockers as blockers
+import ..src.render.secondary_transport as diffuse
 import ..src.math as core
 import ..src.ecs
 import ..src.particles.effect
 import gfx
 import gfx.shaders
 import ..src.scene as scenegraph
+import std.bytes
 
 // One row per pass the executor ran, in order, plus the request it opened
 // with. `unavailable` makes start_frame refuse the target; `fail_start`
@@ -64,7 +68,7 @@ impl gfx.Device for Recorder {
     fn device_name(&self) -> string { "recorder" }
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
         assert(!self.recording && self.capabilities.irradiance)
-        assert(width % 6 == 0 && height % 2 == 0 && pixels.len == 4 * width * height && encoding == gfx.Encoding.Linear)
+        assert(width % 6 == 0 && height > 0 && pixels.len == 4 * width * height && encoding == gfx.Encoding.Linear)
         assert(sampler.mag == gfx.Filter.Nearest && sampler.min == gfx.Filter.Nearest &&
             sampler.wrap == gfx.Wrap.ClampToEdge && sampler.mips == gfx.MipFilter.None)
         if self.fail_step == "upload" { return .Err("upload refused") }
@@ -593,7 +597,7 @@ fn indirect_world() -> (scenegraph.Graph, ecs.Entity) {
     assert(device.atlas_bound == 1 && device.atlases.len == 1)
     _ := device.end().unwrap()
     initial := device.atlas_pixels.clone()
-    assert(initial.len == 12 * 8 * 4)
+    assert(initial.len > 12 * 8 * 4)
     mut lit := false
     for x in 0..12 {
         if initial[x * 4] > 0 { lit = true }
@@ -689,4 +693,137 @@ fn present_indirect(renderer: &mut scene_renderer.Renderer, window: &mut Recorde
     assert(device.atlas_pixels == first && device.atlases.len == 4)
     present_indirect(&mut renderer, &mut device, &world)
     assert(device.atlases.len == 4)
+}
+
+@test fn a_skinned_instance_updates_its_own_surface_and_geometry() {
+    (mut world, light) := indirect_world()
+    vertices := scene_renderer.primitive_vertices(.Cube)
+    corners := vertices.len / gfx.VERTEX_FLOATS
+    assert(world.set_mesh(light, vertices))
+    animated := world.create_root(core.vec3(0.0, 0.0, 0.0))
+    assert(world.share_mesh(animated, light))
+    _ := world.set_material(animated, scenegraph.emissive_material(0.0, 0.0, 1.0, 1.0, 0.0, 0.5, 4.0))
+    joint := world.create_root(core.vec3(20.0, 0.0, 0.0))
+    mut weights: []core.Influence = []
+    mut indices: []i32 = []
+    for corner in 0..corners {
+        weights.push(core.Influence { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] })
+        indices.push(corner)
+    }
+    assert(world.bind_skin(animated, [joint], weights, indices))
+    world.propagate()
+
+    mut renderer := scene_renderer.Renderer::new()
+    mut device := Recorder::new(gfx.full_features())
+    present_indirect(&mut renderer, &mut device, &world)
+    initial := device.atlas_pixels.clone()
+
+    world.set_position(joint, core.vec3(-2.0, 0.0, 0.0))
+    world.propagate()
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlas_pixels != initial && device.atlases.len == 2)
+    late := device.atlas_pixels.clone()
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 2)
+
+    mut reference := scene_renderer.Renderer::new()
+    mut fresh := Recorder::new(gfx.full_features())
+    present_indirect(&mut reference, &mut fresh, &world)
+    assert(late == fresh.atlas_pixels)
+}
+
+@test fn a_new_bounce_count_replaces_the_complete_atlas_during_motion() {
+    (mut world, light) := indirect_world()
+    volume := scenegraph.ProbeVolume { origin: core.vec3(-1.3, -0.25, -0.25), spacing: 0.5, counts: [2, 2, 8] }
+    assert(world.set_indirect_volume(.Some(volume)))
+    mut renderer := scene_renderer.Renderer::new()
+    mut device := Recorder::new(gfx.full_features())
+    present_indirect(&mut renderer, &mut device, &world)
+
+    world.set_position(light, core.vec3(3.0, 0.0, 0.0))
+    world.propagate()
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 2)
+
+    assert(world.set_indirect_lighting(.Some(scenegraph.IndirectLighting { volume: volume, bounces: .Two })))
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 3 && device.atlas_bound == 3)
+    mut reference := scene_renderer.Renderer::new()
+    mut fresh := Recorder::new(gfx.full_features())
+    present_indirect(&mut reference, &mut fresh, &world)
+    assert(device.atlas_pixels == fresh.atlas_pixels)
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 3)
+}
+
+@test fn two_bounce_motion_converges_and_capture_finishes_in_one_upload() {
+    (mut world, light) := indirect_world()
+    world.set_scale(light, core.vec3(1.0, 8.0, 8.0))
+    volume := scenegraph.ProbeVolume { origin: core.vec3(-1.3, -0.25, -0.25), spacing: 0.5, counts: [2, 2, 8] }
+    assert(world.set_indirect_lighting(.Some(scenegraph.IndirectLighting { volume: volume, bounces: .Two })))
+    world.propagate()
+    mut renderer := scene_renderer.Renderer::new()
+    mut device := Recorder::new(gfx.full_features())
+    present_indirect(&mut renderer, &mut device, &world)
+    initial := device.atlas_pixels.clone()
+
+    world.set_position(light, core.vec3(3.0, 0.0, 0.0))
+    world.propagate()
+    budget := 24 * diffuse.rays_per_probe(.One)
+    cost := diffuse.rays_per_probe(.Two)
+    updates := if budget < cost { 32 } else { (32 * cost + budget - 1) / budget }
+    for update in 0..updates {
+        present_indirect(&mut renderer, &mut device, &world)
+        assert(device.atlases.len == update + 2)
+    }
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == updates + 1)
+
+    mut reference := scene_renderer.Renderer::new()
+    mut fresh := Recorder::new(gfx.full_features())
+    present_indirect(&mut reference, &mut fresh, &world)
+    assert(device.atlas_pixels == fresh.atlas_pixels && device.atlas_pixels != initial)
+
+    world.set_position(light, core.vec3(0.0, 0.0, 0.0))
+    world.propagate()
+    renderer.complete_indirect_for_next_frame()
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlas_pixels == initial && device.atlases.len == updates + 2)
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == updates + 2)
+}
+
+@test fn cell_visibility_atlas_encodes_shared_records_and_overflow() {
+    volume := scenegraph.ProbeVolume { origin: core.vec3(0.0, 0.0, 0.0), spacing: 1.0, counts: [3, 2, 2] }
+    width := 18
+    prefix := width * 8
+    floor := scene_renderer.primitive_vertices(.Plane)
+    material := scenegraph.material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8)
+    model := core.translation(0.0, -0.25, 0.0)
+    mut builder := transport.WorldBuilder::new()
+    builder.add_triangles(&floor, &model, &material)
+    world := builder.build()
+    packed := blockers.pack(&world, &volume)
+    assert(packed.len % (width * 4) == 0)
+    assert(bytes.u32_le(&packed, 0) == 0x4c4c4543 && packed[7] == 2 && packed[15] == 2)
+    assert(packed[8] == 255 && packed[16] == 255)
+    left := i32(bytes.u32_le(&packed, 4).bit_and(0xffffff)) - prefix
+    right := i32(bytes.u32_le(&packed, 12).bit_and(0xffffff)) - prefix
+    first := i32(bytes.u32_le(&packed, left * 4)) - prefix
+    second := i32(bytes.u32_le(&packed, (left + 1) * 4)) - prefix
+    assert(first != second && first >= left + 2)
+    assert(bytes.u32_le(&packed, right * 4) == i64(first + prefix))
+    assert(bytes.u32_le(&packed, (right + 1) * 4) == i64(second + prefix))
+    assert(f32.from_bits(bytes.i32_le(&packed, (first + 1) * 4)) == -0.25)
+
+    builder = transport.WorldBuilder::new()
+    mut small: []f32 = []
+    gfx.plane(&mut small, 0.1)
+    near := core.translation(0.25, 0.0, 0.5)
+    builder.add_triangles(&small, &near, &material)
+    for _ in 0..16 { builder.share_triangles(0, &near, &material) }
+    crowded := blockers.pack(&builder.build(), &volume)
+    assert(crowded[7] == 255 && crowded[15] == 0)
+    assert(crowded[8] == 0 && crowded[16] == 0xaa)
+    assert(crowded.len == width * 4)
 }

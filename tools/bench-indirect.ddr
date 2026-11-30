@@ -2,6 +2,8 @@
 // The clock covers CPU frame preparation, including the construction of any
 // atlas bytes and a CPU copy into the mock device. Scene edits, atlas checks
 // and native GPU work are untimed.
+// Pass `-- --motion` or `-- --motion-two` to compare the room with a denser
+// instanced scene using one or two diffuse bounces.
 capability stdio, unsafe
 
 import gfx
@@ -14,6 +16,7 @@ import storm.math as math
 import storm.render.frame as render
 import storm.scene
 import storm.scene.codec
+import sys
 
 const SCENE: string = @embed_file("examples/lighting/indirect.storm.json")
 const PROBES: i32 = 400
@@ -40,7 +43,7 @@ impl gfx.Device for AtlasDevice {
     fn device_name(&self) -> string { "CPU atlas" }
 
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
-        assert(self.enabled && width * height == PROBES * 12 && pixels.len == width * height * 4)
+        assert(self.enabled && width * height >= PROBES * 12 && pixels.len == width * height * 4)
         assert(encoding == .Linear && sampler.mag == .Nearest && sampler.min == .Nearest)
         slot := if self.live[0] == 0 { 0 } else { 1 }
         assert(self.live[slot] == 0)
@@ -102,15 +105,16 @@ fn verify_cold(graph: &scene.Graph, output: &app.Output, pixels: &[]u8) {
     device.close()
 }
 
-struct Sample { ns: i64, uploads: i64 }
+struct Sample { ns: i64, uploads: i64, mesh_bytes: u64 }
 
 fn measure(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &scene.Graph, output: &app.Output) -> Sample {
     before := device.uploads
     start := CLOCK.now_ns()
     result := renderer.prepare_view(&mut device, graph, &output.view, false, &output.finish)
     end := CLOCK.now_ns()
-    assert(result.unwrap() > 0 && start >= 0 && end >= start)
-    Sample { ns: end - start, uploads: device.uploads - before }
+    mesh_bytes := result.unwrap()
+    assert(mesh_bytes > 0 && start >= 0 && end >= start)
+    Sample { ns: end - start, uploads: device.uploads - before, mesh_bytes: mesh_bytes }
 }
 
 struct Convergence { ns: i64, frames: i32 }
@@ -131,9 +135,12 @@ fn finish_update(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph
 
 fn report(label: string, samples: &mut []i64, details: string) {
     array.sort(&mut samples)
+    mut total: i64 = 0
+    for i in 0..samples.len { total += samples[i] }
+    mean := f64(total) / (1000.0 * f64(samples.len))
     median := f64(samples[samples.len / 2]) / 1000.0
     p95 := f64(samples[(samples.len * 95 + 99) / 100 - 1]) / 1000.0
-    print(label + " median_us=" + median.str() + " p95_us=" + p95.str() + " n=" + samples.len.str() + details)
+    print(label + " mean_us=" + mean.str() + " median_us=" + median.str() + " p95_us=" + p95.str() + " n=" + samples.len.str() + details)
 }
 
 fn wall_position(graph: &mut scene.Graph, wall: ecs.Entity, x: f32) {
@@ -142,40 +149,94 @@ fn wall_position(graph: &mut scene.Graph, wall: ecs.Entity, x: f32) {
 }
 
 fn continuous(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &mut scene.Graph, wall: ecs.Entity,
-    wall_x: f32, output: &app.Output) {
+    wall_x: f32, output: &app.Output, label: string) {
     mut samples: []i64 = []
     original := checksum(&device.pixels)
     mut changed := false
     for trial in 0..WARMUP + SAMPLES {
-        wall_position(&mut graph, wall, if trial % 2 == 0 { wall_x + 0.45 } else { wall_x })
+        progress := f32(trial + 1) / f32(WARMUP + SAMPLES)
+        wall_position(&mut graph, wall, wall_x + 0.45 * progress)
         sample := measure(&mut renderer, &mut device, &graph, output)
-        assert(sample.uploads == 1)
+        assert(sample.uploads == if device.enabled { 1 } else { 0 })
         if trial >= WARMUP { samples.push(sample.ns) }
-        if !changed { changed = checksum(&device.pixels) != original }
+        if device.enabled && !changed { changed = checksum(&device.pixels) != original }
     }
-    assert(changed)
-    mut settling: []i64 = []
-    final := finish_update(&mut renderer, &mut device, &graph, output, &mut settling)
-    assert(final.frames > 0 && final.frames < PROBES)
-    verify_cold(&graph, output, &device.pixels)
-    report("geometry_continuous", &mut samples, " settle_frames_after_motion=" + final.frames.str())
+    report(label, &mut samples, "")
+    if device.enabled {
+        assert(changed)
+        mut settling: []i64 = []
+        final := finish_update(&mut renderer, &mut device, &graph, output, &mut settling)
+        final_hash := checksum(&device.pixels)
+        assert(final.frames > 0 && final.frames < PROBES && final_hash != original)
+        verify_cold(&graph, output, &device.pixels)
+        report(label + "_settling", &mut settling, " total_us=" + (f64(final.ns) / 1000.0).str() + " atlas_hash=" + final_hash.str())
+    }
+}
+
+fn authored_view(document: &codec.Document) -> app.Output {
+    camera_id := document.camera.unwrap()
+    lens := document.graph.camera(camera_id).unwrap()
+    camera := input.Camera::from_transform(&document.graph.world(camera_id).matrix, lens.fov, lens.near_clip, lens.far_clip)
+    app.Output::new(&camera, 16.0 / 9.0, sky(&document.sky.unwrap()))
+}
+
+fn add_instances(graph: &mut scene.Graph) -> i32 {
+    // Keep the instances in the authored camera's view and around the probe grid.
+    vertices := gfx.sphere(24, 24)
+    triangles := vertices.len / (3 * gfx.VERTEX_FLOATS)
+    mut owner: Option<ecs.Entity> = .None
+    for row in 0..5 {
+        for column in 0..6 {
+            position := math.vec3((f32(column) - 2.5) * 1.04, 0.30 + f32(row) * 0.54, 2.1)
+            entity := graph.create_root(position)
+            graph.set_scale(entity, math.vec3(0.23, 0.23, 0.23))
+            match owner {
+                .Some(source) => { assert(graph.share_mesh(entity, source)) },
+                .None => { assert(graph.set_mesh(entity, vertices.clone())); owner = .Some(entity) },
+            }
+            assert(graph.set_material(entity, scene.material(0.55, 0.58, 0.66, 1.0, 0.0, 0.8)))
+        }
+    }
+    graph.propagate()
+    triangles * 30
+}
+
+fn motion_benchmark(label: string, dense: bool, bounces: scene.DiffuseBounces) {
+    mut document := codec.decode(SCENE).unwrap()
+    output := authored_view(&document)
+    graph := &mut document.graph
+    volume := graph.indirect_volume().unwrap()
+    assert(graph.set_indirect_lighting(.Some(scene.IndirectLighting { volume: move volume, bounces: bounces })))
+    instanced := if dense { add_instances(&mut graph) } else { 0 }
+    wall := node(&graph, "Skiljevägg").unwrap()
+    wall_x := graph.transform_value(wall, .X)
+    for enabled in [false, true] {
+        wall_position(&mut graph, wall, wall_x)
+        mut device := AtlasDevice { enabled: enabled, live: [0; 2], uploads: 0, pixels: [] }
+        mut renderer := render.Renderer::new()
+        first := measure(&mut renderer, &mut device, &graph, &output)
+        assert(first.uploads == if enabled { 1 } else { 0 })
+        triangles := first.mesh_bytes / (u64(gfx.VERTEX_BYTES) * 3)
+        assert(triangles > u64(instanced) && (!dense || triangles >= 25000))
+        if !enabled { print(label + " drawable_triangles=" + triangles.str() + " instanced_triangles=" + instanced.str()) }
+        continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, label + (if enabled { "_gi_on" } else { "_gi_off" }))
+        renderer.release_geometry(&mut device)
+        device.close()
+    }
 }
 
 fn benchmark(label: string, kind: Case) {
     mut document := codec.decode(SCENE).unwrap()
+    mut output := authored_view(&document)
     graph := &mut document.graph
     volume := graph.indirect_volume().unwrap()
     assert(volume.counts[0] * volume.counts[1] * volume.counts[2] == PROBES)
-    camera_id := document.camera.unwrap()
-    lens := graph.camera(camera_id).unwrap()
-    camera := input.Camera::from_transform(&graph.world(camera_id).matrix, lens.fov, lens.near_clip, lens.far_clip)
-    original_sky := sky(&document.sky.unwrap())
+    original_sky := output.view.sky.clone()
     direction := math.normalize(math.vec3(0.58, 1.0, -0.28))
     panel := node(&graph, "Färgpanel").unwrap()
     wall := node(&graph, "Skiljevägg").unwrap()
     wall_x := graph.transform_value(wall, .X)
     emissive := graph.material_value(panel, .Emissive)
-    mut output := app.Output::new(&camera, 16.0 / 9.0, original_sky.clone())
     mut device := AtlasDevice { enabled: kind != .Disabled, live: [0; 2], uploads: 0, pixels: [] }
     mut renderer := render.Renderer::new()
     mut original_hash: i64 = 0
@@ -244,7 +305,7 @@ fn benchmark(label: string, kind: Case) {
     if kind == .Geometry {
         report("geometry_following_frames", &mut remaining_frame_samples, "")
         report("geometry_converged_cpu_total", &mut convergence_samples, " frames_per_pose=" + updates_per_pose.str())
-        continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output)
+        continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, "geometry_continuous")
     }
     renderer.release_geometry(&mut device)
     device.close()
@@ -253,6 +314,15 @@ fn benchmark(label: string, kind: Case) {
 fn main() {
     print("scene=examples/lighting/indirect.storm.json probes=" + PROBES.str() + " clock=CLOCK_MONOTONIC_RAW warmup=" +
         WARMUP.str() + " n=" + SAMPLES.str())
+    if sys.arg_count() > 1 {
+        mode := sys.arg(1)
+        assert(sys.arg_count() == 2 && (mode == "--motion" || mode == "--motion-two"))
+        bounces := if mode == "--motion-two" { scene.DiffuseBounces.Two } else { scene.DiffuseBounces.One }
+        print("diffuse_bounces=" + (if bounces == .Two { "2" } else { "1" }))
+        motion_benchmark("room", false, bounces)
+        motion_benchmark("shared_meshes", true, bounces)
+        return
+    }
     benchmark("disabled", .Disabled)
     benchmark("cold", .Cold)
     benchmark("unchanged", .Unchanged)
