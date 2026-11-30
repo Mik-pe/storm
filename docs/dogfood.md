@@ -1724,3 +1724,39 @@ fn main() { _ := options("dunder", "app") }
 ```
 
 Byt till `[compiler.clone(), "-o", output.clone()]` när hjälpfunktionen ska låna parametrarna och ändå returnera en ägd lista. Det kontrollerades på båda plattformarna. Markera den enskilda operanden och namnge värdet i respektive E4003.
+
+Dunder pekar nu ut uttrycken `compiler` och `output` var för sig och behåller råden om ägarskap. Regressionstestet kontrollerar även markeringen av ett flyttat indexerat element. [Kompilatorändring och regressionstest](https://github.com/Mik-pe/dunder/commit/75d862ab213fc693dbe68fa05885f906204eb654)
+
+**147. Uppslag med en lånad sträng i en strängtabell behåller en temporär allokering per anrop.** Följande program slår upp samma nyckel genom en vy i en längre sträng. Vid en miljon lyckade uppslag med Dunder från `24d93e2` ökade processens minnesanvändning trots att såväl tabellen som resultatet var oförändrade.
+
+```dunder
+import std.map
+
+fn main() {
+    mut routes := map.Map<string, i32>::new()
+    routes.put("kaj", 1)
+    text := "en kaj här"
+    key := &text[3..6]
+    mut sum := 0
+    for _ in 0..1000000 { sum += routes.get(key).unwrap() }
+    assert(sum == 1000000)
+}
+```
+
+I provet med Nattposts 55 scen-id:n gav båda varianterna kontrollsumman 26 999 940. På x86-64 Linux var högsta resident minne enligt processens `VmHWM` 62 844 KiB med vyer och 348 KiB med ägda nycklar. Ett sätt att undvika läckan med den äldre kompilatorn är att skapa en ägd nyckel en gång före loopen med `key.clone()` och använda den för uppslagen.
+
+Dunders typade mellanrepresentation gör nu strängkonverteringen synlig för ägarskapshanteringen. Den tillfälliga nyckeln frigörs efter uppslaget. Med samma indata gav båda körningarna 348 KiB på Linux och omkring 1,8 MiB på macOS. Uppslag med en vy gör fortfarande en konvertering. [Kompilatorändring och regressionstest](https://github.com/Mik-pe/dunder/commit/e59b57aa4a14e9e665f39eed583ec107c66a7b7a)
+
+**148. Ett indexerat tabellvärde gick inte att låna med den livslängd som standardbiblioteket utlovar.** En hjälpfunktion för att läsa en post ur en tabell underkändes med E4003, `temporary value does not live long enough; still borrowed when exiting scope` och `cannot return borrow of local value`, med Dunder från `75d862a`.
+
+```dunder
+struct Entry { label: string, ordinal: i64 }
+
+fn selected(table: &Map<i32, Entry>, index: i32) -> &Entry from table {
+    table.value_at(index)
+}
+```
+
+Med en känd nyckel kan en äldre kompilator använda `table.at(key)`. Standardbiblioteket anger `&V from self` även för uppslag med index. Kompilatorn använder nu det befintliga läslånet från tabellen på alla mål. Ett positivt test returnerar både en post och ett heltal genom en generisk hjälpfunktion. Ett diagnostiktest kontrollerar att tabellen inte får ändras så länge lånet används.
+
+Samma fel påverkade kompilatorns egen läsning av paketinnehåll. Vid verifieringen på x86-64 Linux avbröts ett normalt manifestbygge i sviten `test-strings-and-embed`. Med rättningen gick hela den självbyggda kompilatorns svit igenom på både Mikparchy och M5, inklusive manifestbygget och provkörningen av den färdiga binären. [Kompilatorändring och regressionstest](https://github.com/Mik-pe/dunder/commit/4c219c231e671237982a7010f94b30d582ac69fc)

@@ -48,3 +48,18 @@ Använd separata kataloger skapade från `git archive`. Arcade före är `85e03b
 Återställ filen utanför varje tidsintervall före nästa repetition. Återställningen i både Sokoban och Nattpost reproducerade den ursprungliga bilden byte för byte. Efter att startregeln återställts var också Nattposts ombyggda binär byteidentisk med ursprungsbygget på respektive plattform. Proven ändrade endast kopiorna i mätkatalogerna.
 
 Benchverktygets kod behövde ägda argumentlistor från lånade strängar. Dunder pekade på hela listan två gånger vid E4003. Reproduktion och åtgärd finns i [Dunder-fynd 146](dogfood.md).
+
+## Dunder före och efter rättningarna
+
+Vi byggde samma Nattpost-källor från `be71bc8` med två kompilatorer byggda
+från Dunders frö. Varje jämförelse omfattar sju byggpar efter ett
+uppvärmningspar, med växlande byggordning, `--locked --offline`, borttagen
+binär och automatiskt jobbantal (10 logiska värdprocessorer på M5, 8 på
+Mikparchy). Efter varje bygge spelades rutten `2,1` till Märta Venn.
+Provspelningen låg utanför byggtiden. Tabellen visar medianen för varje
+kompilator i sitt eget mätpar.
+
+| Dunder | Apple M5, före → efter | Mikparchy, före → efter |
+| --- | ---: | ---: |
+| `24d93e2` → `75d862a` | 204,6 → 202,2 ms | 768,3 → 764,6 ms |
+| `24d93e2` → `4c219c2` | 179,5 → 179,4 ms | 772,3 → 773,4 ms |
