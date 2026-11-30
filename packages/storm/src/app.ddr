@@ -70,11 +70,16 @@ pub struct HudFrame {
 
 pub enum Hud { Hidden, Graphics, Text }
 
+// Canvas renders draw_hud directly onto the cleared presentation target.
+// Select Hud.Text when that content needs a glyph atlas.
+pub enum RenderMode { Scene, Canvas }
+
 // Projects own the scene, its assets and the presentation of its simulation.
 // A successful scene switch replaces the entire active scene. On failure
 // the project keeps the previous scene active.
 pub trait Project {
     fn graph(&self) -> &scenegraph.Graph from self
+    fn render_mode(&self) -> RenderMode { .Scene }
     fn commands(&mut self, keys: &gfx.Input, move action: Action) -> Commands { Commands::from_action(move action) }
     fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {}
     fn fixed_update(&mut self, input: &gfx.Input) {}
@@ -365,6 +370,19 @@ fn draw_project<B: gfx.Device, P: Project>(renderer: &mut scene_renderer.Rendere
     }
 }
 
+fn draw_canvas<B: gfx.Device>(window: &mut B, size: &gfx.FrameSize) -> Result<scene_renderer.Draw, string> {
+    request := gfx.FrameRequest { mesh_bytes: 0, size: .Some(size.clone()) }
+    match window.start_frame(&request)? {
+        .Unavailable => .Ok(.Skipped),
+        .Ready => {
+            match window.begin_scene(false) {
+                .Ok => .Ok(.Ready(1)),
+                .Err(message) => .Err(gfx.cancel_after_error(&mut window, message)),
+            }
+        },
+    }
+}
+
 fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: &mut Events<B, H>,
     argv: &[]string, project: &mut P, workspace: &mut W,
     hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
@@ -496,22 +514,27 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
             for _ in 0..simulation.ticks { project.fixed_update(&transport.tick_input()) }
         }
         if frame.width <= 0 || frame.height <= 0 { continue }
-        output := if playing { project.output(&frame, simulation.alpha) } else { workspace.output(&frame, dt) }
-        if window.features().environment {
-            lighting := output.environment.unwrap_or(output.view.sky.clone())
-            if !has_environment(&environment, &lighting) {
-                window.build_environment(&lighting)?
-                environment = .Some(lighting.clone())
-            }
-        }
         frame_size := frame.size()
-        drawn := if playing {
-            match &hooks.render {
-                .Some(render) => draw_project(&mut renderer, &mut project, &mut window, &frame_size, &output, render),
-                .None => renderer.draw_view(&mut window, project.graph(), &frame_size, &output.view, output.shadows, &output.finish),
-            }
+        canvas_only := playing && project.render_mode() == .Canvas
+        drawn := if canvas_only {
+            draw_canvas(&mut window, &frame_size)
         } else {
-            renderer.draw_view(&mut window, workspace.graph(), &frame_size, &output.view, output.shadows, &output.finish)
+            output := if playing { project.output(&frame, simulation.alpha) } else { workspace.output(&frame, dt) }
+            if window.features().environment {
+                lighting := output.environment.unwrap_or(output.view.sky.clone())
+                if !has_environment(&environment, &lighting) {
+                    window.build_environment(&lighting)?
+                    environment = .Some(lighting.clone())
+                }
+            }
+            if playing {
+                match &hooks.render {
+                    .Some(render) => draw_project(&mut renderer, &mut project, &mut window, &frame_size, &output, render),
+                    .None => renderer.draw_view(&mut window, project.graph(), &frame_size, &output.view, output.shadows, &output.finish),
+                }
+            } else {
+                renderer.draw_view(&mut window, workspace.graph(), &frame_size, &output.view, output.shadows, &output.finish)
+            }
         }
         passes := match drawn {
             .Ok(.Ready(count)) => count,
@@ -522,12 +545,13 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
             },
         }
 
+        if canvas_only && atlas.is_none() { atlas = .Some(text.Atlas::new(0, 0)) }
         match &atlas {
             .Some(packed) => {
                 canvas.clear()
                 mouse := frame.input.mouse
                 pointer := widgets.Pointer::at(mouse.x, mouse.y, frame.input.button_hit(gfx.Button.Left), frame.input.button_down(gfx.Button.Left))
-                if playing && game_hud {
+                if playing && (game_hud || canvas_only) {
                     paused := transport.paused()
                     entry := ui_view.Entry { text: events.text(&mut events.source, &mut window), erase: frame.input.hit(.Backspace) }
                     action = project.draw_hud(&mut canvas, packed, &HudFrame {

@@ -1,0 +1,181 @@
+// A virtual 2D camera in the same logical points as Canvas and pointer input.
+import .text
+import .ui
+import .ui.layout
+import gfx
+import std.math as _
+
+pub struct Viewport {
+    bounds: layout.Rect,
+    world: layout.Rect,
+    scale: f32,
+}
+
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn finite_rect(rect: &layout.Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite() &&
+        (rect.x + rect.w).is_finite() && (rect.y + rect.h).is_finite()
+}
+
+fn valid_point(point: &[f32; 2]) -> bool { point[0].is_finite() && point[1].is_finite() }
+
+pub fn fit(bounds: layout.Rect, width: f32, height: f32) -> Viewport {
+    fit_world(bounds, layout.rect(0.0, 0.0, width, height))
+}
+
+// Fit a camera rectangle uniformly inside its slot. The returned bounds
+// exclude the letterbox area. An empty or invalid rectangle has no viewport.
+pub fn fit_world(bounds: layout.Rect, world: layout.Rect) -> Viewport {
+    empty := Viewport { bounds: layout.rect(0.0, 0.0, 0.0, 0.0), world: world, scale: 0.0 }
+    if !finite_rect(&bounds) || !finite_rect(&world) || bounds.empty() || world.empty() { return empty }
+    scale := smaller(bounds.w / world.w, bounds.h / world.h)
+    if !(scale > 0.0) || !scale.is_finite() { return empty }
+    w := world.w * scale
+    h := world.h * scale
+    if !(w > 0.0 && h > 0.0) || !w.is_finite() || !h.is_finite() { return empty }
+    Viewport {
+        bounds: layout.rect(bounds.x + (bounds.w - w) * 0.5, bounds.y + (bounds.h - h) * 0.5, w, h),
+        world: world, scale: scale,
+    }
+}
+
+impl Viewport {
+    pub fn project(&self, x: f32, y: f32) -> [f32; 2] {
+        [self.bounds.x + (x - self.world.x) * self.scale, self.bounds.y + (y - self.world.y) * self.scale]
+    }
+
+    pub fn project_rect(&self, rect: layout.Rect) -> layout.Rect {
+        origin := self.project(rect.x, rect.y)
+        layout.rect(origin[0], origin[1], rect.w * self.scale, rect.h * self.scale)
+    }
+
+    // Hit-test in screen points. As with layout.Rect, right and bottom
+    // edges belong to the adjacent area.
+    pub fn unproject(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        if !(self.scale > 0.0) || !self.bounds.contains(x, y) { return .None }
+        point: [f32; 2] = [self.world.x + (x - self.bounds.x) / self.scale, self.world.y + (y - self.bounds.y) / self.scale]
+        if !valid_point(&point) || !self.world.contains(point[0], point[1]) { return .None }
+        .Some(point)
+    }
+
+    fn clip(&self, canvas: &mut ui.Canvas) -> Option<layout.Rect> {
+        previous := canvas.set_clip(.Some(self.bounds.clone()))
+        match previous {
+            .Some(parent) => { _ := canvas.set_clip(.Some(self.bounds.intersect(&parent))) },
+            .None => {},
+        }
+        previous
+    }
+
+    pub fn fill(&self, canvas: &mut ui.Canvas, color: &ui.Color) {
+        b := &self.bounds
+        if !b.empty() { canvas.rect(b.x, b.y, b.w, b.h, color) }
+    }
+
+    pub fn rect(&self, canvas: &mut ui.Canvas, bounds: layout.Rect, color: &ui.Color) {
+        if self.bounds.empty() || !finite_rect(&bounds) { return }
+        projected := self.project_rect(bounds)
+        if !finite_rect(&projected) { return }
+        b := projected.intersect(&self.bounds)
+        if !b.empty() { canvas.rect(b.x, b.y, b.w, b.h, color) }
+    }
+
+    pub fn rounded_rect(&self, canvas: &mut ui.Canvas, bounds: layout.Rect, radius: f32, color: &ui.Color) {
+        if self.bounds.empty() || !finite_rect(&bounds) || !radius.is_finite() { return }
+        b := self.project_rect(bounds)
+        if !finite_rect(&b) || b.intersect(&self.bounds).empty() { return }
+        saved := self.clip(&mut canvas)
+        canvas.smooth_rounded_rect(b.x, b.y, b.w, b.h, radius * self.scale, color)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn disc(&self, canvas: &mut ui.Canvas, x: f32, y: f32, radius: f32, color: &ui.Color) {
+        if !(radius > 0.0) { return }
+        self.rounded_rect(&mut canvas, layout.rect(x - radius, y - radius, 2.0 * radius, 2.0 * radius), radius, color)
+    }
+
+    pub fn circle(&self, canvas: &mut ui.Canvas, x: f32, y: f32, radius: f32, width: f32, color: &ui.Color) {
+        if self.bounds.empty() || !(radius > 0.0 && width > 0.0) { return }
+        center := self.project(x, y)
+        distance := radius * self.scale
+        thickness := width * self.scale
+        if !valid_point(&center) || !distance.is_finite() || !thickness.is_finite() { return }
+        reach := distance + thickness + 1.0
+        covered := layout.rect(center[0] - reach, center[1] - reach, 2.0 * reach, 2.0 * reach)
+        if finite_rect(&covered) && covered.intersect(&self.bounds).empty() { return }
+        mut outline: [[f32; 2]; 48] = [[0.0, 0.0]; 48]
+        for i in 0..48 {
+            angle := f32(i) * (6.283185307 / 48.0)
+            outline[i] = [center[0] + distance * angle.cos(), center[1] + distance * angle.sin()]
+            if !valid_point(&outline[i]) { return }
+        }
+        saved := self.clip(&mut canvas)
+        canvas.stroke(&outline, thickness, true, color)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn line(&self, canvas: &mut ui.Canvas, a: [f32; 2], b: [f32; 2], width: f32, color: &ui.Color) {
+        if self.bounds.empty() || !(width > 0.0) { return }
+        from := self.project(a[0], a[1])
+        to := self.project(b[0], b[1])
+        thickness := width * self.scale
+        if !valid_point(&from) || !valid_point(&to) || !thickness.is_finite() { return }
+        saved := self.clip(&mut canvas)
+        canvas.stroke(&[from, to], thickness, false, color)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn stroke(&self, canvas: &mut ui.Canvas, points: &[][f32; 2], width: f32, closed: bool, color: &ui.Color) {
+        thickness := width * self.scale
+        if self.bounds.empty() || points.len < 2 || !(thickness > 0.0) || !thickness.is_finite() { return }
+        mut contour: [][f32; 2] = []
+        contour.reserve(points.len)
+        for point in points {
+            screen := self.project(point[0], point[1])
+            if !valid_point(&screen) { return }
+            contour.push(screen)
+        }
+        saved := self.clip(&mut canvas)
+        canvas.stroke(&contour, thickness, closed, color)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn triangle(&self, canvas: &mut ui.Canvas, a: [f32; 2], b: [f32; 2], c: [f32; 2], color: &ui.Color) {
+        if self.bounds.empty() { return }
+        first := self.project(a[0], a[1])
+        second := self.project(b[0], b[1])
+        third := self.project(c[0], c[1])
+        if !valid_point(&first) || !valid_point(&second) || !valid_point(&third) { return }
+        saved := self.clip(&mut canvas)
+        canvas.triangle(first[0], first[1], second[0], second[1], third[0], third[1], color)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn text(&self, canvas: &mut ui.Canvas, atlas: &text.Atlas, value: string, x: f32, y: f32, size: f32, color: &ui.Color) {
+        scale := size * self.scale / ui.RASTER_SIZE
+        if self.bounds.empty() || !(scale > 0.0) || !scale.is_finite() { return }
+        point := self.project(x, y)
+        if !valid_point(&point) { return }
+        canvas.text_in(atlas, value, point[0], point[1], scale, color, &self.bounds)
+    }
+
+    pub fn image(&self, canvas: &mut ui.Canvas, image: &ui.Image, bounds: layout.Rect) {
+        if self.bounds.empty() || !finite_rect(&bounds) { return }
+        b := self.project_rect(bounds)
+        if !finite_rect(&b) || b.intersect(&self.bounds).empty() { return }
+        saved := self.clip(&mut canvas)
+        canvas.draw_image(image, b)
+        _ := canvas.set_clip(saved)
+    }
+
+    pub fn sprite(&self, canvas: &mut ui.Canvas, texture: gfx.Texture, bounds: layout.Rect) {
+        self.image(&mut canvas, &ui.Image::new(texture), bounds)
+    }
+}
+
+// Text width in world units at the same size Viewport.text takes.
+pub fn text_width(atlas: &text.Atlas, value: string, size: f32) -> f32 {
+    if !(size > 0.0) || !size.is_finite() { return 0.0 }
+    ui.Canvas::text_width(atlas, value, size / ui.RASTER_SIZE)
+}
