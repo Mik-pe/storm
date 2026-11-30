@@ -1,0 +1,313 @@
+import .catalog
+import gfx
+import storm.app
+import storm.assets.image.jpeg
+import storm.draw2d
+import storm.input
+import storm.math
+import storm.scene
+import storm.text
+import storm.ui
+import storm.ui.icons
+import storm.ui.layout
+import storm.ui.theme
+
+const COLUMNS: i32 = 4
+const ROWS: i32 = 3
+const GAP: f32 = 14.0
+const ART_INSET: f32 = 7.0
+const TITLE: string = "Storm Arcade"
+const SHORTCUTS: string = "Piltangenter Välj   ·   Retur Spela   ·   Esc Avsluta"
+
+pub struct Grid {
+    viewport: layout.Rect,
+    columns: i32,
+    rows: i32,
+    count: i32,
+    card_width: f32,
+    card_height: f32,
+    art_height: f32,
+}
+
+fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn extent(value: f32) -> f32 { if value > 0.0 && value.is_finite() { value } else { 0.0 } }
+
+pub fn arrange(width: f32, height: f32) -> Grid { arrange_count(width, height, catalog.GAMES.len) }
+
+fn arrange_count(width: f32, height: f32, count: i32) -> Grid {
+    w := extent(width)
+    h := extent(height)
+    margin := min(28.0, w * 0.08)
+    content := min(1224.0, extent(w - margin * 2.0))
+    columns := i32((content + GAP) / (208.0 + GAP)).max(1).min(COLUMNS)
+    card_width := extent((content - GAP * f32(columns - 1)) / f32(columns))
+    nominal_art := extent(card_width - ART_INSET * 2.0) * 0.5625
+    top := min(90.0, h * 0.32)
+    footer := min(40.0, h * 0.18)
+    view_height := h - top - footer
+    rows := (count + columns - 1) / columns
+    fit_art := if rows > 0 { (view_height - GAP * f32(rows - 1)) / f32(rows) - 52.0 } else { f32(0.0) }
+    art_height := if columns == COLUMNS && fit_art >= 74.0 { min(nominal_art, fit_art) } else { nominal_art }
+    Grid { viewport: layout.rect((w - content) * 0.5, top, content, view_height),
+        columns: columns, rows: rows, count: count, card_width: card_width,
+        card_height: art_height + 52.0, art_height: art_height }
+}
+
+impl Grid {
+    fn pitch(&self) -> f32 { self.card_height + GAP }
+
+    pub fn content_height(&self) -> f32 {
+        if self.rows == 0 { return 0.0 }
+        f32(self.rows) * self.pitch() - GAP
+    }
+
+    pub fn card(&self, index: i32, offset: f32) -> layout.Rect {
+        col := index % self.columns
+        row := index / self.columns
+        layout.rect(self.viewport.x + f32(col) * (self.card_width + GAP),
+            self.viewport.y + f32(row) * self.pitch() - offset, self.card_width, self.card_height)
+    }
+
+    pub fn hit(&self, x: f32, y: f32, offset: f32) -> Option<i32> {
+        if !self.viewport.contains(x, y) { return .None }
+        col := i32((x - self.viewport.x) / (self.card_width + GAP))
+        row := i32((y - self.viewport.y + offset) / self.pitch())
+        index := row * self.columns + col
+        if col < self.columns && index >= 0 && index < self.count && self.card(index, offset).contains(x, y) {
+            return .Some(index)
+        }
+        .None
+    }
+
+    fn reveal(&self, scroll: &mut layout.Scroll, index: i32) {
+        top := f32(index / self.columns) * self.pitch()
+        // Reveal the title even if a short window only fits part of the art.
+        scroll.reveal(&self.viewport, top, top + self.card_height)
+        scroll.limit(&self.viewport, self.content_height())
+    }
+}
+
+struct CoverSheet { texture: gfx.Texture, width: i32, height: i32 }
+
+impl CoverSheet {
+    fn image(&self, index: i32) -> ui.Image {
+        width := f32(self.width / COLUMNS)
+        height := f32(self.height / ROWS)
+        // Inset by half a texel so interpolation never reads another card.
+        uv := layout.rect((f32(index % COLUMNS) * width + 0.5) / f32(self.width),
+            (f32(index / COLUMNS) * height + 0.5) / f32(self.height),
+            (width - 1.0) / f32(self.width), (height - 1.0) / f32(self.height))
+        ui.Image { texture: self.texture, uv: uv, tint: ui.white(1.0) }
+    }
+}
+
+pub struct Library {
+    graph: scene.Graph,
+    games: []catalog.Entry,
+    selection: i32,
+    picked: Option<i32>,
+    held_card: Option<i32>,
+    scroll: layout.Scroll,
+    width: f32,
+    height: f32,
+    sheet: Option<CoverSheet>,
+}
+
+pub fn new(selected: i32) -> Library {
+    games := catalog.GAMES
+    Library { graph: scene.Graph::new(), selection: selected.max(0).min(games.len - 1), games: move games, picked: .None,
+        held_card: .None, scroll: layout.Scroll::new(), width: 0.0, height: 0.0, sheet: .None }
+}
+
+impl Library {
+    pub fn chosen(&self) -> Option<i32> { self.picked }
+    pub fn selected(&self) -> i32 { self.selection }
+    pub fn scroll_offset(&self) -> f32 { self.scroll.offset }
+
+    fn resize(&mut self, grid: &Grid, width: f32, height: f32) {
+        if width == self.width && height == self.height { return }
+        self.width = width
+        self.height = height
+        if grid.rows > 0 { grid.reveal(&mut self.scroll, self.selection) }
+    }
+
+    fn choose(&mut self, index: i32) -> app.Action {
+        self.selection = index
+        self.picked = .Some(index)
+        self.held_card = .None
+        .Quit
+    }
+}
+
+fn setup<B: gfx.Device>(library: &mut Library, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    bytes: []u8 = @embed_bytes("assets/library.jpg")
+    cover := match jpeg.decode(&bytes) {
+        .Ok(decoded) => decoded,
+        .Err(reason) => { return .Err("cannot decode the arcade cover atlas: " + reason) },
+    }
+    if cover.width % COLUMNS != 0 || cover.height % ROWS != 0 || cover.width < COLUMNS * 2 || cover.height < ROWS * 2 {
+        return .Err("the arcade cover atlas must contain four columns by three rows of equally sized covers")
+    }
+    sampler := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
+    texture := device.upload_texture(cover.pixels, cover.width, cover.height, .Srgb, &sampler)?
+    release(&mut library, &mut device)
+    library.sheet = .Some(CoverSheet { texture: texture, width: cover.width, height: cover.height })
+    .Ok
+}
+
+fn release<B: gfx.Device>(library: &mut Library, device: &mut B) {
+    match replace(&mut library.sheet, .None) {
+        .Some(sheet) => device.free_texture(sheet.texture),
+        .None => {},
+    }
+}
+
+pub fn lifecycle<B: gfx.Device>() -> app.ProjectLifecycle<B, Library> {
+    app.ProjectLifecycle<B, Library> { setup: .Some(setup<B>), switch_scene: .None, release: .Some(release<B>), render: .None }
+}
+
+fn label(canvas: &mut ui.Canvas, atlas: &text.Atlas, caption: string, bounds: layout.Rect, size: f32, color: &ui.Color) {
+    scale := size / ui.RASTER_SIZE
+    fitted := ui.fit(atlas, caption, bounds.w, scale)
+    canvas.text_in(atlas, fitted, bounds.x, bounds.y, scale, color, &bounds)
+}
+
+fn chrome(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, grid: &Grid, colors: &theme.Palette) {
+    w := frame.width
+    h := frame.height
+    top := grid.viewport.y
+    footer := top + grid.viewport.h
+    left := grid.viewport.x
+    canvas.rect(0.0, 0.0, w, h, &colors.root)
+    canvas.rect(0.0, 0.0, w, extent(top - 12.0), &colors.chrome)
+    canvas.rect(0.0, extent(top - 13.0), w, 1.0, &colors.border)
+    mark := min(top * 0.38, 24.0)
+    y := extent((top - 12.0 - mark) * 0.5)
+    icons.paint(&mut canvas, .Storm, layout.rect(left, y, mark, mark), &colors.accent)
+    title_x := left + mark + 12.0
+    title_size := min(top * 0.43, 31.0)
+    title_y := extent((top - 12.0 - title_size) * 0.5)
+    label(&mut canvas, atlas, TITLE, layout.rect(title_x, title_y, grid.viewport.w - mark - 12.0, top - title_y), title_size, &colors.ink)
+    canvas.rect(0.0, footer, w, extent(h - footer), &colors.chrome)
+    canvas.rect(0.0, footer, w, 1.0, &colors.border)
+    label(&mut canvas, atlas, SHORTCUTS, layout.rect(left, footer + 12.0, grid.viewport.w, extent(h - footer - 12.0)), 12.0, &colors.quiet)
+}
+
+fn card(canvas: &mut ui.Canvas, atlas: &text.Atlas, colors: &theme.Palette, grid: &Grid,
+    r: layout.Rect, index: i32, entry: &catalog.Entry, sheet: &Option<CoverSheet>, focused: bool, hovered: bool, held: bool) {
+    border := if focused { colors.focus.clone() } else { colors.border.clone() }
+    background := if held { colors.selection_pressed.clone() } else if focused { colors.selection.clone() }
+        else if hovered { colors.hot.clone() } else { colors.panel.clone() }
+    canvas.smooth_rounded_rect(r.x, r.y, r.w, r.h, 11.0, &border)
+    width: f32 = if focused { 2.0 } else { 1.0 }
+    face := r.inset(width, width)
+    canvas.smooth_rounded_rect(face.x, face.y, face.w, face.h, 11.0 - width, &background)
+
+    art := layout.rect(r.x + ART_INSET, r.y + ART_INSET, r.w - ART_INSET * 2.0, grid.art_height)
+    canvas.rect(art.x, art.y, art.w, art.h, &colors.root)
+    match sheet {
+        .Some(loaded) => {
+            fitted := draw2d.fit(art, f32(loaded.width / COLUMNS), f32(loaded.height / ROWS))
+            canvas.draw_image(&loaded.image(index), fitted.bounds)
+        },
+        .None => {},
+    }
+    x := r.x + 11.0
+    w := r.w - 22.0
+    y := art.y + art.h + 6.0
+    label(&mut canvas, atlas, entry.title, layout.rect(x, y, w, 20.0), 16.0, &colors.ink)
+    label(&mut canvas, atlas, entry.genre, layout.rect(x, y + 20.0, w, 14.0), 11.5, &colors.quiet)
+}
+
+fn indicator(canvas: &mut ui.Canvas, colors: &theme.Palette, grid: &Grid, scroll: &layout.Scroll) {
+    height := grid.content_height()
+    view := &grid.viewport
+    if height <= view.h || view.empty() { return }
+    thumb := min(view.h, 18.0 + (view.h - 18.0) * view.h / height)
+    y := view.y + scroll.offset / (height - view.h) * (view.h - thumb)
+    canvas.smooth_rounded_rect(view.x + view.w + 6.0, y, 3.0, thumb, 1.5, &colors.border)
+}
+
+impl app.Project for Library {
+    fn graph(&self) -> &scene.Graph from self { &self.graph }
+    fn render_mode(&self) -> app.RenderMode { .Canvas }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        app.Output::new(&input.Camera::new(math.vec3(0.0, 0.0, 0.0)), 1.0, gfx.no_sky())
+    }
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 32.0 }
+
+    fn labels(&self) -> []string {
+        mut labels: []string = [TITLE, SHORTCUTS]
+        for entry in &self.games {
+            labels.push(entry.title.clone())
+            labels.push(entry.genre.clone())
+        }
+        labels
+    }
+
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        if keys.hit(.Escape) {
+            self.picked = .None
+            self.held_card = .None
+            return app.Commands::from_action(.Quit)
+        }
+        app.Commands::from_action(move action)
+    }
+
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        grid := arrange_count(f32(frame.width), f32(frame.height), self.games.len)
+        self.resize(&grid, f32(frame.width), f32(frame.height))
+        if grid.rows == 0 { return }
+        keys := &frame.input
+        mut next := self.selection
+        if keys.hit(.Left) { next -= 1 }
+        if keys.hit(.Right) { next += 1 }
+        if keys.hit(.Up) { next -= grid.columns }
+        if keys.hit(.Down) { next += grid.columns }
+        if keys.hit(.Tab) {
+            step := if keys.down(.Shift) { -1 } else { 1 }
+            next = (next + step + self.games.len) % self.games.len
+        }
+        if next != self.selection {
+            self.selection = next.max(0).min(self.games.len - 1)
+            grid.reveal(&mut self.scroll, self.selection)
+        }
+    }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        grid := arrange_count(frame.width, frame.height, self.games.len)
+        self.resize(&grid, frame.width, frame.height)
+        tokens := theme.graphite()
+        colors := &tokens.colors
+        chrome(&mut canvas, atlas, frame, &grid, colors)
+        if grid.rows == 0 || grid.viewport.empty() { return .Idle }
+        self.scroll.wheel(&grid.viewport, frame.pointer.x, frame.pointer.y, frame.wheel, grid.pitch() * 0.48)
+        self.scroll.limit(&grid.viewport, grid.content_height())
+        hot := grid.hit(frame.pointer.x, frame.pointer.y, self.scroll.offset)
+        if frame.pointer.pressed {
+            self.held_card = hot
+            if hot.is_some() { self.selection = hot.unwrap() }
+        }
+        released := if frame.pointer.down { Option<i32>.None } else { replace(&mut self.held_card, .None) }
+        previous := canvas.set_clip(.Some(grid.viewport.clone()))
+        match previous {
+            .Some(parent) => { _ := canvas.set_clip(.Some(grid.viewport.intersect(&parent))) },
+            .None => {},
+        }
+        visible := self.scroll.visible_items(&grid.viewport, grid.rows, grid.pitch())
+        for row in visible.first..visible.end {
+            for col in 0..grid.columns {
+                index := row * grid.columns + col
+                if index >= self.games.len { break }
+                card(&mut canvas, atlas, colors, &grid, grid.card(index, self.scroll.offset), index, &self.games[index], &self.sheet,
+                    self.selection == index, hot == .Some(index), self.held_card == .Some(index))
+            }
+        }
+        _ := canvas.set_clip(previous)
+        indicator(&mut canvas, colors, &grid, &self.scroll)
+        if frame.navigation == .Activate { return self.choose(self.selection) }
+        if released.is_some() && released == hot { return self.choose(released.unwrap()) }
+        .Idle
+    }
+}
