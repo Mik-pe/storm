@@ -5,6 +5,7 @@ import ..math as core
 import gfx
 import std.array as array
 import ..scene as scenegraph
+import ..particles.render as particles
 import .light_transport as transport
 import .probe_material
 import .probes
@@ -240,7 +241,7 @@ pub fn shadow_view(sun: core.Vec3, center: core.Vec3, radius: f32) -> core.Mat4 
     core.multiply(projection, view)
 }
 
-pub fn frame_plan(shadows: bool, glass: bool, filtered: bool) -> graph.Compiled {
+pub fn frame_plan(shadows: bool, transparent: bool, filtered: bool) -> graph.Compiled {
     mut schedule := graph.Graph::new()
     scene_color := if filtered { "scene_color" } else { "display" }
     if shadows { _ := schedule.add_pass(.Shadow, "shadow", ["shadow_map"], []) }
@@ -248,7 +249,7 @@ pub fn frame_plan(shadows: bool, glass: bool, filtered: bool) -> graph.Compiled 
     mut reads: []string = [scene_color.clone(), "depth"]
     if shadows { reads.push("shadow_map") }
     _ := schedule.add_pass(.Opaque, "opaque", [scene_color.clone(), "depth"], move reads)
-    if glass { _ := schedule.add_pass(.Transparent, "transparent", [scene_color.clone()], [scene_color.clone(), "depth"]) }
+    if transparent { _ := schedule.add_pass(.Transparent, "transparent", [scene_color.clone()], [scene_color.clone(), "depth"]) }
     if filtered { _ := schedule.add_pass(.PostProcess, "post", ["display"], [scene_color.clone()]) }
     _ := schedule.add_pass(.Ui, "ui", ["display"], ["display"])
     schedule.compile()
@@ -259,6 +260,9 @@ pub enum Draw { Ready(i32), Skipped }
 pub struct Renderer {
     geometry: FrameGeometry,
     primitives: Primitives,
+    particles: particles.Renderer,
+    particle_alpha: f32,
+    next_particle_alpha: f32,
     probes: probes.Cache,
     indirect: gfx.IrradianceVolume,
     complete_indirect: bool,
@@ -271,6 +275,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Self {
         Self { geometry: FrameGeometry::new(), primitives: Primitives::new(),
+            particles: particles.Renderer::new(), particle_alpha: 1.0, next_particle_alpha: 1.0,
             probes: probes.Cache::new(), indirect: gfx.no_irradiance(), complete_indirect: false,
             plan: graph.Compiled { ok: true, error: "", steps: [] },
             shadows: false, transparent: false, filtered: false }
@@ -279,6 +284,7 @@ impl Renderer {
     pub fn release_geometry<B: gfx.Device>(&mut self, window: &mut B) {
         self.release_indirect(&mut window)
         self.primitives.release(&mut window)
+        self.particles.release(&mut window)
     }
 
     pub fn release_indirect<B: gfx.Device>(&mut self, window: &mut B) {
@@ -288,6 +294,9 @@ impl Renderer {
 
     // An explicitly captured frame needs a complete atlas for its current pose.
     pub fn complete_indirect_for_next_frame(&mut self) { self.complete_indirect = true }
+
+    // Scene particles default to their current state when drawn without a clock.
+    pub fn interpolate_particles_for_next_frame(&mut self, alpha: f32) { self.next_particle_alpha = alpha }
 
     pub fn draw_scene<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph,
         frame: &gfx.Frame, view: &View, shadows_enabled: bool,
@@ -317,8 +326,10 @@ impl Renderer {
 
     pub fn prepare_view<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph, view: &View,
         shadows_enabled: bool, finish: &gfx.PostProcess) -> Result<u64, string> {
+        self.particle_alpha = replace(&mut self.next_particle_alpha, 1.0)
         self.primitives.prepare(&mut window)?
         bytes := self.measure_view(&window, world, view, shadows_enabled, finish)?
+        if self.particles.mesh_bytes() > 0 { self.particles.prepare(&mut window)? }
         self.prepare_probes(&mut window, world, &view.sky)?
         .Ok(bytes)
     }
@@ -363,9 +374,25 @@ impl Renderer {
         shadows_enabled: bool, finish: &gfx.PostProcess) -> Result<u64, string> {
         eye := core.vec3(view.mesh.eye[0], view.mesh.eye[1], view.mesh.eye[2])
         gather(&mut self.geometry, world, eye)
+        self.particles.clear()
+        if world.particle_entities().len > 0 && window.supports_pipelines() {
+            camera := particles.Camera::from_inverse_projection(eye, &view.inverse_projection)
+            for entity in world.particle_entities() {
+                placement := match world.world_transform(entity) {
+                    .Some(placement) => placement,
+                    .None => { continue },
+                }
+                if !placement.visible { continue }
+                match world.particle_instance(entity) {
+                    .Some(instance) => instance.submit(&mut self.particles, &camera, &placement.matrix, self.particle_alpha),
+                    .None => {},
+                }
+            }
+        }
+        particle_bytes := self.particles.mesh_bytes()
         supported := window.features()
         shadows := supported.shadows && shadows_enabled && self.geometry.solids.len > 0
-        transparent := self.geometry.glass.len > 0
+        transparent := self.geometry.glass.len > 0 || particle_bytes > 0
         filtered := supported.post_process && finish.enabled()
         if self.plan.steps.len == 0 || shadows != self.shadows || transparent != self.transparent || filtered != self.filtered {
             plan := frame_plan(shadows, transparent, filtered)
@@ -380,10 +407,12 @@ impl Renderer {
         counts := self.primitives.transient_counts()
         solids := vertex_bytes(&self.geometry.solids, world, &self.geometry, counts[0], counts[1], counts[2])
         glass := vertex_bytes(&self.geometry.glass, world, &self.geometry, counts[0], counts[1], counts[2])
-        .Ok(solids + glass + (if shadows { solids } else { u64(0) }))
+        .Ok(solids + glass + particle_bytes + (if shadows { solids } else { u64(0) }))
     }
 
-    pub fn record_view<B: gfx.Device>(&self, window: &mut B, world: &scenegraph.Graph, view: &View) -> Result<(), string> {
+    pub fn record_view<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph, view: &View) -> Result<(), string> {
+        // An auxiliary pass can change which objects need the reserved stream.
+        if self.particles.mesh_bytes() > 0 { self.particles.prepare(&mut window)? }
         mut shaded := view.clone()
         shaded.mesh.indirect = self.indirect.clone()
         for step in &self.plan.steps {
@@ -398,7 +427,10 @@ impl Renderer {
                     window.sky(&view.inverse_projection.m)?
                 },
                 .Opaque => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.solids, &shaded, self.shadows, .Opaque)?,
-                .Transparent => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.glass, &shaded, false, .Transparent)?,
+                .Transparent => {
+                    self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.glass, &shaded, false, .Transparent)?
+                    self.particles.draw(&mut window, &view.projection)?
+                },
                 .PostProcess | .Ui => return .Ok,
             }
         }
