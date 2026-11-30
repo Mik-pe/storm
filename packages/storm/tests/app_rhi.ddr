@@ -1,6 +1,7 @@
 capability filesystem
 
 import ..src.app as runtime
+import ..src.app.mobile
 import ..src.math as core
 import gfx
 import ..src.input
@@ -34,16 +35,17 @@ impl gfx.FrameSource for Host {
 }
 
 // This basic device has no native window, filesystem, shadows, IBL or post pass.
-enum Mode { Graphics, Capture, FailFrame, Lifecycle, FailSetup, FailUi, FailEnd }
+enum Mode { Graphics, Capture, FailFrame, Lifecycle, FailSetup, FailUi, FailEnd, Callback }
 
 struct MemoryDevice {
     begins: i32, scenes: i32, ends: i32, draws: i32, request_capture: bool, mode: Mode, extent: gfx.PixelSize,
-    uploaded: i64, released: i64, recording: bool, cancels: i32,
+    uploaded: i64, released: i64, recording: bool, cancels: i32, close_marker: string,
 }
 
 fn device(mode: Mode) -> MemoryDevice {
     extent := gfx.PixelSize { width: 0, height: 0 }
-    MemoryDevice { begins: 0, scenes: 0, ends: 0, draws: 0, request_capture: false, mode: mode, extent: extent, uploaded: 0, released: 0, recording: false, cancels: 0 }
+    MemoryDevice { begins: 0, scenes: 0, ends: 0, draws: 0, request_capture: false, mode: mode, extent: extent,
+        uploaded: 0, released: 0, recording: false, cancels: 0, close_marker: "" }
 }
 
 impl gfx.Device for MemoryDevice {
@@ -96,6 +98,10 @@ impl gfx.Device for MemoryDevice {
         .Ok
     }
     fn draw_ui(&mut self, vertices: &[]f32, batches: &[]gfx.UiBatch, screen: [f32; 2]) -> Result<(), string> {
+        if self.mode == .Callback {
+            assert(vertices.len == 0 && batches.len == 0)
+            return .Ok
+        }
         if self.mode != .Graphics { return self.ui_draw(vertices.clone(), screen) }
         assert(screen[0] == 4.0 && screen[1] == 2.0 && batches.len == 1 && batches[0].count == 6)
         match batches[0].source { .Image(t) => assert(t.id == self.uploaded), _ => assert(false) }
@@ -138,7 +144,9 @@ impl gfx.Device for MemoryDevice {
             .FailSetup => { assert(self.begins == 0 && self.uploaded == 1) },
             .FailUi => { assert(self.scenes == 1 && self.ends == 0 && self.cancels == 1 && !self.request_capture) },
             .FailEnd => { assert(self.scenes == 1 && self.ends == 0 && self.cancels == 1 && !self.request_capture) },
+            .Callback => { assert(self.begins == 3 && self.ends == 2 && self.uploaded == 1) },
         }
+        if self.close_marker.len > 0 { assert(sys.write_text(self.close_marker, "closed").ok) }
     }
 }
 
@@ -146,7 +154,7 @@ fn has_hud(mode: Mode) -> bool { mode == .Capture || mode == .FailFrame || mode 
 
 struct Project {
     scene: scene.Graph, texture: gfx.Texture,
-    mode: Mode, ticks: i32, switched: bool, switches: i32,
+    mode: Mode, ticks: i32, switched: bool, switches: i32, suspensions: i32,
 }
 
 fn level(mode: Mode) -> Project {
@@ -154,7 +162,7 @@ fn level(mode: Mode) -> Project {
     node := world.create_root(core.vec3(0.0, 0.0, 0.0))
     _ := world.set_shape(node, .Cube)
     world.propagate()
-    Project { scene: move world, texture: gfx.no_texture(), mode: mode, ticks: 0, switched: false, switches: 0 }
+    Project { scene: move world, texture: gfx.no_texture(), mode: mode, ticks: 0, switched: false, switches: 0, suspensions: 0 }
 }
 
 fn load_texture<B: gfx.Device>(project: &mut Project, device: &mut B) -> Result<(), string> {
@@ -176,6 +184,7 @@ fn setup<B: gfx.Device>(project: &mut Project, device: &mut B, argv: &[]string, 
 
 fn release<B: gfx.Device>(project: &mut Project, device: &mut B) {
     if project.texture.id != 0 { device.free_texture(project.texture) }
+    project.texture = gfx.no_texture()
 }
 
 fn switch_scene<B: gfx.Device>(project: &mut Project, device: &mut B, id: string) -> Result<(), string> {
@@ -199,13 +208,27 @@ fn lifecycle() -> runtime.ProjectLifecycle<MemoryDevice, Project> {
 
 impl runtime.Project for Project {
     fn graph(&self) -> &scene.Graph from self { &self.scene }
+    fn suspend(&mut self) { self.suspensions += 1 }
     fn commands(&mut self, keys: &gfx.Input, move action: runtime.Action) -> runtime.Commands {
         if keys.hit(.A) { return runtime.Commands::from_action(.Scene("second")) }
         if keys.hit(.D) { return runtime.Commands::from_action(.Scene("missing")) }
+        if self.mode == .Callback && keys.hit(.Q) { return runtime.Commands::from_action(.TogglePause) }
         runtime.Commands::from_action(move action)
     }
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        if self.mode != .Callback { return }
+        if frame.input.hit(.T) {
+            assert(paused && self.ticks == 1)
+            if frame.width == 2 { assert(dt == 0.0) }
+        }
+        if frame.input.hit(.F) { assert(!paused && self.ticks == 1) }
+    }
     fn fixed_update(&mut self, keys: &gfx.Input) {
-        assert(self.mode == .Lifecycle && self.ticks < 2 && keys.hit(.Space))
+        if self.mode == .Callback {
+            assert(!keys.hit(.Space))
+        } else {
+            assert(self.mode == .Lifecycle && self.ticks < 2 && keys.hit(.Space))
+        }
         self.ticks += 1
     }
     fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> runtime.Output {
@@ -220,9 +243,10 @@ impl runtime.Project for Project {
     fn wants_hud(&self) -> bool { has_hud(self.mode) }
     fn font_raster_size(&self) -> f32 { if self.mode == .Capture { 40.0 } else { ui.RASTER_SIZE } }
     fn hud(&self) -> runtime.Hud {
-        if self.mode == .Graphics { .Graphics } else if self.wants_hud() { .Text } else { .Hidden }
+        if self.mode == .Graphics || self.mode == .Callback { .Graphics } else if self.wants_hud() { .Text } else { .Hidden }
     }
     fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &runtime.HudFrame) -> runtime.Action {
+        if self.mode == .Callback { return if frame.pointer.pressed { .TogglePause } else { .Idle } }
         if self.mode == .Graphics {
             assert(atlas.glyph_count() == 0)
             canvas.draw_image(&ui.Image::new(self.texture), layout.rect(0.0, 0.0, frame.width, frame.height))
@@ -282,6 +306,73 @@ impl runtime.Project for Project {
         reason := if mode == .FailUi { "overlay refused" } else { "submit refused" }
         assert(result.is_err() && result.unwrap_err() == reason)
         assert(!sys.metadata(shot).ok)
+    }
+}
+
+fn callback_frame(width: i32, time: f64, closed: bool) -> gfx.Frame {
+    gfx.Frame { closed: closed, width: width, height: 2, scale: 2.0, time: time, resized: true, input: gfx.Input::empty() }
+}
+
+@test fn callback_game_preserves_the_project_and_drops_suspended_time_and_input() {
+    mut first := callback_frame(2, 1.0, false)
+    first.input.pressed = gfx.key_bit(.Space)
+    mut game := runtime.start_game_session(device(.Callback), level(.Callback), lifecycle(), &[], &first.size()).unwrap()
+    match game.frame(&first, "").unwrap() { .Waiting => {}, _ => assert(false) }
+    game.suspend()
+    match game.frame(&callback_frame(4, 100.0, false), "").unwrap() { .Presented => {}, _ => assert(false) }
+    match game.frame(&callback_frame(4, 100.02, false), "").unwrap() { .Presented => {}, _ => assert(false) }
+    for closed in [true, false] {
+        match game.frame(&callback_frame(4, 101.0, closed), "").unwrap() {
+            .Ended(.WindowClosed) => {},
+            _ => assert(false),
+        }
+    }
+    project := game.finish()
+    assert(project.ticks == 1 && project.suspensions == 1 && project.texture.id == 0)
+}
+
+@test fn callback_game_terminates_on_device_error_and_releases_resources_on_drop() {
+    temp := fs.temp_dir("storm-callback-close-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    marker := temp.value + "/closed"
+    first := callback_frame(2, 1.0, false)
+    {
+        mut window := device(.FailFrame)
+        window.close_marker = marker.clone()
+        mut game := runtime.start_game_session(move window, level(.FailFrame), lifecycle(), &[], &first.size()).unwrap()
+        for _ in 0..2 {
+            result := game.frame(&first, "")
+            assert(result.is_err() && result.unwrap_err() == "device lost")
+        }
+        assert(!sys.metadata(marker).ok)
+    }
+    assert(sys.read_text(marker).value == "closed")
+}
+
+@test fn a_mobile_player_keeps_pause_through_surface_replacement() {
+    mut state := mobile.player<MemoryDevice, Project>(level(.Callback), lifecycle())
+    hooks := mobile.callbacks<MemoryDevice, Project>()
+    for surface in 0..3 {
+        time := 1.0 + 100.0 * f64(surface)
+        mut first := callback_frame(2, time, false)
+        mut second := callback_frame(4, time + 0.020, false)
+        mut third := callback_frame(4, time + (if surface == 0 { 0.028 } else { 0.040 }), false)
+        if surface == 0 {
+            third.input.mouse.pressed = gfx.button_bit(.Left)
+        } else {
+            first.input.pressed = gfx.key_bit(.T)
+            second.input.pressed = gfx.key_bit(.T)
+            third.input.pressed = if surface == 1 { gfx.key_bit(.T) } else { gfx.key_bit(.Q).bit_or(gfx.key_bit(.F)) }
+        }
+        assert(hooks.frame(&mut state, &first).is_err())
+        hooks.attach(&mut state, device(.Callback), &first.size()).unwrap()
+        assert(hooks.frame(&mut state, &first).unwrap())
+        assert(hooks.frame(&mut state, &second).unwrap())
+        assert(hooks.frame(&mut state, &third).unwrap())
+        hooks.suspend(&mut state)
+        hooks.detach(&mut state)
+        hooks.detach(&mut state)
     }
 }
 
