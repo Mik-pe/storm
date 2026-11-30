@@ -1,7 +1,9 @@
 // A view describes controls in paint order. Keys keep focus and a drag tied
 // to the same model item when the description changes between frames.
+import .icons
 import .interaction
 import .layout
+import .theme
 import ..ui
 import .widgets
 import ..text
@@ -35,9 +37,12 @@ pub struct Slider { value: f32, lo: f32, hi: f32 }
 enum Kind {
     Fill(ui.Color),
     Image(ui.Image),
+    Icon(icons.Icon, ui.Color),
     Rounded(f32, ui.Color),
     Label(Tone, Align),
-    Button(ButtonStyle),
+    Button(ButtonStyle, Option<icons.Icon>),
+    Tab(bool),
+    Disclosure(bool),
     Toggle(bool),
     Slider(Slider),
     Field(string),
@@ -98,6 +103,10 @@ impl View<A> {
         self.nodes.push(Node<A> { rect: rect, title: "", kind: .Image(image), identity: .None, action: .None, clip: .None })
     }
 
+    pub fn icon(&mut self, rect: layout.Rect, icon: icons.Icon, color: ui.Color) {
+        self.nodes.push(Node<A> { rect: rect, title: "", kind: .Icon(icon, color), identity: .None, action: .None, clip: .None })
+    }
+
     pub fn rounded(&mut self, rect: layout.Rect, radius: f32, color: ui.Color) {
         self.nodes.push(Node<A> { rect: rect, title: "", kind: .Rounded(radius, color), identity: .None, action: .None, clip: .None })
     }
@@ -107,12 +116,32 @@ impl View<A> {
     }
 
     pub fn button(&mut self, rect: layout.Rect, id: Key, title: string, style: ButtonStyle, move action: A) {
-        if style == .Disabled { self.disabled_button(rect, title); return }
-        self.nodes.push(Node<A> { rect: rect, title: title.clone(), kind: .Button(style), identity: .Some(id), action: .Some(move action), clip: .None })
+        self.control(rect, id, title, .Button(style, .None), move action)
+    }
+
+    // An empty title makes an icon-only button.
+    pub fn button_icon(&mut self, rect: layout.Rect, id: Key, title: string, icon: icons.Icon, style: ButtonStyle, move action: A) {
+        self.control(rect, id, title, .Button(style, .Some(icon)), move action)
     }
 
     pub fn disabled_button(&mut self, rect: layout.Rect, title: string) {
-        self.nodes.push(Node<A> { rect: rect, title: title.clone(), kind: .Button(.Disabled), identity: .None, action: .None, clip: .None })
+        self.nodes.push(Node<A> { rect: rect, title: title.clone(), kind: .Button(.Disabled, .None),
+            identity: .None, action: .None, clip: .None })
+    }
+
+    pub fn tab(&mut self, rect: layout.Rect, id: Key, title: string, selected: bool, move action: A) {
+        self.control(rect, id, title, .Tab(selected), move action)
+    }
+
+    pub fn disclosure(&mut self, rect: layout.Rect, id: Key, title: string, open: bool, move action: A) {
+        self.control(rect, id, title, .Disclosure(open), move action)
+    }
+
+    fn control(&mut self, rect: layout.Rect, id: Key, title: string, move kind: Kind, move action: A) {
+        enabled := match kind { .Button(.Disabled, _) => false, _ => true }
+        self.nodes.push(Node<A> { rect: rect, title: title.clone(), kind: move kind,
+            identity: if enabled { .Some(id) } else { .None },
+            action: if enabled { .Some(move action) } else { .None }, clip: .None })
     }
 
     pub fn toggle(&mut self, rect: layout.Rect, id: Key, title: string, checked: bool, move action: A) {
@@ -135,6 +164,10 @@ pub struct State { pointer: interaction.Capture<Key>, focus: Option<Key> }
 impl State {
     pub fn new() -> Self { Self { pointer: interaction.Capture<Key>::new(), focus: .None } }
 
+    pub fn focused_key(&self) -> Option<Key> { self.focus.clone() }
+
+    pub fn set_focus(&mut self, id: Key) { self.focus = .Some(id) }
+
     pub fn focused(&self, wanted: Key) -> bool {
         match self.focus { .Some(id) => same(&id, &wanted), .None => false }
     }
@@ -150,20 +183,46 @@ fn combined_clip(outer: &Option<layout.Rect>, inner: &Option<layout.Rect>) -> Op
     }
 }
 
-fn input_bounds<A>(node: &Node<A>, inherited: &Option<layout.Rect>) -> layout.Rect {
-    match combined_clip(inherited, &node.clip) { .Some(clip) => node.rect.intersect(&clip), .None => node.rect.clone() }
+fn control_bounds<A>(node: &Node<A>, tokens: &theme.Theme) -> layout.Rect {
+    height := match node.kind {
+        .Button(kind, _) => if kind == .Row || kind == .Selected { tokens.metrics.row_height } else { tokens.metrics.control_height },
+        .Tab(_) => tokens.metrics.tab_height,
+        .Field(_) => tokens.metrics.field_height,
+        .Disclosure(_) => tokens.metrics.row_height,
+        .Toggle(_) => tokens.metrics.row_height,
+        .Slider(_) => tokens.metrics.row_height,
+        _ => { return node.rect.clone() },
+    }
+    slot := &node.rect
+    h := bounded(height, slot.h)
+    layout.rect(slot.x, slot.y + (slot.h - h) * 0.5, slot.w, h)
+}
+
+fn visual_bounds<A>(node: &Node<A>, tokens: &Option<&theme.Theme>) -> layout.Rect {
+    match tokens { .Some(theme) => control_bounds(node, theme), .None => node.rect.clone() }
+}
+
+fn input_bounds<A>(node: &Node<A>, inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>) -> layout.Rect {
+    mut area := visual_bounds(node, tokens)
+    match tokens {
+        .Some(theme) => {
+            match node.kind { .Slider(_) => { area = slider_geometry(&area, &theme.metrics).hit }, _ => {} }
+        },
+        .None => {},
+    }
+    match combined_clip(inherited, &node.clip) { .Some(clip) => area.intersect(&clip), .None => area }
 }
 
 fn focus_range<A>(view: &View<A>) -> FocusRange {
     match view.modal { .Some(scope) => scope.clone(), .None => FocusRange { first: 0, end: view.nodes.len } }
 }
 
-fn lookup<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>, key: &Option<Key>) -> i32 {
+fn lookup<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>, key: &Option<Key>) -> i32 {
     match key {
         .None => -1,
         .Some(wanted) => {
             for i in scope.first..scope.end {
-                if input_bounds(&view.nodes[i], inherited).empty() { continue }
+                if input_bounds(&view.nodes[i], inherited, tokens).empty() { continue }
                 match view.nodes[i].identity {
                     .Some(id) => { if same(&id, wanted) { return i } },
                     .None => {},
@@ -174,14 +233,14 @@ fn lookup<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>
     }
 }
 
-fn focused<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>, current: i32, step: i32) -> i32 {
+fn focused<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>, current: i32, step: i32) -> i32 {
     count := scope.end - scope.first
     if count == 0 { return -1 }
     mut index := if current >= 0 { current - scope.first } else if step < 0 { 0 } else { -1 }
     for _ in 0..count {
         index = (index + step + count) % count
         at := scope.first + index
-        if view.nodes[at].identity.is_some() && !input_bounds(&view.nodes[at], inherited).empty() { return at }
+        if view.nodes[at].identity.is_some() && !input_bounds(&view.nodes[at], inherited, tokens).empty() { return at }
     }
     -1
 }
@@ -193,6 +252,7 @@ fn bar(rect: &layout.Rect) -> layout.Rect {
 
 fn text_at(canvas: &mut ui.Canvas, atlas: &text.Atlas, bounds: &layout.Rect, title: string,
     size: f32, align: Align, color: &ui.Color) {
+    if bounds.empty() || !size.is_finite() || size <= 0.0 || title.len == 0 { return }
     scale := size / ui.RASTER_SIZE
     fitted := ui.fit(atlas, title, bounds.w, scale)
     width := ui.Canvas::text_width(atlas, fitted, scale)
@@ -206,6 +266,7 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
     if r.w <= 0.0 || r.h <= 0.0 { return }
     match node.kind {
         .Image(image) => canvas.draw_image(image, r.clone()),
+        .Icon(icon, color) => icons.paint(&mut canvas, icon, r.clone(), color),
         .Fill(color) => canvas.rect(r.x, r.y, r.w, r.h, color),
         .Rounded(radius, color) => canvas.smooth_rounded_rect(r.x, r.y, r.w, r.h, radius, color),
         .Label(tone, align) => {
@@ -213,7 +274,7 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
             ink := if tone == .Quiet { style.quiet.clone() } else { style.ink.clone() }
             text_at(&mut canvas, atlas, r, node.title, size, align, &ink)
         },
-        .Button(kind) => {
+        .Button(kind, icon) => {
             if kind != .Row || over || down || focus {
                 fill := if kind == .Primary { style.accent.clone() }
                     else if kind == .Selected { style.selection.clone() }
@@ -230,7 +291,21 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
                 else if kind == .Disabled { style.quiet.clone() } else { style.ink.clone() }
             row := kind == .Selected || kind == .Row
             inset: f32 = if row { 5.0 } else { 9.0 }
-            text_at(&mut canvas, atlas, &r.inset(inset, 0.0), node.title, 14.0, if row { .Start } else { .Center }, &ink)
+            control_content(&mut canvas, atlas, &button_content_bounds(r, node.title, icon, inset), node.title, icon,
+                14.0, 16.0, 6.0, if row { .Start } else { .Center }, &ink)
+        },
+        .Tab(selected) => {
+            if down || over || selected || focus {
+                color := if selected { style.selection.clone() } else { style.raised.clone() }
+                canvas.smooth_rounded_rect(r.x, r.y, r.w, r.h, 7.0, &color)
+            }
+            if selected || focus { canvas.rect(r.x + 4.0, r.y + r.h - 2.0, r.w - 8.0, 2.0, &style.accent) }
+            text_at(&mut canvas, atlas, &r.inset(9.0, 0.0), node.title, 14.0, .Center, &style.ink)
+        },
+        .Disclosure(open) => {
+            if down || over || focus { canvas.smooth_rounded_rect(r.x, r.y, r.w, r.h, 4.0, &style.raised) }
+            chevron := if open { icons.Icon.ChevronDown } else { icons.Icon.ChevronRight }
+            control_content(&mut canvas, atlas, &r.inset(5.0, 0.0), node.title, .Some(chevron), 14.0, 16.0, 6.0, .Start, &style.ink)
         },
         .Slider(model) => {
             track := bar(r)
@@ -266,6 +341,207 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
     }
 }
 
+fn minimum(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn positive(value: f32) -> f32 { if value.is_finite() && value > 0.0 { value } else { 0.0 } }
+
+fn bounded(value: f32, maximum: f32) -> f32 {
+    if !value.is_finite() || !maximum.is_finite() || value <= 0.0 || maximum <= 0.0 { return 0.0 }
+    minimum(value, maximum)
+}
+
+fn visible(bounds: &layout.Rect, clip: &Option<layout.Rect>) -> bool {
+    if bounds.empty() { return false }
+    match clip { .Some(area) => !bounds.intersect(area).empty(), .None => true }
+}
+
+fn button_content_bounds(r: &layout.Rect, title: string, icon: Option<icons.Icon>, label_padding: f32) -> layout.Rect {
+    if title.len == 0 && icon.is_some() {
+        // Keep enough space for the button stroke without taking label padding
+        // out of a narrow icon control.
+        edge := bounded(label_padding, minimum(2.0, minimum(r.w, r.h) * 0.1))
+        return r.inset(edge, edge)
+    }
+    r.inset(label_padding, 0.0)
+}
+
+fn control_content(canvas: &mut ui.Canvas, atlas: &text.Atlas, bounds: &layout.Rect, title: string,
+    icon: Option<icons.Icon>, size: f32, icon_size: f32, gap: f32, align: Align, ink: &ui.Color) {
+    match icon {
+        .None => text_at(&mut canvas, atlas, bounds, title, size, align, ink),
+        .Some(mark) => {
+            if bounds.empty() { return }
+            side := bounded(icon_size, minimum(bounds.w, bounds.h))
+            if side == 0.0 { text_at(&mut canvas, atlas, bounds, title, size, align, ink); return }
+            spacing: f32 = if title.len == 0 { 0.0 } else { bounded(gap, bounds.w - side) }
+            available := positive(bounds.w - side - spacing)
+            fitted := if positive(size) > 0.0 { ui.fit(atlas, title, available, size / ui.RASTER_SIZE) } else { "" }
+            width := minimum(ui.Canvas::text_width(atlas, fitted, size / ui.RASTER_SIZE), available)
+            content_width := side + spacing + width
+            x := if title.len == 0 || align == .Center { bounds.x + (bounds.w - content_width) * 0.5 }
+                else if align == .End { bounds.x + bounds.w - content_width } else { bounds.x }
+            y := bounds.y + (bounds.h - side) * 0.5
+            icons.paint(&mut canvas, mark, layout.rect(x, y, side, side), ink)
+            text_at(&mut canvas, atlas, &layout.rect(x + side + spacing, bounds.y, bounds.x + bounds.w - x - side - spacing, bounds.h),
+                fitted, size, .Start, ink)
+        },
+    }
+}
+
+struct WidgetState { hot: bool, down: bool, focused: bool }
+
+fn widget_fill(kind: ButtonStyle, colors: &theme.Palette, state: &WidgetState) -> ui.Color {
+    if kind == .Disabled { return colors.disabled_fill.clone() }
+    if kind == .Primary {
+        return if state.down { colors.accent_pressed.clone() } else if state.hot { colors.accent_hot.clone() } else { colors.accent.clone() }
+    }
+    if kind == .Selected {
+        return if state.down { colors.selection_pressed.clone() } else if state.hot { colors.selection_hot.clone() } else { colors.selection.clone() }
+    }
+    if state.down { return colors.pressed.clone() }
+    if state.hot { return colors.hot.clone() }
+    colors.fill.clone()
+}
+
+fn solid(canvas: &mut ui.Canvas, bounds: &layout.Rect, radius: f32, color: &ui.Color) {
+    if bounds.empty() { return }
+    canvas.smooth_rounded_rect(bounds.x, bounds.y, bounds.w, bounds.h, bounded(radius, minimum(bounds.w, bounds.h) * 0.5), color)
+}
+
+fn bevel(canvas: &mut ui.Canvas, r: &layout.Rect, radius: f32, fill: &ui.Color, stroke: &ui.Color, width: f32) {
+    edge := bounded(width, minimum(r.w, r.h) * 0.5)
+    if edge > 0.0 { solid(&mut canvas, r, radius, stroke) }
+    solid(&mut canvas, &r.inset(edge, edge), positive(radius - edge), fill)
+}
+
+fn interactive_chrome(canvas: &mut ui.Canvas, r: &layout.Rect, kind: ButtonStyle, colors: &theme.Palette,
+    radius: f32, focus_width: f32, state: &WidgetState) {
+    if kind == .Row && !state.hot && !state.down && !state.focused { return }
+    fill := widget_fill(kind, colors, state)
+    stroke := if state.focused { colors.focus.clone() } else { colors.border.clone() }
+    line := if state.focused { focus_width } else if kind == .Outline { 1.0 } else { 0.0 }
+    bevel(&mut canvas, r, radius, &fill, &stroke, line)
+}
+
+struct SliderGeometry { track: layout.Rect, hit: layout.Rect, label: layout.Rect, value: layout.Rect, thumb: f32 }
+
+fn slider_geometry(r: &layout.Rect, metrics: &theme.Metrics) -> SliderGeometry {
+    pad := bounded(metrics.padding, r.w * 0.2)
+    inner := r.inset(pad, 0.0)
+    gap := bounded(metrics.gap, inner.w * 0.15)
+    label_w := bounded(metrics.slider_label_fraction, 0.8) * inner.w
+    value_w := bounded(metrics.value_width, inner.w * 0.4)
+    left := inner.x + label_w + gap
+    right := inner.x + inner.w - value_w - gap
+    line := bounded(metrics.slider_track, r.h)
+    thumb := bounded(metrics.slider_thumb, minimum(right - left, r.h))
+    track_w := positive(right - left - thumb)
+    track_y := r.y + (r.h - line) * 0.5
+    value_h := r.h * 0.76
+    SliderGeometry {
+        track: layout.rect(left + thumb * 0.5, track_y, track_w, line),
+        hit: layout.rect(left, r.y, if track_w > 0.0 && line > 0.0 { right - left } else { 0.0 }, r.h),
+        label: layout.rect(inner.x, r.y, label_w, r.h),
+        value: layout.rect(inner.x + inner.w - value_w, r.y + (r.h - value_h) * 0.5, value_w, value_h),
+        thumb: thumb,
+    }
+}
+
+fn paint_themed<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, r: &layout.Rect,
+    tokens: &theme.Theme, state: &WidgetState) {
+    c := &tokens.colors
+    m := &tokens.metrics
+    t := &tokens.type_scale
+    match node.kind {
+        .Image(image) => canvas.draw_image(image, r.clone()),
+        .Icon(icon, color) => icons.paint(&mut canvas, icon, r.clone(), color),
+        .Fill(color) => canvas.rect(r.x, r.y, r.w, r.h, color),
+        .Rounded(radius, color) => solid(&mut canvas, r, radius, color),
+        .Label(tone, align) => {
+            size := if tone == .Heading { t.heading } else if tone == .Quiet { t.caption } else { t.body }
+            ink := if tone == .Quiet { c.quiet.clone() } else { c.ink.clone() }
+            text_at(&mut canvas, atlas, r, node.title, size, align, &ink)
+        },
+        .Button(kind, icon) => {
+            interactive_chrome(&mut canvas, r, kind, c, m.radius, m.focus_width, state)
+            row := kind == .Row || kind == .Selected
+            padded := button_content_bounds(r, node.title, icon, bounded(m.padding, r.w * 0.45))
+            if kind == .Selected {
+                marker := bounded(2.0, r.w * 0.25)
+                mark := layout.rect(r.x + bounded(m.padding * 0.3, r.w * 0.15), r.y + r.h * 0.25, marker, r.h * 0.5)
+                solid(&mut canvas, &mark, 1.0, &c.accent)
+            }
+            ink := if kind == .Primary { c.accent_ink.clone() }
+                else if kind == .Disabled { c.disabled_ink.clone() } else { c.ink.clone() }
+            control_content(&mut canvas, atlas, &padded, node.title, icon, t.control, m.icon_size,
+                m.gap, if row { .Start } else { .Center }, &ink)
+        },
+        .Tab(selected) => {
+            kind := if selected { ButtonStyle.Selected } else { ButtonStyle.Row }
+            interactive_chrome(&mut canvas, r, kind, c, m.radius, m.focus_width, state)
+            pad := bounded(m.padding, r.w * 0.45)
+            if selected {
+                marker := bounded(2.0, r.h * 0.25)
+                mark := layout.rect(r.x + pad, r.y + r.h - 2.0 * marker, r.w - 2.0 * pad, marker)
+                solid(&mut canvas, &mark, 1.0, &c.accent)
+            }
+            text_at(&mut canvas, atlas, &r.inset(pad, 0.0), node.title, t.control, .Center, &c.ink)
+        },
+        .Disclosure(open) => {
+            interactive_chrome(&mut canvas, r, .Row, c, m.small_radius, m.focus_width, state)
+            icon := if open { icons.Icon.ChevronDown } else { icons.Icon.ChevronRight }
+            control_content(&mut canvas, atlas, &r.inset(bounded(m.padding, r.w * 0.45), 0.0),
+                node.title, .Some(icon), t.control, m.icon_size, m.gap, .Start, &c.ink)
+        },
+        .Slider(model) => {
+            interactive_chrome(&mut canvas, r, .Row, c, m.small_radius, m.focus_width, state)
+            g := slider_geometry(r, m)
+            loc := g.track.x + interaction.fraction(model.value, model.lo, model.hi) * g.track.w
+            text_at(&mut canvas, atlas, &g.label, node.title, t.caption, .Start, &c.quiet)
+            if !g.track.empty() {
+                solid(&mut canvas, &g.track, g.track.h * 0.5, &c.border)
+                filled := layout.rect(g.track.x, g.track.y, loc - g.track.x, g.track.h)
+                solid(&mut canvas, &filled, g.track.h * 0.5, &c.accent)
+                thumb := layout.rect(loc - g.thumb * 0.5, r.y + (r.h - g.thumb) * 0.5, g.thumb, g.thumb)
+                ink := if state.down { c.accent_pressed.clone() } else if state.hot { c.accent_hot.clone() } else { c.ink.clone() }
+                solid(&mut canvas, &thumb, g.thumb * 0.5, &ink)
+            }
+            solid(&mut canvas, &g.value, m.small_radius, &c.fill)
+            text_at(&mut canvas, atlas, &g.value.inset(bounded(m.gap, g.value.w * 0.4), 0.0),
+                widgets.decimal2(model.value), t.caption, .End, &c.ink)
+        },
+        .Field(value) => {
+            border := if state.focused { c.focus.clone() } else { c.border.clone() }
+            stroke := if state.focused { m.focus_width } else { 1.0 }
+            fill := if state.down { c.pressed.clone() } else if state.hot { c.hot.clone() } else { c.root.clone() }
+            bevel(&mut canvas, r, m.radius, &fill, &border, stroke)
+            pad := bounded(m.padding, r.w * 0.45)
+            rect := r.inset(pad, 0.0)
+            title := if value.len == 0 { node.title.clone() } else { value.clone() }
+            ink := if value.len == 0 { c.quiet.clone() } else { c.ink.clone() }
+            text_at(&mut canvas, atlas, &rect, title, t.body, .Start, &ink)
+        },
+        .Toggle(checked) => {
+            interactive_chrome(&mut canvas, r, .Row, c, m.small_radius, m.focus_width, state)
+            pad := bounded(m.padding, r.w * 0.18)
+            width := bounded(m.toggle_width, (r.w - pad) * 0.7)
+            height := bounded(m.toggle_height, r.h * 0.8)
+            x := r.x + r.w - pad - width
+            rail := layout.rect(x, r.y + (r.h - height) * 0.5, width, height)
+            label := layout.rect(r.x + pad, r.y, x - r.x - pad - bounded(m.gap, x - r.x), r.h)
+            text_at(&mut canvas, atlas, &label, node.title, t.control, .Start, &c.ink)
+            fill := if checked { widget_fill(.Primary, c, state) } else { c.border.clone() }
+            solid(&mut canvas, &rail, height * 0.5, &fill)
+            dot := minimum(height, width) * 0.68
+            edge := (minimum(height, width) - dot) * 0.5
+            left := if checked { rail.x + rail.w - dot - edge } else { rail.x + edge }
+            thumb := layout.rect(left, r.y + (r.h - dot) * 0.5, dot, dot)
+            ink := if checked { c.accent_ink.clone() } else { c.ink.clone() }
+            solid(&mut canvas, &thumb, dot * 0.5, &ink)
+        },
+    }
+}
+
 // Return at most one model event. The last interactive node at a point wins.
 // A drag keeps its key when the view is rebuilt, and cancels if that key disappears.
 pub struct Entry { text: string, erase: bool }
@@ -290,18 +566,30 @@ fn changed_text(value: string, entry: &Entry) -> string {
 
 pub fn frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas,
     pointer: &widgets.Pointer, style: &Style, navigation: Navigation, entry: &Entry) -> Option<Event<A>> {
+    run_frame(view, &mut state, &mut canvas, atlas, pointer, style, .None, navigation, entry)
+}
+
+// Slots bound the controls. Their themed bounds drive paint, hit-testing,
+// and keyboard focus through the same clipping and interaction state.
+pub fn frame_themed<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas,
+    pointer: &widgets.Pointer, tokens: &theme.Theme, navigation: Navigation, entry: &Entry) -> Option<Event<A>> {
+    run_frame(view, &mut state, &mut canvas, atlas, pointer, &dark(), .Some(tokens), navigation, entry)
+}
+
+fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas,
+    pointer: &widgets.Pointer, style: &Style, tokens: Option<&theme.Theme>, navigation: Navigation, entry: &Entry) -> Option<Event<A>> {
     inherited := canvas.set_clip(.None)
     scope := focus_range(view)
-    mut captured := lookup(view, &scope, &inherited, &state.pointer.key)
-    mut focus := lookup(view, &scope, &inherited, &state.focus)
+    mut captured := lookup(view, &scope, &inherited, &tokens, &state.pointer.key)
+    mut focus := lookup(view, &scope, &inherited, &tokens, &state.focus)
     if !pointer.down || captured < 0 { state.pointer.release(); captured = -1 }
     mut hot := -1
     for i in scope.first..scope.end {
         node := &view.nodes[i]
-        if node.identity.is_some() && input_bounds(node, &inherited).contains(pointer.x, pointer.y) { hot = i }
+        if node.identity.is_some() && input_bounds(node, &inherited, &tokens).contains(pointer.x, pointer.y) { hot = i }
     }
-    if navigation == .Next { focus = focused(view, &scope, &inherited, focus, 1) }
-    if navigation == .Previous { focus = focused(view, &scope, &inherited, focus, -1) }
+    if navigation == .Next { focus = focused(view, &scope, &inherited, &tokens, focus, 1) }
+    if navigation == .Previous { focus = focused(view, &scope, &inherited, &tokens, focus, -1) }
     if navigation == .Dismiss {
         focus = -1
         captured = -1
@@ -314,9 +602,14 @@ pub fn frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
 
     for i in 0..view.nodes.len {
         node := &view.nodes[i]
-        _ := canvas.set_clip(combined_clip(&inherited, &node.clip))
-        if !input_bounds(node, &inherited).empty() {
-            paint(node, &mut canvas, atlas, style, hot == i, captured == i, focus == i)
+        clip := combined_clip(&inherited, &node.clip)
+        bounds := visual_bounds(node, &tokens)
+        if !visible(&bounds, &clip) { continue }
+        _ := canvas.set_clip(clip)
+        match tokens {
+            .Some(theme) => paint_themed(node, &mut canvas, atlas, &bounds, theme,
+                &WidgetState { hot: hot == i, down: captured == i, focused: focus == i }),
+            .None => paint(node, &mut canvas, atlas, style, hot == i, captured == i, focus == i),
         }
     }
     _ := canvas.set_clip(inherited)
@@ -337,14 +630,18 @@ pub fn frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
     action := node.action.clone().unwrap()
     match node.kind {
         .Slider(model) => {
-            track := bar(&node.rect)
+            track := match tokens {
+                .Some(theme) => slider_geometry(&control_bounds(node, theme), &theme.metrics).track,
+                .None => bar(&node.rect),
+            }
             span := model.hi - model.lo
             if span <= 0.0 || navigation == .Activate { return .None }
             mut value := model.value
             if keyboard {
                 fraction := interaction.fraction(model.value, model.lo, model.hi)
-                step: f32 = if navigation == .Increase { 0.025 } else { -0.025 }
-                value = model.lo + span * interaction.unit(fraction + step)
+                step: f32 = match tokens { .Some(theme) => bounded(theme.metrics.slider_step, 1.0), .None => 0.025 }
+                shift := if navigation == .Increase { step } else { -step }
+                value = model.lo + span * interaction.unit(fraction + shift)
             } else if pointer.down || pointer.pressed {
                 value = interaction.slide(pointer.x, track.x, track.w, model.lo, model.hi).unwrap_or(model.value)
             }
