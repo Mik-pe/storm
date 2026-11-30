@@ -1,0 +1,293 @@
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.content.grid
+import storm.draw2d
+import storm.text
+import storm.ui
+import storm.ui.layout
+import .controls
+
+const MAP: string = @embed_file("assets/snake.map")
+const RELAYS: string = "123456789a"
+
+pub struct Cell { x: i32, y: i32 }
+pub enum Phase { Ready, Running, Lost, Won }
+enum Direction { Left, Right, Up, Down }
+enum Collision { None, Wall, Tail }
+
+struct Level { board: grid.Grid, start: Cell, relays: []Cell }
+
+pub struct Game {
+    level: Level, body: []Cell, heading: Direction, pending: Option<Direction>,
+    score: i32, clock: i32, tick: i32, phase: Phase, collision: Collision,
+}
+
+fn cell(x: i32, y: i32) -> Cell { Cell { x: x, y: y } }
+
+fn same(a: Cell, b: Cell) -> bool { a.x == b.x && a.y == b.y }
+
+fn segment_at(body: &[]Cell, wanted: Cell, count: i32) -> bool {
+    for i in 0..count { if same(body[i], wanted) { return true } }
+    false
+}
+
+pub fn from_level(source: string, data: string) -> Result<Game, string> {
+    board := grid.parse(source, data, ".#S123456789a")?
+    if board.width < 8 || board.height < 5 || board.width > 30 || board.height > 22 {
+        return .Err(source + ": use a board 8–30 cells wide and 5–22 cells high")
+    }
+    spawn := grid.require_one(&board, source, b'S', "snake start")?
+    for x in spawn.x - 3..spawn.x {
+        if board.at(x, spawn.y) != b'.' { return .Err(source + ": leave three floor cells left of S for the tail") }
+    }
+    forward := board.at(spawn.x + 1, spawn.y)
+    if forward == 0 || forward == b'#' { return .Err(source + ": leave the first cell right of S open") }
+    mut relay_cells: []Cell = []
+    mut missing := false
+    for number in RELAYS.bytes() {
+        mut found := false
+        mut relay := cell(0, 0)
+        for y in 0..board.height {
+            for x in 0..board.width {
+                if board.at(x, y) != number { continue }
+                if found { return .Err(source + ": each relay marker can appear only once") }
+                found = true
+                relay = cell(x, y)
+            }
+        }
+        if !found { missing = true; continue }
+        if missing { return .Err(source + ": number the relays in order starting with 1") }
+        relay_cells.push(relay)
+    }
+    if relay_cells.len == 0 { return .Err(source + ": add at least relay 1") }
+    mut game := Game { level: Level { board: move board, start: cell(spawn.x, spawn.y), relays: move relay_cells },
+        body: [], heading: .Right, pending: .None, score: 0, clock: 0, tick: 0, phase: .Ready, collision: .None }
+    reset(&mut game)
+    .Ok(move game)
+}
+
+pub fn new() -> Game { from_level("assets/snake.map", MAP).unwrap() }
+
+fn reset(game: &mut Game) {
+    start := game.level.start
+    game.body = [start, cell(start.x - 1, start.y), cell(start.x - 2, start.y), cell(start.x - 3, start.y)]
+    game.heading = .Right
+    game.pending = .None
+    game.score = 0
+    game.clock = 0
+    game.tick = 0
+    game.phase = .Ready
+    game.collision = .None
+}
+
+fn direction(keys: &gfx.Input) -> Option<Direction> {
+    if keys.hit(.Left) || keys.hit(.A) { return .Some(.Left) }
+    if keys.hit(.Right) || keys.hit(.D) { return .Some(.Right) }
+    if keys.hit(.Up) || keys.hit(.W) { return .Some(.Up) }
+    if keys.hit(.Down) || keys.hit(.S) { return .Some(.Down) }
+    .None
+}
+
+fn delta(value: Direction) -> Cell {
+    match value { .Left => cell(-1, 0), .Right => cell(1, 0), .Up => cell(0, -1), .Down => cell(0, 1) }
+}
+
+fn reverses(a: Direction, b: Direction) -> bool {
+    one := delta(a)
+    two := delta(b)
+    one.x == -two.x && one.y == -two.y
+}
+
+fn move_snake(game: &mut Game) {
+    step := delta(game.heading)
+    head := game.body[0]
+    next := cell(head.x + step.x, head.y + step.y)
+    floor := game.level.board.at(next.x, next.y)
+    growth := same(next, game.level.relays[game.score])
+    if floor == 0 || floor == b'#' {
+        game.phase = .Lost
+        game.collision = .Wall
+        return
+    }
+    // The last segment is leaving its cell unless we picked up a relay.
+    if segment_at(&game.body, next, game.body.len - (if growth { 0 } else { 1 })) {
+        game.phase = .Lost
+        game.collision = .Tail
+        return
+    }
+    if growth { game.body.push(game.body[game.body.len - 1]) }
+    for i in 0..game.body.len - 1 {
+        rear := game.body.len - 1 - i
+        game.body[rear] = game.body[rear - 1]
+    }
+    game.body[0] = next
+    if growth {
+        game.score += 1
+        if game.score == game.level.relays.len { game.phase = .Won }
+    }
+}
+
+impl Game {
+    pub fn phase(&self) -> Phase { self.phase }
+    pub fn score(&self) -> i32 { self.score }
+    pub fn length(&self) -> i32 { self.body.len }
+    pub fn head(&self) -> Cell { self.body[0] }
+}
+
+impl canvas.Game for Game {
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 56.0 }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
+    fn restart(&mut self) { reset(&mut self) }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if keys.hit(.R) || ((self.phase == .Lost || self.phase == .Won) && keys.hit(.Enter)) {
+            reset(&mut self)
+            return
+        }
+        self.tick = (self.tick + 1) % 240
+        if self.phase == .Won || self.phase == .Lost { return }
+        match direction(keys) {
+            .Some(picked) => {
+                if self.pending.is_none() && !reverses(self.heading, picked) {
+                    self.pending = .Some(picked)
+                    if self.phase == .Ready { self.phase = .Running }
+                }
+            },
+            .None => {},
+        }
+        if self.phase == .Ready && (keys.hit(.Enter) || keys.hit(.Space)) { self.phase = .Running }
+        if self.phase != .Running { return }
+        self.clock += 1
+        if self.clock < 10 - self.score / 3 { return }
+        self.clock = 0
+        match replace(&mut self.pending, .None) { .Some(picked) => { self.heading = picked }, .None => {} }
+        move_snake(&mut self)
+    }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        paint(&self, &mut canvas, atlas, frame)
+        .Idle
+    }
+}
+
+fn tapped(key: gfx.Key) -> gfx.Input {
+    mut control := gfx.Input::empty()
+    control.pressed = gfx.key_bit(key)
+    control.held = control.pressed
+    control
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    match tick {
+        0 => tapped(.Right),
+        90 => tapped(.Down),
+        135 => tapped(.Left),
+        225 => tapped(.Up),
+        297 => tapped(.Right),
+        _ => gfx.Input::empty(),
+    }
+}
+
+fn lesser(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn xy(board: &layout.Rect, tile: f32, at: Cell) -> [f32; 2] {
+    [board.x + (f32(at.x) + 0.5) * tile, board.y + (f32(at.y) + 0.5) * tile]
+}
+
+fn paint_board(game: &Game, view: &draw2d.Viewport, canvas: &mut ui.Canvas, board: &layout.Rect, tile: f32) {
+    light := ui.rgb(0.77, 0.99, 0.42)
+    view.rounded_rect(&mut canvas, layout.rect(board.x - 8.0, board.y - 8.0, board.w + 16.0, board.h + 16.0), 11.0, &ui.rgb(0.32, 0.27, 0.53))
+    view.rect(&mut canvas, board.clone(), &ui.rgb(0.078, 0.067, 0.15))
+    for y in 0..game.level.board.height {
+        for x in 0..game.level.board.width {
+            center := xy(board, tile, cell(x, y))
+            dot := if (x + 2 * y) % 5 == 0 { ui.rgb(0.28, 0.22, 0.44) } else { ui.rgb(0.162, 0.13, 0.28) }
+            view.disc(&mut canvas, center[0], center[1], 1.3, &dot)
+            if game.level.board.at(x, y) == b'#' {
+                plate := layout.rect(center[0] - tile * 0.42, center[1] - tile * 0.42, tile * 0.84, tile * 0.84)
+                view.rounded_rect(&mut canvas, plate.clone(), tile * 0.12, &ui.rgb(0.24, 0.19, 0.39))
+                view.line(&mut canvas, [plate.x + 4.0, plate.y + 5.0], [plate.x + plate.w - 4.0, plate.y + 5.0], 1.2,
+                    &ui.rgb(0.43, 0.34, 0.61))
+            }
+        }
+    }
+    if game.score < game.level.relays.len {
+        beacon := xy(board, tile, game.level.relays[game.score])
+        pulse := f32(game.tick % 40) / 40.0
+        gold := ui.rgb(1.0, 0.65, 0.31)
+        view.circle(&mut canvas, beacon[0], beacon[1], tile * (0.31 + pulse * 0.14), 1.8, &ui.rgba(1.0, 0.54, 0.24, 0.80 - pulse * 0.6))
+        view.rounded_rect(&mut canvas, layout.rect(beacon[0] - tile * 0.21, beacon[1] - tile * 0.21, tile * 0.42, tile * 0.42), 4.0, &gold)
+        view.disc(&mut canvas, beacon[0], beacon[1], tile * 0.075, &ui.rgb(1.0, 0.94, 0.71))
+    }
+    for i in 0..game.body.len - 1 {
+        a := xy(board, tile, game.body[i])
+        b := xy(board, tile, game.body[i + 1])
+        view.line(&mut canvas, a, b, tile * 0.28, &ui.rgb(0.39, 0.61, 0.25))
+    }
+    for i in 0..game.body.len {
+        c := xy(board, tile, game.body[i])
+        side := if i == 0 { tile * 0.83 } else { tile * 0.69 }
+        shade := if i == 0 { light.clone() } else { ui.rgb(0.51, 0.77, 0.32) }
+        view.rounded_rect(&mut canvas, layout.rect(c[0] - side * 0.5, c[1] - side * 0.5, side, side), side * 0.26, &shade)
+    }
+    head := xy(board, tile, game.body[0])
+    aim := delta(game.heading)
+    for side in [-1.0, 1.0] {
+        x := head[0] + tile * (f32(aim.x) * 0.15 + f32(aim.y) * side * 0.15)
+        y := head[1] + tile * (f32(aim.y) * 0.15 + f32(aim.x) * side * 0.15)
+        view.disc(&mut canvas, x, y, tile * 0.052, &ui.rgb(0.085, 0.14, 0.07))
+    }
+}
+
+fn paint(game: &Game, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) {
+    background := ui.rgb(0.063, 0.055, 0.12)
+    ink := ui.rgb(0.965, 0.938, 1.0)
+    quiet := ui.rgb(0.66, 0.61, 0.79)
+    lime := ui.rgb(0.77, 0.99, 0.42)
+    canvas.rect(0.0, 0.0, frame.width, frame.height, &background)
+    view := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), 960.0, 660.0)
+    view.text(&mut canvas, atlas, "Signal Snake", 39.0, 24.0, 46.0, &ink)
+    view.text(&mut canvas, atlas, "Collect every relay without crossing the trail", 42.0, 82.0, 17.0, &quiet)
+    view.line(&mut canvas, [42.0, 111.0], [918.0, 111.0], 1.0, &ui.rgb(0.25, 0.20, 0.39))
+    tile := lesser(608.0 / f32(game.level.board.width), 480.0 / f32(game.level.board.height))
+    w := f32(game.level.board.width) * tile
+    h := f32(game.level.board.height) * tile
+    board := layout.rect(44.0 + (608.0 - w) * 0.5, 133.0 + (480.0 - h) * 0.5, w, h)
+    paint_board(game, &view, &mut canvas, &board, tile)
+
+    view.rounded_rect(&mut canvas, layout.rect(682.0, 133.0, 236.0, 206.0), 13.0, &ui.rgb(0.124, 0.10, 0.22))
+    view.text(&mut canvas, atlas, "RELAYS", 704.0, 153.0, 14.0, &quiet)
+    view.text(&mut canvas, atlas, game.score.str() + " / " + game.level.relays.len.str(), 702.0, 172.0, 43.0, &lime)
+    count := game.level.relays.len
+    spacing := 190.0 / f32(count)
+    for i in 0..count {
+        mark := if i < game.score { lime.clone() } else { ui.rgb(0.27, 0.22, 0.41) }
+        view.rounded_rect(&mut canvas, layout.rect(704.0 + f32(i) * spacing, 233.0, spacing - 3.0, 6.0), 2.0, &mark)
+    }
+    view.text(&mut canvas, atlas, "LENGTH", 704.0, 263.0, 14.0, &quiet)
+    view.text(&mut canvas, atlas, game.body.len.str(), 704.0, 282.0, 32.0, &ink)
+    view.line(&mut canvas, [704.0, 377.0], [892.0, 377.0], 1.0, &ui.rgb(0.25, 0.20, 0.39))
+    view.text(&mut canvas, atlas, "Arrows / WASD", 704.0, 397.0, 18.0, &ink)
+    view.text(&mut canvas, atlas, "Steer the snake", 704.0, 427.0, 15.0, &quiet)
+    view.text(&mut canvas, atlas, "R", 704.0, 463.0, 19.0, &ink)
+    view.text(&mut canvas, atlas, "Restart", 742.0, 465.0, 15.0, &quiet)
+    view.text(&mut canvas, atlas, "Q pauses · Esc leaves", 704.0, 510.0, 15.0, &quiet)
+
+    if frame.paused {
+        view.text(&mut canvas, atlas, "Paused · press Q to resume", 44.0, 629.0, 17.0, &lime)
+    } else if game.phase == .Ready {
+        view.text(&mut canvas, atlas, "Press a direction or Enter to start", 44.0, 629.0, 17.0, &lime)
+    }
+    if game.phase == .Lost || game.phase == .Won {
+        card := layout.rect(125.0, 272.0, 446.0, 164.0)
+        view.rounded_rect(&mut canvas, card, 16.0, &ui.rgba(0.065, 0.052, 0.12, 0.97))
+        title := if game.phase == .Won { "Network online" } else { "Signal lost" }
+        reason := if game.phase == .Won { "All relays connected" }
+            else if game.collision == .Tail { "You crossed your own tail" } else { "You hit an obstacle or boundary" }
+        view.text(&mut canvas, atlas, title, 155.0, 292.0, 37.0, &lime)
+        view.text(&mut canvas, atlas, reason, 158.0, 349.0, 18.0, &ink)
+        view.text(&mut canvas, atlas, "Enter or R to play again", 158.0, 386.0, 15.0, &quiet)
+    }
+}

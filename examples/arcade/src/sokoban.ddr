@@ -1,0 +1,332 @@
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.content.grid
+import storm.draw2d
+import storm.text
+import storm.ui
+import storm.ui.layout
+import .controls
+
+const WALL: u8 = 35
+const BOX: u8 = 36
+const TARGET: u8 = 46
+const PLAYER: u8 = 64
+const BOX_ON_TARGET: u8 = 42
+const PLAYER_ON_TARGET: u8 = 43
+
+struct Room {
+    map: grid.Grid, start: grid.Point, crates: []grid.Point, title: string,
+}
+
+struct Turn { from: grid.Point, crate: i32, crate_from: grid.Point }
+
+pub struct Game {
+    rooms: []Room, room: i32, player: grid.Point,
+    crates: []grid.Point, turns: []Turn, hold: i32,
+}
+
+fn is_target(tile: u8) -> bool { tile == TARGET || tile == BOX_ON_TARGET || tile == PLAYER_ON_TARGET }
+
+fn load_room(source: string, contents: string, title: string) -> Result<Room, string> {
+    map := grid.parse(source, contents, " #.$@*+")?
+    if map.width < 4 || map.width > 18 || map.height < 4 || map.height > 14 {
+        return .Err(source + ": expected a warehouse 4–18 tiles wide and 4–14 high")
+    }
+    mut start := grid.Point { x: -1, y: -1 }
+    mut crates: []grid.Point = []
+    mut targets := 0
+    for y in 0..map.height {
+        for x in 0..map.width {
+            tile := map.at(x, y)
+            if tile == PLAYER || tile == PLAYER_ON_TARGET {
+                if start.x >= 0 {
+                    return .Err(source + ":" + (y + 1).str() + ":" + (x + 1).str() + ": duplicate courier")
+                }
+                start = grid.Point { x, y }
+            }
+            if tile == BOX || tile == BOX_ON_TARGET { crates.push(grid.Point { x, y }) }
+            if is_target(tile) { targets += 1 }
+        }
+    }
+    if start.x < 0 { return .Err(source + ": expected one courier (@ or +)") }
+    if targets == 0 || targets != crates.len {
+        return .Err(source + ": expected a nonzero number of crates and the same number of targets")
+    }
+    .Ok(Room { map: move map, start, crates: move crates, title: title.clone() })
+}
+
+fn game(move rooms: []Room) -> Game {
+    start := rooms[0].start
+    crates := rooms[0].crates.clone()
+    Game { rooms: move rooms, room: 0, player: start, crates: move crates, turns: [], hold: 0 }
+}
+
+pub fn from_level(source: string, contents: string) -> Result<Game, string> {
+    authored := load_room(source, contents, "Custom room")?
+    .Ok(game([move authored]))
+}
+
+pub fn new() -> Game {
+    receiving := load_room("parcel-receiving.txt", @embed_file("levels/parcel-receiving.txt"), "Receiving").unwrap()
+    dispatch := load_room("parcel-dispatch.txt", @embed_file("levels/parcel-dispatch.txt"), "Dispatch").unwrap()
+    game([move receiving, move dispatch])
+}
+
+fn clear(map: &grid.Grid, at: grid.Point) -> bool {
+    tile := map.at(at.x, at.y)
+    tile != 0 && tile != WALL
+}
+
+fn offset(at: grid.Point, dx: i32, dy: i32) -> grid.Point { grid.Point { x: at.x + dx, y: at.y + dy } }
+
+fn direction(keys: &gfx.Input, held: bool) -> [i32; 2] {
+    if held {
+        if keys.down(.Left) || keys.down(.A) { return [-1, 0] }
+        if keys.down(.Right) || keys.down(.D) { return [1, 0] }
+        if keys.down(.Up) || keys.down(.W) { return [0, -1] }
+        if keys.down(.Down) || keys.down(.S) { return [0, 1] }
+    } else {
+        if keys.hit(.Left) || keys.hit(.A) { return [-1, 0] }
+        if keys.hit(.Right) || keys.hit(.D) { return [1, 0] }
+        if keys.hit(.Up) || keys.hit(.W) { return [0, -1] }
+        if keys.hit(.Down) || keys.hit(.S) { return [0, 1] }
+    }
+    [0, 0]
+}
+
+impl Game {
+    pub fn stage(&self) -> i32 { self.room + 1 }
+    pub fn moves(&self) -> i32 { self.turns.len }
+    pub fn position(&self) -> [i32; 2] { [self.player.x, self.player.y] }
+    pub fn crate_at(&self, x: i32, y: i32) -> bool { self.find_crate(grid.Point { x, y }) >= 0 }
+
+    pub fn placed(&self) -> i32 {
+        map := &self.rooms[self.room].map
+        mut count := 0
+        for at in self.crates {
+            if is_target(map.at(at.x, at.y)) { count += 1 }
+        }
+        count
+    }
+
+    pub fn solved(&self) -> bool { self.placed() == self.crates.len }
+    pub fn won(&self) -> bool { self.room + 1 == self.rooms.len && self.solved() }
+
+    fn reset_room(&mut self) {
+        room := &self.rooms[self.room]
+        self.player = room.start
+        self.crates = room.crates.clone()
+        self.turns = []
+        self.hold = 0
+    }
+
+    fn find_crate(&self, at: grid.Point) -> i32 {
+        for i in 0..self.crates.len {
+            if self.crates[i].x == at.x && self.crates[i].y == at.y { return i }
+        }
+        -1
+    }
+
+    fn walk(&mut self, dx: i32, dy: i32) {
+        map := &self.rooms[self.room].map
+        next := offset(self.player, dx, dy)
+        if !clear(map, next) { return }
+        crate := self.find_crate(next)
+        if crate >= 0 {
+            beyond := offset(next, dx, dy)
+            if !clear(map, beyond) || self.find_crate(beyond) >= 0 { return }
+            self.crates[crate] = beyond
+        }
+        self.turns.push(Turn { from: self.player, crate, crate_from: next })
+        self.player = next
+    }
+
+    fn undo(&mut self) {
+        if self.turns.len == 0 { return }
+        last := self.turns.pop()
+        self.player = last.from
+        if last.crate >= 0 { self.crates[last.crate] = last.crate_from }
+    }
+
+    pub fn tick(&mut self, keys: &gfx.Input) {
+        if keys.hit(.Z) {
+            self.undo()
+            return
+        }
+        if self.solved() {
+            if keys.hit(.Enter) && !self.won() {
+                self.room += 1
+                self.reset_room()
+            }
+            return
+        }
+
+        pressed := direction(keys, false)
+        if pressed[0] != 0 || pressed[1] != 0 {
+            self.hold = 0
+            self.walk(pressed[0], pressed[1])
+            return
+        }
+        held := direction(keys, true)
+        if held[0] == 0 && held[1] == 0 {
+            self.hold = 0
+        } else {
+            self.hold += 1
+            if self.hold >= 18 && (self.hold - 18) % 7 == 0 {
+                self.walk(held[0], held[1])
+            }
+        }
+    }
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    mut result := gfx.Input::empty()
+    if tick == 200 {
+        result.pressed = gfx.key_bit(.Enter)
+        return move result
+    }
+    if tick % 14 != 0 { return move result }
+    first := "RRRUULLDRDRU"
+    second := "UUURRURRDDLUDD"
+    age := if tick < 200 { tick - 28 } else { tick - 224 }
+    route := if tick < 200 { first } else { second }
+    index := age / 14
+    if age >= 0 && index < route.len {
+        key := match route[index] { 76 => gfx.Key.Left, 82 => gfx.Key.Right, 85 => gfx.Key.Up, _ => gfx.Key.Down }
+        result.pressed = gfx.key_bit(key)
+    }
+    move result
+}
+
+fn color(r: i32, g: i32, b: i32) -> ui.Color { ui.rgb(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0) }
+
+fn board(game: &Game, view: &draw2d.Viewport, canvas: &mut ui.Canvas) {
+    map := &game.rooms[game.room].map
+    cols := 580.0 / f32(map.width)
+    rows := 415.0 / f32(map.height)
+    side := if cols < rows { cols } else { rows }
+    center := if view.world.w < 800.0 { view.world.w * 0.5 } else { 343.0 }
+    left := center - f32(map.width) * side * 0.5
+    top := 320.0 - f32(map.height) * side * 0.5
+    shell := layout.rect(left - 12.0, top - 12.0, side * f32(map.width) + 24.0, side * f32(map.height) + 24.0)
+    view.rounded_rect(&mut canvas, layout.rect(shell.x, shell.y + 7.0, shell.w, shell.h), 18.0, &color(196, 188, 160))
+    view.rounded_rect(&mut canvas, shell, 18.0, &color(46, 65, 58))
+
+    for row in 0..map.height {
+        for col in 0..map.width {
+            x := left + f32(col) * side
+            y := top + f32(row) * side
+            tile := map.at(col, row)
+            if tile == WALL {
+                view.rect(&mut canvas, layout.rect(x + 1.0, y + 1.0, side - 2.0, side - 2.0), &color(94, 110, 77))
+                view.rect(&mut canvas, layout.rect(x + 2.0, y + 2.0, side - 4.0, side * 0.19), &color(115, 130, 94))
+                view.line(&mut canvas, [x + side * 0.5, y + side * 0.25], [x + side * 0.5, y + side - 3.0], 1.0, &color(75, 92, 69))
+            } else {
+                tile_color := if (row + col) % 2 == 0 { color(231, 220, 191) } else { color(240, 230, 205) }
+                view.rect(&mut canvas, layout.rect(x, y, side, side), &tile_color)
+                if is_target(tile) {
+                    cx := x + side * 0.5
+                    cy := y + side * 0.5
+                    view.disc(&mut canvas, cx, cy, side * 0.31, &color(177, 191, 142))
+                    view.circle(&mut canvas, cx, cy, side * 0.23, 1.6, &color(94, 117, 78))
+                    view.line(&mut canvas, [cx - side * 0.1, cy], [cx + side * 0.1, cy], 1.8, &color(94, 117, 78))
+                    view.line(&mut canvas, [cx, cy - side * 0.1], [cx, cy + side * 0.1], 1.8, &color(94, 117, 78))
+                }
+            }
+        }
+    }
+
+    for at in game.crates {
+        x := left + (f32(at.x) + 0.12) * side
+        y := top + (f32(at.y) + 0.1) * side
+        width := side * 0.76
+        placed := is_target(map.at(at.x, at.y))
+        fill := if placed { color(110, 134, 78) } else { color(184, 104, 72) }
+        beam := if placed { color(162, 175, 102) } else { color(226, 155, 105) }
+        view.rounded_rect(&mut canvas, layout.rect(x, y + side * 0.08, width, width), side * 0.1, &color(115, 91, 66))
+        view.rounded_rect(&mut canvas, layout.rect(x, y, width, width), side * 0.1, &fill)
+        view.line(&mut canvas, [x + width * 0.16, y + width * 0.81], [x + width * 0.84, y + width * 0.19], width * 0.11, &beam)
+        view.rect(&mut canvas, layout.rect(x + width * 0.18, y + width * 0.17, width * 0.64, width * 0.08), &beam)
+        view.rect(&mut canvas, layout.rect(x + width * 0.18, y + width * 0.75, width * 0.64, width * 0.08), &beam)
+    }
+
+    x := left + (f32(game.player.x) + 0.5) * side
+    y := top + (f32(game.player.y) + 0.52) * side
+    view.disc(&mut canvas, x, y + side * 0.05, side * 0.32, &color(113, 112, 80))
+    view.disc(&mut canvas, x, y, side * 0.32, &color(49, 88, 79))
+    view.rounded_rect(&mut canvas, layout.rect(x - side * 0.21, y - side * 0.16, side * 0.42, side * 0.20), side * 0.09, &color(237, 211, 153))
+    view.disc(&mut canvas, x + side * 0.092, y - side * 0.06, side * 0.041, &color(49, 88, 79))
+}
+
+fn guide(game: &Game, view: &draw2d.Viewport, canvas: &mut ui.Canvas, atlas: &text.Atlas, portrait: bool, paused: bool) {
+    ink := color(41, 60, 51)
+    quiet := color(81, 96, 77)
+    stats := if portrait { layout.rect(36.0, 558.0, 588.0, 231.0) } else { layout.rect(662.0, 110.0, 302.0, 418.0) }
+    view.rounded_rect(&mut canvas, stats, 18.0, &color(247, 240, 224))
+    x := stats.x + 27.0
+    y := stats.y + 22.0
+    view.text(&mut canvas, atlas, game.rooms[game.room].title, x, y, 29.0, &ink)
+    stock := game.placed().str() + " / " + game.crates.len.str() + " crates placed"
+    view.text(&mut canvas, atlas, stock, x, y + 55.0, 22.0, &quiet)
+    view.text(&mut canvas, atlas, game.moves().str() + " moves", x, y + 88.0, 20.0, &quiet)
+    if portrait {
+        view.line(&mut canvas, [stats.x + 290.0, y + 6.0], [stats.x + 290.0, y + 189.0], 1.0, &color(218, 206, 179))
+    } else {
+        view.line(&mut canvas, [x, y + 132.0], [x + 248.0, y + 132.0], 1.0, &color(218, 206, 179))
+    }
+    control_x := if portrait { x + 292.0 } else { x }
+    control_y := if portrait { y + 2.0 } else { y + 150.0 }
+    view.text(&mut canvas, atlas, "Arrows / WASD", control_x, control_y, 21.0, &ink)
+    view.text(&mut canvas, atlas, "Move and push one crate", control_x, control_y + 28.0, 17.0, &quiet)
+    view.text(&mut canvas, atlas, "Z", control_x, control_y + 67.0, 21.0, &ink)
+    view.text(&mut canvas, atlas, "Undo", control_x + 45.0, control_y + 68.0, 19.0, &quiet)
+    view.text(&mut canvas, atlas, "R", control_x, control_y + 100.0, 21.0, &ink)
+    view.text(&mut canvas, atlas, "Restart", control_x + 45.0, control_y + 101.0, 19.0, &quiet)
+    if paused || game.solved() {
+        done := if paused { "Room paused" } else if game.won() { "All parcels placed" } else { "Room cleared" }
+        advance := if paused { "Q   Resume" } else if game.won() { "Z Undo   /   R New run" } else { "Enter   Next room" }
+        notice_y := if portrait { y + 123.0 } else { y + 296.0 }
+        width: f32 = if portrait { 242.0 } else { 266.0 }
+        view.rounded_rect(&mut canvas, layout.rect(x - 9.0, notice_y, width, 83.0), 12.0, &color(64, 91, 68))
+        view.text(&mut canvas, atlas, done, x + 7.0, notice_y + 11.0, 21.0, &color(249, 240, 207))
+        view.text(&mut canvas, atlas, advance, x + 7.0, notice_y + 43.0, 18.0, &color(223, 231, 195))
+    }
+}
+
+impl canvas.Game for Game {
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        controls.commands(keys, move action)
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) { self.tick(keys) }
+
+    fn restart(&mut self) {
+        if self.won() { self.room = 0 }
+        self.reset_room()
+    }
+
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 40.0 }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        canvas.rect(0.0, 0.0, frame.width, frame.height, &color(233, 221, 194))
+        portrait := frame.width < frame.height * 1.12
+        width: f32 = if portrait { 660.0 } else { 1000.0 }
+        height: f32 = if portrait { 850.0 } else { 600.0 }
+        view := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), width, height)
+        ink := color(41, 60, 51)
+        view.text(&mut canvas, atlas, "Parcel Works", 36.0, 20.0, 47.0, &ink)
+        room := "Room " + self.stage().str() + " / " + self.rooms.len.str()
+        view.text(&mut canvas, atlas, room, width - 36.0 - draw2d.text_width(atlas, room, 24.0), 44.0, 24.0, &ink)
+        view.line(&mut canvas, [36.0, 90.0], [width - 36.0, 90.0], 1.0, &color(181, 167, 137))
+        board(self, &view, &mut canvas)
+        guide(self, &view, &mut canvas, atlas, portrait, frame.paused)
+        footer := height - 51.0
+        view.line(&mut canvas, [36.0, footer], [width - 36.0, footer], 1.0, &color(181, 167, 137))
+        view.text(&mut canvas, atlas, "Push every crate onto a marked tile.", 37.0, footer + 11.0, 20.0, &ink)
+        keys := "Q   Pause    Esc   Leave"
+        view.text(&mut canvas, atlas, keys, width - 36.0 - draw2d.text_width(atlas, keys, 20.0), footer + 11.0, 20.0, &ink)
+        .Idle
+    }
+}

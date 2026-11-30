@@ -1,0 +1,326 @@
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.content.grid
+import storm.draw2d
+import storm.math
+import storm.physics
+import storm.physics.sweep
+import storm.text
+import storm.ui
+import storm.ui.layout
+import std.math as _
+import .controls
+
+const MAP: string = @embed_file("assets/breakout.map")
+// One input cell per fixed tick, with 60 cells on every full line.
+const REPLAY: string = @embed_file("assets/breakout.replay")
+const WIDTH: f32 = 640.0
+const HEIGHT: f32 = 442.0
+const PADDLE_Y: f32 = 407.0
+const PADDLE_WIDTH: f32 = 117.0
+const PADDLE_STEP: f32 = 7.3
+const BALL_RADIUS: f32 = 6.5
+const SERVE_SPEED: f32 = 310.0
+const TICK: f32 = 1.0 / 60.0
+const TRAIL: i32 = 6
+
+pub enum Phase { Serve, Running, Lost, Won }
+
+struct Brick { bounds: layout.Rect, solid: physics.Body, row: i32, health: i32, armor: i32 }
+
+pub struct Game {
+    bricks: []Brick, walls: [physics.Body; 3],
+    paddle: f32, ball: math.Vec3, velocity: math.Vec3, trail: [math.Vec3; TRAIL],
+    trail_count: i32, stock: i32, remaining: i32, total: i32, score: i32, phase: Phase,
+}
+
+fn lesser(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn greater(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn clamp(value: f32, low: f32, high: f32) -> f32 { lesser(greater(value, low), high) }
+
+fn solid(r: &layout.Rect) -> physics.Body {
+    physics.box_body(math.vec3(r.x + r.w * 0.5, r.y + r.h * 0.5, 0.0), math.vec3(r.w * 0.5, r.h * 0.5, 40.0), 0.0)
+}
+
+pub fn from_level(source: string, data: string) -> Result<Game, string> {
+    board := grid.parse(source, data, ".#+")?
+    if board.width < 5 || board.width > 14 || board.height > 8 {
+        return .Err(source + ": use 5–14 columns and 1–8 rows of bricks")
+    }
+    mut bricks: []Brick = []
+    gap: f32 = 6.0
+    span := (WIDTH - 60.0 + gap) / f32(board.width)
+    for y in 0..board.height {
+        for x in 0..board.width {
+            marker := board.at(x, y)
+            if marker == b'.' { continue }
+            box := layout.rect(30.0 + f32(x) * span, 35.0 + f32(y) * 28.0, span - gap, 21.0)
+            health := if marker == b'+' { 2 } else { 1 }
+            bricks.push(Brick { bounds: box.clone(), solid: solid(&box), row: y, health: health, armor: health })
+        }
+    }
+    if bricks.len == 0 { return .Err(source + ": add at least one brick") }
+    zero := math.vec3(0.0, 0.0, 0.0)
+    total := bricks.len
+    walls: [physics.Body; 3] = [solid(&layout.rect(-30.0, -30.0, 30.0, HEIGHT + 60.0)),
+        solid(&layout.rect(WIDTH, -30.0, 30.0, HEIGHT + 60.0)),
+        solid(&layout.rect(0.0, -30.0, WIDTH, 30.0))]
+    mut game := Game { bricks: move bricks, walls: walls,
+        paddle: 0.0, ball: zero, velocity: zero, trail: [zero; TRAIL], trail_count: 0,
+        stock: 0, remaining: total, total: total, score: 0, phase: .Serve }
+    reset(&mut game)
+    .Ok(move game)
+}
+
+pub fn new() -> Game { from_level("assets/breakout.map", MAP).unwrap() }
+
+fn serve_position(game: &mut Game) {
+    game.ball = math.vec3(game.paddle, PADDLE_Y - BALL_RADIUS - 2.0, 0.0)
+    game.trail_count = 0
+}
+
+fn reset(game: &mut Game) {
+    for i in 0..game.bricks.len { game.bricks[i].health = game.bricks[i].armor }
+    game.stock = 3
+    game.remaining = game.total
+    game.score = 0
+    game.paddle = WIDTH * 0.5
+    game.velocity = math.vec3(0.0, 0.0, 0.0)
+    game.phase = .Serve
+    serve_position(&mut game)
+}
+
+enum Surface { Wall, Paddle, Brick(i32) }
+struct Contact { fraction: f32, normal: math.Vec3, surface: Surface }
+
+fn candidate(best: &mut Option<Contact>, ball: &physics.Body, motion: math.Vec3, target: &physics.Body, surface: Surface) {
+    distance := math.sub(ball.position, target.position)
+    if distance.x.abs() > target.half_extents.x + motion.x.abs() + BALL_RADIUS ||
+        distance.y.abs() > target.half_extents.y + motion.y.abs() + BALL_RADIUS { return }
+    hit := match sweep.cast(ball, motion, target, math.vec3(0.0, 0.0, 0.0)) {
+        .Some(value) => value,
+        .None => { return },
+    }
+    if math.dot(motion, hit.normal) <= 0.00001 { return }
+    match best {
+        .Some(current) => { if current.fraction <= hit.fraction { return } },
+        .None => {},
+    }
+    best = .Some(Contact { fraction: hit.fraction, normal: hit.normal, surface: surface })
+}
+
+fn collision(game: &Game, motion: math.Vec3) -> Option<Contact> {
+    ball := physics.sphere(game.ball, BALL_RADIUS, 1.0)
+    mut best: Option<Contact> = .None
+    for i in 0..game.walls.len { candidate(&mut best, &ball, motion, &game.walls[i], .Wall) }
+    if motion.y > 0.0 && game.ball.y < PADDLE_Y + 1.0 {
+        paddle := solid(&layout.rect(game.paddle - PADDLE_WIDTH * 0.5, PADDLE_Y, PADDLE_WIDTH, 12.0))
+        candidate(&mut best, &ball, motion, &paddle, .Paddle)
+    }
+    for i in 0..game.bricks.len {
+        if game.bricks[i].health > 0 { candidate(&mut best, &ball, motion, &game.bricks[i].solid, .Brick(i)) }
+    }
+    best
+}
+
+fn paddle_bounce(game: &mut Game) {
+    speed := math.length(game.velocity)
+    offset := clamp((game.ball.x - game.paddle) / (PADDLE_WIDTH * 0.5), -1.0, 1.0)
+    mut across := speed * offset * 0.88
+    if across.abs() < 18.0 { across = if game.velocity.x < 0.0 { -18.0 } else { 18.0 } }
+    game.velocity = math.vec3(across, -(speed * speed - across * across).sqrt(), 0.0)
+}
+
+fn bounce(game: &mut Game, impact: &Contact) {
+    if matches_paddle(impact.surface) { paddle_bounce(&mut game); return }
+    approach := math.dot(game.velocity, impact.normal)
+    game.velocity = math.sub(game.velocity, math.scale(impact.normal, 2.0 * approach))
+    match impact.surface {
+        .Brick(i) => {
+            game.bricks[i].health -= 1
+            if game.bricks[i].health == 0 {
+                game.remaining -= 1
+                game.score += game.bricks[i].armor * 100
+                if game.remaining == 0 { game.phase = .Won }
+            }
+            speed := math.length(game.velocity)
+            game.velocity = math.scale(game.velocity, lesser(520.0, speed + 4.0) / speed)
+        },
+        _ => {},
+    }
+    // Prevent a near-horizontal corner bounce from orbiting the same row.
+    if game.velocity.y.abs() < 50.0 {
+        direction: f32 = if game.velocity.y < 0.0 { -1.0 } else { 1.0 }
+        game.velocity.y = 50.0 * direction
+    }
+}
+
+fn matches_paddle(surface: Surface) -> bool { match surface { .Paddle => true, _ => false } }
+
+fn advance(game: &mut Game) {
+    for i in 1..TRAIL {
+        to := TRAIL - i
+        game.trail[to] = game.trail[to - 1]
+    }
+    game.trail[0] = game.ball
+    if game.trail_count < TRAIL { game.trail_count += 1 }
+    mut remaining := TICK
+    for _ in 0..6 {
+        motion := math.scale(game.velocity, remaining)
+        match collision(game, motion) {
+            .None => { game.ball = math.add(game.ball, motion); break },
+            .Some(hit) => {
+                game.ball = math.sub(math.add(game.ball, math.scale(motion, hit.fraction)), math.scale(hit.normal, 0.025))
+                bounce(&mut game, &hit)
+                remaining *= 1.0 - hit.fraction
+                if remaining < 0.00001 || game.phase == .Won { break }
+            },
+        }
+    }
+    if game.ball.y - BALL_RADIUS > HEIGHT {
+        game.stock -= 1
+        game.phase = if game.stock == 0 { .Lost } else { .Serve }
+        serve_position(&mut game)
+    }
+}
+
+impl Game {
+    pub fn phase(&self) -> Phase { self.phase }
+    pub fn score(&self) -> i32 { self.score }
+    pub fn lives(&self) -> i32 { self.stock }
+    pub fn bricks_left(&self) -> i32 { self.remaining }
+    pub fn paddle_x(&self) -> f32 { self.paddle }
+}
+
+impl canvas.Game for Game {
+    fn hud(&self) -> app.Hud { .Text }
+    fn font_raster_size(&self) -> f32 { 56.0 }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
+    fn restart(&mut self) { reset(&mut self) }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if keys.hit(.R) || ((self.phase == .Lost || self.phase == .Won) && keys.hit(.Enter)) {
+            reset(&mut self)
+            return
+        }
+        if self.phase == .Lost || self.phase == .Won { return }
+        left := keys.down(.Left) || keys.down(.A) || keys.hit(.Left) || keys.hit(.A)
+        right := keys.down(.Right) || keys.down(.D) || keys.hit(.Right) || keys.hit(.D)
+        if left != right {
+            movement := if left { -PADDLE_STEP } else { PADDLE_STEP }
+            self.paddle = clamp(self.paddle + movement, PADDLE_WIDTH * 0.5, WIDTH - PADDLE_WIDTH * 0.5)
+        }
+        if self.phase == .Serve {
+            serve_position(&mut self)
+            if !(keys.hit(.Space) || keys.hit(.Enter)) { return }
+            across: f32 = if self.paddle > WIDTH * 0.72 { -126.0 } else { 126.0 }
+            self.velocity = math.vec3(across, -(SERVE_SPEED * SERVE_SPEED - across * across).sqrt(), 0.0)
+            self.phase = .Running
+        }
+        advance(&mut self)
+    }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        paint(&self, &mut canvas, atlas, frame)
+        .Idle
+    }
+}
+
+pub fn demo(tick: i32) -> gfx.Input {
+    mut control := gfx.Input::empty()
+    if tick < 0 || tick >= REPLAY.len { return control }
+    index := tick + tick / 60
+    if index >= REPLAY.len { return control }
+    match REPLAY[index] {
+        b'S' => { control.pressed = gfx.key_bit(.Space) },
+        b'L' => { control.held = gfx.key_bit(.Left) },
+        b'R' => { control.held = gfx.key_bit(.Right) },
+        _ => {},
+    }
+    control
+}
+
+fn pigment(row: i32) -> ui.Color {
+    match row % 6 {
+        0 => ui.rgb(1.0, 0.73, 0.33), 1 => ui.rgb(1.0, 0.58, 0.37), 2 => ui.rgb(0.97, 0.42, 0.43),
+        3 => ui.rgb(0.87, 0.38, 0.57), 4 => ui.rgb(0.73, 0.43, 0.72), _ => ui.rgb(0.52, 0.60, 0.87),
+    }
+}
+
+fn brick(view: &draw2d.Viewport, canvas: &mut ui.Canvas, origin: &layout.Rect, value: &Brick) {
+    r := &value.bounds
+    plate := layout.rect(origin.x + r.x, origin.y + r.y, r.w, r.h)
+    shade := pigment(value.row)
+    view.rounded_rect(&mut canvas, plate.clone(), 5.0, &shade)
+    view.line(&mut canvas, [plate.x + 6.0, plate.y + 5.0], [plate.x + plate.w - 6.0, plate.y + 5.0], 1.0, &ui.rgba(1.0, 0.94, 0.84, 0.52))
+    if value.armor > 1 {
+        rail := if value.health > 1 { ui.rgb(0.49, 0.20, 0.27) } else { ui.rgb(0.27, 0.15, 0.24) }
+        view.line(&mut canvas, [plate.x + 10.0, plate.y + 14.0], [plate.x + plate.w - 10.0, plate.y + 14.0], 2.0, &rail)
+        if value.health > 1 {
+            view.disc(&mut canvas, plate.x + 9.0, plate.y + 14.0, 2.0, &ui.rgb(1.0, 0.88, 0.68))
+            view.disc(&mut canvas, plate.x + plate.w - 9.0, plate.y + 14.0, 2.0, &ui.rgb(1.0, 0.88, 0.68))
+        }
+    }
+}
+
+fn paint(game: &Game, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) {
+    warm := ui.rgb(1.0, 0.74, 0.44)
+    paper := ui.rgb(1.0, 0.92, 0.82)
+    quiet := ui.rgb(0.81, 0.64, 0.62)
+    canvas.rect(0.0, 0.0, frame.width, frame.height, &ui.rgb(0.147, 0.082, 0.106))
+    view := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), 900.0, 650.0)
+    view.text(&mut canvas, atlas, "Prism Breakout", 40.0, 23.0, 45.0, &paper)
+    view.text(&mut canvas, atlas, "Keep the ball alive. Clear every brick.", 43.0, 83.0, 16.0, &quiet)
+    view.text(&mut canvas, atlas, "SCORE", 552.0, 38.0, 13.0, &quiet)
+    view.text(&mut canvas, atlas, game.score.str(), 551.0, 62.0, 30.0, &warm)
+    view.text(&mut canvas, atlas, "LIVES", 681.0, 38.0, 13.0, &quiet)
+    for i in 0..3 {
+        color := if i < game.stock { warm.clone() } else { ui.rgb(0.27, 0.16, 0.20) }
+        view.disc(&mut canvas, 688.0 + f32(i) * 21.0, 81.0, 6.0, &color)
+    }
+    view.text(&mut canvas, atlas, "LEFT", 795.0, 38.0, 13.0, &quiet)
+    view.text(&mut canvas, atlas, game.remaining.str(), 794.0, 62.0, 30.0, &paper)
+    view.line(&mut canvas, [42.0, 111.0], [858.0, 111.0], 1.0, &ui.rgb(0.38, 0.22, 0.26))
+
+    arena := layout.rect(130.0, 137.0, WIDTH, HEIGHT)
+    view.rounded_rect(&mut canvas, layout.rect(arena.x - 9.0, arena.y - 9.0, WIDTH + 18.0, HEIGHT + 18.0), 12.0, &ui.rgb(0.43, 0.24, 0.28))
+    view.rect(&mut canvas, arena.clone(), &ui.rgb(0.091, 0.056, 0.098))
+    for y in 1..6 {
+        v := arena.y + f32(y) * 69.0
+        view.line(&mut canvas, [arena.x + 18.0, v], [arena.x + WIDTH - 18.0, v], 1.0, &ui.rgb(0.15, 0.091, 0.16))
+    }
+    for x in 1..8 {
+        v := arena.x + f32(x) * 80.0
+        view.line(&mut canvas, [v, arena.y + 16.0], [v, arena.y + HEIGHT - 16.0], 1.0, &ui.rgb(0.15, 0.091, 0.16))
+    }
+    for i in 0..game.bricks.len {
+        if game.bricks[i].health > 0 { brick(&view, &mut canvas, &arena, &game.bricks[i]) }
+    }
+    view.line(&mut canvas, [arena.x + 12.0, arena.y + HEIGHT - 16.0], [arena.x + WIDTH - 12.0, arena.y + HEIGHT - 16.0], 1.0, &ui.rgb(0.39, 0.17, 0.29))
+    view.rounded_rect(&mut canvas, layout.rect(arena.x + game.paddle - PADDLE_WIDTH * 0.5, arena.y + PADDLE_Y, PADDLE_WIDTH, 12.0), 6.0, &paper)
+    view.line(&mut canvas, [arena.x + game.paddle - 39.0, arena.y + PADDLE_Y + 6.0],
+        [arena.x + game.paddle + 39.0, arena.y + PADDLE_Y + 6.0], 2.0, &ui.rgb(0.71, 0.39, 0.49))
+    for i in 0..game.trail_count {
+        j := game.trail_count - i - 1
+        place := game.trail[j]
+        fade := 1.0 - f32(j) / f32(TRAIL)
+        view.disc(&mut canvas, arena.x + place.x, arena.y + place.y, 4.0 * fade,
+            &ui.rgba(1.0, 0.66, 0.36, 0.48 * fade))
+    }
+    view.circle(&mut canvas, arena.x + game.ball.x, arena.y + game.ball.y, BALL_RADIUS + 3.0, 1.1, &ui.rgba(1.0, 0.64, 0.33, 0.42))
+    view.disc(&mut canvas, arena.x + game.ball.x, arena.y + game.ball.y, BALL_RADIUS, &warm)
+    view.disc(&mut canvas, arena.x + game.ball.x - 1.8, arena.y + game.ball.y - 2.0, 1.75, &paper)
+
+    view.text(&mut canvas, atlas, "Left / Right or A / D", 43.0, 607.0, 16.0, &paper)
+    view.text(&mut canvas, atlas, "Space serves · Q pauses · R restarts · Esc leaves", 482.0, 607.0, 15.0, &quiet)
+    if game.phase == .Serve || game.phase == .Lost || game.phase == .Won || frame.paused {
+        note := if frame.paused { "Paused" } else if game.phase == .Lost { "Out of lives" }
+            else if game.phase == .Won { "Prism cleared" } else { "Serve the ball" }
+        advice := if frame.paused { "Q to resume" } else if game.phase == .Serve { "Press Space to launch" }
+            else { "Enter or R to play again" }
+        view.rounded_rect(&mut canvas, layout.rect(301.0, 368.0, 298.0, 101.0), 13.0, &ui.rgba(0.16, 0.083, 0.13, 0.96))
+        view.text(&mut canvas, atlas, note, 323.0, 382.0, 31.0, &warm)
+        view.text(&mut canvas, atlas, advice, 325.0, 429.0, 16.0, &paper)
+    }
+}
