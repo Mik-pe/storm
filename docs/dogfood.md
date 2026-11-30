@@ -1784,3 +1784,33 @@ impl Scene {
 ```
 
 I Storm tar strålfrågans hjälpfunktion emot trädet och kropparnas tabeller genom separata läslån. Med den uppdelningen accepterar kompilatorn callbacken på båda målen. Kontrollera varje infångat värdes lånetyp när ett `FnMut` anropas så att en skrivning till ett lokalt resultat kan kombineras med samtidiga läsningar av mottagaren.
+
+**150. En härledd enumjämförelse i en generisk funktion kan rapportera lika varianter under `dunder test`.** Dunder 1.0.0 på arm64-macos skriver `true` och `FAIL main.ddr::distinct_action (exit 104)` för modulerna nedan. `dunder check` går igenom, och `dunder run` skriver `false` och avslutas med status 0.
+
+`controls.ddr`
+
+```dunder
+@derive(Eq)
+pub enum Action { Forward = 0, Left = 1 }
+
+fn same<T: Eq>(left: T, right: T) -> bool { left == right }
+
+pub fn compares_equal() -> bool { same(Action.Forward, Action.Left) }
+```
+
+`main.ddr`
+
+```dunder
+capability stdio
+import .controls
+
+@test fn distinct_action() {
+    equal := controls.compares_equal()
+    print(equal.str())
+    assert(!equal)
+}
+
+fn main() -> i32 { distinct_action(); 0 }
+```
+
+Storm indexerar bindningar med spelhandlingens enumvärde. Den tidigare tabellen slog ihop olika handlingars knappmasker när den använde generisk jämförelse. Lägg till ett kompilatortest med en separat modul vars härledda `Eq` endast används genom en generisk funktion, och kontrollera att testbinären jämför diskriminanterna.
