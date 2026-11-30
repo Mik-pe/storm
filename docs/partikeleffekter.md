@@ -123,7 +123,7 @@ för att utlösa samma typ av skur när som helst under uppspelningen.
 }
 ```
 
-Ett steg är 1/60 sekund. `position` anger källans position i världen och
+Ett steg är 1/60 sekund. `position` anger källans position i effektens lokala koordinater och
 `rate` multiplicerar `spawn.rate`. Ett spår får ange båda eller bara en
 av dem. Nycklarna har stigande heltalssteg och interpoleras linjärt.
 Med `loop_ticks` går interpoleringen från sista nyckeln till första över
@@ -194,6 +194,9 @@ omstart återställer `graph.reset_particle_effects()` de sparade startvärdena.
 En tom `path` passar effekter som spelet bäddar in. Ange en källfil för en
 nod som ska kunna sparas i ett scendokument. Marble delar en inbäddad
 effekt mellan båda kontrollpunkterna och målet. [Marbles användning](../examples/arcade/src/marble.ddr) · [Gnisteffekten](../examples/arcade/effects/checkpoint-sparks.storm.particles.json)
+
+Beacon läser även effektreferenser i egna banor som öppnas med `--level`.
+Vid omstart använder spelet den inlästa banan och varje effekts starttillstånd.
 
 ## Styr en fristående instans
 
