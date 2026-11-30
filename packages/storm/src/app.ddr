@@ -1,6 +1,10 @@
 // The window, fixed-step transport and rendering shared by games and tools.
 capability stdio, filesystem
 
+import audio.music
+import audio.music_player
+import .scene.music_file
+
 import .app.args
 import .app.font as font_atlas
 import .math as core
@@ -84,6 +88,10 @@ pub const CANVAS_BACKGROUND: ui.Color = ui.Color { r: 0.04, g: 0.04, b: 0.04, a:
 pub trait Project {
     fn graph(&self) -> &scenegraph.Graph from self
     fn render_mode(&self) -> RenderMode { .Scene }
+    fn scene_music(&self) -> Option<music.Track> {
+        if self.render_mode() == .Canvas { return .None }
+        self.graph().music().clone()
+    }
     // The Canvas presentation clears to opaque display RGB, including outside any fitted viewport.
     fn canvas_background(&self) -> ui.Color { CANVAS_BACKGROUND }
     fn commands(&mut self, keys: &gfx.Input, move action: Action) -> Commands { Commands::from_action(move action) }
@@ -235,6 +243,7 @@ pub trait Workspace {
     fn particle_alpha(&self) -> f32 { 1.0 }
     fn wants_close(&self, keys: &gfx.Input) -> bool { false }
     fn wants_play(&mut self) -> bool
+    fn supplies_scene_music(&self) -> bool { false }
     fn overlay(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, pointer: &widgets.Pointer, details: &Overlay)
 }
 
@@ -545,6 +554,7 @@ fn draw_canvas<B: gfx.Device>(window: &mut B, size: &gfx.FrameSize, background: 
 }
 
 struct FrameState {
+    soundtrack: music_player.Player, music_pending: bool, use_editor_music: bool, trace_music: bool,
     has_tools: bool,
     exporting: bool,
     limit: i64,
@@ -571,6 +581,7 @@ impl FrameState {
     fn new<W: Workspace>(workspace: &W, argv: &[]string, launch: Launch, shot: string) -> Self {
         has_tools := workspace.available() && launch != .Preview && (shot.len == 0 || launch == .Workspace)
         Self {
+            soundtrack: music_player.Player::new(), music_pending: true, use_editor_music: false, trace_music: args.flag(argv, "--trace"),
             has_tools: has_tools, exporting: launch == .Preview, limit: args.frame_limit(argv),
             shot: shot.clone(), device: "",
             action: .Idle, transport: Transport::new(if launch == .Workspace { .Workspace } else { .Running }),
@@ -610,7 +621,18 @@ impl FrameState {
         .Ok
     }
 
+    fn start_music(&mut self, song: &Option<music.Track>) {
+        match song {
+            .Some(track) => match music_file.play(track, &mut self.soundtrack) {
+                .Ok => { if self.trace_music { print("storm: scene music playing " + music.label(track)) } },
+                .Err(why) => { _ := sys.eprint("storm: scene music: " + why) },
+            },
+            .None => {},
+        }
+    }
+
     fn suspend(&mut self) {
+        _ := self.soundtrack.service(true)
         self.previous = .None
         self.transport.reset()
         self.fps = 0.0
@@ -618,6 +640,7 @@ impl FrameState {
 
     fn release<B: gfx.Device, P: Project, W: Workspace>(&mut self, window: &mut B, project: &mut P, workspace: &mut W,
         hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>) {
+        self.soundtrack.stop()
         self.renderer.release_geometry(&mut window)
         match &hooks.release { .Some(release) => release(&mut project, &mut window), .None => {} }
         match &workspace_hooks.release { .Some(release) => release(&mut workspace, &mut window), .None => {} }
@@ -702,6 +725,8 @@ impl FrameState {
             match &workspace_hooks.poll { .Some(poll) => poll(&mut workspace, &mut window), .None => false }
         } else { false }
         if scene_reloaded {
+            self.use_editor_music = false
+            self.music_pending = true
             self.transport.reset()
             self.renderer.release_indirect(&mut window)
         }
@@ -737,6 +762,7 @@ impl FrameState {
         was_playing := self.transport.playing()
         starting_game := self.has_tools && workspace.wants_play()
         if starting_game {
+            self.use_editor_music = workspace.supplies_scene_music()
             project.restart()
             self.transport.play()
         }
@@ -744,6 +770,21 @@ impl FrameState {
         simulation := self.transport.advance(&commands, &frame.input, if scene_reloaded { 0.0 } else { dt }, capturing)
         playing := self.transport.playing()
         if starting_game || commands.restart || playing != was_playing { self.renderer.release_indirect(&mut window) }
+        if !self.exporting && !capturing && (target_is("linux") || target_is("macos")) {
+            if !playing {
+                self.soundtrack.stop()
+            } else {
+                if self.music_pending || starting_game || commands.restart || !was_playing {
+                    self.music_pending = false
+                    self.soundtrack.stop()
+                    if self.use_editor_music { self.start_music(workspace.graph().music()) }
+                    else { self.start_music(&project.scene_music()) }
+                }
+                match self.soundtrack.service(self.transport.paused()) {
+                    .Err(why) => { _ := sys.eprint("storm: scene music: " + why) }, .Ok => {},
+                }
+            }
+        }
         if playing {
             if frame.width > 0 && frame.height > 0 { project.sample(frame, dt, self.transport.paused()) }
             for _ in 0..simulation.ticks { project.fixed_update(&self.transport.tick_input()) }
