@@ -1,0 +1,88 @@
+import ..src.math as core
+import ..src.render.light_transport as transport
+import ..src.render.secondary_transport as diffuse
+import ..src.scene
+import gfx
+
+fn add_plane(builder: &mut transport.WorldBuilder, extent: f32, model: &core.Mat4, material: &scene.Material) {
+    mut vertices: []f32 = []
+    gfx.plane(&mut vertices, extent)
+    builder.add_triangles(&vertices, model, material)
+}
+
+fn ceiling(height: f32) -> core.Mat4 {
+    mut model := core.translation(0.0, height, 0.0)
+    model.m[5] = -1.0
+    model.m[10] = -1.0
+    model
+}
+
+fn solve(world: &transport.World, sky: &gfx.Sky, bounces: scene.DiffuseBounces) -> transport.Probe {
+    mut samples := diffuse.sample_probe(world, core.vec3(-0.25, 1.0, -0.75), 3.0, bounces)
+    diffuse.shade_probe(world, &mut samples, sky)
+}
+
+@test fn second_diffuse_bounce_uses_nearest_surfaces_and_linear_reflectance() {
+    reflector := scene.material(0.5, 1.0, 0.0, 1.0, 0.0, 0.5)
+    emitter := scene.emissive_mapped(scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5), [1.0, 0.25, 0.5, 2.0])
+    mut open_builder := transport.WorldBuilder::new()
+    add_plane(&mut open_builder, 1000.0, &core.identity(), &reflector)
+    add_plane(&mut open_builder, 1000.0, &ceiling(2.0), &emitter)
+    world := open_builder.build()
+    sky := gfx.no_sky()
+    one := solve(&world, &sky, .One)
+    two := solve(&world, &sky, .Two)
+    assert(core.length(one.irradiance[3]) == 0.0)
+    assert((two.irradiance[3].x - 3.01592895).abs() < 0.0001)
+    assert((two.irradiance[3].y - 1.50796447).abs() < 0.0001 && two.irradiance[3].z == 0.0)
+    assert((two.irradiance[2].x - one.irradiance[2].x).abs() < 0.00001)
+    position := core.vec3(-0.25, 1.0, -0.75)
+    standard := world.sample_probe(position, 3.0)
+    mut dense := world.sample_probe_profile(position, 3.0, .Two)
+    assert(standard.ray_count() == 96 && dense.ray_count() == 256)
+    first_leg := world.shade_probe(&mut dense, &sky)
+    assert(first_leg.mean_distance == two.mean_distance && first_leg.mean_squared_distance == two.mean_squared_distance)
+
+    mut blocked_builder := transport.WorldBuilder::new()
+    add_plane(&mut blocked_builder, 1000.0, &core.identity(), &reflector)
+    add_plane(&mut blocked_builder, 1000.0, &ceiling(2.0), &emitter)
+    add_plane(&mut blocked_builder, 1000.0, &core.translation(0.0, 1.5, 0.0), &scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5))
+    blocked := solve(&blocked_builder.build(), &sky, .Two)
+    assert(core.length(blocked.irradiance[3]) == 0.0)
+
+    mut repeat := diffuse.sample_probe(&world, position, 3.0, .Two)
+    again := diffuse.shade_probe(&world, &mut repeat, &sky)
+    assert(again.irradiance[3].x == two.irradiance[3].x && again.irradiance[3].y == two.irradiance[3].y)
+}
+
+@test fn second_bounce_cache_relights_from_real_sun_visibility_and_changed_materials() {
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    metal := scene.material(1.0, 1.0, 1.0, 1.0, 1.0, 0.5)
+    black := scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    mut wall := core.translation(8.0, 1.0, 0.0)
+    wall.m[0] = 0.0
+    wall.m[1] = 1.0
+    wall.m[4] = -1.0
+    wall.m[5] = 0.0
+    mut builder := transport.WorldBuilder::new()
+    add_plane(&mut builder, 4.0, &core.identity(), &white)
+    add_plane(&mut builder, 4.0, &ceiling(2.0), &white)
+    add_plane(&mut builder, 8.0, &wall, &black)
+    mut world := builder.build()
+    mut samples := diffuse.sample_probe(&world, core.vec3(0.0, 1.0, 0.0), 3.0, .Two)
+    mut sky := gfx.no_sky()
+    sky.sun_color = [1.0, 0.5, 0.25, 0.0]
+    sky.sun = [1.0, -0.1, 0.0, 1.0]
+    blocked := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert(core.length(blocked.irradiance[3]) == 0.0)
+    sky.sun[0] = -1.0
+    open := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert(open.irradiance[3].x > 0.005)
+    assert((open.irradiance[3].y - 0.5 * open.irradiance[3].x).abs() < 0.00001)
+    sky.sun[3] = 2.0
+    stronger := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert((stronger.irradiance[3].x - 2.0 * open.irradiance[3].x).abs() < 0.00001)
+    assert(stronger.mean_distance == blocked.mean_distance)
+    assert(world.replace_surfaces(&[metal, white, black]))
+    assert(core.length(diffuse.shade_probe(&world, &mut samples, &sky).irradiance[3]) == 0.0)
+}

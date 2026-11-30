@@ -1,0 +1,149 @@
+import ..math as core
+import ..scene
+import .light_transport as transport
+import gfx
+import std.math as _
+
+const RAYS_PER_HIT: i32 = 4
+const PI: f32 = 3.14159265359
+const AZIMUTH: [[f32; 2]; RAYS_PER_HIT] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+const RADIAL_STRATA: [f32; RAYS_PER_HIT] = [0.0, 2.0, 1.0, 3.0]
+
+// Maximum first- and second-leg path rays for a probe.
+pub fn rays_per_probe(bounces: scene.DiffuseBounces) -> i32 {
+    if bounces == .Two { transport.DENSE_RAY_COUNT * (1 + RAYS_PER_HIT) } else { transport.RAY_COUNT }
+}
+
+struct Hemisphere { normal: core.Vec3, tangent: core.Vec3, bitangent: core.Vec3, offset: f32 }
+
+fn fraction(value: f32) -> f32 { value - f32(i32(value)) }
+
+impl Hemisphere {
+    fn new(normal: core.Vec3, first: i32) -> Self {
+        basis := if normal.y.abs() < 0.99 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
+        tangent := core.normalize(core.cross(basis, normal))
+        bitangent := core.cross(normal, tangent)
+        // Share the rotations across the lattice so neighbouring probes see
+        // comparable paths. The two steps differ from the primary azimuth.
+        step := f32(first) + 0.5
+        phi := fraction(step * 0.414213562373) * 2.0 * PI
+        offset := fraction(step * 0.75487766625)
+        rotated := core.add(core.scale(tangent, phi.cos()), core.scale(bitangent, phi.sin()))
+        Self { normal: normal, tangent: rotated, bitangent: core.cross(normal, rotated), offset: offset }
+    }
+
+    fn direction(&self, index: i32) -> core.Vec3 {
+        // Equal-area rings on a projected disk produce pdf = cos(theta) / PI.
+        radius_squared := (RADIAL_STRATA[index] + self.offset) / f32(RAYS_PER_HIT)
+        radial := core.add(core.scale(self.tangent, AZIMUTH[index][0]), core.scale(self.bitangent, AZIMUTH[index][1]))
+        core.add(core.scale(radial, radius_squared.sqrt()), core.scale(self.normal, (1.0 - radius_squared).sqrt()))
+    }
+}
+
+// The index recovers the original direction and the hit recovers distance
+// and material. Misses need no storage and volumes with one bounce have no
+// heap allocation for paths.
+struct Path { hit: transport.Hit, index: u16, sun_visible: bool }
+struct Secondary { paths: []Path, sun_direction: Option<core.Vec3> }
+
+pub opaque struct ProbeSamples {
+    primary: transport.ProbeSamples,
+    secondary: Option<Secondary>,
+}
+
+pub fn sample_probe(world: &transport.World, position: core.Vec3, moment_distance: f32, bounces: scene.DiffuseBounces) -> ProbeSamples {
+    primary := world.sample_probe_profile(position, moment_distance, bounces)
+    secondary := if bounces == .Two { .Some(sample_secondary(world, &primary)) } else { .None }
+    ProbeSamples { primary: move primary, secondary: move secondary }
+}
+
+fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -> Secondary {
+    position := world.sample_position(primary)
+    mut paths: []Path = []
+    for first in 0..primary.ray_count() {
+        match world.sample_hit(primary, first) {
+            .None => {},
+            .Some(hit) => {
+                origin := world.hit_position(&hit, position, world.sample_direction(primary, first))
+                hemisphere := Hemisphere::new(world.hit_normal(&hit), first)
+                for i in 0..RAYS_PER_HIT {
+                    direction := hemisphere.direction(i)
+                    match world.cast_from(&hit, origin, direction) {
+                        .Some(next) => {
+                            if core.dot(world.hit_normal(&next), direction) < 0.0 {
+                                paths.push(Path { hit: next, index: u16(first * RAYS_PER_HIT + i), sun_visible: false })
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    Secondary { paths: move paths, sun_direction: .None }
+}
+
+fn refresh_visibility(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary, sun: core.Vec3) {
+    match cache.sun_direction {
+        .Some(previous) => { if previous.x == sun.x && previous.y == sun.y && previous.z == sun.z { return } },
+        .None => {},
+    }
+    cache.sun_direction = .Some(sun)
+    position := world.sample_position(primary)
+    mut at := 0
+    while at < cache.paths.len {
+        first := i32(cache.paths[at].index) / RAYS_PER_HIT
+        hit := world.sample_hit(primary, first).unwrap()
+        origin := world.hit_position(&hit, position, world.sample_direction(primary, first))
+        hemisphere := Hemisphere::new(world.hit_normal(&hit), first)
+        while at < cache.paths.len && i32(cache.paths[at].index) / RAYS_PER_HIT == first {
+            path := &mut cache.paths[at]
+            path.sun_visible = false
+            if core.dot(world.hit_normal(&path.hit), sun) > 0.0 {
+                direction := hemisphere.direction(i32(path.index) % RAYS_PER_HIT)
+                point := world.hit_position(&path.hit, origin, direction)
+                path.sun_visible = !world.blocked_from(&path.hit, point, sun)
+            }
+            at += 1
+        }
+    }
+}
+
+fn shade_secondary(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary, sky: &gfx.Sky, probe: &mut transport.Probe) {
+    if cache.paths.len == 0 { return }
+    sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
+    intensity := if sky.sun[3] > 0.0 { sky.sun[3] } else { 0.0 }
+    sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), intensity)
+    if intensity > 0.0 { refresh_visibility(world, primary, &mut cache, sun) }
+
+    mut at := 0
+    while at < cache.paths.len {
+        first := i32(cache.paths[at].index) / RAYS_PER_HIT
+        mut radiance := core.vec3(0.0, 0.0, 0.0)
+        while at < cache.paths.len && i32(cache.paths[at].index) / RAYS_PER_HIT == first {
+            path := &cache.paths[at]
+            radiance = core.add(radiance, world.hit_radiance(&path.hit, sun, sun_color, path.sun_visible && intensity > 0.0))
+            at += 1
+        }
+        hit := world.sample_hit(primary, first).unwrap()
+        diffuse := world.hit_surface(&hit).diffuse
+        // The cosine-weighted pdf cancels cosine / PI. A missed ray has
+        // zero incoming radiance and retains its share of the denominator.
+        light := core.scale(core.vec3(radiance.x * diffuse.x, radiance.y * diffuse.y, radiance.z * diffuse.z),
+            PI / f32(RAYS_PER_HIT))
+        (axes, weights) := world.sample_lobes(primary, first)
+        for j in 0..3 {
+            axis := axes[j]
+            probe.irradiance[axis] = core.add(probe.irradiance[axis], core.scale(light, weights[j]))
+        }
+    }
+}
+
+pub fn shade_probe(world: &transport.World, samples: &mut ProbeSamples, sky: &gfx.Sky) -> transport.Probe {
+    mut probe := world.shade_probe(&mut samples.primary, sky)
+    match &mut samples.secondary {
+        .Some(cache) => { shade_secondary(world, &samples.primary, &mut cache, sky, &mut probe) },
+        .None => {},
+    }
+    probe
+}
