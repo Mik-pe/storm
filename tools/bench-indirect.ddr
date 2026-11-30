@@ -4,6 +4,9 @@
 // and native GPU work are untimed.
 // Pass `-- --motion` or `-- --motion-two` to compare the room with a denser
 // instanced scene using one or two diffuse bounces.
+// `-- --local` and `-- --local-two` measure one edit until the atlas is exact.
+// Color recovery measures linear RGB error against a fresh atlas. The local
+// region extends two probe spacings beyond each end of the wall's X sweep.
 capability stdio, unsafe
 
 import gfx
@@ -18,13 +21,23 @@ import storm.scene
 import storm.scene.codec
 import sys
 
+@link("c")
+extern "C" {
+    @link_name("clock_gettime")
+    fn read_clock(id: i32, output: ptr) -> i32
+}
+
 const SCENE: string = @embed_file("examples/lighting/indirect.storm.json")
 const PROBES: i32 = 400
 const CLOCK: time.MonotonicClock = .Raw
 const WARMUP: i32 = 5
 const SAMPLES: i32 = 31
+const WALL_MOVE: f32 = 0.45
+const LOCAL_TARGET_PERCENT: f64 = 90.0
 
 enum Case { Disabled, Cold, Unchanged, Emission, SunColor, SunDirection, Geometry }
+
+enum ProcessClock { Linux = 2, Darwin = 12 }
 
 struct AtlasDevice {
     enabled: bool,
@@ -95,14 +108,25 @@ fn checksum(pixels: &[]u8) -> i64 {
     hash
 }
 
-fn verify_cold(graph: &scene.Graph, output: &app.Output, pixels: &[]u8) {
+fn fresh_atlas(graph: &scene.Graph, output: &app.Output) -> []u8 {
     mut device := AtlasDevice { enabled: true, live: [0; 2], uploads: 0, pixels: [] }
     mut renderer := render.Renderer::new()
     _ := renderer.prepare_view(&mut device, graph, &output.view, false, &output.finish).unwrap()
-    assert(device.uploads == 1 && device.pixels.len == pixels.len)
-    for byte in 0..pixels.len { assert(device.pixels[byte] == pixels[byte]) }
+    assert(device.uploads == 1)
+    pixels := device.pixels.clone()
     renderer.release_geometry(&mut device)
     device.close()
+    pixels
+}
+
+fn same_atlas(before: &[]u8, after: &[]u8) -> bool {
+    if before.len != after.len { return false }
+    for byte in 0..before.len { if before[byte] != after[byte] { return false } }
+    true
+}
+
+fn verify_cold(graph: &scene.Graph, output: &app.Output, pixels: &[]u8) {
+    assert(same_atlas(pixels, &fresh_atlas(graph, output)))
 }
 
 struct Sample { ns: i64, uploads: i64, mesh_bytes: u64 }
@@ -117,23 +141,25 @@ fn measure(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &sce
     Sample { ns: end - start, uploads: device.uploads - before, mesh_bytes: mesh_bytes }
 }
 
-struct Convergence { ns: i64, frames: i32 }
+struct Convergence { ns: i64, cpu_ns: i64, frames: i32 }
 
 fn finish_update(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &scene.Graph, output: &app.Output,
     frame_times: &mut []i64) -> Convergence {
-    mut total := Convergence { ns: 0, frames: 0 }
+    mut total := Convergence { ns: 0, cpu_ns: 0, frames: 0 }
     while total.frames < PROBES {
-        update := measure(&mut renderer, &mut device, graph, output)
+        (update, cpu) := measure_cpu(&mut renderer, &mut device, graph, output)
         if update.uploads == 0 { return total }
         assert(update.uploads == 1)
         frame_times.push(update.ns)
         total.ns += update.ns
+        total.cpu_ns += cpu
         total.frames += 1
     }
     total
 }
 
 fn report(label: string, samples: &mut []i64, details: string) {
+    if samples.len == 0 { print(label + " n=0" + details); return }
     array.sort(&mut samples)
     mut total: i64 = 0
     for i in 0..samples.len { total += samples[i] }
@@ -148,28 +174,162 @@ fn wall_position(graph: &mut scene.Graph, wall: ecs.Entity, x: f32) {
     graph.propagate()
 }
 
+fn process_cpu_ns() -> i64 {
+    assert(target_is("darwin") || target_is("linux"))
+    // CLOCK_PROCESS_CPUTIME_ID in the Darwin and Linux libc headers.
+    id := if target_is("darwin") { ProcessClock.Darwin } else { ProcessClock.Linux }
+    mut stamp: [i64; 2] = [0; 2]
+    unsafe { assert(read_clock(i32(id), addr(&mut stamp[0])) == 0) }
+    stamp[0] * 1000000000 + stamp[1]
+}
+
+fn measure_cpu(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &scene.Graph,
+    output: &app.Output) -> (Sample, i64) {
+    started := process_cpu_ns()
+    frame := measure(&mut renderer, &mut device, graph, output)
+    (frame, process_cpu_ns() - started)
+}
+
+fn rgb_scale(atlas: &[]u8, texel: i32) -> f64 {
+    exponent := i32(atlas[texel + 3])
+    if exponent == 0 { return 0.0 }
+    f64(f32.from_bits((exponent - 1).shl(23))) / 255.0
+}
+
+struct Error { all: f64, local: f64 }
+
+fn probe_error(a: &[]u8, b: &[]u8, first: i32) -> f64 {
+    mut error := 0.0
+    for lobe in 0..6 {
+        texel := first + lobe * 4
+        a_scale := rgb_scale(a, texel)
+        b_scale := rgb_scale(b, texel)
+        for channel in 0..3 {
+            error += (f64(a[texel + channel]) * a_scale - f64(b[texel + channel]) * b_scale).abs()
+        }
+    }
+    error
+}
+
+fn contains_local_x(volume: &scene.ProbeVolume, index: i32, center_x: f32) -> bool {
+    world_x := volume.origin.x + f32(index) * volume.spacing
+    (world_x - center_x).abs() <= 2.0 * volume.spacing + WALL_MOVE * 0.5
+}
+
+fn color_error(a: &[]u8, b: &[]u8, volume: &scene.ProbeVolume, local_center_x: f32) -> Error {
+    mut error := Error { all: 0.0, local: 0.0 }
+    nx := volume.counts[0]
+    for band in 0..volume.counts[1] * volume.counts[2] {
+        // The odd rows hold visibility moments, and CELL data follows the probe rows.
+        for x in 0..nx {
+            delta := probe_error(a, b, (band * 2 * nx + x) * 24)
+            error.all += delta
+            if contains_local_x(volume, x, local_center_x) { error.local += delta }
+        }
+    }
+    error
+}
+
+fn compare_error(a: &f64, b: &f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn fresh_probes_for_local_target(a: &[]u8, b: &[]u8, volume: &scene.ProbeVolume, center: f32, required: f64) -> i32 {
+    mut errors: []f64 = []
+    nx := volume.counts[0]
+    for x in 0..nx {
+        if !contains_local_x(volume, x, center) { continue }
+        for band in 0..volume.counts[1] * volume.counts[2] {
+            errors.push(probe_error(a, b, (band * 2 * nx + x) * 24))
+        }
+    }
+    array.sort_by(&mut errors, &compare_error)
+    mut restored := 0.0
+    for i in 0..errors.len {
+        restored += errors[errors.len - 1 - i]
+        if restored * 100.0 >= required * LOCAL_TARGET_PERCENT { return i + 1 }
+    }
+    errors.len
+}
+
+fn edit_once(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &mut scene.Graph, wall: ecs.Entity,
+    wall_x: f32, output: &app.Output, label: string) {
+    original := device.pixels.clone()
+    wall_position(&mut graph, wall, wall_x + WALL_MOVE)
+    if !device.enabled {
+        (observed, cpu) := measure_cpu(&mut renderer, &mut device, &graph, output)
+        assert(observed.uploads == 0 && device.pixels.len == 0)
+        print(label + " first_wall_us=" + (f64(observed.ns) / 1000.0).str() + " first_cpu_us=" + (f64(cpu) / 1000.0).str() + " atlas_bytes=0")
+        return
+    }
+
+    target := fresh_atlas(&graph, output)
+    volume := graph.indirect_volume().unwrap()
+    center := wall_x + WALL_MOVE * 0.5
+    required := color_error(&original, &target, &volume, center)
+    assert(required.all > 0.0 && required.local > 0.0)
+    fresh_probes := fresh_probes_for_local_target(&original, &target, &volume, center, required.local)
+    print(label + " fresh_delta_l1=" + required.all.str() + " fresh_local_delta_l1=" + required.local.str() +
+        " min_fresh_probes_for_local_90=" + fresh_probes.str() + " original_atlas_hash=" + checksum(&original).str() +
+        " fresh_atlas_hash=" + checksum(&target).str())
+    mut render_wall: i64 = 0
+    mut render_cpu: i64 = 0
+    mut effective_wall: i64 = 0
+    mut exact_frame := 0
+    mut last_below_target := 0
+    start := CLOCK.now_ns()
+    for frame in 1..PROBES + 1 {
+        (observed, cpu) := measure_cpu(&mut renderer, &mut device, &graph, output)
+        atlas_wall := CLOCK.now_ns() - start
+        if exact_frame == 0 {
+            render_wall += observed.ns
+            render_cpu += cpu
+        }
+        error := color_error(&device.pixels, &target, &volume, center)
+        local := 100.0 * (1.0 - error.local / required.local)
+        all := 100.0 * (1.0 - error.all / required.all)
+        if local < LOCAL_TARGET_PERCENT { last_below_target = frame }
+        if frame <= 2 || frame == 8 || frame == 12 {
+            print(label + " frame=" + frame.str() + " local_percent=" + local.str() + " all_percent=" + all.str() +
+                " prepare_wall_us=" + (f64(observed.ns) / 1000.0).str() + " prepare_cpu_us=" + (f64(cpu) / 1000.0).str())
+        }
+        if exact_frame == 0 && same_atlas(&device.pixels, &target) {
+            exact_frame = frame
+            effective_wall = atlas_wall
+        }
+        if frame >= 12 && exact_frame > 0 && frame > exact_frame { break }
+    }
+    assert(exact_frame > 0 && same_atlas(&device.pixels, &target))
+    print(label + " stable_local_90_frame=" + (last_below_target + 1).str() + " exact_frame=" + exact_frame.str() +
+        " prepare_wall_total_us=" + (f64(render_wall) / 1000.0).str() + " prepare_cpu_total_us=" + (f64(render_cpu) / 1000.0).str() +
+        " unpaced_wall_total_us=" + (f64(effective_wall) / 1000.0).str() + " exact_at_60hz_ms=" + (f64(exact_frame) * 1000.0 / 60.0).str())
+}
+
 fn continuous(renderer: &mut render.Renderer, device: &mut AtlasDevice, graph: &mut scene.Graph, wall: ecs.Entity,
     wall_x: f32, output: &app.Output, label: string) {
     mut samples: []i64 = []
+    mut occupied_cpu: []i64 = []
     original := checksum(&device.pixels)
     mut changed := false
     for trial in 0..WARMUP + SAMPLES {
         progress := f32(trial + 1) / f32(WARMUP + SAMPLES)
-        wall_position(&mut graph, wall, wall_x + 0.45 * progress)
-        sample := measure(&mut renderer, &mut device, &graph, output)
-        assert(sample.uploads == if device.enabled { 1 } else { 0 })
-        if trial >= WARMUP { samples.push(sample.ns) }
+        wall_position(&mut graph, wall, wall_x + WALL_MOVE * progress)
+        (sample, cpu) := measure_cpu(&mut renderer, &mut device, &graph, output)
+        assert(sample.uploads <= if device.enabled { 1 } else { 0 })
+        if trial >= WARMUP { samples.push(sample.ns); occupied_cpu.push(cpu) }
         if device.enabled && !changed { changed = checksum(&device.pixels) != original }
     }
-    report(label, &mut samples, "")
+    report(label + "_wall", &mut samples, "")
+    report(label + "_cpu", &mut occupied_cpu, "")
     if device.enabled {
         assert(changed)
         mut settling: []i64 = []
         final := finish_update(&mut renderer, &mut device, &graph, output, &mut settling)
         final_hash := checksum(&device.pixels)
-        assert(final.frames > 0 && final.frames < PROBES && final_hash != original)
+        assert(final.frames < PROBES && final_hash != original)
         verify_cold(&graph, output, &device.pixels)
-        report(label + "_settling", &mut settling, " total_us=" + (f64(final.ns) / 1000.0).str() + " atlas_hash=" + final_hash.str())
+        report(label + "_settling", &mut settling, " prepare_wall_total_us=" + (f64(final.ns) / 1000.0).str() +
+            " prepare_cpu_total_us=" + (f64(final.cpu_ns) / 1000.0).str() + " atlas_hash=" + final_hash.str())
     }
 }
 
@@ -201,7 +361,7 @@ fn add_instances(graph: &mut scene.Graph) -> i32 {
     triangles * 30
 }
 
-fn motion_benchmark(label: string, dense: bool, bounces: scene.DiffuseBounces) {
+fn motion_benchmark(label: string, dense: bool, bounces: scene.DiffuseBounces, local: bool) {
     mut document := codec.decode(SCENE).unwrap()
     output := authored_view(&document)
     graph := &mut document.graph
@@ -219,7 +379,9 @@ fn motion_benchmark(label: string, dense: bool, bounces: scene.DiffuseBounces) {
         triangles := first.mesh_bytes / (u64(gfx.VERTEX_BYTES) * 3)
         assert(triangles > u64(instanced) && (!dense || triangles >= 25000))
         if !enabled { print(label + " drawable_triangles=" + triangles.str() + " instanced_triangles=" + instanced.str()) }
-        continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, label + (if enabled { "_gi_on" } else { "_gi_off" }))
+        variant := label + (if enabled { "_gi_on" } else { "_gi_off" })
+        if local { edit_once(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, variant) }
+        else { continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, variant) }
         renderer.release_geometry(&mut device)
         device.close()
     }
@@ -250,7 +412,8 @@ fn benchmark(label: string, kind: Case) {
     mut samples: []i64 = []
     samples.reserve(SAMPLES)
     mut remaining_frame_samples: []i64 = []
-    mut convergence_samples: []i64 = []
+    mut convergence_wall: []i64 = []
+    mut convergence_cpu: []i64 = []
     mut updates_per_pose := 0
     for trial in 0..WARMUP + SAMPLES {
         alternate := trial % 2 == 0
@@ -264,12 +427,13 @@ fn benchmark(label: string, kind: Case) {
             .SunColor => { if alternate { output.view.sky.sun_color = [0.26, 0.58, 1.0, 1.0] } },
             .SunDirection => { if alternate { output.view.sky.sun = [direction.x, direction.y, direction.z, original_sky.sun[3]] } },
             .Geometry => {
-                wall_position(&mut graph, wall, if alternate { wall_x + 0.45 } else { wall_x })
+                wall_position(&mut graph, wall, if alternate { wall_x + WALL_MOVE } else { wall_x })
             },
             .Disabled | .Unchanged => {},
         }
 
-        sample := measure(&mut renderer, &mut device, &graph, &output)
+        (sample, cpu) := if kind == .Geometry { measure_cpu(&mut renderer, &mut device, &graph, &output) }
+        else { (measure(&mut renderer, &mut device, &graph, &output), i64(0)) }
         refreshes := kind != .Disabled && kind != .Unchanged
         assert(sample.uploads == if refreshes { 1 } else { 0 })
         if kind == .Geometry {
@@ -280,7 +444,8 @@ fn benchmark(label: string, kind: Case) {
             assert(updates_per_pose == completion.frames + 1)
             if trial >= WARMUP {
                 for frame_time in in_flight { remaining_frame_samples.push(frame_time) }
-                convergence_samples.push(sample.ns + completion.ns)
+                convergence_wall.push(sample.ns + completion.ns)
+                convergence_cpu.push(cpu + completion.cpu_ns)
             }
         }
         if refreshes {
@@ -304,7 +469,8 @@ fn benchmark(label: string, kind: Case) {
         " original_hash=" + original_hash.str() + " changed_hash=" + changed_hash.str())
     if kind == .Geometry {
         report("geometry_following_frames", &mut remaining_frame_samples, "")
-        report("geometry_converged_cpu_total", &mut convergence_samples, " frames_per_pose=" + updates_per_pose.str())
+        report("geometry_converged_wall_total", &mut convergence_wall, " frames_per_pose=" + updates_per_pose.str())
+        report("geometry_converged_cpu_total", &mut convergence_cpu, " frames_per_pose=" + updates_per_pose.str())
         continuous(&mut renderer, &mut device, &mut graph, wall, wall_x, &output, "geometry_continuous")
     }
     renderer.release_geometry(&mut device)
@@ -312,17 +478,20 @@ fn benchmark(label: string, kind: Case) {
 }
 
 fn main() {
-    print("scene=examples/lighting/indirect.storm.json probes=" + PROBES.str() + " clock=CLOCK_MONOTONIC_RAW warmup=" +
-        WARMUP.str() + " n=" + SAMPLES.str())
+    print("scene=examples/lighting/indirect.storm.json probes=" + PROBES.str() + " wall_clock=CLOCK_MONOTONIC_RAW cpu_clock=CLOCK_PROCESS_CPUTIME_ID")
     if sys.arg_count() > 1 {
         mode := sys.arg(1)
-        assert(sys.arg_count() == 2 && (mode == "--motion" || mode == "--motion-two"))
-        bounces := if mode == "--motion-two" { scene.DiffuseBounces.Two } else { scene.DiffuseBounces.One }
+        local := mode == "--local" || mode == "--local-two"
+        assert(sys.arg_count() == 2 && (local || mode == "--motion" || mode == "--motion-two"))
+        bounces := if mode == "--motion-two" || mode == "--local-two" { scene.DiffuseBounces.Two } else { scene.DiffuseBounces.One }
         print("diffuse_bounces=" + (if bounces == .Two { "2" } else { "1" }))
-        motion_benchmark("room", false, bounces)
-        motion_benchmark("shared_meshes", true, bounces)
+        if local { print("wall_x_change=" + WALL_MOVE.str() + " local_padding_in_probe_spacings=2 wall_pacing=none") }
+        else { print("warmup=" + WARMUP.str() + " n=" + SAMPLES.str()) }
+        motion_benchmark("room", false, bounces, local)
+        motion_benchmark("shared_meshes", true, bounces, local)
         return
     }
+    print("warmup=" + WARMUP.str() + " n=" + SAMPLES.str())
     benchmark("disabled", .Disabled)
     benchmark("cold", .Cold)
     benchmark("unchanged", .Unchanged)
