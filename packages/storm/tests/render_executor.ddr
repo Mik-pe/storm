@@ -6,7 +6,9 @@
 import ..src.render.frame as scene_renderer
 import ..src.math as core
 import ..src.ecs
+import ..src.particles.effect
 import gfx
+import gfx.shaders
 import ..src.scene as scenegraph
 
 // One row per pass the executor ran, in order, plus the request it opened
@@ -33,6 +35,10 @@ struct Recorder {
     atlas_pixels: []u8,
     atlas_bound: i64,
     textures_freed: i32,
+    particle_support: bool,
+    particle_pipelines: []gfx.PipelineSurface,
+    particle_frees: []i64,
+    particle_draws: [][]f32,
 }
 
 impl Recorder {
@@ -42,6 +48,7 @@ impl Recorder {
             size: .None, capabilities: capabilities, unavailable: false, fail_start: false,
             fail_step: "", fail_cancel: false, recording: false, cancels: 0,
             atlases: [], atlas_pixels: [], atlas_bound: 0, textures_freed: 0,
+            particle_support: false, particle_pipelines: [], particle_frees: [], particle_draws: [],
         }
     }
     fn check(&self, step: string) -> Result<(), string> {
@@ -74,6 +81,22 @@ impl gfx.Device for Recorder {
         assert(!self.recording && self.texture_live(texture))
         self.atlases[i32(texture.id) - 1] = 0
         self.textures_freed += 1
+    }
+    fn supports_pipelines(&self) -> bool { self.particle_support }
+    fn create_pipeline(&mut self, desc: &gfx.PipelineDesc, bundle: &shaders.Bundle) -> Result<gfx.Pipeline, string> {
+        assert(self.particle_support && desc.depth == .Read && desc.cull == .None)
+        assert(bundle.vertex.words.len > 0 && bundle.fragment.words.len > 0)
+        if desc.surface == .Additive && self.fail_step == "particle pipeline" { return .Err("additive pipeline refused") }
+        self.particle_pipelines.push(desc.surface)
+        .Ok(gfx.Pipeline { id: i64(self.particle_pipelines.len) })
+    }
+    fn free_pipeline(&mut self, pipeline: gfx.Pipeline) { self.particle_frees.push(pipeline.id) }
+    fn draw_pipeline(&mut self, vertices: &[]f32, draw: &gfx.PipelineDraw) -> Result<(), string> {
+        assert(draw.texture.id == 0 && vertices.len > 0 && self.particle_support)
+        assert(self.particle_pipelines[i32(draw.pipeline.id - 1)] == .Blended)
+        self.passes.push("particles")
+        self.particle_draws.push(vertices.clone())
+        self.check("particles")
     }
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
         assert(!self.recording)
@@ -188,6 +211,145 @@ fn ready(result: Result<scene_renderer.Draw, string>) -> i32 {
 
 fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegraph.Graph, shadows: bool, finish: &gfx.PostProcess) -> Result<scene_renderer.Draw, string> {
     r.draw_view(&mut window, world, &size(), &view(), shadows, finish)
+}
+
+const PARTICLE_FLOATS: i32 = 6 * gfx.VERTEX_FLOATS
+
+fn particle_asset() -> effect.Asset {
+    effect.decode("""
+        {"format":"storm.particles","version":1,"name":"Scene particles",
+         "emitters":[{"name":"glow","spawn":{"offset":[1,0,0],"velocity":[0,6,0],"life_min":5,"life_max":5},
+                      "appearance":{"shape":"soft","blend":"alpha","radius":[0.18,0.18]}}],
+         "timeline":{"bursts":[{"tick":0,"emitter":"glow","count":1}]}}
+        """).unwrap()
+}
+
+fn bind_particle(world: &mut scenegraph.Graph, node: ecs.Entity, asset: &effect.Asset) {
+    world.bind_particle_effect(node, scenegraph.ParticleEffect { path: "test.storm.particles.json", seed: 17, start_tick: 2 }, asset).unwrap()
+}
+
+fn particle_center(vertices: &[]f32, quad: i32, axis: i32) -> f32 {
+    mut amount: f32 = 0.0
+    for i in 0..6 { amount += vertices[quad * PARTICLE_FLOATS + i * gfx.VERTEX_FLOATS + axis] }
+    amount / 6.0
+}
+
+@test fn scene_particles_use_inherited_transforms_and_share_a_sorted_read_only_depth_batch() {
+    asset := particle_asset()
+    mut world := scenegraph.Graph::new()
+    parent := world.create_root(core.vec3(7.0, 0.0, 1.0))
+    world.set_scale(parent, core.vec3(2.0, 1.0, 1.0))
+    near := world.create_child(parent, core.vec3(2.0, 0.0, 0.0))
+    bind_particle(&mut world, near, &asset)
+    far := world.create_root(core.vec3(-2.0, 0.0, 4.0))
+    bind_particle(&mut world, far, &asset)
+    hidden := world.create_root(core.vec3(0.0, 0.0, 5.0))
+    world.set_visible(hidden, false)
+    invisible := world.create_child(hidden, core.vec3(0.0, 0.0, 0.0))
+    bind_particle(&mut world, invisible, &asset)
+    _ := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+
+    mut device := Recorder::new(gfx.full_features())
+    device.particle_support = true
+    mut renderer := scene_renderer.Renderer::new()
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &plain())) == 3)
+    assert(device.mesh_bytes == 0 && device.particle_pipelines.len == 0)
+    _ := device.end().unwrap()
+
+    world.propagate()
+    device.passes.clear()
+    assert(ready(draw(&mut renderer, &mut device, &world, true, &graded())) == 6)
+    assert(device.passes == ["light", "shadow", "sky", "opaque", "particles", "post"])
+    assert(device.mesh_bytes == 2 * CUBE * 4 + u64(2 * PARTICLE_FLOATS) * 4)
+    assert(device.shadows == 1 && device.particle_draws.len == 1)
+    stream := &device.particle_draws[0]
+    assert(stream.len == 2 * PARTICLE_FLOATS)
+    assert((particle_center(stream, 0, 0) + 1.0).abs() < 0.0001 && particle_center(stream, 0, 2) == 4.0)
+    assert((particle_center(stream, 1, 0) - 13.0).abs() < 0.0001 && particle_center(stream, 1, 2) == 1.0)
+    particle := &world.particle_instance(near).unwrap().system().particles()[0]
+    assert((particle_center(stream, 1, 1) - particle.position.y).abs() < 0.0001)
+    _ := device.end().unwrap()
+
+    world.set_visible(parent, false)
+    world.propagate()
+    assert(ready(draw(&mut renderer, &mut device, &world, true, &plain())) == 5)
+    assert(device.mesh_bytes == 2 * CUBE * 4 + u64(PARTICLE_FLOATS) * 4)
+    assert(device.particle_draws[1].len == PARTICLE_FLOATS && device.particle_pipelines.len == 2)
+    _ := device.end().unwrap()
+    renderer.release_geometry(&mut device)
+    assert(device.particle_frees == [1, 2])
+}
+
+@test fn auxiliary_refresh_preserves_scene_particle_interpolation_and_checks_its_vertex_budget() {
+    asset := particle_asset()
+    mut world := scenegraph.Graph::new()
+    node := world.create_root(core.vec3(1.0, 0.0, 0.5))
+    bind_particle(&mut world, node, &asset)
+    world.set_visible(node, false)
+    cube := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+    world.propagate()
+    mut device := Recorder::new(gfx.basic_features())
+    device.particle_support = true
+    mut renderer := scene_renderer.Renderer::new()
+    camera := view()
+    settings := plain()
+
+    renderer.interpolate_particles_for_next_frame(0.25)
+    bytes := renderer.prepare_view(&mut device, &world, &camera, false, &settings).unwrap()
+    assert(bytes == CUBE * 4 && device.particle_pipelines.len == 0)
+    assert(scene_renderer.begin_view(&mut device, &size(), &camera, bytes).is_ok())
+    world.set_position(node, core.vec3(3.0, 0.0, 0.5))
+    world.set_visible(node, true)
+    world.set_visible(cube, false)
+    world.propagate()
+    assert(renderer.refresh_view(&device, &world, &camera, false, &settings, bytes).is_ok())
+    assert(renderer.record_view(&mut device, &world, &camera).is_ok())
+    assert(device.meshes == 0 && device.particle_pipelines.len == 2)
+    particle := &world.particle_instance(node).unwrap().system().particles()[0]
+    previous := particle.previous_position.y
+    current := particle.position.y
+    assert(current > previous)
+    assert((particle_center(&device.particle_draws[0], 0, 0) - 4.0).abs() < 0.0001)
+    assert((particle_center(&device.particle_draws[0], 0, 1) - (previous * 0.75 + current * 0.25)).abs() < 0.0001)
+    _ := device.end().unwrap()
+
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &settings)) == 4)
+    assert((particle_center(&device.particle_draws[1], 0, 1) - current).abs() < 0.0001)
+    _ := device.end().unwrap()
+
+    next := renderer.prepare_view(&mut device, &world, &camera, false, &settings).unwrap()
+    assert(scene_renderer.begin_view(&mut device, &size(), &camera, next).is_ok())
+    extra := world.create_root(core.vec3(0.0, 0.0, 0.5))
+    bind_particle(&mut world, extra, &asset)
+    world.propagate()
+    assert(renderer.refresh_view(&device, &world, &camera, false, &settings, next).unwrap_err() ==
+        "the scene grew beyond its acquired vertex budget")
+    assert(device.cancel_frame().is_ok())
+    renderer.release_geometry(&mut device)
+}
+
+@test fn particle_pipeline_setup_failures_and_draw_failures_release_their_ownership() {
+    asset := particle_asset()
+    mut world := scenegraph.Graph::new()
+    root := world.create_root(core.vec3(0.0, 0.0, 0.5))
+    bind_particle(&mut world, root, &asset)
+    world.propagate()
+    mut device := Recorder::new(gfx.basic_features())
+    mut renderer := scene_renderer.Renderer::new()
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &plain())) == 3)
+    assert(device.mesh_bytes == 0 && device.particle_pipelines.len == 0)
+    _ := device.end().unwrap()
+
+    device.particle_support = true
+    device.fail_step = "particle pipeline"
+    assert(draw(&mut renderer, &mut device, &world, false, &plain()).unwrap_err() == "additive pipeline refused")
+    assert(device.began == 1 && device.particle_frees == [1])
+
+    device.fail_step = "particles"
+    assert(draw(&mut renderer, &mut device, &world, false, &plain()).unwrap_err() == "particles refused")
+    assert(device.cancels == 1 && !device.recording)
+    renderer.release_geometry(&mut device)
+    assert(device.particle_frees == [1, 2, 3])
 }
 
 // A full world against a full device: every pass runs once, in frame order,

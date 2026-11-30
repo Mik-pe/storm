@@ -16,6 +16,8 @@
 //   list := world.drawables(core.vec3(0.0, 2.2, 9.5))
 import .math as core
 import .ecs
+import .particles.effect
+import .particles.effect.timeline
 import .scene.skinning
 import gfx
 import std.array as array
@@ -37,6 +39,29 @@ pub struct Parent { entity: ecs.Entity }
 pub struct WorldTransform { matrix: core.Mat4, visible: bool, sightline_occluder: bool }
 
 pub struct Name { value: string }
+
+pub struct ParticleEffect { path: string, seed: u32, start_tick: i32 }
+
+struct ParticleComponent { descriptor: ParticleEffect, instance: Option<effect.Instance> }
+
+fn validate_particle_effect(descriptor: &ParticleEffect) -> Result<(), string> {
+    for byte in descriptor.path.bytes() {
+        if byte == 0 { return .Err("particle effect asset path contains a NUL byte") }
+    }
+    if descriptor.start_tick < 0 || descriptor.start_tick > timeline.MAX_SEEK_TICKS {
+        return .Err("particle effect start_tick must be between 0 and " + timeline.MAX_SEEK_TICKS.str())
+    }
+    .Ok
+}
+
+fn reset_particle(component: &mut ParticleComponent) -> bool {
+    seed := component.descriptor.seed
+    tick := component.descriptor.start_tick
+    match &mut component.instance {
+        .Some(instance) => instance.seek(seed, tick),
+        .None => false,
+    }
+}
 
 pub const ROLE_MAX_BYTES: i32 = 128
 
@@ -234,6 +259,7 @@ pub opaque struct DetachedNode {
     material: Option<Material>,
     camera: Option<Camera>,
     textures: Option<TextureRefs>,
+    particles: Option<ParticleComponent>,
     mesh: Option<Mesh>,
     mesh_source: Option<ecs.Entity>,
     resident_mesh: Option<gfx.GeometryHandle>,
@@ -261,6 +287,7 @@ pub opaque struct Graph {
     materials: ecs.Pool<Material>,
     cameras: ecs.Pool<Camera>,
     texture_refs: ecs.Pool<TextureRefs>,
+    particles: ecs.Pool<ParticleComponent>,
 }
 
 pub fn matrix_for(local: &LocalTransform) -> core.Mat4 {
@@ -309,12 +336,15 @@ impl Graph {
             materials: ecs.Pool<Material>::new(),
             cameras: ecs.Pool<Camera>::new(),
             texture_refs: ecs.Pool<TextureRefs>::new(),
+            particles: ecs.Pool<ParticleComponent>::new(),
         }
     }
 
     // New metadata requires version two. An undone edit restores the source format.
     pub fn document_version(&self) -> DocumentVersion {
-        if self.indirect.is_some() || self.roles.len() > 0 || self.colliders.len() > 0 { .Current } else { self.source_version }
+        if self.indirect.is_some() || self.roles.len() > 0 || self.colliders.len() > 0 || self.particles.len() > 0 {
+            .Current
+        } else { self.source_version }
     }
 
     pub fn indirect_volume(&self) -> Option<ProbeVolume> { self.indirect.clone() }
@@ -411,6 +441,79 @@ impl Graph {
     pub fn collider(&self, entity: ecs.Entity) -> Option<Collider> {
         if !self.colliders.contains(entity) { return .None }
         .Some(self.colliders.get(entity).clone())
+    }
+
+    pub fn set_particle_effect(&mut self, entity: ecs.Entity, move descriptor: ParticleEffect) -> Result<(), string> {
+        if !self.is_alive(entity) { return .Err("particle effect requires a live scene node") }
+        validate_particle_effect(&descriptor)?
+        if descriptor.path.len == 0 { return .Err("unresolved particle effect requires a nonempty asset path") }
+        _ := self.particles.insert(entity, ParticleComponent { descriptor: move descriptor, instance: .None })
+        .Ok
+    }
+
+    pub fn bind_particle_effect(&mut self, entity: ecs.Entity, move descriptor: ParticleEffect, asset: &effect.Asset) -> Result<(), string> {
+        if !self.is_alive(entity) { return .Err("particle effect requires a live scene node") }
+        validate_particle_effect(&descriptor)?
+        mut instance := asset.instantiate(descriptor.seed)?
+        if descriptor.start_tick > 0 && !instance.seek(descriptor.seed, descriptor.start_tick) {
+            return .Err("cannot seek to particle effect start_tick")
+        }
+        _ := self.particles.insert(entity, ParticleComponent { descriptor: move descriptor, instance: .Some(move instance) })
+        .Ok
+    }
+
+    pub fn particle_entities(&self) -> &[]ecs.Entity from self { self.particles.entities() }
+
+    pub fn particle_effect(&self, entity: ecs.Entity) -> Option < &ParticleEffect > from self {
+        if !self.particles.contains(entity) { return .None }
+        .Some(&self.particles.get(entity).descriptor)
+    }
+
+    pub fn particle_instance(&self, entity: ecs.Entity) -> Option < &effect.Instance > from self {
+        if !self.particles.contains(entity) { return .None }
+        match &self.particles.get(entity).instance {
+            .Some(instance) => .Some(instance),
+            .None => .None,
+        }
+    }
+
+    pub fn detach_particle_effect(&mut self, entity: ecs.Entity) -> bool {
+        self.particles.remove(entity).is_some()
+    }
+
+    // Effects run in node-local space; inherited scene visibility controls their rendering.
+    pub fn step_particle_effects(&mut self) {
+        for i in 0..self.particles.len() {
+            match &mut self.particles.at_mut(i).instance {
+                .Some(instance) => { _ := instance.step() },
+                .None => {},
+            }
+        }
+    }
+
+    pub fn reset_particle_effect(&mut self, entity: ecs.Entity) -> bool {
+        if !self.particles.contains(entity) { return false }
+        reset_particle(self.particles.get_mut(entity))
+    }
+
+    pub fn reset_particle_effects(&mut self) {
+        for i in 0..self.particles.len() { _ := reset_particle(self.particles.at_mut(i)) }
+    }
+
+    pub fn trigger_particle_effect(&mut self, entity: ecs.Entity, name: string) -> i32 {
+        if !self.particles.contains(entity) { return 0 }
+        match &mut self.particles.get_mut(entity).instance {
+            .Some(instance) => instance.trigger(name),
+            .None => 0,
+        }
+    }
+
+    pub fn trigger_particle_effect_at(&mut self, entity: ecs.Entity, name: string, local_position: core.Vec3) -> i32 {
+        if !self.particles.contains(entity) { return 0 }
+        match &mut self.particles.get_mut(entity).instance {
+            .Some(instance) => instance.trigger_at(name, local_position),
+            .None => 0,
+        }
     }
 
     // Instances point straight to the owner, even when copied from another instance.
@@ -699,6 +802,10 @@ impl Graph {
 
     pub fn local(&self, entity: ecs.Entity) -> &LocalTransform from self { self.locals.get(entity) }
     pub fn world(&self, entity: ecs.Entity) -> &WorldTransform from self { self.worlds.get(entity) }
+    pub fn world_transform(&self, entity: ecs.Entity) -> Option < &WorldTransform > from self {
+        if !self.worlds.contains(entity) { return .None }
+        .Some(self.worlds.get(entity))
+    }
     pub fn parent_of(&self, entity: ecs.Entity) -> Option<ecs.Entity> {
         if !self.parents.contains(entity) { return .None }
         .Some(self.parents.get(entity).entity)
@@ -821,6 +928,7 @@ impl Graph {
             name: self.names.remove(entity), role: self.roles.remove(entity), collider: self.colliders.remove(entity),
             material: self.materials.remove(entity),
             camera: self.cameras.remove(entity), textures: self.texture_refs.remove(entity),
+            particles: self.particles.remove(entity),
             mesh: move mesh, mesh_source: mesh_source, resident_mesh: resident, skin: move skin,
         })
     }
@@ -845,6 +953,7 @@ impl Graph {
         match move node.material { .Some(value) => { _ := self.materials.insert(entity, move value) }, .None => {} }
         match move node.camera { .Some(value) => { _ := self.cameras.insert(entity, move value) }, .None => {} }
         match move node.textures { .Some(value) => { _ := self.texture_refs.insert(entity, move value) }, .None => {} }
+        match move node.particles { .Some(value) => { _ := self.particles.insert(entity, move value) }, .None => {} }
         match move node.mesh {
             .Some(value) => {
                 source := node.mesh_source.unwrap_or(entity)
@@ -879,6 +988,7 @@ impl Graph {
         _ := self.materials.remove(entity)
         _ := self.cameras.remove(entity)
         _ := self.texture_refs.remove(entity)
+        _ := self.particles.remove(entity)
         _ := self.worlds.remove(entity)
         _ := self.locals.remove(entity)
         self.allocator.destroy(entity)

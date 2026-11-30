@@ -63,6 +63,7 @@ dunder run -- --help
 | `--effects`, `--no-post` | Aktivera respektive stäng av färgtoning och glöd vid start. `--no-post` har företräde. |
 | `--font SÖKVÄG` | Välj ett annat UI-typsnitt. |
 | `--studio-settings FIL` | Läs och spara arbetsytans inställningar i en egen fil. Kan även användas vid bildfångst. |
+| `--particles FIL` | Öppna en partikeleffekt och se ändringarna när filen sparas. |
 | `--scene BANA.json --watch` | Öppna en sparad First light-bana och läs om den när filen ändras. |
 | `--trace` | Skriv renderarens steg. |
 
@@ -152,13 +153,13 @@ dunder run --locked
 dunder run --locked -- --seed 42 --tick 228 --burst --capture /tmp/jonstorm.ppm
 ```
 
-Öppna en egen effekt med `--preview FIL` för att se ändringar när du sparar.
-Tidvatten använder samma motor för att låta två lysande strömmar slå ned
-i vattenytan. Kopiera och prova med samma startbild.
+Från reporoten kan du öppna en egen effekt direkt eller placera den på
+noder i ett vanligt scendokument. Nattbassängerna använder samma effektfil
+i två fontäner med olika startsteg, skala och riktning.
 
 ```sh
-cp effects/tidvatten.storm.particles.json /tmp/tidvatten.json
-dunder run --locked -- --preview /tmp/tidvatten.json --seed 731083 --tick 231
+dunder run --locked -- --particles examples/particles/effects/tidvatten.storm.particles.json --seed 731083 --tick 231
+dunder run --locked -- --document examples/particles/scenes/nattbassangerna.storm.json --effects
 ```
 
 [![Tidvattens två fontänstrålar och den expanderande vågen](docs/tidvatten.jpg)](docs/tidvatten.mp4)

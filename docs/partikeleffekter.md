@@ -7,12 +7,11 @@ startas flera gånger med egna positioner, fält och slumpfrön.
 
 ## Öppna en egen effekt
 
-Kopiera Tidvatten och öppna kopian i förhandsvisningen.
+Kopiera Tidvatten och öppna kopian med Storm från reporoten.
 
 ```sh
-cd examples/particles
-cp effects/tidvatten.storm.particles.json /tmp/tidvatten.json
-dunder run --locked -- --preview /tmp/tidvatten.json --tick 231 --seed 731083
+cp examples/particles/effects/tidvatten.storm.particles.json /tmp/tidvatten.json
+dunder run --locked -- --particles /tmp/tidvatten.json --tick 231 --seed 731083
 ```
 
 Ändra exempelvis en färg i `dyning.appearance.color` och spara. Storm
@@ -124,7 +123,7 @@ för att utlösa samma typ av skur när som helst under uppspelningen.
 }
 ```
 
-Ett steg är 1/60 sekund. `position` anger källans position i världen och
+Ett steg är 1/60 sekund. `position` anger källans position i effektens lokala koordinater och
 `rate` multiplicerar `spawn.rate`. Ett spår får ange båda eller bara en
 av dem. Nycklarna har stigande heltalssteg och interpoleras linjärt.
 Med `loop_ticks` går interpoleringen från sista nyckeln till första över
@@ -136,7 +135,70 @@ enda puls starta flera olika sändare. Båda följer samma partikelbudget
 som händelselänkarna. Tidvatten använder en tidslinje, träffhändelser vid
 vattenytan och en manuell puls. [Tidvattens effektfil](../examples/particles/effects/tidvatten.storm.particles.json)
 
-## Använd i en app
+## Placera effekten i en scen
+
+En nod i `storm.scene` version 2 kan ha en `particles`-komponent. I
+Nattbassängerna pekar två noder på samma Tidvatten-fil. Varje nod har sin
+egen simulering. Här är en nod som kan läggas till i scenens `nodes`.
+
+```json
+{
+  "name": "Västra fontänen",
+  "position": [-3, 0, 0],
+  "particles": {
+    "path": "../effects/tidvatten.storm.particles.json",
+    "seed": 1751,
+    "start_tick": 132
+  }
+}
+```
+
+Sökvägen utgår från scenfilens katalog. `seed` och `start_tick` är valfria
+och har grundvärdet 0. Vid laddning spelas varje instans fram till sitt
+startsteg. Vid *Spara som* räknas sökvägen om från den nya katalogen.
+En nod ärver förälderns position, rotation, skala och synlighet. En dold
+effekt fortsätter att simulera. Partiklarna följer noden i lokala
+koordinater och skyms av ogenomskinlig geometri. Kameravända partiklar
+förblir runda vid olikformig skala. Radien följer den längsta av nodens
+transformerade enhetsaxlar.
+
+```sh
+dunder run --locked -- --document examples/particles/scenes/nattbassangerna.storm.json --effects
+```
+
+Öppna scenen i Studio för att se båda instanserna spela. **R** återställer
+kameran och effekternas startsteg. [Nattbassängerna](../examples/particles/scenes/nattbassangerna.storm.json)
+
+![Två instanser av Tidvatten i Nattbassängerna](nattbassangerna.jpg)
+
+## Använd i ett spel
+
+Ladda en scen med `storm.scene.file.load`, eller bind en redan avkodad
+effekt till en nod. `storm.scene.codec.decode` läser referenserna i minnet.
+Filladdaren löser dem och binder alla instanser innan den lämnar ut scenen.
+
+```dunder
+asset := effect.decode(source)?
+node := graph.create_root(math.vec3(2.0, 0.0, 0.0))
+graph.bind_particle_effect(node, scene.ParticleEffect {
+    path: "", seed: 41, start_tick: 0
+}, &asset)?
+```
+
+Köa en namngiven puls med `graph.trigger_particle_effect(node, "arrive")`.
+Anropa `graph.step_particle_effects()` i spelets fasta uppdatering och
+`graph.propagate()` när nodernas transformer har ändrats. Den ordinarie
+scenrenderaren ritar effekterna tillsammans med resten av scenen. Vid
+omstart återställer `graph.reset_particle_effects()` de sparade startvärdena.
+
+En tom `path` passar effekter som spelet bäddar in. Ange en källfil för en
+nod som ska kunna sparas i ett scendokument. Marble delar en inbäddad
+effekt mellan båda kontrollpunkterna och målet. [Marbles användning](../examples/arcade/src/marble.ddr) · [Gnisteffekten](../examples/arcade/effects/checkpoint-sparks.storm.particles.json)
+
+Beacon läser även effektreferenser i egna banor som öppnas med `--level`.
+Vid omstart använder spelet den inlästa banan och varje effekts starttillstånd.
+
+## Styr en fristående instans
 
 `storm.particles.effect.decode` tar JSON-text, även från `@embed_file`.
 `storm.particles.effect.file.load` läser en extern fil. Anropa

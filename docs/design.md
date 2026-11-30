@@ -259,6 +259,12 @@ föräldrarelation, material och geometri. Delade meshar, skinning och
 kameraprojektion kan följa med. Nodindex får nya entitetshandtag vid
 laddning. Storleksgränsen är 16 MiB.
 
+En nod i version 2 kan bära en partikeleffekt med källfil, slumpfrö och
+startsteg. Grafen äger nodens simulering. Vid filladdning delas avkodningen
+av källfilen mellan instanserna. Scenrenderaren använder nodernas
+världstransformer och samlar synliga partiklar från alla noder för gemensam
+alfasortering och djuptest. [Effektformat och livscykel](partikeleffekter.md)
+
 En nod kan ha en spelägd `role` och en lokal `collider`. Rollen är en
 identifierare som spelet tolkar vid laddning. En kollisionssfär har
 `radius` och en låda har tre `half_extents`. Formen kan redigeras och
