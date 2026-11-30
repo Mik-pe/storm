@@ -34,6 +34,42 @@ kollisionsformer och världstransformer. En namnändring i Studio är
 därmed oberoende av spelreglerna.
 [Beacons scenladdare](../examples/arcade/src/beacon_scene.ddr) · [Marbles banladdare](../examples/arcade/src/marble_course.ddr)
 
+### Musik på banan
+
+Öppna **Music** i Studios verktygsrad. I **Library** finns *Mimikpanik* och
+*Sista färjan*. Under **Files** kan du bläddra till en egen WAV eller
+`.stormscore`. Om partituret innehåller flera ljud visas deras namn så att
+du kan välja ett. Klicka på låten och sedan på **Preview**. **Stop** avslutar
+provlyssningen. **Clear** tar bort musikvalet från scenen.
+
+Fältet **Scene file** visar vilken scen som ska sparas. Skriv ett namn som
+`kryptan.storm.json` och klicka på **Save scene**. För att redigera en
+befintlig bana kan du skriva dess sökväg i samma fält och klicka på **Open**.
+Bibliotekets låtar följer med motorn. Lägg egna ljudfiler i spelprojektet
+och distribuera dem tillsammans med scenen. Studio sparar filreferenser
+relativt scenen, även när scenen sparas i en annan mapp.
+
+Stäng panelen och tryck **Play** för att prova musiken med Studios värdspel.
+När ditt eget spel på macOS eller Linux laddar samma scen med
+`storm.scene.file.load` och använder dess graf som projektets scen, spelar
+Storm låten vid banstart. I ett eget projekts `dunder.toml` kan du ge
+ljudutgången sitt eget beroendealias `audio`. Använd samma Git-repo och
+fulla revision som för `storm`, med `subdir = "packages/storm-audio"`,
+`capabilities = ["unsafe"]` och `native_libs = ["c"]`.
+[Arcades beroenden](../examples/arcade/dunder.toml)
+
+Paus pausar musiken och omstart börjar låten från
+början. WAV och ljud märkta `loop` upprepas. Ett ljud märkt `once` spelas
+en gång. I ett Canvas-spel skickar du med den laddade grafen när du skapar
+projektet.
+
+```dunder
+level := file.load("banor/kryptan.storm.json")?
+project := canvas.project_with_scene(move game, move level.graph)
+```
+
+[Musikpanelen i Studio](studio-musik.png) · [Komponera egna låtar](../packages/storm-audio/score.md)
+
 ### Förgrena en berättelse över flera banor
 
 Lägg kapiteltexten i separata filer. Låt `storm.story.compile` slå upp

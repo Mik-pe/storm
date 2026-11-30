@@ -42,6 +42,11 @@ dunder run -- --help
   Ctrl+Z på Linux. Lägg till Skift för att göra om. Knapparna finns också
   i verktygsraden. Tabb och Skift+Tabb flyttar fokus och piltangenterna
   ändrar ett fokuserat reglage.
+- **Musik.** Klicka på **Music** i verktygsraden. Välj en låt i **Library**
+  eller bläddra till en egen WAV eller `.stormscore` under **Files**.
+  **Preview** provspelar valet. Ange scenens filnamn och klicka på **Save scene**.
+  Stäng panelen och tryck **Play** för att starta spelet med scenens musik.
+  [Musik i din egen bana](docs/spelutveckling.md#musik-på-banan)
 - **Arbetsyta.** Öppna **Workspace** för att välja Graphite eller Paper,
   täthet och sidopanelernas synlighet och bredd. Studio sparar valen
   automatiskt. **Reset defaults** återställer arbetsytan.

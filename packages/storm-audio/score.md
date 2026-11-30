@@ -5,6 +5,9 @@ en fanfar eller flera takter musik. Signal Leap har tre varianter av `step`, tv�
 bakgrundsstycken och egna ljud för hopp, landning, banbyte, fall och vinst.
 [Signal Leaps redigerbara musik](../../examples/arcade/audio/signal-leap.stormscore)
 
+För att använda låten på en bana, öppna **Music** i Storm Studio. Där kan du
+välja låt, provlyssna och spara den på scenen. [Musik på banan](../../docs/spelutveckling.md#musik-på-banan)
+
 ## Skriv en ny låt från terminalen
 
 Kör från reporoten. Mallen är en hel låt med intro, vers, refräng, brygga och slut.
