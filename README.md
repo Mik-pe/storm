@@ -125,6 +125,10 @@ projekt och sina livscykelfunktioner. På iOS startar `main` UIKit-värden.
 På Android exporterar roten `ANativeActivity_onCreate` och ansluter spelaren
 till aktiviteten. First light visar båda ingångarna i [src/main.ddr](src/main.ddr).
 
+För ett Android-spel med tung 3D-grafik kan kompositionsroten använda
+`android.install_game_with_budget` och ange högsta antal renderade pixlar med
+`gfx.PixelBudget::new`. Kameran och pekytorna följer fortfarande hela fönstret.
+
 Ange spelets id i `[app].bundle_id` i dess `dunder.toml` eller med
 `--bundle-id`. Kör sedan verktyget från Storms rot med sökvägen till spelet.
 Det byggda paketet hamnar i spelets egen `build/mobile/`.

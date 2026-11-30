@@ -6,6 +6,7 @@ import gfx
 import std.ffi
 import std.math as _
 import .vulkan
+import .android.decor
 import .android.input
 import .android.native
 import .android.presentation
@@ -44,6 +45,10 @@ struct Host {
     focused: bool,
     posted: bool,
     closing: bool,
+    budget: Option<gfx.PixelBudget>,
+    decor: Option<decor.View>,
+    viewport: presentation.Viewport,
+    viewport_dirty: bool,
     scale: f32,
     last_scale: f32,
     last_width: i32,
@@ -110,9 +115,22 @@ unsafe fn render(host: &mut Host, nanos: i64) -> Result<bool, string> {
         .Waiting(raw) => (raw, false),
         .Attached(raw) => (raw, true),
     }
-    width := native.window_width(window)
-    height := native.window_height(window)
-    if width <= 0 || height <= 0 { return .Ok(true) }
+    size := match &host.decor {
+        .Some(view) => {
+            if !attached || host.viewport_dirty {
+                host.viewport.pixels = view.pixels()
+                host.viewport_dirty = false
+            }
+            host.viewport.pixels.clone()
+        },
+        .None => gfx.PixelSize { width: native.window_width(window), height: native.window_height(window) },
+    }
+    width := size.width
+    height := size.height
+    if width <= 0 || height <= 0 {
+        host.viewport_dirty = host.budget.is_some()
+        return .Ok(true)
+    }
     logical_width := i32((f32(width) / host.scale).round())
     logical_height := i32((f32(height) / host.scale).round())
     if logical_width <= 0 || logical_height <= 0 { return .Ok(true) }
@@ -123,7 +141,11 @@ unsafe fn render(host: &mut Host, nanos: i64) -> Result<bool, string> {
         time: f64(timestamp) / 1000000000.0, resized: resized, input: input.take(&mut host.touch, host.scale),
     }
     if !attached {
-        device := vulkan.open_surface(presentation.from_window(window), width, height)?
+        host.viewport.window = window
+        device := match &host.budget {
+            .Some(budget) => vulkan.open_scaled_surface(presentation.from_viewport(&mut host.viewport), width, height, budget.clone())?,
+            .None => vulkan.open_surface(presentation.from_window(window), width, height)?,
+        }
         host.hooks.open(host.hooks.context, move device, &frame.size())?
         host.surface = .Attached(window)
     }
@@ -166,6 +188,7 @@ extern "C" fn on_resume(activity: ptr) {
         mut owner: u8 = 0
         host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
         host.resumed = true
+        host.viewport_dirty = host.budget.is_some()
         schedule(&mut host, address)
     }
 }
@@ -208,9 +231,22 @@ extern "C" fn on_window_redraw(activity: ptr, window: ptr) {
         mut owner: u8 = 0
         host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
         if !active(&host) || host.surface.window() != .Some(window) { return }
+        host.viewport_dirty = true
         mut now: [i64; 2] = [0; 2]
         if native.clock_time(i32(native.Clock.Monotonic), addr(&mut now[0])) != 0 { return }
         draw(&mut host, now[0] * 1000000000 + now[1])
+    }
+}
+
+extern "C" fn on_window_resized(activity: ptr, window: ptr) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        if host.surface.window() == .Some(window) {
+            host.viewport_dirty = true
+            schedule(&mut host, address)
+        }
     }
 }
 
@@ -226,11 +262,22 @@ extern "C" fn on_configuration(activity: ptr) {
     unsafe {
         mut owner: u8 = 0
         host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        host.viewport_dirty = true
         new_scale := density(ffi.from_ptr<native.Activity>(activity).read().asset_manager)
         if new_scale != host.scale {
             host.scale = new_scale
             suspend(&mut host)
         }
+    }
+}
+
+extern "C" fn on_content_rect_changed(activity: ptr, _rect: ptr) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        host.viewport_dirty = true
+        schedule(&mut host, address)
     }
 }
 
@@ -287,6 +334,10 @@ extern "C" fn on_destroy(activity: ptr) {
         clear_input(&mut host)
         detach(&mut host)
         host.hooks.finish(host.hooks.context)
+        match &host.decor {
+            .Some(view) => view.close(),
+            .None => {},
+        }
         host.activity = ptr(0)
         // Choreographer callbacks cannot be cancelled. The posted callback
         // drops this state when it observes the Activity is gone.
@@ -296,7 +347,7 @@ extern "C" fn on_destroy(activity: ptr) {
 
 // Call from ANativeActivity_onCreate. On success the host calls finish once
 // during Activity destruction. On failure the caller still owns the context.
-unsafe fn install(activity: ptr, hooks: Hooks) -> Result<(), string> {
+unsafe fn install(activity: ptr, hooks: Hooks, budget: Option<gfx.PixelBudget>) -> Result<(), string> {
     if activity == ptr(0) { return .Err("Android did not supply a native Activity") }
     mut activity_owner: u8 = 0
     instance := ffi.from_ptr_mut<native.Activity>(activity).as_mut(&mut activity_owner).unwrap()
@@ -306,10 +357,21 @@ unsafe fn install(activity: ptr, hooks: Hooks) -> Result<(), string> {
     if looper == ptr(0) || choreographer == ptr(0) { return .Err("Android Activity has no frame looper") }
     address := native.allocate(1, size_of(Host))
     if address == ptr(0) { return .Err("could not allocate Android host state") }
+    view := if budget.is_some() {
+        match decor.open(&instance) {
+            .Some(view) => .Some(view),
+            .None => {
+                native.release(address)
+                return .Err("Android Activity has no decor view")
+            },
+        }
+    } else { Option<decor.View>.None }
     ffi.from_ptr_mut<Host>(address).write(Host {
         hooks: hooks.clone(), activity: activity, looper: looper, choreographer: choreographer,
         surface: .Absent, queue: ptr(0), resumed: false, focused: false, posted: false,
-        closing: false, scale: density(instance.asset_manager), last_scale: 0.0, last_width: 0, last_height: 0,
+        closing: false, budget: move budget, decor: view, viewport_dirty: true,
+        viewport: presentation.Viewport { window: ptr(0), pixels: gfx.PixelSize { width: 0, height: 0 } },
+        scale: density(instance.asset_manager), last_scale: 0.0, last_width: 0, last_height: 0,
         last_time: 0, touch: input.empty(),
     })
     instance.instance = address
@@ -320,8 +382,10 @@ unsafe fn install(activity: ptr, hooks: Hooks) -> Result<(), string> {
     callbacks.on_destroy = on_destroy
     callbacks.on_window_focus_changed = on_focus
     callbacks.on_native_window_created = on_window_created
+    callbacks.on_native_window_resized = on_window_resized
     callbacks.on_native_window_redraw_needed = on_window_redraw
     callbacks.on_native_window_destroyed = on_window_destroyed
+    callbacks.on_content_rect_changed = on_content_rect_changed
     callbacks.on_input_queue_created = on_input_created
     callbacks.on_input_queue_destroyed = on_input_destroyed
     callbacks.on_configuration_changed = on_configuration
@@ -371,13 +435,23 @@ fn game_finish<S>(address: ptr) {
 
 // Transfers state from the composition root to the Activity.
 pub unsafe fn install_game<S>(activity: ptr, move state: S, callbacks: gfx.SurfaceCallbacks<vulkan.Window, S>) -> Result<(), string> {
+    install_game_configured(activity, move state, callbacks, .None)
+}
+
+pub unsafe fn install_game_with_budget<S>(activity: ptr, move state: S, callbacks: gfx.SurfaceCallbacks<vulkan.Window, S>,
+    budget: gfx.PixelBudget) -> Result<(), string> {
+    install_game_configured(activity, move state, callbacks, .Some(budget))
+}
+
+unsafe fn install_game_configured<S>(activity: ptr, move state: S, callbacks: gfx.SurfaceCallbacks<vulkan.Window, S>,
+    budget: Option<gfx.PixelBudget>) -> Result<(), string> {
     address := native.allocate(1, size_of(Game<S>))
     if address == ptr(0) { return .Err("could not allocate Android game state") }
     ffi.from_ptr_mut<Game<S>>(address).write(Game<S> { state: move state, callbacks: callbacks.clone() })
     result := install(activity, Hooks {
         context: address, open: game_attach<S>, frame: game_frame<S>,
         suspend: game_suspend<S>, detach: game_detach<S>, finish: game_finish<S>,
-    })
+    }, budget)
     if result.is_err() { game_finish<S>(address) }
     result
 }

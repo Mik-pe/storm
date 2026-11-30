@@ -1,5 +1,6 @@
 capability unsafe
 
+import gfx
 import vk.api as vkapi
 import vk.enums as enums
 import vk.layout as vk
@@ -321,26 +322,53 @@ fn composite_alpha(supported: u32) -> Option<enums.CompositeAlpha> {
     .None
 }
 
-unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
+pub unsafe fn surface_capabilities(r: &state.Renderer) -> Result<vk.SurfaceCapabilitiesKHR, status.Failure> {
     mut caps: vk.SurfaceCapabilitiesKHR = zeroed()
-    mut code := r.api.GetPhysicalDeviceSurfaceCapabilitiesKHR(r.physical, r.surface, addr(&mut caps))
-    if code != 0 { return fail(&mut r, code, .Swapchain) }
-    mut width := caps.currentExtent.width
-    mut height := caps.currentExtent.height
-    // 0xFFFFFFFF means "pick your own size"; use the window's.
-    if width == 4294967295 || height == 4294967295 {
-        (w, h) := presentation.drawable_size(&r.presentation)
-        if w <= 0 || h <= 0 { return fail(&mut r, 0, .Swapchain) }
-        width = u32(w)
-        height = u32(h)
-        if width < caps.minImageExtent.width { width = caps.minImageExtent.width }
-        if height < caps.minImageExtent.height { height = caps.minImageExtent.height }
-        if width > caps.maxImageExtent.width { width = caps.maxImageExtent.width }
-        if height > caps.maxImageExtent.height { height = caps.maxImageExtent.height }
+    status.check(.SurfaceCapabilities, r.api.GetPhysicalDeviceSurfaceCapabilitiesKHR(r.physical, r.surface, addr(&mut caps)))?
+    .Ok(caps)
+}
+
+pub fn swapchain_extent(caps: &vk.SurfaceCapabilitiesKHR, viewport: &gfx.PixelSize, budget: &Option<gfx.PixelBudget>) -> Option<vk.Extent2D> {
+    // Android scales these images to the compositor's current window.
+    // Its reported currentExtent can still describe the old orientation.
+    match budget {
+        .Some(limit) => {
+            fitted := match limit.fit(viewport) { .Ok(value) => value, .Err(_) => return .None }
+            scaled := vk.Extent2D { width: u32(fitted.width), height: u32(fitted.height) }
+            if scaled.width < caps.minImageExtent.width || scaled.height < caps.minImageExtent.height ||
+                scaled.width > caps.maxImageExtent.width || scaled.height > caps.maxImageExtent.height { return .None }
+            return .Some(scaled)
+        },
+        .None => {},
     }
-    if width == 0 || height == 0 { return fail(&mut r, 0, .Swapchain) }
-    r.width = width
-    r.height = height
+    mut extent := caps.currentExtent.clone()
+    // 0xFFFFFFFF means "pick your own size"; use the window's.
+    if extent.width == 4294967295 || extent.height == 4294967295 {
+        if viewport.width <= 0 || viewport.height <= 0 { return .None }
+        extent.width = u32(viewport.width)
+        extent.height = u32(viewport.height)
+        if extent.width < caps.minImageExtent.width { extent.width = caps.minImageExtent.width }
+        if extent.height < caps.minImageExtent.height { extent.height = caps.minImageExtent.height }
+        if extent.width > caps.maxImageExtent.width { extent.width = caps.maxImageExtent.width }
+        if extent.height > caps.maxImageExtent.height { extent.height = caps.maxImageExtent.height }
+    }
+    if extent.width == 0 || extent.height == 0 { return .None }
+    .Some(extent)
+}
+
+unsafe fn create_swapchain(r: &mut state.Renderer, caps: &vk.SurfaceCapabilitiesKHR) -> state.SetupStep {
+    mut viewport := gfx.PixelSize { width: 0, height: 0 }
+    if r.presentationBudget.is_some() || caps.currentExtent.width == 4294967295 || caps.currentExtent.height == 4294967295 {
+        (w, h) := presentation.drawable_size(&r.presentation)
+        viewport.width = w
+        viewport.height = h
+    }
+    extent := match swapchain_extent(caps, &viewport, &r.presentationBudget) {
+        .Some(value) => value,
+        .None => return fail(&mut r, 0, .Swapchain),
+    }
+    r.width = extent.width
+    r.height = extent.height
     mut images := caps.minImageCount + 1
     if caps.maxImageCount > 0 && images > caps.maxImageCount { images = caps.maxImageCount }
     if images > 8 { images = 8 }
@@ -353,8 +381,7 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
     info.minImageCount = images
     info.imageFormat = r.format
     info.imageColorSpace = r.colorSpace
-    info.imageExtent.width = width
-    info.imageExtent.height = height
+    info.imageExtent = extent
     info.imageArrayLayers = 1
     info.imageUsage = enums.image_usage(.ColorAttachment)
     info.imageSharingMode = enums.sharing_mode(.Exclusive)
@@ -364,7 +391,7 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
     info.compositeAlpha = enums.composite_alpha(alpha)
     info.presentMode = enums.present_mode(.Fifo)
     info.clipped = 1
-    code = r.api.CreateSwapchainKHR(r.device, addr(&info), ptr(0), addr(&mut r.swapchain))
+    mut code := r.api.CreateSwapchainKHR(r.device, addr(&info), ptr(0), addr(&mut r.swapchain))
     if code != 0 { return fail(&mut r, code, .Swapchain) }
     mut count: u32 = 8
     code = r.api.GetSwapchainImagesKHR(r.device, r.swapchain, addr(&mut count), addr(&mut r.images[0]))
@@ -384,6 +411,10 @@ unsafe fn create_swapchain(r: &mut state.Renderer) -> state.SetupStep {
             .Ok(view) => view,
             .Err(failure) => return fail_operation(&mut r, &failure, .Swapchain),
         }
+    }
+    if r.presentationBudget.is_some() {
+        r.presentationWidth = u32(viewport.width)
+        r.presentationHeight = u32(viewport.height)
     }
     .Ready
 }
@@ -405,12 +436,16 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     }
     step = pick_format(&mut r)
     if step != .Ready { return step }
-    create_swapchain(&mut r)
+    caps := match surface_capabilities(&r) {
+        .Ok(value) => value,
+        .Err(failure) => return fail_operation(&mut r, &failure, .Swapchain),
+    }
+    create_swapchain(&mut r, &caps)
 }
 
 // Recreate only the swapchain and its image views after a resize.
-pub unsafe fn setup_swapchain_only(r: &mut state.Renderer) -> state.SetupStep {
-    create_swapchain(&mut r)
+pub unsafe fn setup_swapchain_only(r: &mut state.Renderer, caps: &vk.SurfaceCapabilitiesKHR) -> state.SetupStep {
+    create_swapchain(&mut r, caps)
 }
 
 pub unsafe fn destroy_swapchain(r: &mut state.Renderer) {

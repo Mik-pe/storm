@@ -54,7 +54,7 @@ pub opaque struct Window { address: ptr, owns_sdl: bool }
 struct BeginResult { ok: bool, error: string }
 struct DrawResult { ok: bool, error: string, frames: i64 }
 
-enum Target { Window, Offscreen, Surface(presentation.Native) }
+enum Target { Window, Offscreen, Surface(presentation.Native, Option<gfx.PixelBudget>) }
 
 // Only our SDL input poller consumes the shared event queue. Offscreen
 // and external hosts never use it.
@@ -80,7 +80,10 @@ unsafe fn initialize(r: &mut state.Renderer, title: string, width: i32, height: 
             if !sdl.open(&mut r.window, title, width, height) { return .Window }
             r.presentation = sdl.presentation(&r.window)
         },
-        .Surface(surface) => { r.presentation = surface.clone() },
+        .Surface(surface, budget) => {
+            r.presentation = surface.clone()
+            r.presentationBudget = budget.clone()
+        },
         .Offscreen => {},
     }
     mut step := device.setup(&mut r)
@@ -149,7 +152,12 @@ pub fn open_preview(title: string, width: i32, height: i32) -> Result<Window, st
 // The caller owns the native host and supplies input separately.
 pub unsafe fn open_surface(surface: presentation.Native, width: i32, height: i32) -> Result<Window, string> {
     if surface.context == ptr(0) { return .Err("a presentation surface needs a live context") }
-    open_renderer("", width, height, .Surface(surface))
+    open_renderer("", width, height, .Surface(surface, .None))
+}
+
+pub unsafe fn open_scaled_surface(surface: presentation.Native, width: i32, height: i32, budget: gfx.PixelBudget) -> Result<Window, string> {
+    if !target_is("android") || surface.context == ptr(0) { return .Err("a scaled surface needs a live Android context") }
+    open_renderer("", width, height, .Surface(surface, .Some(budget)))
 }
 
 unsafe fn name(r: &state.Renderer) -> string {
@@ -312,10 +320,13 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
     buffers.collect(&mut r)
     texture.begin_frame(&mut r)?
     if r.presentation.context != ptr(0) && (r.rebuildSurface != 0 || r.resizePending != 0 || r.window.handle == ptr(0)) {
+        scaled := r.presentationBudget.is_some()
         (width, height) := presentation.drawable_size(&r.presentation)
         if width <= 0 || height <= 0 { return .Ok(.Unavailable) }
-        if r.rebuildSurface != 0 || u32(width) != r.width || u32(height) != r.height {
-            recreate(&mut r)?
+        built_width := if scaled { r.presentationWidth } else { r.width }
+        built_height := if scaled { r.presentationHeight } else { r.height }
+        if r.rebuildSurface != 0 || u32(width) != built_width || u32(height) != built_height {
+            if !recreate(&mut r)? { return .Ok(.Unavailable) }
         }
         r.resizePending = 0
     }
@@ -354,10 +365,11 @@ unsafe fn begin_frame(r: &mut state.Renderer, request: &gfx.FrameRequest) -> Res
         // spells the code the driver gave.
         mut retry := records.is_out_of_date(enums.result_of(acquired))
         if retry {
+            r.rebuildSurface = 1
+            if r.presentationBudget.is_some() { return .Ok(.Unavailable) }
             (width, height) := presentation.drawable_size(&r.presentation)
             if width <= 0 || height <= 0 { return .Ok(.Unavailable) }
-            r.rebuildSurface = 1
-            recreate(&mut r)?
+            if !recreate(&mut r)? { return .Ok(.Unavailable) }
             acquired = r.api.AcquireNextImageKHR(r.device, r.swapchain, timeout,
                 r.image_available[slot], ptr(0), addr(&mut image_index))
             retry = records.is_out_of_date(enums.result_of(acquired))
@@ -626,8 +638,13 @@ unsafe fn end_frame(r: &mut state.Renderer) -> DrawResult {
 
 // Rebuild everything that depends on the swapchain size. Leave a failed
 // rebuild pending so a subsequent start retries even at the same extent.
-unsafe fn recreate(r: &mut state.Renderer) -> Result<(), string> {
+unsafe fn recreate(r: &mut state.Renderer) -> Result<bool, string> {
     r.rebuildSurface = 1
+    caps := match device.surface_capabilities(&r) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason.describe()),
+    }
+    if r.presentationBudget.is_none() && (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) { return .Ok(false) }
     waited := r.api.DeviceWaitIdle(r.device)
     if waited != 0 {
         device.remember_loss(&mut r, waited)
@@ -639,12 +656,12 @@ unsafe fn recreate(r: &mut state.Renderer) -> Result<(), string> {
     post.destroy_target(&mut r)
     depth.destroy(&mut r)
     device.destroy_swapchain(&mut r)
-    mut step := device.setup_swapchain_only(&mut r)
+    mut step := device.setup_swapchain_only(&mut r, &caps)
     if step == .Ready { step = depth.create(&mut r, r.width, r.height) }
     if step == .Ready { step = pipeline.setup_frames_only(&mut r) }
     if step != .Ready { return .Err("could not recreate the swapchain at " + device.describe(&r, step)) }
     r.rebuildSurface = 0
-    .Ok
+    .Ok(true)
 }
 
 // ---- the contract: every promise in gfx.Backend, kept with Vulkan ----
