@@ -69,6 +69,12 @@ dunder run --locked -- --game beacon --level /tmp/beacon-egen.storm.json \
   --tick 9 --capture /tmp/beacon-egen.ppm
 ```
 
+![Första pulsen träffar reläet i originalet till vänster och skölden efter flytten till höger](../../docs/beacon-redigering.jpg)
+
+Samma inmatning har körts i båda bilderna. Till vänster visar HUD:en
+**1/5**. Till höger har reläet flyttats åt vänster, pulsen fortsätter rakt
+fram till skölden och räknaren står kvar på **0/5**.
+
 Rally- och glidflygbanorna byggs från koordinaterna i
 [`src/rally/course.ddr`](src/rally/course.ddr) respektive
 [`src/glider/course.ddr`](src/glider/course.ddr).

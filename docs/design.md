@@ -25,7 +25,8 @@ använda samma motor med en egen arbetsyta, andra regler och andra verktyg.
 Motorns publika moduler nås under beroendets alias. Med `storm` som alias
 heter de `storm.math`, `storm.ecs`, `storm.time`, `storm.physics`,
 `storm.input`, `storm.scene`, `storm.render`, `storm.assets`, `storm.text`,
-`storm.ui` och `storm.app`. Scenens animation, skinning och codec ligger
+`storm.ui` och `storm.app`. `storm.draw2d` ritar i världens koordinater och
+`storm.content.grid` läser rutnätsbanor ur text. Scenens animation, skinning och codec ligger
 under `storm.scene`. Filläsning och skrivning finns i `storm.scene.file`.
 glTF-läsaren och bildkodningen ligger under `storm.assets`. Med
 `studio` som alias för `storm-studio` nås editorn som `studio.editor`
@@ -45,7 +46,15 @@ och kommandona som `studio.editor.commands`.
 
 ### 2.1. Spelprojekt och Studio
 
-Spelet implementerar `app.Project`. `graph` lånar ut den aktiva grafen
+Ett spel som ritar i 2D implementerar `app.canvas.Game`. `canvas.project`
+ansluter det till samma klocka, indata och livscykel som en 3D-scen.
+Spelreglerna körs i `fixed_update`. `interpolate` ger ritrutinen en andel
+mellan två simuleringstick. `draw_hud` ritar spelplanen och gränssnittet
+direkt i presentationsytan. `canvas_background` bestämmer även färgen i
+marginalerna när spelplanens proportioner skiljer sig från fönstrets.
+[Snake med rutnätsrörelse](../examples/arcade/src/snake.ddr) · [Tornförsvar med interpolerade fiender](../examples/arcade/src/defense.ddr)
+
+Ett spel med scengraf implementerar `app.Project`. `graph` lånar ut den aktiva grafen
 och `output` bestämmer bland annat kamera och belysning. Spelet kan
 begära ett scenbyte med `app.Action.Scene(id)` från HUD.
 
@@ -80,6 +89,12 @@ fristående. `advance` returnerar antalet hela tick och `alpha` den
 
 `app.run` tar en öppningsfunktion för ett fönster eller en förhandsyta.
 `app.run_on` tar en enhet och en fristående bildkälla från ett värdprogram.
+`app.session` och `session_on` lånar värdens enhet och spelets tillstånd.
+Returvärdet anger om användaren stängde fönstret, projektet bad att få lämna
+eller körningen nådde sitt bildtak. Arcade kan därmed frigöra det aktuella
+spelets resurser, läsa menyvalet och starta nästa spel i samma fönster.
+[Spelbibliotekets värd](../examples/arcade/src/main.ddr)
+
 Ett spel som redan har en loop kan rita en propagerad graf direkt genom
 `storm.render.frame.Renderer::draw_scene`. `.Ready` lämnar bildrutan öppen
 för HUD och `end`. `.Skipped` betyder att ytan är tillfälligt otillgänglig.

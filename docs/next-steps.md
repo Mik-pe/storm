@@ -1,9 +1,22 @@
 # Nästa steg
 
-Storm har en återanvändbar motor, Studio för scenredigering och First light
-för provspelning. Spel kan använda samma spelloop, grafik och tillgångar
-med egen kamera, HUD och simulering. Se [arkitekturen](design.md) och
-[Blomsterskogens provspelade rutter](https://github.com/Mik-pe/blomsterskogen/blob/main/docs/spel.md).
+Storm Arcade använder motorn i tolv spel. Följande tre steg kommer från
+arbete som spelen i dag själva utför eller som de ännu saknar.
+[Kör spelen](../examples/arcade/README.md) · [Bygg ett eget spel](spelutveckling.md)
+
+1. **Ge rytmspel en ljudklocka.** Pulse Relay bedömer slag vid 60 Hz och visar
+   resultatet visuellt. Börja med uppspelning av ett kort ljud på en bestämd
+   samplingsposition. Mät avvikelsen mellan hörbart slag och registrerat
+   knapptryck på båda plattformarna, även efter paus och återupptagning.
+2. **Låt Studio redigera spelroller och kollisionsformer.** I Beacon ger
+   nodnamnen sfärer och sköldar sina roller. Marble skapar sin fysikvärld
+   från banans geometri i kod. Prova typade egenskaper i scendokumentet på
+   båda spelen. Flytta en sköld eller luta en ramp i Studio, spara, och
+   verifiera både den nya bilden och det ändrade utfallet i simuleringen.
+3. **Låt spelen binda och spela in handlingar.** Rally och glidflygning
+   lagrar tangentsekvenser för sina banor. Tornförsvaret använder både
+   pekare och tangenter. Prova ombindning och uppspelning genom att köra
+   samma styrsekvens med olika fysiska knappar och jämföra slutresultatet.
 
 ## 1. Scenredigering
 
@@ -19,18 +32,11 @@ Mät en från-scratch-byggnation med `dunder run tools/build-time.ddr` på
 Mikparchy. Budgeten är 20 sekunder. Skriv kompilatorversionen vid varje
 mätning och mät före och efter när ny kod nås från huvudprogrammet.
 
-Den konsoliderade koden på `4a412a7` byggde på **732 ms** på Mikparchy
-med Dunder **1.0.0**. Alla 393 egna tester passerade på både Linux och
-macOS. Metals självtest gick också igenom. En sparad Studio-scen med
-21 noder och 1 509 248 byte gav samma bild före och efter återläsning
-på respektive plattform.
-
-Mätningen före paketbytet gav **685 ms** på Mikparchy med Dunder **1.0.0**
-efter att de gamla widgetfunktionerna tagits bort. Med Dunder **0.13.1**
-gav `a6e6954` **8 980 ms**. Med **0.12.0** mättes bland annat **18 385**
-och **18 395 ms** på `e264590`. Träden och kompilatorernas delmått skiljer
-sig mellan de mätningarna.
-[Byggmätningar före paketbytet](https://github.com/Mik-pe/storm/blob/7ec5729e2acbc3a68524b3544fe43d28f6293fea/docs/next-steps.md#byggtid-på-mikparchy)
+Mätningen på `00829b8` med Dunder 1.0.0 gav **1 423 ms** för Storm på
+Mikparchy. Alla **614 egna tester** i roten, paketen och exempelprojekten
+passerade på både macOS och Linux. Arcades tolv slutlägen har dessutom
+verifierats med tre bilder per spel på vardera backenden.
+[Tidigare mätningar](https://github.com/Mik-pe/storm/blob/897b340/docs/next-steps.md#2-byggtid-och-verifiering) · [Kör om spelproven](../examples/arcade/README.md#verifiera)
 
 Grafikändringar behöver en bild från vardera backenden när de rör ett
 gemensamt pass. `dunder check --target x86_64-linux` från en Mac täcker

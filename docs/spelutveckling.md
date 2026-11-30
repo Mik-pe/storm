@@ -1,0 +1,197 @@
+# Bygg ett spel med Storm
+
+Börja med en bana, ett sätt att styra och ett mätbart mål. Låt spelets
+tillstånd avgöra när målet är uppnått. Använd sedan samma tillstånd för
+att rita, visa målräknaren och skriva tester. Storm Arcade visar hela
+flödet från handgjort innehåll till spel i ett grafikfönster.
+[Spelen och deras startkommandon](../examples/arcade/README.md)
+
+## 1. Läs innehållet och ge det spelregler
+
+För ett rutspel kan du läsa en textbana med
+`storm.content.grid.parse(källa, text, tillåtna_tecken)`. Resultatet har
+bredd, höjd och celler, från övre vänstra hörnet. Parsern kontrollerar
+radlängd och tecken. Låt spelet kontrollera vad rutorna betyder, exempelvis
+att det finns en spelare och lika många lådor som mål. Lägg in en
+standardbana med `@embed_file`. Läs en uttryckligen vald fil med
+`storm.content.file.read` om spelaren ska kunna ta med egna banor.
+[Parcel Works](../examples/arcade/src/sokoban.ddr) · [Arcades banformat](../examples/arcade/banor.md)
+
+För en 3D-bana kan du börja med en `storm.scene.Graph` i kod eller öppna
+ett Storm-dokument. `storm.scene.codec.decode` tolkar text i minnet.
+`storm.scene.file.load` läser från disk och löser relativa textursökvägar
+mot dokumentets katalog. För importerade modeller läser
+`storm.assets.gltf` glTF och GLB. `storm.assets` har hjälpfunktioner för
+att placera modellen och ladda upp dess geometri och texturer genom en
+`gfx.Device`. [Scenformat och tillgångar](design.md) ·
+[Fönsterlöst glTF-exempel](../examples/scene.ddr)
+
+Sätt spelbetydelsen när banan läses. Beacon hittar en `Spawn`-kamera,
+synliga sfärer med namn som börjar med `Relay ` och synliga barriärkuber.
+Samma världstransformer används för synlig placering och träffprov. Ett
+felaktigt författat objekt ger ett namngivet laddningsfel. Placera
+spelregler, kollisionsdata och poäng i spelet, tillsammans med handtagen
+till de noder som ska följa simuleringen.
+[Beacons scenladdare](../examples/arcade/src/beacon_scene.ddr)
+
+## 2. Stega spelet vid 60 Hz
+
+`fixed_update` är steget där spelet flyttar figurer, löser kollisioner
+och räknar poäng. Använd `storm.time.TICK_SECONDS` när reglerna behöver
+sekunder. `gfx.Input.down` avläser en hållen tangent, till exempel gas.
+`gfx.Input.hit` avläser en ny tryckning, till exempel hopp. Välj
+`sample` för information om den aktuella bildrutan, såsom pekarens
+läge och fönstrets storlek.
+
+Loopen kan köra flera spelsteg för samma bildruta. En tryckning levereras
+då till det första steget. Spara föregående och aktuell position när du
+vill interpolera ritningen med `alpha`. Ett exakt läge ger `alpha = 1.0`.
+Håll den interpolerade positionen i presentationen så att den fasta
+simuleringen använder sina egna steg även under ojämn bildtakt.
+[Transporten i `storm.app`](../packages/storm/src/app.ddr) ·
+[Marbles simulering och kameraföljning](../examples/arcade/src/marble.ddr)
+
+Låt `commands` översätta tangenttryckningar och HUD-knappar
+till `app.Commands`. Motorn hanterar paus och enstegning genom
+`app.Action.TogglePause` och `app.Action.Step`. `Restart` anropar
+projektets `restart` och nollställer transportklockan. `Quit` avslutar
+sessionen. Spelet väljer vilka tangenter som utlöser varje kommando.
+[Arcades gemensamma tangentbindningar](../examples/arcade/src/controls.ddr)
+
+## 3. Rita i 2D eller 3D
+
+### 2D med Canvas
+
+Implementera `storm.app.canvas.Game` och omslut spelet med
+`canvas.project(game)`. Motorn ritar Canvas direkt på bildytan. Välj
+`app.Hud.Text` om spelbilden innehåller text och `app.Hud.Graphics` för
+former och bilder. `storm.draw2d.fit` anpassar en virtuell spelplan till
+bildytan med samma skala på båda axlarna. Använd samma `Viewport` för
+ritning och för att översätta pekarens läge med `unproject`.
+
+Här rör sig en markör med piltangenterna. R återställer, Q pausar och
+Esc avslutar sessionen.
+
+```dunder
+import gfx
+import storm.app
+import storm.app.canvas
+import storm.draw2d
+import storm.text
+import storm.ui
+import storm.ui.layout
+
+struct Marker { x: i32 }
+
+impl canvas.Game for Marker {
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        mut command := app.Commands::from_action(move action)
+        if keys.hit(.R) { command.restart = true }
+        if keys.hit(.Q) { command.toggle_pause = true }
+        if keys.hit(.Escape) { command.quit = true }
+        command
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        if keys.down(.Left) && self.x > 0 { self.x -= 3 }
+        if keys.down(.Right) && self.x < 612 { self.x += 3 }
+    }
+
+    fn restart(&mut self) { self.x = 36 }
+
+    fn draw_hud(&mut self, layer: &mut ui.Canvas, atlas: &text.Atlas,
+        frame: &app.HudFrame) -> app.Action {
+        view := draw2d.fit(layout.rect(0.0, 0.0, frame.width, frame.height), 640.0, 360.0)
+        view.fill(&mut layer, &ui.rgb(0.09, 0.13, 0.22))
+        view.disc(&mut layer, f32(self.x) + 14.0, 180.0, 14.0, &ui.rgb(0.48, 0.87, 0.71))
+        .Idle
+    }
+}
+```
+
+Skapa `canvas.project(Marker { x: 36 })` och starta det som ett
+`app.Project`. För en 2D-animation kan du lagra `alpha` i `canvas.Game.interpolate`
+och använda den när du ritar. Projektet kan också välja en egen
+`canvas_background` för kanterna runt den virtuella spelplanen.
+[Signal Leaps Canvas-projekt](../examples/arcade/src/platformer.ddr) ·
+[Night Orchards interpolerade figurer](../examples/arcade/src/defense.ddr) ·
+[Knappar, teman och fokus](ui.md)
+
+### 3D med scengraf
+
+Implementera `app.Project` och lämna grafen genom `graph`. I `output`
+uppdaterar du de noder som ska synas i den aktuella posen och kör
+`graph.propagate()` för att uppdatera världstransformerna. Skapa
+`app.Output` med kameran, bildförhållandet och en `gfx.Sky`. Du kan
+välja skuggor, efterbehandling och en separat miljö för belysningsprovet.
+Använd `draw_hud` för till exempel en poängräknare ovanpå scenen.
+[First lights projekt](../src/first_light/app.ddr) ·
+[Marble med `storm.physics.world`](../examples/arcade/src/marble.ddr) ·
+[Fysikens funktioner och gränser](physics.md)
+
+Hantera GPU-resurser genom `app.ProjectLifecycle`. Ladda upp i `setup`
+och lämna tillbaka projektets resurser i `release`. Ett projekt som
+byter scen kan ansluta `switch_scene`. Med `ProjectRender` får spelet
+rita extra kameror till texturer före huvudscenen eller lägga in eget
+ritarbete i huvudpasset. [Sjöljusets livscykel](../examples/ui/src/field.ddr) ·
+[Grafikgränssnitt och egna shaders](rhi.md)
+
+## 4. Starta i ett fönster och redigera i Studio
+
+Låt spelets `src/main.ddr` välja öppningsfunktion för plattformen.
+`app.run` äger sitt fönster och kör projektet. `app.run_on` tar emot en
+`gfx.Device` och en egen `gfx.FrameSource`. Använd `app.session` för att
+köra flera projekt i ett fönster som programmet redan äger. Arcade använder
+den vägen för biblioteket och spelen. `session_on` gör motsvarande med
+en egen bildkälla. I ett separat spel låser du paketens Git-versioner
+med fulla commitidentifierare och checkar in `dunder.lock`. En app som
+importerar `storm.app` ger motorberoendet `filesystem` och `stdio`.
+[Arcades plattformsval](../examples/arcade/src/main.ddr) ·
+[Körning av ett enskilt spel](../examples/arcade/src/play.ddr) ·
+[Paket och kapabiliteter](design.md#1-paketgränser)
+
+Öppna det medföljande Beacon-dokumentet i Studio från reporoten.
+
+```sh
+dunder run --locked -- --document examples/arcade/levels/beacon.storm.json
+```
+
+Välj ett objekt i vyn eller Outliner. Flytta det i Inspector och använd
+Undo eller Redo för att jämföra lägen. Koppla vid behov en lokal
+`--editor-session FIL` och spara en kopia med `editor_save`. Starta
+sedan Beacon med `--level` och den sparade filen. Det provar att både
+utseendet och spelträffen följer ändringen.
+[Hela Studio och Beacon-övningen](../examples/arcade/banor.md#flytta-ett-relä-i-beacon) ·
+[Studio-kommandon och dokument](../README.md#spara-och-redigera-en-studio-scen)
+
+## 5. Testa reglerna och den renderade bilden
+
+1. Skriv `@test` för laddningsfel, regler, omstart och slutlägen. Bygg
+   `gfx.Input` i testet och stega med samma funktion som live.
+   Kontrollera både att rätt indata når målet och att inaktivitet
+   eller fel väg ger förväntat resultat.
+2. Kör ett bestämt antal steg och fånga en bild. Arcade kan göra det via
+   `--game ID --tick N --capture FIL.ppm`. Granska HUD, färger och
+   spelobjekt i både stor och liten bild.
+3. Kontrollera fönster, tangentbord och mus på respektive plattform.
+   En `FrameSource` med förberedda händelser provar spel- och runtimekod.
+   Operativsystemets egna indata och fönsterstorlekar behöver ett
+   fönsterprov på Metal respektive Vulkan.
+
+```sh
+(cd examples/arcade && dunder test --locked)
+(cd examples/arcade && dunder run --locked -- --game beacon --tick 180 --capture /tmp/beacon.ppm)
+```
+
+[Beacons scen- och träffprov](../examples/arcade/tests/beacon.ddr) ·
+[Prism Reachs prov för mus, regler och tangentbordsrepetition](../examples/arcade/tests/tactics.ddr)
+
+## Nuvarande gränser
+
+Storms publika spelinmatning täcker tangentbord och pekare. Handkontroll
+och ljud ligger utanför de inbyggda spelgränssnitten. Pulse Relay visar
+rytmen visuellt. Arcade levererar egna filbanor för fem spel och använder
+spelspecifika ruttecken eller namngivna scennoder. Spelspecifika regler
+som vågor, poäng och kontrollpunkter behöver uttryckas i spelets kod.
+[Indatatyperna](../packages/storm-gfx/src/gfx.ddr) ·
+[Motorns roadmap](next-steps.md)

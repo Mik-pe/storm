@@ -70,6 +70,26 @@ dunder run -- --help
 Inspektören har reglage för kantutjämning samt färgtoning och glöd.
 [Jämför kantutjämningen](docs/kantutjamning.png) · [Materialstudien på Metal](docs/materialstudie-macos.jpg) · [Materialstudien på Vulkan](docs/materialstudie-linux.jpg)
 
+## Spela Storm Arcade
+
+Öppna biblioteket, välj ett kort med musen eller piltangenterna och
+tryck Retur. Esc tar dig tillbaka till samma kort. De tolv spelen
+täcker bland annat plattformshopp, racing, glidflygning, förstaperson,
+tornförsvar och Snake. Varje spel har egna regler, styrning och slutvillkor.
+
+![Storm Arcade med tolv spel i det inbyggda biblioteket](docs/arkad.jpg)
+
+```sh
+cd examples/arcade
+dunder run --locked
+dunder run --locked -- --game snake
+dunder run --locked -- --game beacon --level levels/beacon.storm.json
+```
+
+För att bygga ett eget spel kan du följa en bana från fil till första
+simuleringssteget, vidare till en spelbar scen och ett test som klarar banan.
+[Spelen och deras kontroller](examples/arcade/README.md) · [Bygg ett spel i Storm](docs/spelutveckling.md) · [Redigera en bana](examples/arcade/banor.md)
+
 ## Använd motorn i ett spel
 
 Ett spel väljer de moduler det använder ur `storm`. Det behöver också
@@ -85,7 +105,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "194997645a5ccfbf5c22a9efba6cb7a96a384f73", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "00829b82bef35155226ff70b58c951d2ff268f3f", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik
@@ -103,7 +123,8 @@ fn main() -> i32 {
 }
 ```
 
-För ett spel med fönster implementerar du `storm.app.Project`.
+För ett 2D-spel implementerar du `storm.app.canvas.Game` och skickar
+spelet till `canvas.project`. För ett spel med scengraf implementerar du `storm.app.Project`.
 Spelet lämnar sin graf genom `graph` och sin kamera och belysning
 genom `output`. Det tar emot simuleringsindata i `fixed_update` vid
 60 Hz. Välj `app.Hud.Graphics` för en HUD med bilder och former eller
