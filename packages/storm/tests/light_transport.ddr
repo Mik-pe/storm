@@ -274,3 +274,79 @@ fn world_hit(world: &transport.World, origin: core.Vec3, direction: core.Vec3) -
     assert(world.cell_blockers(low, high, 3, 1.0).is_none())
     assert(world.cell_blockers(low, high, 0, 2.0).unwrap().len == 0)
 }
+
+@test fn moving_a_sun_blocker_repairs_shadows_without_resampling_first_hits() {
+    position := core.vec3(0.0, 1.0, 0.0)
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    black := scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    outside := core.translation(100000.0, 50.0, 0.0)
+    mut builder := transport.WorldBuilder::new()
+    builder.add_triangles(&floor(1000.0), &core.identity(), &white)
+    builder.add_triangles(&floor(0.04), &outside, &black)
+    mut world := builder.build()
+    mut samples := world.sample_probe(position, 4.0)
+    sky := sun()
+    before := world.shade_probe(&mut samples, &sky)
+    index := transport.RAY_COUNT - 1
+    direction := world.sample_direction(&samples, index)
+    hit := world.sample_hit(&samples, index).unwrap()
+    point := world.hit_position(&hit, position, direction)
+
+    mut prior := world.instance_bounds(1)
+    world.update_instance(1, &core.translation(point.x, 50.0, point.z))
+    world.rebuild_instances()
+    entered := transport.Motion { instance: 1, before: prior, after: world.instance_bounds(1) }
+    changed := world.repair_primary(&mut samples, &[entered], &sky).work
+    assert(changed.changed && changed.rays == 0 && changed.shadows > 0)
+    blocked := world.shade_probe(&mut samples, &sky)
+    assert(blocked.irradiance[3].x < before.irradiance[3].x)
+    assert(blocked.mean_distance == before.mean_distance)
+    assert(blocked.irradiance[3].x == solve(&world, position, &sky, 4.0).irradiance[3].x)
+
+    prior = world.instance_bounds(1)
+    world.update_instance(1, &outside)
+    world.rebuild_instances()
+    exited := transport.Motion { instance: 1, before: prior, after: world.instance_bounds(1) }
+    repaired := world.repair_primary(&mut samples, &[exited], &sky).work
+    assert(repaired.changed && repaired.rays == 0 && repaired.shadows > 0)
+    assert(world.shade_probe(&mut samples, &sky).irradiance[3].x == before.irradiance[3].x)
+}
+
+@test fn back_faces_keep_geometry_dependencies_and_moments_during_repair() {
+    mut builder := transport.WorldBuilder::new()
+    material := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    builder.add_triangles(&floor(8.0), &core.translation(0.0, 1.0, 0.0), &material)
+    mut world := builder.build()
+    position := core.vec3(0.0, 0.0, 0.0)
+    sky := gfx.no_sky()
+    mut samples := world.sample_probe(position, 4.0)
+    assert(samples.hit_instances() == transport.instance_bit(0))
+    original := world.shade_probe(&mut samples, &sky)
+    prior := world.instance_bounds(0)
+    world.update_instance(0, &core.translation(0.0, 2.0, 0.0))
+    world.rebuild_instances()
+    motion := transport.Motion { instance: 0, before: prior, after: world.instance_bounds(0) }
+    work := world.repair_primary(&mut samples, &[motion], &sky).work
+    assert(work.changed && work.rays > 0 && work.rays < transport.RAY_COUNT && work.shadows == 0)
+    repair := world.shade_probe(&mut samples, &sky)
+    cold := solve(&world, position, &sky, 4.0)
+    assert(repair.mean_distance == cold.mean_distance && repair.mean_squared_distance == cold.mean_squared_distance)
+    assert(repair.mean_distance[2] > original.mean_distance[2])
+    assert(core.length(repair.irradiance[2]) == 0.0)
+}
+
+@test fn coincident_surfaces_keep_the_same_hit_across_instance_tree_rebuilds() {
+    mut builder := transport.WorldBuilder::new()
+    first := scene.emissive_material(1.0, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0)
+    other := scene.emissive_material(0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 1.0)
+    builder.add_triangles(&floor(2.0), &core.identity(), &first)
+    builder.share_triangles(0, &core.identity(), &other)
+    builder.share_triangles(0, &core.translation(-10.0, 0.0, 0.0), &other)
+    mut world := builder.build()
+    position := core.vec3(0.25, 1.0, 0.0)
+    direction := core.vec3(0.0, -1.0, 0.0)
+    assert(world.hit_surface(&world.cast(position, direction).unwrap()).emission.x == 1.0)
+    world.update_instance(2, &core.translation(10.0, 0.0, 0.0))
+    world.rebuild_instances()
+    assert(world.hit_surface(&world.cast(position, direction).unwrap()).emission.x == 1.0)
+}

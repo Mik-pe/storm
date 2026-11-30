@@ -22,11 +22,13 @@ pub struct Probe {
 // can change without invalidating the first hits or distance moments.
 pub opaque struct ProbeSamples {
     position: core.Vec3,
+    moment_distance: f32,
     hits: ProbeHits,
     mean_distance: [f32; 6],
     mean_squared_distance: [f32; 6],
     sun_direction: Option<core.Vec3>,
     sun_visible: [u32; SUN_WORDS],
+    hit_instances: u64,
 }
 
 enum ProbeHits { Standard([Hit; RAY_COUNT]), Dense([]Hit) }
@@ -39,10 +41,19 @@ impl ProbeSamples {
         }
     }
 
+    pub fn hit_instances(&self) -> u64 { self.hit_instances }
+
     fn record(&self, index: i32) -> Hit {
         match &self.hits {
             .Standard(hits) => hits[index],
             .Dense(hits) => hits[index],
+        }
+    }
+
+    fn set_record(&mut self, index: i32, hit: Hit) {
+        match &mut self.hits {
+            .Standard(hits) => { hits[index] = hit },
+            .Dense(hits) => { hits[index] = hit },
         }
     }
 }
@@ -52,7 +63,54 @@ pub struct Surface {
     emission: core.Vec3,
 }
 
-struct Bounds { low: core.Vec3, high: core.Vec3 }
+pub struct Bounds { low: core.Vec3, high: core.Vec3 }
+
+impl Bounds {
+    pub fn intersects_segment(&self, start: core.Vec3, end: core.Vec3) -> bool {
+        mut interval := Interval { near: 0.0, far: 1.0 }
+        box_interval(&self, &ray(start, core.sub(end, start)), &mut interval)
+    }
+}
+
+pub struct Motion {
+    instance: i32,
+    before: Option<Bounds>,
+    after: Option<Bounds>,
+}
+
+// Approximate membership for scheduling priority. Collisions can only move
+// unrelated probes up the queue; they do not decide which rays to repair.
+pub fn instance_bit(instance: i32) -> u64 {
+    if instance < 0 { 0 } else { u64(1).shl(instance.bit_and(63)) }
+}
+
+pub struct RepairWork { rays: i32, shadows: i32, changed: bool }
+
+pub struct PrimaryRepair { work: RepairWork, paths: [u32; SUN_WORDS] }
+
+impl PrimaryRepair {
+    pub fn path_changed(&self, index: i32) -> bool { has_bit(&self.paths, index) }
+}
+
+fn has_bit(bits: &[u32; SUN_WORDS], index: i32) -> bool {
+    bits[index / 32].bit_and(u32(1).shl(index % 32)) != 0
+}
+
+fn set_bit(bits: &mut [u32; SUN_WORDS], index: i32, enabled: bool) {
+    word := index / 32
+    bit := u32(1).shl(index % 32)
+    if enabled { bits[word] = bits[word].bit_or(bit) }
+    else { bits[word] = bits[word].bit_and(u32(0xffffffff).bit_xor(bit)) }
+}
+
+pub fn cached_sun(cached: &Option<core.Vec3>, sky: &gfx.Sky) -> Option<core.Vec3> {
+    if sky.sun[3] <= 0.0 { return .None }
+    sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
+    match cached {
+        .Some(previous) => if previous.x == sun.x && previous.y == sun.y && previous.z == sun.z { .Some(sun) } else { .None },
+        .None => .None,
+    }
+}
 
 struct Triangle {
     a: core.Vec3,
@@ -386,6 +444,10 @@ fn hierarchy(mut move entries: []Entry, leaf_size: i32) -> Hierarchy {
 
 struct Ray { origin: core.Vec3, direction: core.Vec3, inverse: core.Vec3 }
 pub opaque struct Hit { distance: f32, instance: i32, triangle: i32 }
+
+impl Hit {
+    pub fn instance_bit(&self) -> u64 { instance_bit(self.instance) }
+}
 struct Interval { near: f32, far: f32 }
 enum RayPurpose { Probe, From(i32, i32, bool) }
 struct TraceFilter { instance: i32, triangle: i32, any: bool }
@@ -413,27 +475,96 @@ fn slab(origin: f32, inverse_direction: f32, low: f32, high: f32, interval: &mut
     interval.near <= interval.far
 }
 
+fn box_interval(bounds: &Bounds, ray: &Ray, interval: &mut Interval) -> bool {
+    slab(ray.origin.x, ray.inverse.x, bounds.low.x, bounds.high.x, &mut interval) &&
+    slab(ray.origin.y, ray.inverse.y, bounds.low.y, bounds.high.y, &mut interval) &&
+    slab(ray.origin.z, ray.inverse.z, bounds.low.z, bounds.high.z, &mut interval)
+}
+
 fn box_entry(bounds: &Bounds, ray: &Ray, limit: f32) -> f32 {
     mut interval := Interval { near: 0.0, far: limit }
-    if !slab(ray.origin.x, ray.inverse.x, bounds.low.x, bounds.high.x, &mut interval) ||
-    !slab(ray.origin.y, ray.inverse.y, bounds.low.y, bounds.high.y, &mut interval) ||
-    !slab(ray.origin.z, ray.inverse.z, bounds.low.z, bounds.high.z, &mut interval) { return limit }
-    interval.near
+    if box_interval(bounds, ray, &mut interval) { interval.near } else { RAY_LIMIT }
+}
+
+fn reaches_hit(entry: f32, limit: f32) -> bool { entry < RAY_LIMIT && entry <= limit }
+
+fn intersects_motion(bounds: &Option<Bounds>, ray: &Ray, limit: f32) -> bool {
+    match bounds {
+        .Some(box) => {
+            mut interval := Interval { near: 0.0, far: limit }
+            box_interval(box, ray, &mut interval)
+        },
+        .None => false,
+    }
+}
+
+fn moved_instance(motions: &[]Motion, instance: i32) -> bool {
+    for edit in motions { if edit.instance == instance { return true } }
+    false
+}
+
+fn hit_changed(motions: &[]Motion, before: Hit, after: Hit) -> bool {
+    before.instance != after.instance || before.triangle != after.triangle || before.distance != after.distance ||
+    moved_instance(motions, before.instance)
+}
+
+pub fn secondary_hit_changed(motions: &[]Motion, before: Option<Hit>, after: Option<Hit>) -> bool {
+    match (before, after) {
+        (.Some(previous), .Some(next)) => hit_changed(motions, previous, next),
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
+// Nearest-hit dependencies end at the old hit. A miss remains open ended.
+fn changed_path(motions: &[]Motion, ray: &Ray, previous: Hit) -> bool {
+    limit := lesser(previous.distance * 1.00001, RAY_LIMIT)
+    for edit in motions {
+        if edit.instance == previous.instance || intersects_motion(&edit.after, ray, limit) { return true }
+    }
+    false
+}
+
+pub fn path_affected(motions: &[]Motion, origin: core.Vec3, direction: core.Vec3, previous: &Option<Hit>) -> bool {
+    path := ray(origin, direction)
+    match previous {
+        .Some(hit) => changed_path(motions, &path, hit),
+        .None => {
+            // A sparse second leg can also be absent because it hit a rear
+            // face. Removing that blocker can expose a contributor.
+            for edit in motions {
+                if intersects_motion(&edit.before, &path, RAY_LIMIT) || intersects_motion(&edit.after, &path, RAY_LIMIT) { return true }
+            }
+            false
+        },
+    }
+}
+
+pub fn shadow_affected(motions: &[]Motion, origin: core.Vec3, sun: core.Vec3, was_visible: bool) -> bool {
+    path := ray(origin, sun)
+    for edit in motions {
+        if was_visible {
+            if intersects_motion(&edit.after, &path, RAY_LIMIT) { return true }
+        } else {
+            if intersects_motion(&edit.before, &path, RAY_LIMIT) { return true }
+        }
+    }
+    false
 }
 
 fn intersection(triangle: &Triangle, ray: &Ray, limit: f32) -> f32 {
     p := core.cross(ray.direction, triangle.edge_ac)
     det := core.dot(triangle.edge_ab, p)
-    if det == 0.0 { return limit }
+    if det == 0.0 { return RAY_LIMIT }
     inv := 1.0 / det
     from_a := core.sub(ray.origin, triangle.a)
     u := core.dot(from_a, p) * inv
-    if u < 0.0 || u > 1.0 { return limit }
+    if u < 0.0 || u > 1.0 { return RAY_LIMIT }
     q := core.cross(from_a, triangle.edge_ab)
     v := core.dot(ray.direction, q) * inv
-    if v < 0.0 || u + v > 1.0 { return limit }
+    if v < 0.0 || u + v > 1.0 { return RAY_LIMIT }
     distance := core.dot(triangle.edge_ac, q) * inv
-    if distance > 0.0 && distance < limit { distance } else { limit }
+    if distance > 0.0 && distance <= limit { distance } else { RAY_LIMIT }
 }
 
 fn linear(rows: &[core.Vec3; 3], value: core.Vec3) -> core.Vec3 {
@@ -513,7 +644,10 @@ impl Mesh {
                     triangle := self.hierarchy.order[i]
                     if triangle == excluded { continue }
                     distance := intersection(&self.triangles[triangle], ray, hit.distance)
-                    if distance < hit.distance {
+                    // Coincident geometry resolves by slot and source triangle,
+                    // independent of tree order after unrelated instances move.
+                    if distance < hit.distance || (distance == hit.distance && hit.instance >= 0 &&
+                        (slot < hit.instance || (slot == hit.instance && triangle < hit.triangle))) {
                         hit.distance = distance
                         hit.instance = slot
                         hit.triangle = triangle
@@ -523,9 +657,9 @@ impl Mesh {
             },
             .Branch(left, right) => {
                 order := children(&self.hierarchy, left, right, ray, hit.distance)
-                if order.near_distance < hit.distance { self.visit(order.near, ray, slot, filter, &mut hit) }
+                if reaches_hit(order.near_distance, hit.distance) { self.visit(order.near, ray, slot, filter, &mut hit) }
                 if filter.any && hit.instance >= 0 { return }
-                if order.far_distance < hit.distance { self.visit(order.far, ray, slot, filter, &mut hit) }
+                if reaches_hit(order.far_distance, hit.distance) { self.visit(order.far, ray, slot, filter, &mut hit) }
             },
         }
     }
@@ -558,6 +692,8 @@ impl Mesh {
 }
 
 impl World {
+    pub fn instance_bounds(&self, slot: i32) -> Option<Bounds> { self.instances[slot].bounds.clone() }
+
     // Slots retain the order of builder calls. A transform change can reuse
     // the mesh tree, including across rigid instances of the same mesh.
     pub fn update_instance(&mut self, slot: i32, model: &core.Mat4) {
@@ -627,9 +763,9 @@ impl World {
             },
             .Branch(left, right) => {
                 order := children(&self.hierarchy, left, right, ray, hit.distance)
-                if order.near_distance < hit.distance { self.visit(order.near, ray, filter, &mut hit) }
+                if reaches_hit(order.near_distance, hit.distance) { self.visit(order.near, ray, filter, &mut hit) }
                 if filter.any && hit.instance >= 0 { return }
-                if order.far_distance < hit.distance { self.visit(order.far, ray, filter, &mut hit) }
+                if reaches_hit(order.far_distance, hit.distance) { self.visit(order.far, ray, filter, &mut hit) }
             },
         }
     }
@@ -637,7 +773,7 @@ impl World {
     fn visit_instance(&self, slot: i32, world_ray: &Ray, filter: &TraceFilter, hit: &mut Hit) {
         instance := &self.instances[slot]
         match &instance.bounds {
-            .Some(bounds) => { if box_entry(bounds, world_ray, hit.distance) >= hit.distance { return } },
+            .Some(bounds) => { if !reaches_hit(box_entry(bounds, world_ray, hit.distance), hit.distance) { return } },
             .None => { return },
         }
         match &instance.pose {
@@ -650,7 +786,7 @@ impl World {
                 relative := core.sub(world_ray.origin, translation(&instance.model))
                 local := ray(linear(&inverse.rows, relative), linear(&inverse.rows, world_ray.direction))
                 mesh := &self.meshes[instance.mesh]
-                if box_entry(&mesh.hierarchy.nodes[0].bounds, &local, hit.distance) < hit.distance {
+                if reaches_hit(box_entry(&mesh.hierarchy.nodes[0].bounds, &local, hit.distance), hit.distance) {
                     mesh.visit(0, &local, slot, filter, &mut hit)
                 }
             },
@@ -746,7 +882,7 @@ impl World {
 
     pub fn sample_hit(&self, samples: &ProbeSamples, index: i32) -> Option<Hit> {
         hit := samples.record(index)
-        if hit.instance >= 0 { .Some(hit) } else { .None }
+        if hit.triangle >= 0 { .Some(hit) } else { .None }
     }
 
     pub fn sample_position(&self, samples: &ProbeSamples) -> core.Vec3 { samples.position }
@@ -784,21 +920,17 @@ impl World {
             },
         }
         mut result := ProbeSamples {
-            position: position, hits: move initial,
+            position: position, moment_distance: moment_distance, hits: move initial,
             mean_distance: [0.0; 6], mean_squared_distance: [0.0; 6], sun_direction: .None, sun_visible: [0; SUN_WORDS],
+            hit_instances: 0,
         }
         directions := self.directions_for(&result)
         for i in 0..directions.len {
             s := &directions[i]
             probe_ray := Ray { origin: position, direction: s.direction, inverse: s.inverse }
-            hit := self.trace(&probe_ray, .Probe)
-            // Back faces still block visibility. Only fronts emit towards the probe.
-            if hit.instance >= 0 && core.dot(self.hit_normal(&hit), s.direction) < 0.0 {
-                match &mut result.hits {
-                    .Standard(hits) => { hits[i] = hit },
-                    .Dense(hits) => { hits[i] = hit },
-                }
-            }
+            hit := self.probe_hit(&probe_ray)
+            result.set_record(i, hit)
+            result.hit_instances = result.hit_instances.bit_or(hit.instance_bit())
             distance := lesser(hit.distance, moment_distance)
             for j in 0..3 {
                 axis := s.axes[j]
@@ -806,6 +938,81 @@ impl World {
                 result.mean_distance[axis] += weight * distance
                 result.mean_squared_distance[axis] += weight * distance * distance
             }
+        }
+        result
+    }
+
+    fn probe_hit(&self, ray: &Ray) -> Hit {
+        mut hit := self.trace(ray, .Probe)
+        // Keep the distance and instance for occlusion and repair. A rear
+        // face blocks the ray but contributes no outgoing radiance.
+        if hit.instance >= 0 && core.dot(self.hit_normal(&hit), ray.direction) >= 0.0 { hit.triangle = -1 }
+        hit
+    }
+
+    pub fn repair_primary(&self, samples: &mut ProbeSamples, motions: &[]Motion, sky: &gfx.Sky) -> PrimaryRepair {
+        mut result := PrimaryRepair { work: RepairWork { rays: 0, shadows: 0, changed: false }, paths: [0; SUN_WORDS] }
+        if motions.len == 0 { return result }
+        sun := cached_sun(&samples.sun_direction, sky)
+        if sun.is_none() { samples.sun_direction = .None }
+        directions := self.directions_for(samples)
+        mut distances_changed := false
+        mut hit_instances: u64 = 0
+        for i in 0..directions.len {
+            s := &directions[i]
+            probe_ray := Ray { origin: samples.position, direction: s.direction, inverse: s.inverse }
+            before := samples.record(i)
+            mut hit := before
+            mut front_changed := false
+            if changed_path(motions, &probe_ray, before) {
+                result.work.rays += 1
+                hit = self.probe_hit(&probe_ray)
+                samples.set_record(i, hit)
+                if lesser(before.distance, samples.moment_distance) != lesser(hit.distance, samples.moment_distance) { distances_changed = true }
+                if before.triangle >= 0 || hit.triangle >= 0 {
+                    front_changed = hit_changed(motions, before, hit)
+                    if front_changed { set_bit(&mut result.paths, i, true) }
+                }
+            }
+            if front_changed { result.work.changed = true }
+            hit_instances = hit_instances.bit_or(hit.instance_bit())
+            match sun {
+                .Some(direction) => {
+                    previous := has_bit(&samples.sun_visible, i)
+                    mut visible := previous
+                    if hit.triangle >= 0 && core.dot(self.hit_normal(&hit), direction) > 0.0 {
+                        point := self.hit_position(&hit, samples.position, s.direction)
+                        if front_changed || shadow_affected(motions, point, direction, previous) {
+                            result.work.shadows += 1
+                            visible = !self.blocked_from(&hit, point, direction)
+                        }
+                    } else { visible = false }
+                    if visible != previous {
+                        set_bit(&mut samples.sun_visible, i, visible)
+                        result.work.changed = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        samples.hit_instances = hit_instances
+        if distances_changed {
+            // Repeat the original accumulation order so the result matches a cold sample.
+            mut mean: [f32; 6] = [0.0; 6]
+            mut second: [f32; 6] = [0.0; 6]
+            for i in 0..directions.len {
+                s := &directions[i]
+                distance := lesser(samples.record(i).distance, samples.moment_distance)
+                for j in 0..3 {
+                    axis := s.axes[j]
+                    weight := s.distance_weights[j]
+                    mean[axis] += weight * distance
+                    second[axis] += weight * distance * distance
+                }
+            }
+            samples.mean_distance = mean
+            samples.mean_squared_distance = second
+            result.work.changed = true
         }
         result
     }
@@ -820,7 +1027,7 @@ impl World {
         directions := self.directions_for(samples)
         for i in 0..directions.len {
             hit := samples.record(i)
-            if hit.instance < 0 || core.dot(self.hit_normal(&hit), sun) <= 0.0 { continue }
+            if hit.triangle < 0 || core.dot(self.hit_normal(&hit), sun) <= 0.0 { continue }
             position := self.hit_position(&hit, samples.position, directions[i].direction)
             if !self.blocked_from(&hit, position, sun) {
                 visible[i / 32] = visible[i / 32].bit_or(u32(1).shl(i % 32))
@@ -838,14 +1045,15 @@ impl World {
 
     pub fn shade_probe(&self, samples: &mut ProbeSamples, sky: &gfx.Sky) -> Probe {
         sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
-        self.refresh_sun_visibility(&mut samples, sun)
-        sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), greater(sky.sun[3], 0.0))
+        intensity := greater(sky.sun[3], 0.0)
+        if intensity > 0.0 { self.refresh_sun_visibility(&mut samples, sun) }
+        sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), intensity)
         mut irradiance := [core.vec3(0.0, 0.0, 0.0); 6]
         directions := self.directions_for(samples)
         for i in 0..directions.len {
             hit := samples.record(i)
-            if hit.instance < 0 { continue }
-            visible := samples.sun_visible[i / 32].bit_and(u32(1).shl(i % 32)) != 0
+            if hit.triangle < 0 { continue }
+            visible := intensity > 0.0 && has_bit(&samples.sun_visible, i)
             light := self.hit_radiance(&hit, sun, sun_color, visible)
             s := &directions[i]
             for j in 0..3 {

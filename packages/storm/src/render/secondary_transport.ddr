@@ -5,6 +5,7 @@ import gfx
 import std.math as _
 
 const RAYS_PER_HIT: i32 = 4
+const GUIDING_PATHS: i32 = 16
 const PI: f32 = 3.14159265359
 const AZIMUTH: [[f32; 2]; RAYS_PER_HIT] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
 const RADIAL_STRATA: [f32; RAYS_PER_HIT] = [0.0, 2.0, 1.0, 3.0]
@@ -44,7 +45,8 @@ impl Hemisphere {
 // and material. Misses need no storage and volumes with one bounce have no
 // heap allocation for paths.
 struct Path { hit: transport.Hit, index: u16, sun_visible: bool }
-struct Secondary { paths: []Path, sun_direction: Option<core.Vec3> }
+struct GuidingPath { start: core.Vec3, end: core.Vec3, energy: f32 }
+struct Secondary { paths: []Path, sun_direction: Option<core.Vec3>, hit_instances: u64, guide: []GuidingPath }
 
 pub opaque struct ProbeSamples {
     primary: transport.ProbeSamples,
@@ -57,9 +59,44 @@ pub fn sample_probe(world: &transport.World, position: core.Vec3, moment_distanc
     ProbeSamples { primary: move primary, secondary: move secondary }
 }
 
+pub fn hit_instances(samples: &ProbeSamples) -> u64 {
+    primary := samples.primary.hit_instances()
+    match &samples.secondary {
+        .Some(cache) => primary.bit_or(cache.hit_instances),
+        .None => primary,
+    }
+}
+
+fn crosses(path: &GuidingPath, bounds: &Option<transport.Bounds>) -> bool {
+    match bounds {
+        .Some(box) => box.intersects_segment(path.start, path.end),
+        .None => false,
+    }
+}
+
+// Previously bright second legs can be cut by a moving blocker they never hit.
+pub fn motion_influence(samples: &ProbeSamples, motions: &[]transport.Motion) -> f32 {
+    mut influence: f32 = 0.0
+    match &samples.secondary {
+        .Some(cache) => {
+            for path in &cache.guide {
+                for motion in motions {
+                    if crosses(path, &motion.before) || crosses(path, &motion.after) {
+                        influence += path.energy
+                        break
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    influence
+}
+
 fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -> Secondary {
     position := world.sample_position(primary)
     mut paths: []Path = []
+    mut hit_instances: u64 = 0
     for first in 0..primary.ray_count() {
         match world.sample_hit(primary, first) {
             .None => {},
@@ -68,11 +105,10 @@ fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -
                 hemisphere := Hemisphere::new(world.hit_normal(&hit), first)
                 for i in 0..RAYS_PER_HIT {
                     direction := hemisphere.direction(i)
-                    match world.cast_from(&hit, origin, direction) {
+                    match sample_leg(world, &hit, origin, direction) {
                         .Some(next) => {
-                            if core.dot(world.hit_normal(&next), direction) < 0.0 {
-                                paths.push(Path { hit: next, index: u16(first * RAYS_PER_HIT + i), sun_visible: false })
-                            }
+                            hit_instances = hit_instances.bit_or(next.instance_bit())
+                            paths.push(Path { hit: next, index: u16(first * RAYS_PER_HIT + i), sun_visible: false })
                         },
                         .None => {},
                     }
@@ -80,7 +116,86 @@ fn sample_secondary(world: &transport.World, primary: &transport.ProbeSamples) -
             },
         }
     }
-    Secondary { paths: move paths, sun_direction: .None }
+    Secondary { paths: move paths, sun_direction: .None, hit_instances: hit_instances, guide: [] }
+}
+
+fn sample_leg(world: &transport.World, first: &transport.Hit, origin: core.Vec3, direction: core.Vec3) -> Option<transport.Hit> {
+    match world.cast_from(first, origin, direction) {
+        .Some(next) => if core.dot(world.hit_normal(&next), direction) < 0.0 { .Some(next) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn repair_probe(world: &transport.World, samples: &mut ProbeSamples, motions: &[]transport.Motion, sky: &gfx.Sky) -> transport.RepairWork {
+    first := world.repair_primary(&mut samples.primary, motions, sky)
+    mut work := first.work
+    if motions.len == 0 { return work }
+    match &mut samples.secondary {
+        .Some(cache) => repair_secondary(world, &samples.primary, &mut cache, &first, motions, sky, &mut work),
+        .None => {},
+    }
+    work
+}
+
+fn repair_secondary(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary,
+    first_repair: &transport.PrimaryRepair, motions: &[]transport.Motion, sky: &gfx.Sky, work: &mut transport.RepairWork) {
+    sun := transport.cached_sun(&cache.sun_direction, sky)
+    if sun.is_none() { cache.sun_direction = .None }
+    position := world.sample_position(primary)
+    mut paths: []Path = []
+    paths.reserve(cache.paths.len)
+    mut hit_instances: u64 = 0
+    mut at := 0
+    for first in 0..primary.ray_count() {
+        start := first * RAYS_PER_HIT
+        first_hit := match world.sample_hit(primary, first) {
+            .Some(hit) => hit,
+            .None => {
+                while at < cache.paths.len && i32(cache.paths[at].index) < start + RAYS_PER_HIT { at += 1 }
+                continue
+            },
+        }
+        first_changed := first_repair.path_changed(first)
+        origin := world.hit_position(&first_hit, position, world.sample_direction(primary, first))
+        hemisphere := Hemisphere::new(world.hit_normal(&first_hit), first)
+        for i in 0..RAYS_PER_HIT {
+            index := start + i
+            mut was_visible := false
+            previous := if at < cache.paths.len && i32(cache.paths[at].index) == index {
+                cached := &cache.paths[at]
+                was_visible = cached.sun_visible
+                at += 1
+                .Some(cached.hit)
+            } else { .None }
+            direction := hemisphere.direction(i)
+            retraced := first_changed || transport.path_affected(motions, origin, direction, &previous)
+            hit := if retraced {
+                work.rays += 1
+                sample_leg(world, &first_hit, origin, direction)
+            } else { previous }
+            leg_changed := retraced && transport.secondary_hit_changed(motions, previous, hit)
+            if leg_changed { work.changed = true }
+            next := match hit { .Some(next) => next, .None => { continue } }
+            hit_instances = hit_instances.bit_or(next.instance_bit())
+            mut visible := was_visible
+            match sun {
+                .Some(sun_direction) => {
+                    if core.dot(world.hit_normal(&next), sun_direction) > 0.0 {
+                        point := world.hit_position(&next, origin, direction)
+                        if first_changed || leg_changed || transport.shadow_affected(motions, point, sun_direction, was_visible) {
+                            work.shadows += 1
+                            visible = !world.blocked_from(&next, point, sun_direction)
+                        }
+                    } else { visible = false }
+                    if visible != was_visible { work.changed = true }
+                },
+                .None => {},
+            }
+            paths.push(Path { hit: next, index: u16(index), sun_visible: visible })
+        }
+    }
+    cache.paths = move paths
+    cache.hit_instances = hit_instances
 }
 
 fn refresh_visibility(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary, sun: core.Vec3) {
@@ -110,23 +225,40 @@ fn refresh_visibility(world: &transport.World, primary: &transport.ProbeSamples,
 }
 
 fn shade_secondary(world: &transport.World, primary: &transport.ProbeSamples, cache: &mut Secondary, sky: &gfx.Sky, probe: &mut transport.Probe) {
+    cache.guide.clear()
     if cache.paths.len == 0 { return }
     sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
     intensity := if sky.sun[3] > 0.0 { sky.sun[3] } else { 0.0 }
     sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), intensity)
     if intensity > 0.0 { refresh_visibility(world, primary, &mut cache, sun) }
 
+    position := world.sample_position(primary)
+    mut weakest := 0
     mut at := 0
     while at < cache.paths.len {
         first := i32(cache.paths[at].index) / RAYS_PER_HIT
+        hit := world.sample_hit(primary, first).unwrap()
+        diffuse := world.hit_surface(&hit).diffuse
         mut radiance := core.vec3(0.0, 0.0, 0.0)
         while at < cache.paths.len && i32(cache.paths[at].index) / RAYS_PER_HIT == first {
             path := &cache.paths[at]
-            radiance = core.add(radiance, world.hit_radiance(&path.hit, sun, sun_color, path.sun_visible && intensity > 0.0))
+            arriving := world.hit_radiance(&path.hit, sun, sun_color, path.sun_visible && intensity > 0.0)
+            radiance = core.add(radiance, arriving)
+            energy := core.dot(arriving, diffuse)
+            if energy > 0.0 && (cache.guide.len < GUIDING_PATHS || energy > cache.guide[weakest].energy) {
+                origin := world.hit_position(&hit, position, world.sample_direction(primary, first))
+                hemisphere := Hemisphere::new(world.hit_normal(&hit), first)
+                direction := hemisphere.direction(i32(path.index) % RAYS_PER_HIT)
+                segment := GuidingPath { start: origin, end: world.hit_position(&path.hit, origin, direction), energy: energy }
+                if cache.guide.len < GUIDING_PATHS { cache.guide.push(segment) }
+                else { cache.guide[weakest] = segment }
+                weakest = 0
+                for i in 1..cache.guide.len {
+                    if cache.guide[i].energy < cache.guide[weakest].energy { weakest = i }
+                }
+            }
             at += 1
         }
-        hit := world.sample_hit(primary, first).unwrap()
-        diffuse := world.hit_surface(&hit).diffuse
         // The cosine-weighted pdf cancels cosine / PI. A missed ray has
         // zero incoming radiance and retains its share of the denominator.
         light := core.scale(core.vec3(radiance.x * diffuse.x, radiance.y * diffuse.y, radiance.z * diffuse.z),

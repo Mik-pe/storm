@@ -86,3 +86,99 @@ fn solve(world: &transport.World, sky: &gfx.Sky, bounces: scene.DiffuseBounces) 
     assert(world.replace_surfaces(&[metal, white, black]))
     assert(core.length(diffuse.shade_probe(&world, &mut samples, &sky).irradiance[3]) == 0.0)
 }
+
+fn relocate(world: &mut transport.World, slot: i32, pose: &core.Mat4) -> transport.Motion {
+    before := world.instance_bounds(slot)
+    world.update_instance(slot, pose)
+    world.rebuild_instances()
+    transport.Motion { instance: slot, before: before, after: world.instance_bounds(slot) }
+}
+
+fn exact_probe(repaired: &transport.Probe, fresh: &transport.Probe) {
+    assert(repaired.mean_distance == fresh.mean_distance && repaired.mean_squared_distance == fresh.mean_squared_distance)
+    for axis in 0..6 {
+        a := repaired.irradiance[axis]
+        b := fresh.irradiance[axis]
+        assert(a.x == b.x && a.y == b.y && a.z == b.z)
+    }
+}
+
+@test fn motion_repairs_second_legs_and_reuses_unaffected_paths() {
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    emitter := scene.emissive_mapped(scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5), [1.0, 0.2, 0.1, 4.0])
+    black := scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    mut cube: []f32 = []
+    gfx.cube(&mut cube, 0.65)
+    mut builder := transport.WorldBuilder::new()
+    add_plane(&mut builder, 8.0, &core.identity(), &white)
+    add_plane(&mut builder, 2.0, &ceiling(3.0), &emitter)
+    outside := core.translation(10000.0, 1.5, 0.0)
+    builder.add_triangles(&cube, &outside, &black)
+    mut world := builder.build()
+    point := core.vec3(-0.25, 1.0, -0.75)
+    sky := gfx.no_sky()
+    mut samples := diffuse.sample_probe(&world, point, 3.0, .Two)
+    original := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert(diffuse.hit_instances(&samples).bit_and(transport.instance_bit(2)) == 0)
+
+    entered := relocate(&mut world, 2, &core.translation(0.0, 1.65, 0.0))
+    blocked_work := diffuse.repair_probe(&world, &mut samples, &[entered], &sky)
+    blocked := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert(blocked_work.changed && blocked_work.rays > 0 && blocked_work.rays < diffuse.rays_per_probe(.Two) / 2)
+    assert(blocked.irradiance[3].x < original.irradiance[3].x)
+    assert(diffuse.hit_instances(&samples).bit_and(transport.instance_bit(2)) != 0)
+    exact_probe(&blocked, &solve(&world, &sky, .Two))
+
+    first := relocate(&mut world, 2, &core.translation(1.5, 1.65, 0.0))
+    second := relocate(&mut world, 2, &outside)
+    open_work := diffuse.repair_probe(&world, &mut samples, &[first, second], &sky)
+    assert(open_work.changed && open_work.rays > 0 && open_work.rays < diffuse.rays_per_probe(.Two) / 2)
+    exact_probe(&diffuse.shade_probe(&world, &mut samples, &sky), &original)
+    assert(diffuse.hit_instances(&samples).bit_and(transport.instance_bit(2)) == 0)
+}
+
+@test fn moving_a_back_face_away_repairs_previously_unsaved_second_legs() {
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    emitter := scene.emissive_mapped(scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5), [1.0, 0.2, 0.1, 4.0])
+    black := scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    mut builder := transport.WorldBuilder::new()
+    add_plane(&mut builder, 8.0, &core.identity(), &white)
+    add_plane(&mut builder, 2.0, &ceiling(3.0), &emitter)
+    add_plane(&mut builder, 1.25, &core.translation(0.0, 1.65, 0.0), &black)
+    mut world := builder.build()
+    sky := gfx.no_sky()
+    mut cache := diffuse.sample_probe(&world, core.vec3(-0.25, 1.0, -0.75), 3.0, .Two)
+    before := diffuse.shade_probe(&world, &mut cache, &sky)
+    motion := relocate(&mut world, 2, &core.translation(10000.0, 1.65, 0.0))
+    work := diffuse.repair_probe(&world, &mut cache, &[motion], &sky)
+    after := diffuse.shade_probe(&world, &mut cache, &sky)
+    assert(work.changed && after.irradiance[3].x > before.irradiance[3].x)
+    exact_probe(&after, &solve(&world, &sky, .Two))
+}
+
+@test fn moving_a_wall_reuses_unaffected_second_leg_sun_visibility() {
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    black := scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    mut wall := core.translation(8.0, 1.0, 0.0)
+    wall.m[0] = 0.0
+    wall.m[1] = 1.0
+    wall.m[4] = -1.0
+    wall.m[5] = 0.0
+    mut builder := transport.WorldBuilder::new()
+    add_plane(&mut builder, 4.0, &core.identity(), &white)
+    add_plane(&mut builder, 4.0, &ceiling(2.0), &white)
+    add_plane(&mut builder, 8.0, &wall, &black)
+    mut world := builder.build()
+    mut samples := diffuse.sample_probe(&world, core.vec3(-0.25, 1.0, -0.75), 3.0, .Two)
+    mut sky := gfx.no_sky()
+    sky.sun_color = [1.0, 0.5, 0.25, 0.0]
+    sky.sun = [1.0, -0.1, 0.0, 1.0]
+    assert(core.length(diffuse.shade_probe(&world, &mut samples, &sky).irradiance[3]) == 0.0)
+    wall.m[12] = -1000.0
+    motion := relocate(&mut world, 2, &wall)
+    work := diffuse.repair_probe(&world, &mut samples, &[motion], &sky)
+    assert(work.changed && work.shadows > 0 && work.rays < diffuse.rays_per_probe(.Two) / 2)
+    repaired := diffuse.shade_probe(&world, &mut samples, &sky)
+    assert(repaired.irradiance[3].x > 0.005)
+    exact_probe(&repaired, &solve(&world, &sky, .Two))
+}
