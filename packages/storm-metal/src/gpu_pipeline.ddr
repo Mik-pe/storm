@@ -1,0 +1,200 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import .device
+import .enums
+import .gpu_reflection
+import .objc
+import .resource_id
+
+pub const VERTEX_STREAM: u64 = 30
+
+pub struct Raster {
+    id: i64, state: ptr, cull: enums.CullMode, depth: gfx.PipelineDepth,
+    outputs: gfx.ColorOutputs, stride: i32, vertex_bytes: i32, resources: gfx.BindingLayout,
+}
+
+pub struct Compute {
+    id: i64, state: ptr, local: [i32; 3], resources: gfx.BindingLayout,
+}
+
+unsafe fn binding_layout(rt: &objc.Runtime, state: ptr, resources: &[]shaders.Resource) -> Result<gfx.BindingLayout, string> {
+    match gfx.binding_layout(resources) {
+        .Ok(layout) => .Ok(layout),
+        .Err(reason) => { rt.release(state); .Err(reason) },
+    }
+}
+
+unsafe fn set_vertex_layout(rt: &objc.Runtime, descriptor: ptr, spec: &gfx.VertexLayout) {
+    if spec.attributes.len == 0 { return }
+    layout := objc.make(rt, rt.cls.mtl_vertex_descriptor)
+    defer { rt.release(layout) }
+    attributes := objc.send(rt, layout, rt.sel.attributes)
+    for attr in spec.attributes {
+        native := device.attachment(rt, attributes, u64(attr.location))
+        format: enums.VertexFormat = match attr.components { 1 => .Float, 2 => .Float2, 3 => .Float3, _ => .Float4 }
+        objc.tell_number(rt, native, rt.sel.set_format, enums.vertex_format(format))
+        objc.tell_number(rt, native, rt.sel.set_offset, u64(attr.offset))
+        objc.tell_number(rt, native, rt.sel.set_buffer_index, VERTEX_STREAM)
+    }
+    rows := device.attachment(rt, objc.send(rt, layout, rt.sel.layouts), VERTEX_STREAM)
+    objc.tell_number(rt, rows, rt.sel.set_stride, u64(spec.stride))
+    objc.tell_number(rt, rows, rt.sel.set_step_function, enums.vertex_step_function(.PerVertex))
+    objc.tell_to(rt, descriptor, rt.sel.set_vertex_descriptor, layout)
+}
+
+unsafe fn set_color(rt: &objc.Runtime, attachments: ptr, index: u64, format: enums.PixelFormat, blend: bool) {
+    native := device.attachment(rt, attachments, index)
+    objc.tell_number(rt, native, rt.sel.set_pixel_format, enums.pixel_format(format))
+    if blend { device.alpha_over(rt, native) }
+}
+
+unsafe fn raster_state(rt: &objc.Runtime, gpu: ptr, spec: &gfx.RasterDesc, code: &shaders.Graphics,
+    resources: &mut []shaders.Resource) -> Result<ptr, string> {
+    vertex := device.shader_library(rt, gpu, code.vertex.source)?
+    defer { rt.release(vertex) }
+    fragment := device.shader_library(rt, gpu, code.fragment.source)?
+    defer { rt.release(fragment) }
+    descriptor := objc.make(rt, rt.cls.mtl_render_pipeline_descriptor)
+    defer { rt.release(descriptor) }
+    device.fill_functions(rt, descriptor, vertex, fragment, "storm_vertex", "storm_fragment")?
+    set_vertex_layout(rt, descriptor, &spec.vertices)
+    attachments := objc.send(rt, descriptor, rt.sel.color_attachments)
+    blend := spec.state.surface == .Blended
+    match &spec.outputs {
+        .Scene => { set_color(rt, attachments, 0, .BGRA8Unorm, blend) },
+        .Attachments(colors) => {
+            for i in 0..colors.len {
+                format: enums.PixelFormat = if colors[i] == .Srgb { .RGBA8Unorm_sRGB } else { .RGBA8Unorm }
+                set_color(rt, attachments, u64(i), format, blend)
+            }
+        },
+    }
+    objc.tell_number(rt, descriptor, rt.sel.set_depth_format, enums.pixel_format(.Depth32Float))
+    create: extern fn(ptr, ptr, ptr, u64, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+    selector := objc.selector(rt, c"newRenderPipelineStateWithDescriptor:options:reflection:error:")
+    mut reflection: ptr = ptr(0)
+    mut error: ptr = ptr(0)
+    state := create(gpu, selector, descriptor, enums.pipeline_option(.BindingAndBufferInfo), addr(&mut reflection), addr(&mut error))
+    if state == ptr(0) { return .Err("raster pipeline creation failed: " + device.reason(rt, error)) }
+    match gpu_reflection.raster(rt, reflection, VERTEX_STREAM, spec.vertices.stride, resources) {
+        .Ok => .Ok(state),
+        .Err(reason) => { rt.release(state); .Err(reason) },
+    }
+}
+
+pub unsafe fn create_raster(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Raster, spec: &gfx.RasterDesc,
+    code: &shaders.Graphics) -> Result<gfx.RasterPipeline, string> {
+    shaders.validate_graphics(code)?
+    gfx.validate_raster(spec, code)?
+    mut slot := 0
+    while slot < pipelines.len && pipelines[slot].id != 0 { slot += 1 }
+    if slot == resource_id.CAPACITY { return .Err("the raster pipeline table is full") }
+    id := resource_id.issue(slot)?
+    pool := rt.poolPush()
+    defer { rt.poolPop(pool) }
+    mut resources := code.resources.clone()
+    state := raster_state(rt, gpu, spec, code, &mut resources)?
+    layout := binding_layout(rt, state, &resources)?
+    cull: enums.CullMode = match spec.state.cull { .None => .None, .Front => .Front, .Back => .Back }
+    mut last_byte := 0
+    for attr in spec.vertices.attributes {
+        end := attr.offset + attr.components * 4
+        if end > last_byte { last_byte = end }
+    }
+    pipeline := Raster {
+        id: id, state: state, cull: cull, depth: spec.state.depth, outputs: spec.outputs.clone(),
+        stride: spec.vertices.stride, vertex_bytes: last_byte, resources: layout,
+    }
+    if slot == pipelines.len { pipelines.push(move pipeline) } else { pipelines[slot] = move pipeline }
+    .Ok(gfx.RasterPipeline { id: id })
+}
+
+pub fn raster_slot(pipelines: &[]Raster, handle: gfx.RasterPipeline) -> Result<i32, string> {
+    slot := resource_id.index(handle.id)
+    if handle.id <= 0 || slot < 0 || slot >= pipelines.len || pipelines[slot].id != handle.id {
+        return .Err("invalid, expired, or foreign raster pipeline")
+    }
+    .Ok(slot)
+}
+
+pub unsafe fn release_raster(rt: &objc.Runtime, pipelines: &mut []Raster, handle: gfx.RasterPipeline) -> Result<(), string> {
+    slot := raster_slot(&pipelines, handle)?
+    rt.release(pipelines[slot].state)
+    pipelines[slot] = Raster {
+        id: 0, state: ptr(0), cull: .None, depth: .Off, outputs: .Scene, stride: 0, vertex_bytes: 0, resources: zeroed(),
+    }
+    .Ok
+}
+
+unsafe fn compute_state(rt: &objc.Runtime, gpu: ptr, code: &shaders.Compute,
+    resources: &mut []shaders.Resource) -> Result<ptr, string> {
+    library := device.shader_library(rt, gpu, code.compute.source)?
+    defer { rt.release(library) }
+    function := objc.send_to(rt, library, rt.sel.new_function, objc.nsstring(rt, "storm_compute"))
+    if function == ptr(0) { return .Err("the shader has no function storm_compute") }
+    defer { rt.release(function) }
+    if objc.number(rt, function, objc.selector(rt, c"functionType")) != enums.function_type(.Kernel) {
+        return .Err("the shader function storm_compute has the wrong stage")
+    }
+    create: extern fn(ptr, ptr, ptr, u64, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+    selector := objc.selector(rt, c"newComputePipelineStateWithFunction:options:reflection:error:")
+    mut reflection: ptr = ptr(0)
+    mut error: ptr = ptr(0)
+    state := create(gpu, selector, function, enums.pipeline_option(.BindingAndBufferInfo), addr(&mut reflection), addr(&mut error))
+    if state == ptr(0) { return .Err("compute pipeline creation failed: " + device.reason(rt, error)) }
+    limit := objc.number(rt, state, objc.selector(rt, c"maxTotalThreadsPerThreadgroup"))
+    threads := u64(code.local_size[0]) * u64(code.local_size[1]) * u64(code.local_size[2])
+    if threads > limit {
+        rt.release(state)
+        return .Err("compute local size exceeds the device's threadgroup limit")
+    }
+    match gpu_reflection.compute(rt, reflection, resources) {
+        .Ok => .Ok(state),
+        .Err(reason) => { rt.release(state); .Err(reason) },
+    }
+}
+
+pub unsafe fn create_compute(rt: &objc.Runtime, gpu: ptr, pipelines: &mut []Compute,
+    code: &shaders.Compute) -> Result<gfx.ComputePipeline, string> {
+    shaders.validate_compute(code)?
+    mut slot := 0
+    while slot < pipelines.len && pipelines[slot].id != 0 { slot += 1 }
+    if slot == resource_id.CAPACITY { return .Err("the compute pipeline table is full") }
+    id := resource_id.issue(slot)?
+    pool := rt.poolPush()
+    defer { rt.poolPop(pool) }
+    mut resources := code.resources.clone()
+    state := compute_state(rt, gpu, code, &mut resources)?
+    layout := binding_layout(rt, state, &resources)?
+    pipeline := Compute { id: id, state: state, local: code.local_size.clone(), resources: layout }
+    if slot == pipelines.len { pipelines.push(move pipeline) } else { pipelines[slot] = move pipeline }
+    .Ok(gfx.ComputePipeline { id: id })
+}
+
+pub fn compute_slot(pipelines: &[]Compute, handle: gfx.ComputePipeline) -> Result<i32, string> {
+    slot := resource_id.index(handle.id)
+    if handle.id <= 0 || slot < 0 || slot >= pipelines.len || pipelines[slot].id != handle.id {
+        return .Err("invalid, expired, or foreign compute pipeline")
+    }
+    .Ok(slot)
+}
+
+pub unsafe fn release_compute(rt: &objc.Runtime, pipelines: &mut []Compute, handle: gfx.ComputePipeline) -> Result<(), string> {
+    slot := compute_slot(&pipelines, handle)?
+    rt.release(pipelines[slot].state)
+    pipelines[slot] = Compute { id: 0, state: ptr(0), local: [0; 3], resources: zeroed() }
+    .Ok
+}
+
+pub unsafe fn destroy(rt: &objc.Runtime, rasters: &mut []Raster, computes: &mut []Compute) {
+    for i in 0..rasters.len {
+        if rasters[i].id != 0 { rt.release(rasters[i].state) }
+    }
+    for i in 0..computes.len {
+        if computes[i].id != 0 { rt.release(computes[i].state) }
+    }
+    rasters.clear()
+    computes.clear()
+}

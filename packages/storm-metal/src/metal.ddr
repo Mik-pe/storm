@@ -28,6 +28,10 @@ import .appkit as appkit
 import .capture as capture
 import .device as device
 import .geometry
+import .gpu_bindings
+import .gpu_buffer
+import .gpu_compute
+import .gpu_pipeline
 import .enums as enums
 import .ibl as ibl
 import .objc as objc
@@ -83,6 +87,10 @@ pub struct Renderer {
     textures: []texture.Texture,
     meshes: []geometry.Mesh,
     programs: []program.Program,
+    buffers: []gpu_buffer.Buffer,
+    rasters: []gpu_pipeline.Raster,
+    computes: []gpu_pipeline.Compute,
+    binding_calls: gpu_bindings.Calls,
     // The flat normal a missing normal map binds.
     flat: texture.Flat,
     atlas: ui.Atlas,
@@ -93,6 +101,7 @@ pub struct Renderer {
     drawable: ptr,
     target: ptr,
     command_buffer: ptr,
+    compute_encoded: bool,
     submitted: [ptr; IN_FLIGHT],
     frame_slot: i32,
     encoder: ptr,
@@ -105,6 +114,7 @@ pub struct Renderer {
     bound_winding_set: bool,
     bound_depth: ptr,
     bound_scene_shadow: bool,
+    stock_resources_dirty: bool,
     // The frame's light (set_sky, once per frame), uploaded to the mesh
     // shaders when the scene pass opens — one upload per pass, not per draw.
     sky: draw_data.LightConstants,
@@ -149,14 +159,17 @@ unsafe fn empty() -> Renderer {
         shadow_sampler: ptr(0), shadow_map: ptr(0), depth_buffer: ptr(0), scene_color: ptr(0),
         environment: ibl.empty(),
         textures: [], meshes: [], programs: [],
+        buffers: [], rasters: [], computes: [], binding_calls: zeroed(),
         flat: texture.Flat { image: ptr(0), sampler: ptr(0) },
         atlas: ui.empty(),
         vertices: [no_buffer(), no_buffer()],
         pool: ptr(0), drawable: ptr(0), target: ptr(0), command_buffer: ptr(0),
+        compute_encoded: false,
         submitted: [ptr(0); IN_FLIGHT], frame_slot: 0, encoder: ptr(0),
         pass: .None, active_target: -1, target_writes: [],
         bound_pipeline: ptr(0), bound_cull: -1, bound_winding_set: false, bound_depth: ptr(0),
         bound_scene_shadow: false,
+        stock_resources_dirty: false,
         sky: draw_data.pack_light(&gfx.no_sky()),
         bound_mat_tex: [ptr(0); 5], bound_mat_samp: [ptr(0); 5],
         width: 0, height: 0, vertex_cursor: 0, frames: 0, capturing: 0, trace: 0,
@@ -183,6 +196,7 @@ unsafe fn create(runtime: objc.Runtime, title: string, width: i32, height: i32, 
     mut made := empty()
     made.objc = runtime
     made.device = chosen
+    made.binding_calls = gpu_bindings.calls(&runtime)
     outcome := prepare(&mut made, title, width, height, target)
     if outcome.is_err() {
         destroy(&mut made)
@@ -390,6 +404,7 @@ unsafe fn release_recording(r: &mut Renderer) {
     r.drawable = ptr(0)
     r.target = ptr(0)
     r.command_buffer = ptr(0)
+    r.compute_encoded = false
     r.encoder = ptr(0)
     r.pass = .None
     reset_pass_state(&mut r)
@@ -473,18 +488,34 @@ unsafe fn color_pass(r: &mut Renderer, target: ptr, which: Pass) -> Result<(), s
 }
 
 unsafe fn record_target(r: &mut Renderer, handle: gfx.RenderTarget, color: [f32; 4]) -> Result<(), string> {
+    clears: [[f32; 4]; 1] = [color]
+    record_target_colors(&mut r, handle, &clears, true)
+}
+
+unsafe fn active_legacy_target(r: &Renderer) -> bool {
+    r.active_target >= 0 && r.textures[r.active_target].target.colour != ptr(0)
+}
+
+unsafe fn record_target_colors(r: &mut Renderer, handle: gfx.RenderTarget, colors: &[][f32; 4], legacy: bool) -> Result<(), string> {
     if r.command_buffer == ptr(0) || r.pass != .None { return .Err("begin target requires a frame before its scene pass") }
-    gfx.validate_target_clear(color)?
-    slot := texture.target_slot(&r.textures, handle.id)?
+    slot := texture.target_slot_for(&r.textures, handle.id, legacy)?
     target := &r.textures[slot].target
     if target.pending { return .Err("a render target can be written once per frame") }
+    gfx.validate_color_clears(target.count, colors)?
     width := target.width
     height := target.height
-    clear := records.ClearColor { red: f64(color[0]), green: f64(color[1]), blue: f64(color[2]), alpha: f64(color[3]) }
-    descriptor := pass.descriptor(&r.objc, target.colour, 0, 0, target.depth, false, clear)
+    descriptor := if legacy {
+        color := colors[0]
+        clear := records.ClearColor { red: f64(color[0]), green: f64(color[1]), blue: f64(color[2]), alpha: f64(color[3]) }
+        pass.descriptor(&r.objc, target.colour, 0, 0, target.depth, false, clear)
+    } else {
+        mut views: [ptr; 4] = [ptr(0), ptr(0), ptr(0), ptr(0)]
+        for color in 0..target.count { views[color] = r.textures[target.members[color]].image }
+        pass.descriptor_colors(&r.objc, &views, colors, target.depth)
+    }
     open_pass(&mut r, descriptor, width, height, r.depth_off, .Target)?
     r.active_target = slot
-    bind_scene_light_and_env(&mut r)
+    if legacy { bind_scene_light_and_env(&mut r) }
     .Ok
 }
 
@@ -533,14 +564,14 @@ unsafe fn use_pipeline(r: &mut Renderer, state: ptr, cull: enums.CullMode, depth
     if r.bound_pipeline != state {
         objc.tell_to(&r.objc, r.encoder, r.objc.sel.set_pipeline, state)
         r.bound_pipeline = state
-        if r.bound_cull != i32(cull) {
-            objc.tell_number(&r.objc, r.encoder, r.objc.sel.set_cull_mode, enums.cull_mode(cull))
-            r.bound_cull = i32(cull)
-        }
-        if !r.bound_winding_set {
-            objc.tell_number(&r.objc, r.encoder, r.objc.sel.set_winding, enums.winding(.CounterClockwise))
-            r.bound_winding_set = true
-        }
+    }
+    if r.bound_cull != i32(cull) {
+        objc.tell_number(&r.objc, r.encoder, r.objc.sel.set_cull_mode, enums.cull_mode(cull))
+        r.bound_cull = i32(cull)
+    }
+    if !r.bound_winding_set {
+        objc.tell_number(&r.objc, r.encoder, r.objc.sel.set_winding, enums.winding(.CounterClockwise))
+        r.bound_winding_set = true
     }
     if r.bound_depth != depth {
         objc.tell_to(&r.objc, r.encoder, r.objc.sel.set_depth_state, depth)
@@ -550,6 +581,7 @@ unsafe fn use_pipeline(r: &mut Renderer, state: ptr, cull: enums.CullMode, depth
 
 unsafe fn record_sky(r: &mut Renderer, inv_view_projection: &[f32; 16]) -> Result<(), string> {
     require_scene(&r)?
+    if r.pass == .Target && !active_legacy_target(&r) { return .Err("the scene sky requires a scene color target") }
     use_pipeline(&mut r, r.sky_pipeline.state, r.sky_pipeline.cull, r.depth_off)
     push := draw_data.pack_sky(inv_view_projection, &r.sky)
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.SKY_BYTES), 0)
@@ -568,6 +600,7 @@ unsafe fn bind_scene_light_and_env(r: &mut Renderer) {
     pass.fragment_texture(&r.objc, r.encoder, r.environment.irradiance, 2)
     pass.fragment_texture(&r.objc, r.encoder, r.environment.brdf, 3)
     pass.fragment_sampler(&r.objc, r.encoder, r.environment.sampler, 1)
+    r.stock_resources_dirty = false
 }
 
 unsafe fn bind_scene_shadow(r: &mut Renderer) {
@@ -604,6 +637,7 @@ unsafe fn bind_material_textures(r: &mut Renderer, textures: &gfx.Textures) {
 
 unsafe fn mesh_ready(r: &Renderer, draw: &gfx.MeshDraw) -> Result<(), string> {
     require_scene(r)?
+    if r.pass == .Target && !active_legacy_target(r) { return .Err("the scene material requires a scene color target") }
     textures := &draw.material.textures
     for id in [textures.base.id, textures.metallic_roughness.id, textures.normal.id, textures.occlusion.id, textures.emissive.id] {
         if id != 0 && !texture.sampleable(&r.textures, id, r.active_target) { return .Err("the mesh texture is unavailable for sampling") }
@@ -621,6 +655,7 @@ unsafe fn mesh_material(r: &mut Renderer, draw: &gfx.MeshDraw) {
     push := draw_data.pack_mesh(draw, textures.normal.id != 0)
     pass.vertex_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
     pass.fragment_bytes(&r.objc, r.encoder, addr(&push), u64(draw_data.MESH_BYTES), 1)
+    if r.stock_resources_dirty { bind_scene_light_and_env(&mut r) }
     bind_scene_shadow(&mut r)
     bind_material_textures(&mut r, textures)
 }
@@ -643,6 +678,7 @@ unsafe fn record_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, draw: &g
 
 unsafe fn check_program(r: &Renderer, draw: &gfx.PipelineDraw) -> Result<program.Program, string> {
     require_scene(&r)?
+    if r.pass == .Target && !active_legacy_target(r) { return .Err("this pipeline requires a scene color target") }
     id := draw.pipeline.id
     if !program.live(&r.programs, id) { return .Err("invalid or expired pipeline handle") }
     texture_id := draw.texture.id
@@ -679,6 +715,75 @@ unsafe fn record_program_geometry(r: &mut Renderer, handle: gfx.GeometryHandle, 
     mesh := geometry.get(&r.meshes, handle)?
     bind_program(&mut r, &selected, draw)
     geometry.record(&r.objc, r.encoder, &mesh, program_bindings.VERTEX_STREAM_SLOT)
+    .Ok
+}
+
+unsafe fn outputs_match(r: &Renderer, required: &gfx.ColorOutputs) -> bool {
+    legacy := r.active_target < 0 || active_legacy_target(r)
+    match required {
+        .Scene => legacy,
+        .Attachments(expected) => {
+            if legacy { return false }
+            target := &r.textures[r.active_target].target
+            if expected.len != target.count { return false }
+            for i in 0..target.count { if expected[i] != target.formats[i] { return false } }
+            true
+        },
+    }
+}
+
+unsafe fn record_raster(r: &mut Renderer, draw: &gfx.RasterDraw) -> Result<(), string> {
+    require_scene(&r)?
+    if draw.first < 0 || draw.count <= 0 || draw.count % 3 != 0 {
+        return .Err("raster draw requires a nonempty triangle range")
+    }
+    slot := gpu_pipeline.raster_slot(&r.rasters, draw.pipeline)?
+    pipeline := &r.rasters[slot]
+    if !outputs_match(&r, &pipeline.outputs) { return .Err("raster pipeline outputs do not match the color pass") }
+    bindings := gpu_bindings.resolve(&r.buffers, &r.textures, r.active_target, &pipeline.resources, &draw.bindings)?
+    state := pipeline.state
+    cull := pipeline.cull
+    depth := match pipeline.depth { .Off => r.depth_off, .Read => r.depth_test, .Write => r.depth_write }
+    end := i64(draw.first) + i64(draw.count)
+    index := match draw.indices {
+        .None => ptr(0),
+        .Some(handle) => {
+            buffer := gpu_buffer.require(&r.buffers, handle)?
+            if !buffer.spec.usage.index || end * 4 > i64(buffer.spec.size) { return .Err("raster index range is outside its index buffer") }
+            buffer.native.handle
+        },
+    }
+    vertex := if pipeline.stride == 0 {
+        if draw.vertices.id != 0 { return .Err("a raster pipeline without inputs requires an empty vertex handle") }
+        ptr(0)
+    } else {
+        buffer := gpu_buffer.require(&r.buffers, draw.vertices)?
+        mut last := i64(pipeline.vertex_bytes)
+        if index == ptr(0) { last += (end - 1) * i64(pipeline.stride) }
+        if !buffer.spec.usage.vertex || last > i64(buffer.spec.size) { return .Err("raster vertex range is outside its vertex buffer") }
+        buffer.native.handle
+    }
+    use_pipeline(&mut r, state, cull, depth)
+    if vertex != ptr(0) { pass.vertex_buffer(&r.objc, r.encoder, vertex, 0, gpu_pipeline.VERTEX_STREAM) }
+    gpu_bindings.render(&r.objc, r.encoder, &r.binding_calls, &bindings)
+    if index == ptr(0) { pass.triangle_range(&r.objc, r.encoder, u64(draw.first), u64(draw.count)) }
+    else { pass.indexed_triangles(&r.objc, r.encoder, index, u64(draw.first) * 4, u64(draw.count)) }
+    if !r.stock_resources_dirty {
+        r.bound_scene_shadow = false
+        r.bound_mat_tex = [ptr(0); 5]
+        r.bound_mat_samp = [ptr(0); 5]
+        r.stock_resources_dirty = true
+    }
+    .Ok
+}
+
+unsafe fn record_dispatch(r: &mut Renderer, handle: gfx.ComputePipeline, groups: [i32; 3], supplied: &[]gfx.Binding) -> Result<(), string> {
+    if r.command_buffer == ptr(0) || r.pass != .None { return .Err("compute dispatch requires a frame outside a render pass") }
+    slot := gpu_pipeline.compute_slot(&r.computes, handle)?
+    pipeline := &r.computes[slot]
+    bindings := gpu_bindings.resolve(&r.buffers, &r.textures, -1, &pipeline.resources, supplied)?
+    gpu_compute.dispatch(&r.objc, r.command_buffer, pipeline, groups, &r.binding_calls, &bindings)?
+    r.compute_encoded = true
     .Ok
 }
 
@@ -729,11 +834,12 @@ unsafe fn read_pixels(r: &mut Renderer) -> Result<(), string> {
 }
 
 // Show the frame, or keep its pixels when it is a capture.
-unsafe fn finish(r: &mut Renderer) -> Result<(), string> {
-    if r.capturing == 0 && r.drawable != ptr(0) { objc.tell_to(&r.objc, r.command_buffer, r.objc.sel.present_drawable, r.drawable) }
+unsafe fn finish(r: &mut Renderer, color: bool) -> Result<(), string> {
+    if color && r.capturing == 0 && r.drawable != ptr(0) { objc.tell_to(&r.objc, r.command_buffer, r.objc.sel.present_drawable, r.drawable) }
     slot := r.frame_slot
     r.submitted[slot] = objc.send(&r.objc, r.command_buffer, r.objc.sel.retain)
     objc.tell(&r.objc, r.command_buffer, r.objc.sel.commit)
+    if !color { return .Ok }
     if r.capturing == 1 {
         retire_slot(&mut r, slot)?
         return read_pixels(&mut r)
@@ -755,15 +861,17 @@ unsafe fn cancel_recording(r: &mut Renderer) {
 
 unsafe fn record_end(r: &mut Renderer) -> Result<i64, string> {
     if r.pool == ptr(0) { return .Err("end without begin") }
-    if r.pass != .Main && r.pass != .Composite {
+    color := r.pass == .Main || r.pass == .Composite
+    if !color && !(r.pass == .None && r.compute_encoded) {
         reason := if r.pass == .FilteredScene { "the filtered scene was never composited" } else { "end requires a finished scene" }
         cancel_recording(&mut r)
         return .Err(reason)
     }
-    record_end_pass(&mut r)?
-    outcome := finish(&mut r)
+    if color { record_end_pass(&mut r)? }
+    outcome := finish(&mut r, color)
     if outcome.is_ok() { settle_target_writes(&mut r, true) }
-    cancel_recording(&mut r)
+    if color { cancel_recording(&mut r) }
+    else { release_recording(&mut r) }
     r.frame_slot = (r.frame_slot + 1) % IN_FLIGHT
     outcome?
     r.frames = r.frames + 1
@@ -779,6 +887,8 @@ unsafe fn destroy(r: &mut Renderer) {
     geometry.destroy(&r.objc, &mut r.meshes)
     texture.destroy(&r.objc, &mut r.textures)
     program.destroy(&r.objc, &mut r.programs)
+    gpu_buffer.destroy(&r.objc, &mut r.buffers)
+    gpu_pipeline.destroy(&r.objc, &mut r.rasters, &mut r.computes)
     texture.destroy_flat(&r.objc, &mut r.flat)
     ui.destroy(&r.objc, &mut r.atlas)
     ibl.destroy(&r.objc, &mut r.environment)
@@ -843,6 +953,60 @@ impl gfx.FrameSource for Renderer {
 }
 
 impl gfx.Device for Renderer {
+    fn create_buffer(&mut self, desc: &gfx.BufferDesc, data: &[]u8) -> Result<gfx.Buffer, string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("create GPU buffers between frames") }
+            gpu_buffer.create(&self.objc, self.device, &mut self.buffers, desc, data)
+        }
+    }
+
+    fn write_buffer(&mut self, handle: gfx.Buffer, offset: i32, data: &[]u8) -> Result<(), string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("write GPU buffers between frames") }
+            buffer := gpu_buffer.require(&self.buffers, handle)?
+            gfx.validate_buffer_range(buffer.spec.size, offset, data.len)?
+            retire_all(&mut self)?
+            device.write_buffer(&buffer.native, u64(offset), data)
+        }
+    }
+
+    fn read_buffer(&mut self, handle: gfx.Buffer) -> Result<[]u8, string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("read GPU buffers between frames") }
+            buffer := gpu_buffer.require(&self.buffers, handle)?
+            retire_all(&mut self)?
+            device.read_buffer(&buffer.native, 0, buffer.spec.size)
+        }
+    }
+
+    fn release_buffer(&mut self, handle: gfx.Buffer) -> Result<(), string> {
+        unsafe { gpu_buffer.release(&self.objc, &mut self.buffers, handle) }
+    }
+
+    fn create_raster_pipeline(&mut self, desc: &gfx.RasterDesc, code: &shaders.Graphics) -> Result<gfx.RasterPipeline, string> {
+        unsafe { gpu_pipeline.create_raster(&self.objc, self.device, &mut self.rasters, desc, code) }
+    }
+
+    fn release_raster_pipeline(&mut self, handle: gfx.RasterPipeline) -> Result<(), string> {
+        unsafe { gpu_pipeline.release_raster(&self.objc, &mut self.rasters, handle) }
+    }
+
+    fn draw_raster(&mut self, draw: &gfx.RasterDraw) -> Result<(), string> {
+        unsafe { record_raster(&mut self, draw) }
+    }
+
+    fn create_compute_pipeline(&mut self, code: &shaders.Compute) -> Result<gfx.ComputePipeline, string> {
+        unsafe { gpu_pipeline.create_compute(&self.objc, self.device, &mut self.computes, code) }
+    }
+
+    fn release_compute_pipeline(&mut self, handle: gfx.ComputePipeline) -> Result<(), string> {
+        unsafe { gpu_pipeline.release_compute(&self.objc, &mut self.computes, handle) }
+    }
+
+    fn dispatch(&mut self, handle: gfx.ComputePipeline, groups: [i32; 3], bindings: &[]gfx.Binding) -> Result<(), string> {
+        unsafe { record_dispatch(&mut self, handle, groups, bindings) }
+    }
+
     fn features(&self) -> gfx.Features { gfx.full_features() }
 
     fn device_name(&self) -> string {
@@ -1012,11 +1176,31 @@ impl gfx.Device for Renderer {
     }
 
     fn target_texture(&self, target: gfx.RenderTarget) -> Result<gfx.Texture, string> {
+        unsafe { texture.color_texture(&self.textures, target.id, 0, self.active_target, true) }
+    }
+
+    fn create_color_target(&mut self, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
         unsafe {
-            _ := texture.target_slot(&self.textures, target.id)?
-            if !texture.sampleable(&self.textures, target.id, self.active_target) { return .Err("the render target is unavailable for sampling") }
-            .Ok(gfx.Texture { id: target.id })
+            if self.pool != ptr(0) { return .Err("create render targets outside a frame") }
+            gfx.validate_color_target(desc)?
+            texture.replace_color_target(&self.objc, self.device, &mut self.textures, desc, .None)
         }
+    }
+
+    fn resize_color_target(&mut self, target: gfx.RenderTarget, desc: &gfx.ColorTargetDesc) -> Result<gfx.RenderTarget, string> {
+        unsafe {
+            if self.pool != ptr(0) { return .Err("resize render targets outside a frame") }
+            gfx.validate_color_target(desc)?
+            texture.replace_color_target(&self.objc, self.device, &mut self.textures, desc, .Some(target))
+        }
+    }
+
+    fn begin_color_target(&mut self, target: gfx.RenderTarget, clears: &[][f32; 4]) -> Result<(), string> {
+        unsafe { record_target_colors(&mut self, target, clears, false) }
+    }
+
+    fn color_texture(&self, target: gfx.RenderTarget, attachment: i32) -> Result<gfx.Texture, string> {
+        unsafe { texture.color_texture(&self.textures, target.id, attachment, self.active_target, false) }
     }
 
     fn supports_pipelines(&self) -> bool { true }

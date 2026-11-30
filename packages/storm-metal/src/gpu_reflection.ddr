@@ -1,0 +1,92 @@
+capability unsafe
+
+import gfx.shaders
+import .enums
+import .objc
+
+enum Stage { Vertex, Fragment, Compute }
+
+pub unsafe fn raster(rt: &objc.Runtime, reflection: ptr, vertex_stream: u64, stride: i32,
+    resources: &mut []shaders.Resource) -> Result<(), string> {
+    check_stage(rt, reflection, .Vertex, vertex_stream, stride, &mut resources)?
+    check_stage(rt, reflection, .Fragment, vertex_stream, 0, resources)
+}
+
+pub unsafe fn compute(rt: &objc.Runtime, reflection: ptr, resources: &mut []shaders.Resource) -> Result<(), string> {
+    check_stage(rt, reflection, .Compute, 0, 0, resources)
+}
+
+unsafe fn check_stage(rt: &objc.Runtime, reflection: ptr, stage: Stage, vertex_stream: u64, stride: i32,
+    resources: &mut []shaders.Resource) -> Result<(), string> {
+    if reflection == ptr(0) { return .Err("Metal did not report the shader bindings") }
+    selector := match stage {
+        .Vertex => objc.selector(rt, c"vertexBindings"),
+        .Fragment => objc.selector(rt, c"fragmentBindings"),
+        .Compute => objc.selector(rt, c"bindings"),
+    }
+    responds: extern fn(ptr, ptr, ptr) -> u8 = ffi_fn(rt.msgSend)
+    modern := responds(reflection, rt.sel.responds_to_selector, selector) != 0
+    legacy := match stage {
+        .Vertex => objc.selector(rt, c"vertexArguments"),
+        .Fragment => objc.selector(rt, c"fragmentArguments"),
+        .Compute => objc.selector(rt, c"arguments"),
+    }
+    list := objc.send(rt, reflection, if modern { selector } else { legacy })
+    count := objc.number(rt, list, objc.selector(rt, c"count"))
+    active := if modern { objc.selector(rt, c"isUsed") } else { objc.selector(rt, c"isActive") }
+    argument := objc.selector(rt, c"isArgument")
+    get := rt.send1_u64
+    mut i: u64 = 0
+    while i < count {
+        item := get(list, rt.sel.object_at, i)
+        if objc.flag(rt, item, active) && (!modern || objc.flag(rt, item, argument)) {
+            check_resource(rt, item, stage, !modern && stage == .Vertex, vertex_stream, stride, &mut resources)?
+        }
+        i += 1
+    }
+    .Ok
+}
+
+fn visible(resource: &shaders.Resource, stage: Stage) -> bool {
+    match stage { .Vertex => resource.vertex, .Fragment => resource.fragment, .Compute => resource.compute }
+}
+
+unsafe fn check_resource(rt: &objc.Runtime, native: ptr, stage: Stage, legacy_vertex: bool, vertex_stream: u64,
+    stride: i32, resources: &mut []shaders.Resource) -> Result<(), string> {
+    binding := objc.number(rt, native, objc.selector(rt, c"index"))
+    kind := objc.number(rt, native, objc.selector(rt, c"type"))
+    readonly := objc.number(rt, native, objc.selector(rt, c"access")) == enums.binding_access(.ReadOnly)
+    buffer := kind == enums.binding_type(.Buffer)
+    size := if buffer { objc.number(rt, native, objc.selector(rt, c"bufferDataSize")) } else { u64(0) }
+    if legacy_vertex && buffer && binding == vertex_stream && readonly && stride > 0 && size <= u64(stride) {
+        name := objc.text(rt, objc.send(rt, native, rt.sel.name))
+        if name == "vertexBuffer.0" { return .Ok }
+    }
+    for i in 0..resources.len {
+        if binding != u64(resources[i].binding) || !visible(&resources[i], stage) { continue }
+        if resources[i].kind == .SampledImage {
+            if kind == enums.binding_type(.Sampler) { return .Ok }
+            if kind == enums.binding_type(.Texture) && readonly && sampled_color(rt, native) { return .Ok }
+        } else if buffer && size <= 2147483647 {
+            // SPIRV-Cross uses device references for compute SSBOs even
+            // when SPIR-V declares them read-only. Verified SPIR-V metadata
+            // still controls writable-alias validation. The Metal compiler's
+            // formal type can require extra tail padding or an array element.
+            if readonly || (resources[i].kind == .StorageBuffer && stage == .Compute) {
+                if i32(size) > resources[i].min_bytes { resources[i].min_bytes = i32(size) }
+                return .Ok
+            }
+        }
+        return .Err("Metal shader uses an incompatible resource at binding " + binding.str())
+    }
+    .Err("Metal shader uses a resource outside its declared layout at binding " + binding.str())
+}
+
+unsafe fn sampled_color(rt: &objc.Runtime, native: ptr) -> bool {
+    format := objc.number(rt, native, objc.selector(rt, c"textureType"))
+    data := objc.number(rt, native, objc.selector(rt, c"textureDataType"))
+    depth := objc.flag(rt, native, objc.selector(rt, c"isDepthTexture"))
+    length := objc.number(rt, native, objc.selector(rt, c"arrayLength"))
+    format == enums.texture_type(.Type2D) && !depth && length == 1 &&
+        (data == enums.data_type(.Float) || data == enums.data_type(.Half))
+}

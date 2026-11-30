@@ -1,0 +1,100 @@
+capability unsafe
+
+import gfx
+import gfx.shaders
+import .gpu_buffer
+import .objc
+import .pass
+import .texture
+
+struct Binding {
+    spec: shaders.Resource,
+    buffer: ptr,
+    image: ptr,
+    sampler: ptr,
+}
+
+pub struct Bindings { count: i32, items: [Binding; shaders.MAX_BINDINGS] }
+
+pub struct Calls {
+    fragment_buffer: ptr,
+    vertex_image: ptr,
+    vertex_sampler: ptr,
+    compute_buffer: ptr,
+    compute_image: ptr,
+    compute_sampler: ptr,
+}
+
+pub unsafe fn calls(rt: &objc.Runtime) -> Calls {
+    Calls {
+        fragment_buffer: objc.selector(rt, c"setFragmentBuffer:offset:atIndex:"),
+        vertex_image: objc.selector(rt, c"setVertexTexture:atIndex:"),
+        vertex_sampler: objc.selector(rt, c"setVertexSamplerState:atIndex:"),
+        compute_buffer: objc.selector(rt, c"setBuffer:offset:atIndex:"),
+        compute_image: objc.selector(rt, c"setTexture:atIndex:"),
+        compute_sampler: objc.selector(rt, c"setSamplerState:atIndex:"),
+    }
+}
+
+pub unsafe fn resolve(buffers: &[]gpu_buffer.Buffer, textures: &[]texture.Texture, active_target: i32,
+    expected: &gfx.BindingLayout, supplied: &[]gfx.Binding) -> Result<Bindings, string> {
+    gfx.validate_binding_layout(expected, supplied)?
+    mut by_slot: [i32; shaders.MAX_BINDINGS] = [0; shaders.MAX_BINDINGS]
+    for i in 0..supplied.len { by_slot[supplied[i].binding] = i }
+    mut bound: Bindings = zeroed()
+    bound.count = expected.count
+    for i in 0..expected.count {
+        wanted := expected.resources[i]
+        match supplied[by_slot[wanted.binding]].resource {
+            .Buffer(handle) => {
+                buffer := gpu_buffer.require(buffers, handle)?
+                gfx.validate_bound_buffer(&wanted, &buffer.spec)?
+                bound.items[i] = Binding { spec: wanted, buffer: buffer.native.handle, image: ptr(0), sampler: ptr(0) }
+            },
+            .Texture(handle) => {
+                if !texture.sampleable(textures, handle.id, active_target) { return .Err("the shader texture is unavailable for sampling") }
+                image := texture.image_of(textures, handle.id)
+                sampler := texture.sampler_of(textures, handle.id)
+                bound.items[i] = Binding { spec: wanted, buffer: ptr(0), image: image, sampler: sampler }
+            },
+        }
+    }
+    .Ok(bound)
+}
+
+pub unsafe fn render(rt: &objc.Runtime, encoder: ptr, calls: &Calls, bindings: &Bindings) {
+    set_buffer := rt.set_ptr_u64_u64
+    set_object := rt.set_ptr_u64
+    for i in 0..bindings.count {
+        bound := &bindings.items[i]
+        slot := u64(bound.spec.binding)
+        if bound.spec.vertex {
+            if bound.buffer != ptr(0) { pass.vertex_buffer(rt, encoder, bound.buffer, 0, slot) }
+            else {
+                set_object(encoder, calls.vertex_image, bound.image, slot)
+                set_object(encoder, calls.vertex_sampler, bound.sampler, slot)
+            }
+        }
+        if bound.spec.fragment {
+            if bound.buffer != ptr(0) { set_buffer(encoder, calls.fragment_buffer, bound.buffer, 0, slot) }
+            else {
+                pass.fragment_texture(rt, encoder, bound.image, slot)
+                pass.fragment_sampler(rt, encoder, bound.sampler, slot)
+            }
+        }
+    }
+}
+
+pub unsafe fn compute(rt: &objc.Runtime, encoder: ptr, calls: &Calls, bindings: &Bindings) {
+    set_buffer := rt.set_ptr_u64_u64
+    set_object := rt.set_ptr_u64
+    for i in 0..bindings.count {
+        bound := &bindings.items[i]
+        slot := u64(bound.spec.binding)
+        if bound.buffer != ptr(0) { set_buffer(encoder, calls.compute_buffer, bound.buffer, 0, slot) }
+        else {
+            set_object(encoder, calls.compute_image, bound.image, slot)
+            set_object(encoder, calls.compute_sampler, bound.sampler, slot)
+        }
+    }
+}

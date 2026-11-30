@@ -1,0 +1,57 @@
+capability unsafe
+
+import gfx
+import .device
+import .objc
+import .resource_id
+
+pub struct Buffer { id: i64, spec: gfx.BufferDesc, native: device.Buffer }
+
+fn index(buffers: &[]Buffer, handle: gfx.Buffer) -> Result<i32, string> {
+    slot := resource_id.index(handle.id)
+    if handle.id <= 0 || slot < 0 || slot >= buffers.len || buffers[slot].id != handle.id {
+        return .Err("invalid, expired, or foreign GPU buffer")
+    }
+    .Ok(slot)
+}
+
+pub fn require(buffers: &[]Buffer, handle: gfx.Buffer) -> Result<Buffer, string> {
+    slot := index(buffers, handle)?
+    .Ok(buffers[slot].clone())
+}
+
+pub unsafe fn create(rt: &objc.Runtime, gpu: ptr, buffers: &mut []Buffer, desc: &gfx.BufferDesc,
+    data: &[]u8) -> Result<gfx.Buffer, string> {
+    gfx.validate_buffer_desc(desc, data.len)?
+    if u64(desc.size) > objc.number(rt, gpu, rt.sel.max_buffer_length) {
+        return .Err("GPU buffer exceeds the device's maximum buffer length")
+    }
+    mut slot := 0
+    while slot < buffers.len && buffers[slot].id != 0 { slot += 1 }
+    if slot == resource_id.CAPACITY { return .Err("the GPU buffer table is full") }
+    id := resource_id.issue(slot)?
+    mut native := device.tracked_buffer(rt, gpu, u64(desc.size))?
+    if data.len == 0 { device.clear_buffer(&native) }
+    else {
+        match device.write_buffer(&native, 0, data) {
+            .Ok => {},
+            .Err(reason) => { device.release_buffer(rt, &mut native); return .Err(reason) },
+        }
+    }
+    entry := Buffer { id: id, spec: desc.clone(), native: native }
+    if slot == buffers.len { buffers.push(entry) } else { buffers[slot] = entry }
+    .Ok(gfx.Buffer { id: id })
+}
+
+pub unsafe fn release(rt: &objc.Runtime, buffers: &mut []Buffer, handle: gfx.Buffer) -> Result<(), string> {
+    slot := index(&buffers, handle)?
+    // An encoded command keeps its own reference until completion or cancel.
+    device.release_buffer(rt, &mut buffers[slot].native)
+    buffers[slot].id = 0
+    .Ok
+}
+
+pub unsafe fn destroy(rt: &objc.Runtime, buffers: &mut []Buffer) {
+    for i in 0..buffers.len { device.release_buffer(rt, &mut buffers[i].native) }
+    buffers.clear()
+}

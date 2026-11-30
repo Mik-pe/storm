@@ -19,14 +19,20 @@ pub const CAPACITY: i32 = 64
 
 // One uploaded texture: the Metal texture object, its sampler state, and
 // its public identity. A null image marks a freed slot.
-pub struct Texture { image: ptr, sampler: ptr, id: i64, target: Target }
+pub struct Texture { image: ptr, sampler: ptr, id: i64, owner: i32, target: Target }
 
-pub struct Target { colour: ptr, depth: ptr, width: u64, height: u64, stored: bool, pending: bool }
+pub struct Target {
+    colour: ptr, depth: ptr, width: u64, height: u64, stored: bool, pending: bool,
+    count: i32, members: [i32; 4], formats: [gfx.Encoding; 4],
+}
 
 unsafe fn empty(id: i64) -> Texture {
     Texture {
-        image: ptr(0), sampler: ptr(0), id: id,
-        target: Target { colour: ptr(0), depth: ptr(0), width: 0, height: 0, stored: false, pending: false },
+        image: ptr(0), sampler: ptr(0), id: id, owner: 0,
+        target: Target {
+            colour: ptr(0), depth: ptr(0), width: 0, height: 0, stored: false, pending: false,
+            count: 0, members: [0, 0, 0, 0], formats: [.Linear, .Linear, .Linear, .Linear],
+        },
     }
 }
 
@@ -148,26 +154,35 @@ fn install(textures: &mut []Texture, slot: i32, move made: Texture) {
 }
 
 pub unsafe fn target_slot(textures: &[]Texture, id: i64) -> Result<i32, string> {
-    if !live(textures, id) || textures[slot_of(id)].target.colour == ptr(0) { return .Err("invalid or expired render target") }
+    if !live(textures, id) || textures[slot_of(id)].target.count == 0 { return .Err("invalid or expired render target") }
     .Ok(slot_of(id))
+}
+
+pub unsafe fn target_slot_for(textures: &[]Texture, id: i64, legacy: bool) -> Result<i32, string> {
+    slot := target_slot(textures, id)?
+    if (textures[slot].target.colour != ptr(0)) != legacy { return .Err("render target was created for a different pass API") }
+    .Ok(slot)
 }
 
 pub unsafe fn sampleable(textures: &[]Texture, id: i64, active_target: i32) -> bool {
     if !live(textures, id) { return false }
-    slot := slot_of(id)
-    target := &textures[slot].target
-    slot != active_target && (target.colour == ptr(0) || target.stored || target.pending)
+    owner := textures[slot_of(id)].owner
+    if owner == 0 { return true }
+    target := &textures[owner].target
+    owner != active_target && (target.stored || target.pending)
 }
 
-unsafe fn allocate_target(rt: &objc.Runtime, gpu: ptr, made: &mut Texture) -> Result<(), string> {
-    width := made.target.width
-    height := made.target.height
-    made.target.colour = device.texture(rt, gpu, .Type2D, .BGRA8Unorm, width, height, 1, .RenderTargetAndSamplingView, .Private)?
-    // Scene shaders store display-encoded color; a sampled view decodes it.
-    view := rt.send1_u64
-    made.image = view(made.target.colour, rt.sel.new_texture_view, enums.pixel_format(.BGRA8Unorm_sRGB))
-    if made.image == ptr(0) { return .Err("the device could not make a sampled view of the render target") }
-    made.target.depth = device.texture(rt, gpu, .Type2D, .Depth32Float, width, height, 1, .RenderTarget, .Private)?
+unsafe fn allocate_color(rt: &objc.Runtime, gpu: ptr, made: &mut Texture, width: u64, height: u64,
+    encoding: gfx.Encoding, legacy: bool) -> Result<(), string> {
+    if legacy {
+        made.target.colour = device.texture(rt, gpu, .Type2D, .BGRA8Unorm, width, height, 1, .RenderTargetAndSamplingView, .Private)?
+        // Scene shaders store display-encoded color; a sampled view decodes it.
+        view := rt.send1_u64
+        made.image = view(made.target.colour, rt.sel.new_texture_view, enums.pixel_format(.BGRA8Unorm_sRGB))
+        if made.image == ptr(0) { return .Err("the device could not make a sampled view of the render target") }
+    } else {
+        made.image = device.texture(rt, gpu, .Type2D, format_of(encoding), width, height, 1, .RenderTargetAndShaderRead, .Private)?
+    }
     spec := gfx.Sampler { mag: .Linear, min: .Linear, mips: .None, wrap: .ClampToEdge }
     made.sampler = device.sampler(rt, gpu, &spec)?
     .Ok
@@ -175,28 +190,79 @@ unsafe fn allocate_target(rt: &objc.Runtime, gpu: ptr, made: &mut Texture) -> Re
 
 pub unsafe fn replace_target(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, desc: &gfx.RenderTargetDesc,
     previous: Option<gfx.RenderTarget>) -> Result<gfx.RenderTarget, string> {
-    slot := match previous {
-        .Some(target) => target_slot(&textures, target.id)?,
-        .None => free_slot(&textures)?,
+    formats: [gfx.Encoding; 1] = [.Srgb]
+    replace_target_views(rt, gpu, &mut textures, u64(desc.width), u64(desc.height), &formats, previous, true)
+}
+
+pub unsafe fn replace_color_target(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, desc: &gfx.ColorTargetDesc,
+    previous: Option<gfx.RenderTarget>) -> Result<gfx.RenderTarget, string> {
+    replace_target_views(rt, gpu, &mut textures, u64(desc.width), u64(desc.height), &desc.colors, previous, false)
+}
+
+unsafe fn replace_target_views(rt: &objc.Runtime, gpu: ptr, textures: &mut []Texture, width: u64, height: u64,
+    formats: &[]gfx.Encoding, previous: Option<gfx.RenderTarget>, legacy: bool) -> Result<gfx.RenderTarget, string> {
+    old := match previous {
+        .Some(target) => target_slot_for(&textures, target.id, legacy)?,
+        .None => -1,
     }
-    id := identity(slot)?
-    mut made := empty(id)
-    made.target.width = u64(desc.width)
-    made.target.height = u64(desc.height)
-    outcome := allocate_target(rt, gpu, &mut made)
+    mut members: [i32; 4] = [0, 0, 0, 0]
+    mut handles: [i64; 4] = [0, 0, 0, 0]
+    mut next := 1
+    for color in 0..formats.len {
+        while next < textures.len && textures[next].image != ptr(0) && textures[next].owner != old { next = next + 1 }
+        if next == CAPACITY { return .Err("the shared image and render target table is full") }
+        members[color] = next
+        handles[color] = identity(next)?
+        next = next + 1
+    }
+    mut made: [Texture; 4] = [empty(handles[0]), empty(handles[1]), empty(handles[2]), empty(handles[3])]
+    outcome := allocate_views(rt, gpu, &mut made, &members, width, height, formats, legacy)
     if outcome.is_err() {
-        release(rt, &mut made)
+        for color in 0..formats.len { release(rt, &mut made[color]) }
         return .Err(outcome.unwrap_err())
     }
-    if slot < textures.len { release(rt, &mut textures[slot]) }
-    install(&mut textures, slot, move made)
-    .Ok(gfx.RenderTarget { id: id })
+    if old > 0 { release_views(rt, &mut textures, old) }
+    for color in 0..formats.len {
+        view := replace(&mut made[color], empty(0))
+        install(&mut textures, members[color], move view)
+    }
+    .Ok(gfx.RenderTarget { id: handles[0] })
+}
+
+unsafe fn allocate_views(rt: &objc.Runtime, gpu: ptr, made: &mut [Texture; 4], members: &[i32; 4], width: u64, height: u64,
+    formats: &[]gfx.Encoding, legacy: bool) -> Result<(), string> {
+    for color in 0..formats.len {
+        made[color].owner = members[0]
+        allocate_color(rt, gpu, &mut made[color], width, height, formats[color], legacy)?
+        made[0].target.formats[color] = formats[color]
+    }
+    made[0].target.depth = device.texture(rt, gpu, .Type2D, .Depth32Float, width, height, 1, .RenderTarget, .Private)?
+    made[0].target.width = width
+    made[0].target.height = height
+    made[0].target.count = formats.len
+    made[0].target.members = members.clone()
+    .Ok
 }
 
 pub unsafe fn release_target(rt: &objc.Runtime, textures: &mut []Texture, id: i64) -> Result<(), string> {
     slot := target_slot(&textures, id)?
-    release(rt, &mut textures[slot])
+    release_views(rt, &mut textures, slot)
     .Ok
+}
+
+unsafe fn release_views(rt: &objc.Runtime, textures: &mut []Texture, owner: i32) {
+    members := textures[owner].target.members
+    count := textures[owner].target.count
+    for color in 0..count { release(rt, &mut textures[members[color]]) }
+}
+
+pub unsafe fn color_texture(textures: &[]Texture, id: i64, attachment: i32, active_target: i32, legacy: bool) -> Result<gfx.Texture, string> {
+    owner := target_slot_for(textures, id, legacy)?
+    target := &textures[owner].target
+    if attachment < 0 || attachment >= target.count { return .Err("color attachment index is out of range") }
+    member := textures[target.members[attachment]].id
+    if !sampleable(textures, member, active_target) { return .Err("the render target is unavailable for sampling") }
+    .Ok(gfx.Texture { id: member })
 }
 
 unsafe fn release(rt: &objc.Runtime, texture: &mut Texture) {
@@ -210,7 +276,7 @@ unsafe fn release(rt: &objc.Runtime, texture: &mut Texture) {
 pub unsafe fn free(rt: &objc.Runtime, textures: &mut []Texture, id: i64) {
     if !live(&textures, id) { return }
     slot := slot_of(id)
-    if textures[slot].target.colour == ptr(0) { release(rt, &mut textures[slot]) }
+    if textures[slot].owner == 0 { release(rt, &mut textures[slot]) }
 }
 
 pub unsafe fn destroy(rt: &objc.Runtime, textures: &mut []Texture) {
