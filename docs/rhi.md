@@ -12,8 +12,22 @@ ogenomskinlig, sträv yta. Sätt exempelvis `roughness`,
 `textures.normal` och `emission` med namn. `gfx.MeshDraw::new`
 samlar materialet, modellmatrisen, modell-vy-projektionsmatrisen och
 kameraläget för en ritning. En ny enhet kan visa material i direktljus
-omedelbart. `build_environment` lägger till indirekt belysning mellan
-bildrutorna.
+omedelbart. `build_environment` bygger himlens miljökartor mellan
+bildrutorna. En enhet med `Features.irradiance` kan dessutom läsa ett
+lokalt ljusfält från `MeshView.indirect`. Scenrenderaren äger atlasens
+textur och skickar samma handtag till ritningarna i volymen.
+[Scenens ljusprober](design.md#indirekt-ljus-från-scenen)
+
+Irradiansatlasen har linjära RGBA8-texlar och läses direkt på mipnivå
+noll. För en volym med måtten `[nx, ny, nz]` är bilden `6*nx` texlar
+bred och `2*ny*nz` texlar hög. Proben `[x,y,z]` börjar i kolumn `6*x`
+på rad `2*(y + ny*z)`. De sex kolumnerna motsvarar +X, −X, +Y, −Y,
++Z och −Z. Första raden lagrar infallande diffus irradians i RGBE.
+Läs RGB som `(rgb8 / 255) * 2^(a8 - 128)`. Nästa rad lagrar strålarnas
+medelavstånd i RG och standardavvikelse i BA. Båda är 16-bitars
+normaliserade heltal med hög byte först, uttryckta relativt två
+probavstånd. En helt skymd prob ska kunna ge noll ljus även om alla
+grannar är skymda.
 
 Ladda upp återkommande geometri en gång med `upload_geometry`.
 Både färgpasset och skuggpasset kan sedan rita samma handtag med olika

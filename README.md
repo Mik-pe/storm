@@ -349,6 +349,22 @@ atlas-koordinater. Studio använder samma moduler för modellinläsning
 och text. Prova en modell med `dunder run --example scene -- MODELL.glb`.
 [Det fönsterlösa exemplet](examples/scene.ddr)
 
+## Ljusbrunn
+
+Öppna ljusstudien i Studio. Två dolda ljusbågar i brunnens innervägg
+färgar porslinskulan och basaltens kanter i turkost och violett. Flytta kulan eller ändra
+ljusytornas material för att se hur färgen följer med.
+
+```sh
+dunder run -- --document examples/lighting/ljusbrunn.storm.json --effects
+```
+
+![Porslinskula ovanför en basaltbrunn med turkost och violett ljus](docs/ljusbrunn.jpg)
+
+Ange `indirect` i ett eget scendokument för att använda samma belysning.
+Tvåkammarprovet visar vad som händer när en vägg skärmar av färgstudsen.
+[Ljusprober i egna scener](docs/design.md#indirekt-ljus-från-scenen) · [Tvåkammarprovet](examples/lighting/indirect.storm.json)
+
 ## Spara och redigera en Studio-scen
 
 Bygg programmet och starta en lokal Studio-session. Lägg till

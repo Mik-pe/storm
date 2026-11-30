@@ -321,6 +321,69 @@ använder hela geometrin. Backenden håller använda buffertar vid liv
 tills GPU:n har läst dem, även om en växande UI-ström byter buffert
 mitt i bildrutan.
 
+### Indirekt ljus från scenen
+
+En solbelyst yta reflekterar en del av det infallande ljuset i materialets
+färg. En emissiv yta kan vara ljuskälla också när solen är släckt.
+Storm beräknar en diffus studs i ett regelbundet rutnät i världsrymden.
+Samma fält fungerar för spelet, Studio och flera kameravinklar. Formen
+kommer från de ogenomskinliga trianglar som faktiskt ritas, inklusive
+instanser och deformerade meshar. Även ytor utanför bilden deltar.
+
+I en scenfil av version 2 läggs `indirect` på dokumentets toppnivå.
+`origin` är mitten av den första proben, `spacing` är avståndet mellan två
+prober i scenens enheter och `counts` anger antalet längs X, Y och Z.
+Varje axel tillåter 2–32 prober, sammanlagt högst 4 096. Välj en volym
+kring de ytor som ska ta emot ljus. Ytor som avger och blockerar ljus
+kan ligga utanför den. Från Dunder används `Graph.set_indirect_volume`.
+`.None` eller ett utelämnat JSON-fält stänger av beräkningen.
+
+```json
+{
+  "format": "storm.scene",
+  "version": 2,
+  "indirect": {"origin": [-3.15, 0.1, -2.26], "spacing": 0.7, "counts": [10, 5, 8]},
+  "nodes": []
+}
+```
+
+Varje prob skickar 96 strålar mot ett gemensamt träd av omslutande
+lådor. Första träffen ger ytans färg och emission. En stråle mot solen
+avgör om träffen får direktljus. Ett missat prov ger noll lokalt ljus.
+Himmelskartan bidrar fortfarande med sitt eget ljus och sina reflektioner.
+Den indirekta ljuskällans material använder linjära medelvärden från
+texturer för basfärg, metallic och emission. Mönstret på själva ytan
+ritas med texturens fulla detalj.
+
+Varje prob lagrar irradians och avståndsstatistik i sex riktningar.
+Materialshadern väger upp till åtta grannar efter position, ytnormal och
+hur långt proberna kunde se. En prob på andra sidan en vägg får därmed
+mindre vikt. Fältet tonar ut över en halv cell vid yttergränsen.
+Tunna kanter kan fortfarande läcka ljus mellan proberna.
+
+Första bildrutan får hela fältet. En stilla scen återanvänder både
+atlas och strålträffar när kameran flyttas. Vid materialbyte eller ny
+solfärg räknas träffarnas ljus om. Om solen vrids provas också skuggorna.
+När en mesh eller ett skelett rör sig byggs triangelträdet om och 24
+prober uppdateras per bildruta tills fältet hunnit ikapp. En begärd
+skärmbild färdigställer fältet direkt. Ändringar i ett projekts
+hjälppass efter bildstart kan slå igenom först vid nästa förberedelse.
+
+Kör `dunder run tools/bench-indirect.ddr` för att mäta CPU-förberedelsen.
+Med 400 prober på Apple M5 var medianen 67 ms för den första bilden,
+3 µs för en oförändrad scen och 4,6 ms under kontinuerlig rörelse av
+skiljeväggen. När väggen stannade blev atlasen byteidentisk med en ny
+beräkning efter ytterligare 16 bildrutor. Med stilla geometri,
+skuggor och FXAA i 1280 × 800 tog en färdig ruta i snitt 0,97 ms utan
+GI och 1,08 ms med GI. Värdena är medianer från uppvärmda batchar om
+24 bildrutor på M5, med väntan på grafikenheten vid varje batchslut.
+
+[DDGI och synlighetsviktning](https://jcgt.org/published/0008/02/01/) ·
+[RTXGI-DDGI](https://github.com/NVIDIAGameWorks/RTXGI-DDGI) ·
+[Lumens representation av scenen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine)
+
+![Två rum med samma sol och kamera. Till vänster används direktljus. Till höger färgar golvet kulan och väggen med en indirekt studs.](indirekt-ljus-jamforelse.png)
+
 ## 5. Plattformsgränsen
 
 `tools/vk.ddr` läser Khronos `vk.xml` och genererar prototyper,

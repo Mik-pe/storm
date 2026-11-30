@@ -136,8 +136,11 @@ den befintliga solen.
 
 Motorn bygger om miljökartorna när ljusproben ändras. De innehåller
 himmel och en markton. Mät kostnaden över tid för en rörlig sol.
-Lokala reflektioner kräver en provscen med geometri som syns i
-reflektionen.
+Ljusproberna täcker en diffus studs från solbelysta och emissiva ytor.
+Jämför nästa förändring av synlighetsviktningen vid den tunna takkant
+där tvåkammarprovet fortfarande släpper igenom lite ljus. Lokala
+speglingar kräver en provscen där geometri syns i reflektionen.
+[Tvåkammarprovet](../examples/lighting/indirect.storm.json)
 
 ## 8. Input
 
