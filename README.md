@@ -1,7 +1,7 @@
 # Storm
 
-En spelmotor skriven i [Dunder](https://github.com/Mik-pe/dunder) för macOS
-och Linux. **Storm Studio** är motorns arbetsyta för scenredigering.
+En spelmotor skriven i [Dunder](https://github.com/Mik-pe/dunder) för macOS,
+Linux, iOS och Android. **Storm Studio** är motorns arbetsyta för scenredigering på datorn.
 **First light** är en exempelbana med fysik som kan provspelas i fönster
 eller stegas från en agent. Räven Vallmo och hennes glänta hör till spelet
 [Blomsterskogen](https://github.com/Mik-pe/blomsterskogen).
@@ -69,6 +69,70 @@ dunder run -- --help
 `--help` listar även flaggorna för Studio-dokument och agentverktyg.
 Inspektören har reglage för kantutjämning samt färgtoning och glöd.
 [Jämför kantutjämningen](docs/kantutjamning.png) · [Materialstudien på Metal](docs/materialstudie-macos.jpg) · [Materialstudien på Vulkan](docs/materialstudie-linux.jpg)
+
+## Kör First light på telefonen
+
+Mobilbygget startar direkt i spelet. Dra från styrplattans mitt för att röra
+dig. Dra förbi hoppringen för att hoppa i samma riktning. Spelet och
+typsnittet ingår i installationen.
+
+Kör `dunder --list-targets`. För mobilbyggen behövs `arm64-android`,
+`arm64-ios` och `arm64-ios-simulator` för respektive plattform. Saknas
+målet i din installation kan du bygga kompilatorn från källkod.
+Mobilstödet finns i [Dunder 409dedf](https://github.com/Mik-pe/dunder/commit/409dedf5eb3ad4467fe3ef9785527bbc45c4e374).
+Med denna revision eller en senare i `../dunder` väljer följande kommando den nybyggda kompilatorn.
+
+```sh
+export DUNDER="$(cd ../dunder && ./tools/bootstrap.sh)"
+```
+
+För Android behövs JDK, `zip`, Android SDK Platform 36 eller senare
+och Build-Tools 35 eller senare. Välj en arm64-enhet med Vulkan och Android 8.0 eller senare.
+Hämta serienumret med `adb devices` och använd det på båda kommandoraderna.
+
+```sh
+dunder run --locked tools/mobile.ddr -- android
+adb -s "$SERIAL" install -r build/mobile/storm.apk
+adb -s "$SERIAL" shell am start -n se.storm.firstlight/android.app.NativeActivity
+```
+
+För iOS-simulatorn behövs en Apple Silicon-Mac med Xcode. Välj en startad
+simulator med iOS 17 eller senare i `xcrun simctl list devices booted`.
+
+```sh
+dunder run --locked tools/mobile.ddr -- ios-simulator
+xcrun simctl install "$UDID" build/mobile/simulator/Storm.app
+xcrun simctl launch "$UDID" se.storm.firstlight
+```
+
+För en registrerad iPhone eller iPad väljer du ett Apple Development-certifikat
+och en utvecklingsprofil som omfattar enheten och appens id. `--bundle-id`
+låter dig använda id:t för ditt team. Enhetens id visas i `xcrun devicectl list devices`.
+
+```sh
+dunder run --locked tools/mobile.ddr -- ios --bundle-id "$APP_ID" --identity "$IDENTITY" --profile "$PROFILE"
+xcrun devicectl device install app --device "$DEVICE" build/mobile/device/Storm.app
+xcrun devicectl device process launch --device "$DEVICE" "$APP_ID"
+```
+
+Androidpaketet signeras med utvecklarens debugnyckel. Ett iOS-enhetsbygge
+utan signeringsargument ger en ad hoc-signerad app för binärinspektion.
+
+### Paketera ett eget mobilspel
+
+Låt spelets kompositionsrot skapa en `storm.app.mobile.Player` med sitt
+projekt och sina livscykelfunktioner. På iOS startar `main` UIKit-värden.
+På Android exporterar roten `ANativeActivity_onCreate` och ansluter spelaren
+till aktiviteten. First light visar båda ingångarna i [src/main.ddr](src/main.ddr).
+
+Ange spelets id i `[app].bundle_id` i dess `dunder.toml` eller med
+`--bundle-id`. Kör sedan verktyget från Storms rot med sökvägen till spelet.
+Det byggda paketet hamnar i spelets egen `build/mobile/`.
+
+```sh
+dunder run --locked tools/mobile.ddr -- android --project "$SPEL"
+dunder run --locked tools/mobile.ddr -- ios-simulator --project "$SPEL"
+```
 
 ## Spela Storm Arcade
 

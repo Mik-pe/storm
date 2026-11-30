@@ -12,8 +12,8 @@ editorns lokala värd.
 | --- | --- | --- |
 | [storm](../packages/storm) | Motorn med matematik, ECS, tid, fysik, indata, scen, rendering, tillgångar, text, UI och spelloop | `storm-gfx` |
 | [storm-gfx](../packages/storm-gfx) | Grafik- och presentationskontrakt, vertexformat, IBL-beräkningar och läsbara bilder | — |
-| [storm-metal](../packages/storm-metal) | Metal, AppKit och värdägd Metal-yta på macOS | `storm-gfx` |
-| [storm-vulkan](../packages/storm-vulkan) | Vulkan, SDL-fönster och alternativ Vulkan-yta på Linux | `storm-gfx`, `storm-vk` |
+| [storm-metal](../packages/storm-metal) | Metal med AppKit på macOS, UIKit på iOS och stöd för värdägda ritytor | `storm-gfx` |
+| [storm-vulkan](../packages/storm-vulkan) | Vulkan med SDL på Linux, NativeActivity på Android och stöd för värdägda ritytor | `storm-gfx`, `storm-vk` |
 | [storm-vk](../packages/storm-vk) | Vulkan-bindningar genererade ur Khronos register | — |
 | [storm-studio](../packages/storm-studio) | Arbetsyta, editor, materialstudie och lokal redigeringssession | `storm`, `storm-gfx`, `storm-mcp` |
 | [storm-mcp](../packages/storm-mcp) | MCP över stdio, verktygskatalog och validering av argument | — |
@@ -102,6 +102,15 @@ Returvärdet anger om användaren stängde fönstret, projektet bad att få läm
 eller körningen nådde sitt bildtak. Arcade kan därmed frigöra det aktuella
 spelets resurser, läsa menyvalet och starta nästa spel i samma fönster.
 [Spelbibliotekets värd](../examples/arcade/src/main.ddr)
+
+På mobilen äger operativsystemet huvudloopen. Spelet lever i
+`storm.app.mobile.Player`. Plattformsvärden anropar `gfx.SurfaceCallbacks`
+när en rityta tillkommer, när en bild ska ritas och när värden pausar
+eller lämnar tillbaka ytan. Vid paus töms väntande indata och tidsbasen
+nollställs. Vid ytbyte frigörs resurserna på den gamla enheten medan
+spelvärlden lever vidare till nästa yta. Både den fönsterdrivna loopen
+och en mobil bildruta använder samma simulering och renderingsordning.
+[Speltillståndets livscykel](../packages/storm/src/app/mobile.ddr)
 
 Ett spel som redan har en loop kan rita en propagerad graf direkt genom
 `storm.render.frame.Renderer::draw_scene`. `.Ready` lämnar bildrutan öppen

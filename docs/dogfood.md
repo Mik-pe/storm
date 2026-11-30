@@ -1846,3 +1846,58 @@ på x86-64 och från 59 till 47 på ARM64. På x86-64 försvann samtliga 24
 registerflyttar kring aritmetiken. Jämförelsen gäller hela funktionen,
 inklusive prolog och retur, i ordinarie optimerade byggen.
 [Dunders registerval och bitprov](https://github.com/Mik-pe/dunder/commit/380f5f1)
+
+**153. En explicit generisk funktionsreferens kan få adress noll.**
+Med Dunder 1.0.0 på arm64-macOS går typkontrollen igenom, men det
+indirekta anropet avslutar processen med SIGSEGV. På Android drabbades
+callbacken som skulle frigöra spelet när operativsystemet stängde ytan.
+
+```dunder
+struct Hooks { call: fn() -> i32 }
+fn width<T>() -> i32 { i32(size_of(T)) }
+fn run<T>() -> i32 {
+    hooks := Hooks { call: width<T> }
+    hooks.call()
+}
+fn main() -> i32 { assert(run<i64>() == 8); 0 }
+```
+
+En konkret wrapper för varje typ går runt felet. Kompilatorn behöver
+behålla de uttryckliga typargumenten genom specialiseringen även när
+parametrarna saknas i funktionspekarens signatur.
+[Rättningen i Dunder](https://github.com/Mik-pe/dunder/commit/ef522ba)
+
+**154. Skrivning genom en typad pekare kan tappa andra elementet i en array.**
+På ARM64 tog plattformsbiblioteket emot en nollpekare i andra fältet av
+Storms array med två namn. Samma skrivning på macOS går att prova utan GPU.
+
+```dunder
+capability unsafe
+import std.ffi
+fn main() -> i32 {
+    unsafe {
+        mut names: [ptr; 2] = [ptr(0), ptr(0)]
+        ffi.from_ptr_mut<[ptr; 2]>(addr(&mut names[0])).write([ptr(1), ptr(2)])
+        assert(names[0] == ptr(1) && names[1] == ptr(2))
+    }
+    0
+}
+```
+
+Två separata skalära skrivningar ger rätt värden. En typad
+aggregatskrivning måste överföra hela värdet enligt måltypens layout.
+[Rättningen i Dunder](https://github.com/Mik-pe/dunder/commit/e627043)
+
+**155. Formateraren faller på en C-strängliteral.** Dunder 1.0.0 godkänner
+filen nedan med `dunder check`, medan `dunder fmt --check` avslutas med
+`internal formatter verification failed on repro.ddr`.
+
+```dunder
+fn main() -> i32 {
+    _ := c"test"
+    0
+}
+```
+
+UIKit-bindningarna formaterades för hand. Formaterarens lexer behöver
+behandla prefixet och strängen i `c"…"` som en token.
