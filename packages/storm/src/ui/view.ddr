@@ -1,5 +1,6 @@
 // A view describes controls in paint order. Keys keep focus and a drag tied
 // to the same model item when the description changes between frames.
+import .field as edit
 import .icons
 import .interaction
 import .layout
@@ -44,8 +45,9 @@ enum Kind {
     Tab(bool),
     Disclosure(bool),
     Toggle(bool),
-    Slider(Slider),
+    Slider(Slider, bool),
     Field(string),
+    Edit(string, i32),
 }
 
 struct Node<A> {
@@ -149,24 +151,45 @@ impl View<A> {
     }
 
     pub fn slider(&mut self, rect: layout.Rect, id: Key, title: string, model: Slider, move action: A) {
-        self.nodes.push(Node<A> { rect: rect, title: title.clone(), kind: .Slider(model), identity: .Some(id), action: .Some(move action), clip: .None })
+        self.control(rect, id, title, .Slider(model, false), move action)
+    }
+
+    // The track still drags. Clicking the value or pressing Enter edits it.
+    pub fn exact_slider(&mut self, rect: layout.Rect, id: Key, title: string, model: Slider, move action: A) {
+        self.control(rect, id, title, .Slider(model, true), move action)
     }
 
     pub fn field(&mut self, rect: layout.Rect, id: Key, value: string, placeholder: string, move action: A) {
         self.nodes.push(Node<A> { rect: rect, title: placeholder.clone(), kind: .Field(value.clone()), identity: .Some(id), action: .Some(move action), clip: .None })
+    }
+
+    // A one-line field which emits Text on Enter once the edit is valid.
+    pub fn edit_field(&mut self, rect: layout.Rect, id: Key, value: string, placeholder: string, max_bytes: i32, move action: A) {
+        self.control(rect, id, placeholder, .Edit(value.clone(), max_bytes), move action)
     }
 }
 
 pub enum Event<A> { Press(A), Slide(A, f32), Text(A, string) }
 pub enum Navigation { None, Next, Previous, Activate, Decrease, Increase, Dismiss }
 
-pub struct State { pointer: interaction.Capture<Key>, focus: Option<Key> }
+struct EditSession { id: Key, value: edit.Draft }
+
+pub struct State { pointer: interaction.Capture<Key>, focus: Option<Key>, draft: Option<EditSession> }
 impl State {
-    pub fn new() -> Self { Self { pointer: interaction.Capture<Key>::new(), focus: .None } }
+    pub fn new() -> Self { Self { pointer: interaction.Capture<Key>::new(), focus: .None, draft: .None } }
 
     pub fn focused_key(&self) -> Option<Key> { self.focus.clone() }
 
-    pub fn set_focus(&mut self, id: Key) { self.focus = .Some(id) }
+    pub fn set_focus(&mut self, id: Key) {
+        if !self.focused(id) { self.cancel_edit() }
+        self.focus = .Some(id)
+    }
+
+    pub fn editing(&self) -> bool { self.draft.is_some() }
+    pub fn cancel_edit(&mut self) { self.draft = .None }
+    pub fn edit_text(&self) -> string {
+        match &self.draft { .Some(session) => session.value.value(), .None => "" }
+    }
 
     pub fn focused(&self, wanted: Key) -> bool {
         match self.focus { .Some(id) => same(&id, &wanted), .None => false }
@@ -188,9 +211,10 @@ fn control_bounds<A>(node: &Node<A>, tokens: &theme.Theme) -> layout.Rect {
         .Button(kind, _) => if kind == .Row || kind == .Selected { tokens.metrics.row_height } else { tokens.metrics.control_height },
         .Tab(_) => tokens.metrics.tab_height,
         .Field(_) => tokens.metrics.field_height,
+        .Edit(_, _) => tokens.metrics.field_height,
         .Disclosure(_) => tokens.metrics.row_height,
         .Toggle(_) => tokens.metrics.row_height,
-        .Slider(_) => tokens.metrics.row_height,
+        .Slider(_, _) => tokens.metrics.row_height,
         _ => { return node.rect.clone() },
     }
     slot := &node.rect
@@ -206,11 +230,35 @@ fn input_bounds<A>(node: &Node<A>, inherited: &Option<layout.Rect>, tokens: &Opt
     mut area := visual_bounds(node, tokens)
     match tokens {
         .Some(theme) => {
-            match node.kind { .Slider(_) => { area = slider_geometry(&area, &theme.metrics).hit }, _ => {} }
+            match node.kind { .Slider(_, _) => { area = slider_geometry(&area, &theme.metrics).hit }, _ => {} }
         },
-        .None => {},
+        .None => match node.kind {
+            .Slider(_, true) => {
+                track := bar(&area)
+                area = layout.rect(track.x, area.y, track.w, area.h)
+            },
+            _ => {},
+        },
     }
     match combined_clip(inherited, &node.clip) { .Some(clip) => area.intersect(&clip), .None => area }
+}
+
+fn number_bounds<A>(node: &Node<A>, inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>) -> layout.Rect {
+    match node.kind {
+        .Slider(_, true) => {
+            r := visual_bounds(node, tokens)
+            area := match tokens {
+                .Some(theme) => slider_geometry(&r, &theme.metrics).value,
+                .None => legacy_value_box(&r),
+            }
+            match combined_clip(inherited, &node.clip) { .Some(clip) => area.intersect(&clip), .None => area }
+        },
+        _ => layout.rect(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+fn control_visible<A>(node: &Node<A>, inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>) -> bool {
+    !input_bounds(node, inherited, tokens).empty() || !number_bounds(node, inherited, tokens).empty()
 }
 
 fn focus_range<A>(view: &View<A>) -> FocusRange {
@@ -222,7 +270,7 @@ fn lookup<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect>
         .None => -1,
         .Some(wanted) => {
             for i in scope.first..scope.end {
-                if input_bounds(&view.nodes[i], inherited, tokens).empty() { continue }
+                if !control_visible(&view.nodes[i], inherited, tokens) { continue }
                 match view.nodes[i].identity {
                     .Some(id) => { if same(&id, wanted) { return i } },
                     .None => {},
@@ -240,7 +288,7 @@ fn focused<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect
     for _ in 0..count {
         index = (index + step + count) % count
         at := scope.first + index
-        if view.nodes[at].identity.is_some() && !input_bounds(&view.nodes[at], inherited, tokens).empty() { return at }
+        if view.nodes[at].identity.is_some() && control_visible(&view.nodes[at], inherited, tokens) { return at }
     }
     -1
 }
@@ -248,6 +296,12 @@ fn focused<A>(view: &View<A>, scope: &FocusRange, inherited: &Option<layout.Rect
 fn bar(rect: &layout.Rect) -> layout.Rect {
     label := rect.w * 0.42
     layout.rect(rect.x + label, rect.y + (rect.h - 4.0) * 0.5, rect.w - label - 44.0, 4.0)
+}
+
+fn legacy_value_box(r: &layout.Rect) -> layout.Rect {
+    width := bounded(42.0, r.w * 0.6)
+    height := positive(r.h - 6.0)
+    layout.rect(r.x + r.w - width, r.y + (r.h - height) * 0.5, width, height)
 }
 
 fn text_at(canvas: &mut ui.Canvas, atlas: &text.Atlas, bounds: &layout.Rect, title: string,
@@ -261,7 +315,38 @@ fn text_at(canvas: &mut ui.Canvas, atlas: &text.Atlas, bounds: &layout.Rect, tit
     canvas.text_in(atlas, fitted, bounds.x + pad, bounds.y + (bounds.h - size) * 0.5 - 1.0, scale, color, bounds)
 }
 
-fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &Style, over: bool, down: bool, focus: bool) {
+fn edit_border(draft: &Option<&edit.Draft>, fallback: &ui.Color) -> ui.Color {
+    match draft {
+        .Some(value) => { if value.invalid() { return ui.rgb(0.99, 0.49, 0.42) } },
+        .None => {},
+    }
+    fallback.clone()
+}
+
+fn edit_line(canvas: &mut ui.Canvas, atlas: &text.Atlas, r: &layout.Rect, draft: &edit.Draft, size: f32,
+    ink: &ui.Color, selection: &ui.Color, accent: &ui.Color) {
+    if r.empty() { return }
+    value := draft.value()
+    scale := size / ui.RASTER_SIZE
+    before := ui.Canvas::text_width(atlas, value[0..draft.cursor()], scale)
+    caret := minimum(before, positive(r.w - 1.0))
+    x := r.x + caret - before
+    base := r.y + (r.h - size) * 0.5 - 1.0
+    height := minimum(size, r.h)
+    y := r.y + (r.h - height) * 0.5
+    if draft.selected() { canvas.rect(r.x, y, caret, height, selection) }
+    canvas.text_in(atlas, value, x, base, scale, ink, r)
+    if !draft.selected() { canvas.rect(r.x + caret, y, minimum(1.0, r.w), height, accent) }
+}
+
+fn edit_caption(canvas: &mut ui.Canvas, atlas: &text.Atlas, r: &layout.Rect, value: string,
+    placeholder: string, size: f32, ink: &ui.Color, quiet: &ui.Color) {
+    if value.len == 0 { text_at(&mut canvas, atlas, r, placeholder, size, .Start, quiet) }
+    else { text_at(&mut canvas, atlas, r, value, size, .Start, ink) }
+}
+
+fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &Style, over: bool, down: bool, focus: bool,
+    draft: Option<&edit.Draft>) {
     r := &node.rect
     if r.w <= 0.0 || r.h <= 0.0 { return }
     match node.kind {
@@ -307,7 +392,7 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
             chevron := if open { icons.Icon.ChevronDown } else { icons.Icon.ChevronRight }
             control_content(&mut canvas, atlas, &r.inset(5.0, 0.0), node.title, .Some(chevron), 14.0, 16.0, 6.0, .Start, &style.ink)
         },
-        .Slider(model) => {
+        .Slider(model, exact) => {
             track := bar(r)
             fraction := interaction.fraction(model.value, model.lo, model.hi)
             knob := track.x + fraction * track.w
@@ -318,9 +403,19 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
                 canvas.smooth_rounded_rect(track.x, track.y, knob - track.x, track.h, 2.0, &style.accent)
                 canvas.smooth_rounded_rect(knob - 4.0, track.y - 2.0, 8.0, 8.0, 4.0, &style.ink)
             }
-            numeric := layout.rect(r.x + r.w - 42.0, r.y + 3.0, 42.0, r.h - 6.0)
-            canvas.smooth_rounded_rect(numeric.x, numeric.y, numeric.w, numeric.h, 5.0, &style.fill)
-            text_at(&mut canvas, atlas, &numeric.inset(4.0, 0.0), widgets.decimal2(model.value), 12.0, .End, &style.ink)
+            numeric := legacy_value_box(r)
+            digits := numeric.inset(bounded(4.0, numeric.w * 0.35), 0.0)
+            match draft {
+                .Some(value) => {
+                    border := edit_border(&draft, &style.accent)
+                    bevel(&mut canvas, &numeric, 5.0, &style.root, &border, 1.0)
+                    edit_line(&mut canvas, atlas, &digits, value, 12.0, &style.ink, &style.selection, &border)
+                },
+                .None => {
+                    bevel(&mut canvas, &numeric, 5.0, &style.fill, &style.border, if exact { 1.0 } else { 0.0 })
+                    text_at(&mut canvas, atlas, &digits, widgets.decimal2(model.value), 12.0, .End, &style.ink)
+                },
+            }
         },
         .Field(value) => {
             border := if focus { style.accent.clone() } else { style.border.clone() }
@@ -329,6 +424,15 @@ fn paint<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, style: &
             content := r.inset(11.0, 0.0)
             if value.len == 0 { text_at(&mut canvas, atlas, &content, node.title, 14.0, .Start, &style.quiet) }
             else { text_at(&mut canvas, atlas, &content, value, 14.0, .Start, &style.ink) }
+        },
+        .Edit(initial, _) => {
+            stroke := edit_border(&draft, &if focus { style.accent } else { style.border })
+            bevel(&mut canvas, r, 7.0, &style.root, &stroke, 1.0)
+            area := r.inset(bounded(11.0, r.w * 0.4), 0.0)
+            match draft {
+                .Some(value) => edit_line(&mut canvas, atlas, &area, value, 14.0, &style.ink, &style.selection, &stroke),
+                .None => edit_caption(&mut canvas, atlas, &area, initial, node.title, 14.0, &style.ink, &style.quiet),
+            }
         },
         .Toggle(checked) => {
             if over || focus { canvas.smooth_rounded_rect(r.x, r.y, r.w, r.h, 4.0, &style.fill) }
@@ -373,14 +477,18 @@ fn control_content(canvas: &mut ui.Canvas, atlas: &text.Atlas, bounds: &layout.R
             if bounds.empty() { return }
             side := bounded(icon_size, minimum(bounds.w, bounds.h))
             if side == 0.0 { text_at(&mut canvas, atlas, bounds, title, size, align, ink); return }
-            spacing: f32 = if title.len == 0 { 0.0 } else { bounded(gap, bounds.w - side) }
+            y := bounds.y + (bounds.h - side) * 0.5
+            if title.len == 0 {
+                icons.paint(&mut canvas, mark, layout.rect(bounds.x + (bounds.w - side) * 0.5, y, side, side), ink)
+                return
+            }
+            spacing := bounded(gap, bounds.w - side)
             available := positive(bounds.w - side - spacing)
             fitted := if positive(size) > 0.0 { ui.fit(atlas, title, available, size / ui.RASTER_SIZE) } else { "" }
             width := minimum(ui.Canvas::text_width(atlas, fitted, size / ui.RASTER_SIZE), available)
             content_width := side + spacing + width
-            x := if title.len == 0 || align == .Center { bounds.x + (bounds.w - content_width) * 0.5 }
+            x := if align == .Center { bounds.x + (bounds.w - content_width) * 0.5 }
                 else if align == .End { bounds.x + bounds.w - content_width } else { bounds.x }
-            y := bounds.y + (bounds.h - side) * 0.5
             icons.paint(&mut canvas, mark, layout.rect(x, y, side, side), ink)
             text_at(&mut canvas, atlas, &layout.rect(x + side + spacing, bounds.y, bounds.x + bounds.w - x - side - spacing, bounds.h),
                 fitted, size, .Start, ink)
@@ -448,7 +556,7 @@ fn slider_geometry(r: &layout.Rect, metrics: &theme.Metrics) -> SliderGeometry {
 }
 
 fn paint_themed<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, r: &layout.Rect,
-    tokens: &theme.Theme, state: &WidgetState) {
+    tokens: &theme.Theme, state: &WidgetState, draft: Option<&edit.Draft>) {
     c := &tokens.colors
     m := &tokens.metrics
     t := &tokens.type_scale
@@ -493,7 +601,7 @@ fn paint_themed<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, r
             control_content(&mut canvas, atlas, &r.inset(bounded(m.padding, r.w * 0.45), 0.0),
                 node.title, .Some(icon), t.control, m.icon_size, m.gap, .Start, &c.ink)
         },
-        .Slider(model) => {
+        .Slider(model, exact) => {
             interactive_chrome(&mut canvas, r, .Row, c, m.small_radius, m.focus_width, state)
             g := slider_geometry(r, m)
             loc := g.track.x + interaction.fraction(model.value, model.lo, model.hi) * g.track.w
@@ -506,9 +614,18 @@ fn paint_themed<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, r
                 ink := if state.down { c.accent_pressed.clone() } else if state.hot { c.accent_hot.clone() } else { c.ink.clone() }
                 solid(&mut canvas, &thumb, g.thumb * 0.5, &ink)
             }
-            solid(&mut canvas, &g.value, m.small_radius, &c.fill)
-            text_at(&mut canvas, atlas, &g.value.inset(bounded(m.gap, g.value.w * 0.4), 0.0),
-                widgets.decimal2(model.value), t.caption, .End, &c.ink)
+            digits := g.value.inset(bounded(m.gap, g.value.w * 0.4), 0.0)
+            match draft {
+                .Some(value) => {
+                    border := edit_border(&draft, &c.focus)
+                    bevel(&mut canvas, &g.value, m.small_radius, &c.root, &border, m.focus_width)
+                    edit_line(&mut canvas, atlas, &digits, value, t.caption, &c.ink, &c.selection, &border)
+                },
+                .None => {
+                    bevel(&mut canvas, &g.value, m.small_radius, &c.fill, &c.border, if exact { 1.0 } else { 0.0 })
+                    text_at(&mut canvas, atlas, &digits, widgets.decimal2(model.value), t.caption, .End, &c.ink)
+                },
+            }
         },
         .Field(value) => {
             border := if state.focused { c.focus.clone() } else { c.border.clone() }
@@ -520,6 +637,17 @@ fn paint_themed<A>(node: &Node<A>, canvas: &mut ui.Canvas, atlas: &text.Atlas, r
             title := if value.len == 0 { node.title.clone() } else { value.clone() }
             ink := if value.len == 0 { c.quiet.clone() } else { c.ink.clone() }
             text_at(&mut canvas, atlas, &rect, title, t.body, .Start, &ink)
+        },
+        .Edit(initial, _) => {
+            stroke := edit_border(&draft, &if state.focused { c.focus } else { c.border })
+            fill := if state.hot && draft.is_none() { c.hot.clone() } else { c.root.clone() }
+            width := if state.focused { m.focus_width } else { 1.0 }
+            bevel(&mut canvas, r, m.radius, &fill, &stroke, width)
+            area := r.inset(bounded(m.padding, r.w * 0.45), 0.0)
+            match draft {
+                .Some(value) => edit_line(&mut canvas, atlas, &area, value, t.body, &c.ink, &c.selection, &stroke),
+                .None => edit_caption(&mut canvas, atlas, &area, initial, node.title, t.body, &c.ink, &c.quiet),
+            }
         },
         .Toggle(checked) => {
             interactive_chrome(&mut canvas, r, .Row, c, m.small_radius, m.focus_width, state)
@@ -564,6 +692,70 @@ fn changed_text(value: string, entry: &Entry) -> string {
     out
 }
 
+struct EditModel { mode: edit.Mode, current: string }
+struct EditOutcome { handled: bool, value: Option<string> }
+
+fn edit_model<A>(node: &Node<A>) -> EditModel {
+    match node.kind {
+        .Edit(value, limit) => EditModel { mode: .Text(limit), current: value.clone() },
+        .Slider(model, _) => EditModel { mode: .Number(model.lo, model.hi), current: model.value.str() },
+        _ => EditModel { mode: .Text(0), current: "" },
+    }
+}
+
+fn edit_pointer<A>(node: &Node<A>, number: &layout.Rect, pointer: &widgets.Pointer) -> bool {
+    match node.kind {
+        .Edit(_, _) => true,
+        .Slider(_, true) => number.contains(pointer.x, pointer.y),
+        _ => false,
+    }
+}
+
+fn update_edit<A>(view: &View<A>, state: &mut State, focus: i32, pressed: bool, pointer: &widgets.Pointer,
+    inherited: &Option<layout.Rect>, tokens: &Option<&theme.Theme>, navigation: Navigation, entry: &Entry) -> EditOutcome {
+    idle := EditOutcome { handled: false, value: .None }
+    if focus < 0 { state.cancel_edit(); return idle }
+    node := &view.nodes[focus]
+    id := node.identity.unwrap()
+    tab := navigation == .Next || navigation == .Previous
+    number := number_bounds(node, inherited, tokens)
+    clicked_edit := pressed && edit_pointer(node, &number, pointer)
+    ready := match node.kind {
+        .Edit(_, _) => true,
+        .Slider(_, true) => !number.empty(),
+        _ => false,
+    }
+    if !ready { state.cancel_edit(); return idle }
+    match &state.draft {
+        .Some(active) => {
+            if !same(&active.id, &id) || (pressed && !clicked_edit) || (tab && !pressed) { state.cancel_edit() }
+        },
+        .None => {},
+    }
+    if pressed && !clicked_edit { return idle }
+    tabs_into_text := tab && match node.kind { .Edit(_, _) => true, _ => false }
+    began := !state.editing() && (clicked_edit || tabs_into_text || navigation == .Activate)
+    if !began && !state.editing() { return idle }
+    model := edit_model(node)
+    if began { state.draft = .Some(EditSession { id: id, value: edit.Draft::new(model.current) }) }
+    state.pointer.release()
+    outcome := match &mut state.draft {
+        .Some(active) => {
+            if navigation == .Decrease { active.value.advance(false) }
+            if navigation == .Increase { active.value.advance(true) }
+            active.value.input(model.mode, entry.text, entry.erase)
+            if !began && navigation == .Activate { Option<edit.Commit>.Some(active.value.commit(model.mode, model.current)) }
+            else { Option<edit.Commit>.None }
+        },
+        .None => Option<edit.Commit>.None,
+    }
+    match move outcome {
+        .Some(.Changed(value)) => { state.cancel_edit(); EditOutcome { handled: true, value: .Some(move value) } },
+        .Some(.Unchanged) => { state.cancel_edit(); EditOutcome { handled: true, value: .None } },
+        _ => EditOutcome { handled: true, value: .None },
+    }
+}
+
 pub fn frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas, atlas: &text.Atlas,
     pointer: &widgets.Pointer, style: &Style, navigation: Navigation, entry: &Entry) -> Option<Event<A>> {
     run_frame(view, &mut state, &mut canvas, atlas, pointer, style, .None, navigation, entry)
@@ -586,8 +778,10 @@ fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
     mut hot := -1
     for i in scope.first..scope.end {
         node := &view.nodes[i]
-        if node.identity.is_some() && input_bounds(node, &inherited, &tokens).contains(pointer.x, pointer.y) { hot = i }
+        if node.identity.is_some() && (input_bounds(node, &inherited, &tokens).contains(pointer.x, pointer.y) ||
+            number_bounds(node, &inherited, &tokens).contains(pointer.x, pointer.y)) { hot = i }
     }
+    mut pressed := false
     if navigation == .Next { focus = focused(view, &scope, &inherited, &tokens, focus, 1) }
     if navigation == .Previous { focus = focused(view, &scope, &inherited, &tokens, focus, -1) }
     if navigation == .Dismiss {
@@ -596,9 +790,12 @@ fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
         state.pointer.release()
     } else {
         target := if hot < 0 { Option<Key>.None } else { view.nodes[hot].identity.clone() }
-        if state.pointer.press(target, pointer.pressed) { captured = hot; focus = hot }
+        pressed = state.pointer.press(target, pointer.pressed)
+        if pressed { captured = hot; focus = hot }
     }
     state.focus = if focus < 0 { .None } else { view.nodes[focus].identity.clone() }
+    edited := update_edit(view, &mut state, focus, pressed, pointer, &inherited, &tokens, navigation, entry)
+    if edited.handled { captured = -1 }
 
     for i in 0..view.nodes.len {
         node := &view.nodes[i]
@@ -606,13 +803,23 @@ fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
         bounds := visual_bounds(node, &tokens)
         if !visible(&bounds, &clip) { continue }
         _ := canvas.set_clip(clip)
+        draft := match &state.draft {
+            .Some(session) => if focus == i { Option<&edit.Draft>.Some(&session.value) } else { .None },
+            .None => Option<&edit.Draft>.None,
+        }
         match tokens {
             .Some(theme) => paint_themed(node, &mut canvas, atlas, &bounds, theme,
-                &WidgetState { hot: hot == i, down: captured == i, focused: focus == i }),
-            .None => paint(node, &mut canvas, atlas, style, hot == i, captured == i, focus == i),
+                &WidgetState { hot: hot == i, down: captured == i, focused: focus == i }, draft),
+            .None => paint(node, &mut canvas, atlas, style, hot == i, captured == i, focus == i, draft),
         }
     }
     _ := canvas.set_clip(inherited)
+    if edited.handled {
+        return match move edited.value {
+            .Some(value) => .Some(Event<A>.Text(view.nodes[focus].action.clone().unwrap(), move value)),
+            .None => .None,
+        }
+    }
     if focus >= 0 && (entry.erase || entry.text.len > 0) {
         focused := &view.nodes[focus]
         match focused.kind {
@@ -629,7 +836,7 @@ fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
     node := &view.nodes[target]
     action := node.action.clone().unwrap()
     match node.kind {
-        .Slider(model) => {
+        .Slider(model, _) => {
             track := match tokens {
                 .Some(theme) => slider_geometry(&control_bounds(node, theme), &theme.metrics).track,
                 .None => bar(&node.rect),
@@ -648,6 +855,7 @@ fn run_frame<A: Clone>(view: &View<A>, state: &mut State, canvas: &mut ui.Canvas
             if value != model.value { return .Some(Event<A>.Slide(move action, value)) }
         },
         .Field(_) => {},
+        .Edit(_, _) => {},
         _ => {
             if pointer.pressed || navigation == .Activate { return .Some(Event<A>.Press(move action)) }
         },
