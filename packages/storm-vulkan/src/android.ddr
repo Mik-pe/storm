@@ -1,0 +1,383 @@
+// NativeActivity owns the window and input queue. All callbacks run on its
+// looper, so the game and Vulkan device need no concurrent ownership.
+capability unsafe
+
+import gfx
+import std.ffi
+import std.math as _
+import .vulkan
+import .android.input
+import .android.native
+import .android.presentation
+
+struct Hooks {
+    context: ptr,
+    open: fn(ptr, move vulkan.Window, &gfx.FrameSize) -> Result<(), string>,
+    frame: fn(ptr, &gfx.Frame) -> Result<bool, string>,
+    suspend: fn(ptr),
+    detach: fn(ptr),
+    finish: fn(ptr),
+}
+
+struct Game<S> { state: S, callbacks: gfx.SurfaceCallbacks<vulkan.Window, S> }
+
+enum Surface { Absent, Waiting(ptr), Attached(ptr) }
+
+impl Surface {
+    fn window(&self) -> Option<ptr> {
+        match self {
+            .Absent => .None,
+            .Waiting(window) => .Some(window),
+            .Attached(window) => .Some(window),
+        }
+    }
+}
+
+struct Host {
+    hooks: Hooks,
+    activity: ptr,
+    looper: ptr,
+    choreographer: ptr,
+    surface: Surface,
+    queue: ptr,
+    resumed: bool,
+    focused: bool,
+    posted: bool,
+    closing: bool,
+    scale: f32,
+    last_scale: f32,
+    last_width: i32,
+    last_height: i32,
+    last_time: i64,
+    touch: input.Touch,
+}
+
+unsafe fn log_error(message: string) {
+    match ffi.CString::new(message) {
+        .Ok(text) => { _ := native.log_write(i32(native.LogPriority.Error), ptr(c"Storm".as_ptr().addr()), text.as_ptr()) },
+        .Err(_) => {},
+    }
+}
+
+pub unsafe fn fail(activity: ptr, message: string) {
+    log_error(message)
+    if activity != ptr(0) { native.finish(activity) }
+}
+
+unsafe fn density(assets: ptr) -> f32 {
+    config := native.configuration_new()
+    if config == ptr(0) { return 1.0 }
+    defer { native.configuration_delete(config) }
+    native.configuration_from_assets(config, assets)
+    dpi := native.configuration_density(config)
+    if dpi <= 0 || dpi >= 65534 { return 1.0 }
+    f32(dpi) / 160.0
+}
+
+unsafe fn context(activity: ptr) -> ptr {
+    ffi.from_ptr<native.Activity>(activity).read().instance
+}
+
+fn active(host: &Host) -> bool {
+    !host.closing && host.resumed && host.focused && host.surface.window().is_some()
+}
+
+unsafe fn schedule(host: &mut Host, address: ptr) {
+    if !active(&host) || host.posted { return }
+    host.posted = true
+    native.post_frame(host.choreographer, on_frame, address)
+}
+
+fn suspend(host: &mut Host) {
+    host.touch = input.empty()
+    match host.surface {
+        .Attached(_) => host.hooks.suspend(host.hooks.context),
+        _ => {},
+    }
+}
+
+fn detach(host: &mut Host) {
+    host.touch = input.empty()
+    match replace(&mut host.surface, .Absent) {
+        .Attached(_) => host.hooks.detach(host.hooks.context),
+        _ => {},
+    }
+}
+
+unsafe fn render(host: &mut Host, nanos: i64) -> Result<bool, string> {
+    (window, attached) := match host.surface {
+        .Absent => return .Ok(true),
+        .Waiting(raw) => (raw, false),
+        .Attached(raw) => (raw, true),
+    }
+    width := native.window_width(window)
+    height := native.window_height(window)
+    if width <= 0 || height <= 0 { return .Ok(true) }
+    logical_width := i32((f32(width) / host.scale).round())
+    logical_height := i32((f32(height) / host.scale).round())
+    if logical_width <= 0 || logical_height <= 0 { return .Ok(true) }
+    resized := !attached || width != host.last_width || height != host.last_height || host.scale != host.last_scale
+    timestamp := if nanos >= host.last_time { nanos } else { host.last_time }
+    frame := gfx.Frame {
+        closed: false, width: logical_width, height: logical_height, scale: host.scale,
+        time: f64(timestamp) / 1000000000.0, resized: resized, input: input.take(&mut host.touch, host.scale),
+    }
+    if !attached {
+        device := vulkan.open_surface(presentation.from_window(window), width, height)?
+        host.hooks.open(host.hooks.context, move device, &frame.size())?
+        host.surface = .Attached(window)
+    }
+    host.last_width = width
+    host.last_height = height
+    host.last_scale = frame.scale
+    host.last_time = timestamp
+    host.hooks.frame(host.hooks.context, &frame)
+}
+
+unsafe fn draw(host: &mut Host, nanos: i64) {
+    match render(&mut host, nanos) {
+        .Ok(true) => return,
+        .Ok(false) => {},
+        .Err(message) => log_error(message),
+    }
+    host.closing = true
+    suspend(&mut host)
+    native.finish(host.activity)
+}
+
+extern "C" fn on_frame(nanos: ffi.c_long, address: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        if host.activity == ptr(0) {
+            native.release(address)
+            return
+        }
+        host.posted = false
+        if !active(&host) { return }
+        draw(&mut host, i64(nanos))
+        schedule(&mut host, address)
+    }
+}
+
+extern "C" fn on_resume(activity: ptr) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        host.resumed = true
+        schedule(&mut host, address)
+    }
+}
+
+extern "C" fn on_pause(activity: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        host.resumed = false
+        suspend(&mut host)
+    }
+}
+
+extern "C" fn on_focus(activity: ptr, focused: i32) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        host.focused = focused != 0
+        if host.focused { schedule(&mut host, address) }
+        else { suspend(&mut host) }
+    }
+}
+
+extern "C" fn on_window_created(activity: ptr, window: ptr) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        if host.surface.window() != .Some(window) {
+            detach(&mut host)
+            host.surface = .Waiting(window)
+        }
+        schedule(&mut host, address)
+    }
+}
+
+extern "C" fn on_window_redraw(activity: ptr, window: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        if !active(&host) || host.surface.window() != .Some(window) { return }
+        mut now: [i64; 2] = [0; 2]
+        if native.clock_time(i32(native.Clock.Monotonic), addr(&mut now[0])) != 0 { return }
+        draw(&mut host, now[0] * 1000000000 + now[1])
+    }
+}
+
+extern "C" fn on_window_destroyed(activity: ptr, window: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        if host.surface.window() == .Some(window) { detach(&mut host) }
+    }
+}
+
+extern "C" fn on_configuration(activity: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        new_scale := density(ffi.from_ptr<native.Activity>(activity).read().asset_manager)
+        if new_scale != host.scale {
+            host.scale = new_scale
+            suspend(&mut host)
+        }
+    }
+}
+
+extern "C" fn on_input(fd: i32, events: i32, address: ptr) -> i32 {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        if host.queue == ptr(0) { return 0 }
+        mut event := ptr(0)
+        while native.input_get(host.queue, addr(&mut event)) >= 0 {
+            if native.input_predispatch(host.queue, event) != 0 { continue }
+            handled := active(&host) && input.dispatch(&mut host.touch, event)
+            native.input_finish(host.queue, event, if handled { 1 } else { 0 })
+        }
+        1
+    }
+}
+
+fn clear_input(host: &mut Host) {
+    unsafe {
+        if host.queue != ptr(0) { native.input_detach(host.queue) }
+        host.queue = ptr(0)
+        host.touch = input.empty()
+    }
+}
+
+extern "C" fn on_input_created(activity: ptr, queue: ptr) {
+    unsafe {
+        address := context(activity)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        clear_input(&mut host)
+        host.queue = queue
+        native.input_attach(queue, host.looper, i32(native.LooperResult.Callback), on_input, address)
+    }
+}
+
+extern "C" fn on_input_destroyed(activity: ptr, queue: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(context(activity)).as_mut(&mut owner).unwrap()
+        if queue == host.queue { clear_input(&mut host) }
+    }
+}
+
+extern "C" fn on_destroy(activity: ptr) {
+    unsafe {
+        mut activity_owner: u8 = 0
+        instance := ffi.from_ptr_mut<native.Activity>(activity).as_mut(&mut activity_owner).unwrap()
+        address := instance.instance
+        instance.instance = ptr(0)
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(address).as_mut(&mut owner).unwrap()
+        clear_input(&mut host)
+        detach(&mut host)
+        host.hooks.finish(host.hooks.context)
+        host.activity = ptr(0)
+        // Choreographer callbacks cannot be cancelled. The posted callback
+        // drops this state when it observes the Activity is gone.
+        if !host.posted { native.release(address) }
+    }
+}
+
+// Call from ANativeActivity_onCreate. On success the host calls finish once
+// during Activity destruction. On failure the caller still owns the context.
+unsafe fn install(activity: ptr, hooks: Hooks) -> Result<(), string> {
+    if activity == ptr(0) { return .Err("Android did not supply a native Activity") }
+    mut activity_owner: u8 = 0
+    instance := ffi.from_ptr_mut<native.Activity>(activity).as_mut(&mut activity_owner).unwrap()
+    if instance.instance != ptr(0) || instance.callbacks == ptr(0) { return .Err("invalid Android Activity callbacks") }
+    looper := native.current_looper()
+    choreographer := native.current_choreographer()
+    if looper == ptr(0) || choreographer == ptr(0) { return .Err("Android Activity has no frame looper") }
+    address := native.allocate(1, size_of(Host))
+    if address == ptr(0) { return .Err("could not allocate Android host state") }
+    ffi.from_ptr_mut<Host>(address).write(Host {
+        hooks: hooks.clone(), activity: activity, looper: looper, choreographer: choreographer,
+        surface: .Absent, queue: ptr(0), resumed: false, focused: false, posted: false,
+        closing: false, scale: density(instance.asset_manager), last_scale: 0.0, last_width: 0, last_height: 0,
+        last_time: 0, touch: input.empty(),
+    })
+    instance.instance = address
+    mut callbacks_owner: u8 = 0
+    callbacks := ffi.from_ptr_mut<native.Callbacks>(instance.callbacks).as_mut(&mut callbacks_owner).unwrap()
+    callbacks.on_resume = on_resume
+    callbacks.on_pause = on_pause
+    callbacks.on_destroy = on_destroy
+    callbacks.on_window_focus_changed = on_focus
+    callbacks.on_native_window_created = on_window_created
+    callbacks.on_native_window_redraw_needed = on_window_redraw
+    callbacks.on_native_window_destroyed = on_window_destroyed
+    callbacks.on_input_queue_created = on_input_created
+    callbacks.on_input_queue_destroyed = on_input_destroyed
+    callbacks.on_configuration_changed = on_configuration
+    native.set_window_flags(activity, u32(i32(native.WindowFlag.Fullscreen)), 0)
+    .Ok
+}
+
+fn game_attach<S>(address: ptr, move window: vulkan.Window, size: &gfx.FrameSize) -> Result<(), string> {
+    unsafe {
+        mut owner: u8 = 0
+        game := ffi.from_ptr_mut<Game<S>>(address).as_mut(&mut owner).unwrap()
+        game.callbacks.attach(&mut game.state, move window, size)
+    }
+}
+
+fn game_frame<S>(address: ptr, frame: &gfx.Frame) -> Result<bool, string> {
+    unsafe {
+        mut owner: u8 = 0
+        game := ffi.from_ptr_mut<Game<S>>(address).as_mut(&mut owner).unwrap()
+        game.callbacks.frame(&mut game.state, frame)
+    }
+}
+
+fn game_suspend<S>(address: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        game := ffi.from_ptr_mut<Game<S>>(address).as_mut(&mut owner).unwrap()
+        game.callbacks.suspend(&mut game.state)
+    }
+}
+
+fn game_detach<S>(address: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        game := ffi.from_ptr_mut<Game<S>>(address).as_mut(&mut owner).unwrap()
+        game.callbacks.detach(&mut game.state)
+    }
+}
+
+fn game_finish<S>(address: ptr) {
+    unsafe {
+        // Move the value out before freeing its storage so Dunder drops S.
+        _ := ffi.from_ptr_mut<Game<S>>(address).read()
+        native.release(address)
+    }
+}
+
+// Transfers state from the composition root to the Activity.
+pub unsafe fn install_game<S>(activity: ptr, move state: S, callbacks: gfx.SurfaceCallbacks<vulkan.Window, S>) -> Result<(), string> {
+    address := native.allocate(1, size_of(Game<S>))
+    if address == ptr(0) { return .Err("could not allocate Android game state") }
+    ffi.from_ptr_mut<Game<S>>(address).write(Game<S> { state: move state, callbacks: callbacks.clone() })
+    result := install(activity, Hooks {
+        context: address, open: game_attach<S>, frame: game_frame<S>,
+        suspend: game_suspend<S>, detach: game_detach<S>, finish: game_finish<S>,
+    })
+    if result.is_err() { game_finish<S>(address) }
+    result
+}
