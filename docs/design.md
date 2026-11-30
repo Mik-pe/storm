@@ -375,10 +375,14 @@ Varje prob lagrar irradians och avståndsmoment i sex riktningar.
 Vid en mottagande yta vägs upp till åtta prober samman. För glest
 befolkade celler lägger renderaren även in referenser till överlappande
 trianglar i atlasen. Materialshadern kan då pröva segmentet från
-mottagaren till proben mot en faktisk väggkant eller öppning. Täta
-celler med fler än 32 kandidater använder moment. Om tillägget skulle
-överskrida 4 096 texelrader används moment i hela volymen. Fältet tonar
-ut över en halv cell vid yttergränsen. För att undvika synliga steg
+mottagaren till proben mot en faktisk väggkant eller öppning. En cell
+med fler än 32 kandidater behåller de trianglar vars projektion täcker
+minst en halv cellyta längs någon axel. Så kan en stor vägg fortfarande
+skärma av ljuset bredvid en tät mesh. Övriga trianglar i den cellen
+representeras av avståndsmoment. Om också de stora trianglarna
+överstiger budgeten använder volymen den mjuka övergången även för dem.
+Om tillägget skulle överskrida 4 096 texelrader används moment i hela
+volymen. Fältet tonar ut över en halv cell vid yttergränsen. För att undvika synliga steg
 vid gränsen mellan kompletta och överfulla celler interpolerar shadern
 cellhörnens gemensamma täckning. Uppslaget görs en tiondels probavstånd ut
 längs ytnormalen för att behålla stöd på krökta ytor. Segmentet för
@@ -397,12 +401,14 @@ rörelsen. Två studsar kräver 222 med samma strålbudget. I båda fallen
 blir slutatlasen byteidentisk med en ny full beräkning.
 
 I tvåkammarscenen med 34 272 ritade trianglar på Mikparchy tog
-CPU-förberedelsen av en rörlig vägg 113,0 ms i median på `5b8eda3`.
-Med instansträd och cellvis synlighet tog en studs 12,7 ms
-(p95 16,8 ms) och två studsar 17,2 ms (p95 21,8 ms). Varje jämförelse
+CPU-förberedelsen av en rörlig vägg 147,1 ms i median på `5b8eda3`.
+Med instansträd och cellvis synlighet tog en studs 17,7 ms
+(p95 22,3 ms) och två studsar 23,3 ms (p95 27,2 ms). Varje jämförelse
 omfattade tre växlade serier med 31 rörelserutor. I Ljusschaktet med
-810 prober tog en första komplett tvåstudsatlas 1,52 s på M5.
-Efter rörelse blev den färdig på 449 ytterligare bildrutor.
+810 prober kräver två studsar 449 ytterligare bildrutor efter rörelse.
+På Apple M5 tog en färdig bildruta av det stilla tvåkammarsrummet med
+skuggor och FXAA i 1280 × 800 i median 0,93 ms med GI av och 1,71 ms
+med GI på. Varje mätbatch väntade in grafikenhetens sista bildruta.
 
 `dunder run tools/bench-indirect.ddr -- --motion` mäter CPU-tiden när
 en vägg flyttas i det lilla rummet och bland 30 extra meshinstanser.
