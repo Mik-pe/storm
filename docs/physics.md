@@ -92,6 +92,23 @@ solverinställningar, kollisionstoleranser och eventuell skillnad i
 modellering tillsammans med tiderna.
 [Bullet 3.25](https://github.com/bulletphysics/bullet3/releases/tag/3.25)
 
+## 384 vakna lådor med fri rotation
+
+Målet för `501ba69` var att sänka p95 för ett helt steg med minst 10 % i tidig eller sen fas mot `7d21e47`. Sömn var avstängd. Mikparchy körde två serier med sju växlade körpar vardera på logisk CPU 2. Den andra serien började med den andra versionen. På Apple M5 körde vi sju par. Tabellen visar medianen av körningarnas p50 respektive p95 med Dunder 1.0.0.
+
+| Maskin och fas | p50 före → efter | p95 före → efter | Minskning av p95 |
+| --- | ---: | ---: | ---: |
+| Mikparchy, tidig | 21,51 → 19,48 ms | 23,02 → 20,65 ms | 10,3 % |
+| Mikparchy, sen | 20,57 → 18,65 ms | 21,54 → 19,95 ms | 7,4 % |
+| Apple M5, tidig | 6,81 → 5,71 ms | 7,13 → 5,98 ms | 16,2 % |
+| Apple M5, sen | 6,51 → 5,43 ms | 6,66 → 5,59 ms | 16,1 % |
+
+På Mikparchy sjönk tidig p95 med 9,6 % och 12,0 % i de två serierna. För sen p95 var minskningen 11,0 % och 7,3 %. Båda faserna överskrider fortfarande 16,67 ms. Det sena golvprovet med 1 024 sovande kroppar tog 0,053 µs p95. För 4 096 glesa vakna lådor steg p95 från 1,52 till 1,60 ms i kontrollserien.
+
+Kontaktlösaren avbryter bakåtsubstitutionen så snart en kontaktpunkt skulle behöva en negativ normalimpuls utanför toleransen. En lådas tre rotationsaxlar delar nu nio kvaternionprodukter. För en klippt kontaktyta med upp till åtta hörn ryms triangelareorna i 21 värden. Samma fyra punkter väljs i samma ordning.
+
+Position, orientering och hastigheter för alla 385 kroppar, inklusive golvet, gav identiska flyttalsbitar för vart och ett av 241 tick på båda maskinerna. Alla sex lager höll, med samma största inträngning på 7,74 mm i den sena fasen. First light, Marble, Beacon och Breakout gav byteidentiska spelspår över 9 511 tick. Sju Metal-bilder matchade också.
+
 ## Fysiksteg och strålfrågor efter optimeringen
 
 Vi jämförde `4137ca6` och `5002f4c` med Dunder 1.0.0 på Apple M5 och Mikparchy (Core i5-1035G7, logisk CPU 2). Tabellen visar medianen av fem körningars p95. Vi växlade vilken version som kördes först. Alla dynamiska kroppar hölls vakna i tabellens fysikprov. Mikparchy var en delad maskin med rörlig CPU-frekvens.

@@ -169,10 +169,9 @@ spels system behöver behandla dem där.
 
 ## 10. Fysik
 
-Glesa aktiva kroppar och rotationslåsta kroppar i vila når de
-uppsatta p95-målen på båda maskinerna. Det aktiva provet med
-384 fritt roterande lådor tar längre än ett tick vid 60 Hz på
-Mikparchy. Nästa prestandasteg är att minska den kostnaden och
-bevara stapelns höjd, inträngning och drift. Kör om både aktiva
-och sovande prov efter en ändring i kontakt- eller sömnreglerna.
-[Fysikens mätningar och kvalitetskrav](physics.md)
+384 vakna, fritt roterande lådor tar nu 20,65 ms p95 tidigt och
+19,95 ms sent på Mikparchy. För att nå 60 Hz behöver båda faserna komma
+under 16,67 ms. Profilera hastighetslösningen för den sammanhängande högen
+och kontrollera kontakternas impulser, inträngning och drift mot
+referensen. Kör även om det glesa provet och golvprovet med sömn.
+[Fysikens mätningar och kvalitetskrav](physics.md#384-vakna-lådor-med-fri-rotation)
