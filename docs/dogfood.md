@@ -1543,7 +1543,7 @@ fn main() -> i32 {
 
 Storm skickar vanliga typade funktionspekare för initiering, scenbyten och frigöring. Rekommendation för Dunder är att specialisera anropet mot den konkreta implementationen och testa returvärde och sidoeffekter i både release och debug.
 
-**139. Upprepad literallista som argument till en slice blir nollfylld.**
+**139. Upprepningssyntax tappar värdet eller längden när en slice skapas.**
 
 **Symptom.** Dunder 1.0.0 på arm64-macOS bygger och kör utan diagnostik (exit 0), men skriver `3.0`, `0.0`, `1.0` för programmet nedan. Det andra talet ska vara `1.0`.
 
@@ -1561,9 +1561,26 @@ fn main() -> i32 {
 }
 ```
 
-**Workaround.** Skriv elementen som en explicit slice-literal när funktionsparametern är `[]f32`.
+En uppföljning med samma kompilatorversion ger längd 1 både med ett
+literalt och med ett beräknat antal i en lokal `[]u8`. Programmet går
+igenom `dunder check` och skriver `1/1/4` med utgång 1 vid `dunder run`.
 
-**Rekommendation.** Bevara upprepningsvärdet vid sänkningen med förväntad slice-typ, eller ge en diagnostik om formen inte stöds. Testa körning med ett värde skilt från noll.
+```dunder
+capability stdio
+
+fn main() -> i32 {
+    n := 4
+    literal: []u8 = [0; 4]
+    dynamic: []u8 = [0; n]
+    fixed: [u8; 4] = [0; 4]
+    print(literal.len.str() + "/" + dynamic.len.str() + "/" + fixed.len.str())
+    if literal.len == 4 && dynamic.len == n { 0 } else { 1 }
+}
+```
+
+**Workaround.** Skriv elementen som en explicit slice-literal när funktionsparametern är `[]f32`. För en dynamisk längd kan en loop fylla slicen med `push`. `std.bytes.zeroed(n)` ger en nollfylld `[]u8`.
+
+**Rekommendation.** Bevara både upprepningsvärdet och längden vid sänkningen till en slice, eller ge en diagnostik om formen inte stöds. Testa körning med ett värde skilt från noll och ett antal större än ett.
 
 **140. En `for`-loop över ett anrop som returnerar en lånad array kan skada arrayen (Dunder 1.0.0, macOS arm64).** I testet för First Lights 128 sfärer räknade `for mesh in world.graph.static_meshes()` upp exakt en lagrad geometri. Nästa läsning av geometrin dödade testprocessen med utgång 139. Ändringen till indexerad läsning gav grönt.
 
