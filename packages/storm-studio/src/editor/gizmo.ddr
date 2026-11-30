@@ -1,0 +1,97 @@
+// Project the parent's local translation axes at the selection center. Freeze the
+// projection on press so moving the handle cannot change the units of the drag.
+import ..editor
+import gfx
+import storm.ecs
+import storm.input
+import storm.math
+import storm.scene
+import storm.text
+import storm.ui
+import storm.ui.layout
+
+struct Axis { field: scene.TransformField, dx: f32, dy: f32, scale: f32, depth: f32, label: string, color: ui.Color }
+struct Drag { node: ecs.Entity, axis: Axis, x: f32, y: f32, value: f32, moved: bool }
+pub struct Handles { center: math.Vec2, axes: []Axis, area: layout.Rect, drag: Option<Drag> }
+
+impl Handles {
+    pub fn new() -> Self { Self { center: math.vec2(0.0, 0.0), axes: [], area: layout.rect(0.0, 0.0, 0.0, 0.0), drag: .None } }
+
+    pub fn place(&mut self, graph: &scene.Graph, node: ecs.Entity, center: math.Vec3, camera: &input.Camera,
+        vp: &math.Mat4, area: &layout.Rect, w: f32, h: f32) {
+        self.axes.clear()
+        self.area = layout.rect(area.x + 5.0, area.y + 43.0, area.w - 10.0, area.h - 86.0)
+        if !graph.is_alive(node) || self.area.empty() { return }
+        forward := camera.forward()
+        z := math.dot(math.sub(center, camera.position), forward)
+        if z <= camera.near_clip || z >= camera.far_clip { return }
+        p := math.transform_point(vp, center)
+        self.center = math.vec2((1.0 + p.x / z)*w*0.5, (1.0 + p.y / z)*h*0.5)
+        if !self.area.contains(self.center.x, self.center.y) { return }
+        parent := match graph.parent_of(node) { .Some(id) => graph.world(id).matrix.clone(), .None => math.identity() }
+        fields := [scene.TransformField.X, .Y, .Z]
+        labels := ["X", "Y", "Z"]
+        colors := [ui.rgb(1.0, 0.45, 0.40), ui.rgb(0.48, 0.90, 0.60), ui.rgb(0.45, 0.74, 1.0)]
+        for i in 0..3 {
+            dir := math.vec3(parent.m[4*i], parent.m[4*i + 1], parent.m[4*i + 2])
+            dz := math.dot(dir, forward) / z
+            v := math.sub(math.transform_point(vp, math.add(center, dir)), p)
+            dx := (v.x - p.x*dz)*w / (2.0*z)
+            dy := (v.y - p.y*dz)*h / (2.0*z)
+            length := (dx*dx + dy*dy).sqrt()
+            if !length.is_finite() || length < 0.01 { continue }
+            axis := Axis { field: fields[i], dx: dx/length, dy: dy/length, scale: length, depth: dz, label: labels[i].clone(), color: colors[i] }
+            tip := self.tip(&axis)
+            if self.area.contains(tip.x, tip.y) { self.axes.push(move axis) }
+        }
+    }
+
+    fn tip(&self, axis: &Axis) -> math.Vec2 { math.vec2(self.center.x + axis.dx*44.0, self.center.y + axis.dy*44.0) }
+
+    pub fn update(&mut self, state: &mut editor.State, graph: &mut scene.Graph, keys: &gfx.Input, enabled: bool) -> bool {
+        if !enabled || !graph.is_alive(state.selected) { self.drag = .None; return false }
+        if keys.button_hit(.Left) && self.drag.is_none() {
+            mut best: f32 = 144.0
+            for axis in &self.axes {
+                from_x := keys.mouse.x - self.center.x
+                from_y := keys.mouse.y - self.center.y
+                along := from_x*axis.dx + from_y*axis.dy
+                if along < 12.0 || along > 56.0 { continue }
+                handle := if along > 44.0 { f32(44.0) } else { along }
+                dx := from_x - axis.dx*handle
+                dy := from_y - axis.dy*handle
+                d := dx*dx + dy*dy
+                if d < best {
+                    best = d
+                    self.drag = .Some(Drag { node: state.selected, axis: axis.clone(), x: keys.mouse.x, y: keys.mouse.y,
+                        value: graph.transform_value(state.selected, axis.field), moved: false })
+                }
+            }
+        }
+        mut drag := match replace(&mut self.drag, .None) { .Some(d) => move d, .None => { return false } }
+        if drag.node.index != state.selected.index || drag.node.generation != state.selected.generation { return false }
+        along := (keys.mouse.x - drag.x)*drag.axis.dx + (keys.mouse.y - drag.y)*drag.axis.dy
+        denom := drag.axis.scale - along*drag.axis.depth
+        if denom > 0.001 && (drag.moved || along.abs() >= 2.0) {
+            value := drag.value + along / denom
+            if state.history.slide(&mut graph, drag.node, .Transform(drag.axis.field), value, drag.moved) {
+                editor.pause_if_edited(&mut state, drag.node)
+                drag.moved = true
+            }
+        }
+        if keys.button_down(.Left) { self.drag = .Some(move drag) }
+        true
+    }
+
+    pub fn draw(&self, canvas: &mut ui.Canvas, atlas: &text.Atlas) {
+        if self.axes.len == 0 { return }
+        old := canvas.set_clip(.Some(self.area.clone()))
+        for axis in &self.axes {
+            tip := self.tip(axis)
+            canvas.stroke(&[[self.center.x, self.center.y], [tip.x, tip.y]], 2.0, false, &axis.color)
+            canvas.smooth_rounded_rect(tip.x - 8.0, tip.y - 8.0, 16.0, 16.0, 5.0, &ui.rgb(0.09, 0.10, 0.12))
+            canvas.text_in(atlas, axis.label, tip.x - 4.0, tip.y - 7.0, 13.0/ui.RASTER_SIZE, &axis.color, &self.area)
+        }
+        _ := canvas.set_clip(move old)
+    }
+}

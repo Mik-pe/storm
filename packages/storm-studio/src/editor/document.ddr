@@ -1,5 +1,6 @@
 capability filesystem
 import .arrange
+import .recent
 import .files
 import std.fs
 import std.path
@@ -10,24 +11,27 @@ import storm.ui.theme
 import storm.ui.view
 import storm.ui.widgets
 
-pub enum Operation { Save, Open }
-pub enum Command { Show(Operation), Close, Pick(i32), Name, Submit }
+pub struct Example { name: string, detail: string, source: string }
+pub const BLANK: string = "{\"format\":\"storm.scene\",\"version\":2,\"nodes\":[]}"
+pub enum Operation { Save, Open, Example }
+pub enum Command { Show(Operation), Close, Pick(i32), Name, Submit, Library, Browse, Place(i32), Recent(i32), Example(i32), New, SaveAs, Save }
 pub struct Request { operation: Operation, path: string }
 pub struct Dialog {
     mode: Option<Operation>, current: string, saved_revision: i64,
     directory: string, name: string, rows: []files.Entry, scroll: layout.Scroll,
-    notice: string, confirm: string, request: Option<Request>,
+    notice: string, confirm: string, request: Option<Request>, library: bool, examples: []Example, recent: recent.List, example: i32, suggested: string,
 }
 
 impl Dialog {
     pub fn new() -> Self {
         Self { mode: .None, current: "", saved_revision: 0, directory: "", name: "", rows: [],
-            scroll: layout.Scroll::new(), notice: "", confirm: "", request: .None }
+            scroll: layout.Scroll::new(), notice: "", confirm: "", request: .None, library: true, examples: [], recent: recent.List::new(), example: -2, suggested: "Untitled" }
     }
     pub fn opened(&self) -> bool { self.mode.is_some() }
     pub fn saved(&mut self, filename: string, revision: i64) {
         full := fs.realpath(filename)
         self.current = if full.ok { full.value.clone() } else { filename.clone() }
+        self.recent.remember(self.current)
         self.saved_revision = revision
         self.mode = .None
         self.confirm = ""
@@ -35,10 +39,13 @@ impl Dialog {
     pub fn labels(&self) -> []string {
         mut result: []string = [self.name.clone(), self.directory.clone(), self.notice.clone()]
         if self.opened() { for entry in &self.rows { result.push(entry.name.clone()) } }
+        for e in &self.examples { result.push(e.name.clone()); result.push(e.detail.clone()) }
+        for p in &self.recent.paths { result.push(p.clone()) }
         result
     }
     fn browse(&mut self, dir: string) -> Result<(), string> {
         rows := files.list(dir, files.scenes)?
+        self.library = false
         self.directory = dir.clone()
         self.rows = move rows
         self.scroll.reset()
@@ -48,14 +55,37 @@ impl Dialog {
         self.notice = ""
         match command { .Submit => {}, _ => { self.confirm = "" } }
         match command {
+            .Save => {
+                if self.current.len > 0 { self.request = .Some(Request { operation: .Save, path: self.current.clone() }) }
+                else { self.command(.Show(.Save), dirty)? }
+            },
+            .SaveAs => { self.command(.Show(.Save), dirty)? },
             .Show(mode) => {
                 self.mode = .Some(mode)
-                self.name = if mode == .Open { "" } else if self.current.len > 0 { path.basename(self.current) } else { "level.storm.json" }
-                dir := if self.current.len > 0 { path.dirname(self.current) } else { files.start_directory() }
-                self.rows.clear()
-                self.directory = dir.clone()
-                self.browse(dir)?
+                self.name = if mode == .Open { "" } else if self.current.len > 0 { path.basename(self.current) } else { self.suggested + ".storm.json" }
+                self.example = -2
+                self.library = mode == .Open
+                self.scroll.reset()
+                if !self.library { self.command(.Browse, dirty)? }
             },
+            .Library => { self.library = true; self.example = -2; self.name = ""; self.scroll.reset() },
+            .Browse => {
+                dir := if self.current.len > 0 { path.dirname(self.current) } else if self.directory.len > 0 { self.directory.clone() } else { files.home() }
+                self.browse(dir)?
+                self.example = -2
+                if self.mode == .Some(.Open) { self.name = "" }
+            },
+            .Place(i) => {
+                dir := if i == 0 { files.home() } else if i == 1 { path.join(files.home(), "Documents") } else if self.current.len > 0 { path.dirname(self.current) } else { files.start_directory() }
+                self.browse(dir)?
+                if self.mode == .Some(.Open) { self.name = "" }
+            },
+            .Recent(i) => {
+                self.example = -2; self.name = self.recent.paths[i].clone()
+                self.command(.Submit, dirty)?
+            },
+            .New => { self.example = -1; self.name = "Untitled"; self.command(.Submit, dirty)? },
+            .Example(i) => { self.example = i; self.name = self.examples[i].name.clone(); self.command(.Submit, dirty)? },
             .Close => { self.mode = .None },
             .Pick(i) => {
                 if i < 0 || i >= self.rows.len { return .Ok }
@@ -67,6 +97,15 @@ impl Dialog {
             },
             .Submit => {
                 mode := match self.mode { .Some(op) => op, .None => { return .Ok } }
+                if mode == .Open && self.example >= -1 {
+                    if dirty && self.confirm != self.name {
+                        self.confirm = self.name.clone()
+                        self.notice = "Current scene has unsaved changes."
+                        return .Ok
+                    }
+                    self.request = .Some(Request { operation: .Example, path: self.name.clone() })
+                    return .Ok
+                }
                 mut name := text.trim(self.name)
                 if name.len == 0 { return .Err("Choose a scene or enter its name.") }
                 if mode == .Save && !files.scenes(name) { name += ".storm.json" }
@@ -94,42 +133,105 @@ impl Dialog {
 
 pub fn name_key() -> view.Key { view.key(52, 1) }
 
+fn card<A: Clone>(list: &mut view.View<A>, bounds: layout.Rect, key: view.Key, title: string, detail: string, is_file: bool,
+    move command: A, style: &theme.Theme) {
+    list.rounded(bounds.clone(), 5.0, style.colors.panel.clone())
+    list.button(bounds.clone(), key, "", .Row, move command)
+    list.icon(layout.rect(bounds.x + 10.0, bounds.y + 13.0, 20.0, 20.0), if is_file { .Folder } else { .Scene }, style.colors.accent.clone())
+    list.label(layout.rect(bounds.x + 42.0, bounds.y + 2.0, bounds.w - 73.0, 23.0), title, .Heading, .Start)
+    list.label(layout.rect(bounds.x + 42.0, bounds.y + 23.0, bounds.w - 73.0, 19.0), detail, .Quiet, .Start)
+    list.icon(layout.rect(bounds.x + bounds.w - 25.0, bounds.y + 16.0, 14.0, 14.0), .ChevronRight, style.colors.quiet.clone())
+}
+
+fn catalog<A: Clone>(body: &mut view.View<A>, model: &mut Dialog, area: &layout.Rect, pointer: &widgets.Pointer,
+    wheel: f32, style: &theme.Theme, action: fn(Command) -> A) {
+    mut list := view.View<A>::new()
+    mut y := area.y
+    if model.recent.paths.len > 0 {
+        list.label(layout.rect(area.x, y, area.w, 24.0), "Recent scenes", .Quiet, .Start)
+        y += 26.0
+        for i in 0..model.recent.paths.len {
+            file := model.recent.paths[i].clone()
+            card<A>(&mut list, layout.rect(area.x, y, area.w - 4.0, 46.0), view.key(55, i64(i)), files.scene_title(file), path.dirname(file), true, action(.Recent(i)), style)
+            y += 50.0
+        }
+    }
+    if model.examples.len > 0 { list.label(layout.rect(area.x, y, area.w, 26.0), "Start from an example", .Quiet, .Start); y += 28.0 }
+    for i in 0..model.examples.len {
+        sample := &model.examples[i]
+        card<A>(&mut list, layout.rect(area.x, y, area.w - 4.0, 46.0), view.key(56, i64(i)), sample.name, sample.detail, false, action(.Example(i)), style)
+        y += 50.0
+    }
+    model.scroll.wheel(area, pointer.x, pointer.y, wheel, 31.0)
+    model.scroll.limit(area, y - area.y)
+    body.scroll(area.clone(), &model.scroll, move list)
+}
+
 pub fn dialog<A: Clone>(out: &mut view.View<A>, model: &mut Dialog, w: f32, h: f32,
     pointer: &widgets.Pointer, wheel: f32, style: &theme.Theme, action: fn(Command) -> A) {
     mode := match model.mode { .Some(op) => op, .None => { return } }
     save := mode == .Save
-    title := if save { "Save scene" } else { "Open scene" }
-    width := arrange.min(540.0, w - 12.0)
-    height := arrange.min(432.0, h - 10.0)
+    width := arrange.min(612.0, w - 12.0)
+    height := arrange.min(461.0, h - 10.0)
     rect := layout.rect((w - width)*0.5, (h - height)*0.5, width, height)
-    out.fill(layout.rect(0.0, 0.0, w, h), ui.rgba(0.025, 0.025, 0.025, 0.56))
+    out.fill(layout.rect(0.0, 0.0, w, h), ui.rgba(0.025, 0.025, 0.03, 0.65))
     mut body := view.View<A>::new()
-    body.rounded(rect.clone(), 7.0, style.colors.border.clone())
-    body.rounded(rect.inset(1.0, 1.0), 6.0, style.colors.chrome.clone())
+    body.rounded(rect.clone(), 8.0, style.colors.border.clone())
+    body.rounded(rect.inset(1.0, 1.0), 7.0, style.colors.chrome.clone())
     x := rect.x + 14.0
+    y := rect.y
     inner := width - 28.0
-    body.label(layout.rect(x, rect.y + 3.0, inner - 44.0, 36.0), title, .Heading, .Start)
-    body.button_icon(layout.rect(x + inner - 32.0, rect.y + 5.0, 32.0, 32.0), view.key(52, 0), "", .Close, .Row, action(.Close))
-    body.label(layout.rect(x, rect.y + 40.0, inner, 26.0), model.directory, .Quiet, .Start)
-    base := rect.y + height - 102.0
-    area := layout.rect(x, rect.y + 69.0, inner, base - rect.y - 74.0)
-    row_h := style.metrics.row_height
-    model.scroll.wheel(&area, pointer.x, pointer.y, wheel, row_h)
-    model.scroll.limit(&area, f32(model.rows.len) * row_h)
-    visible := model.scroll.visible_items(&area, model.rows.len, row_h)
-    mut list := view.View<A>::new()
-    for i in visible.first..visible.end {
-        entry := &model.rows[i]
-        list.button_icon(layout.rect(x, area.y + f32(i)*row_h, inner, row_h), view.key(53, i64(i)), entry.name,
-            if entry.folder { .Folder } else { .Scene }, if !entry.folder && model.name == entry.name { .Selected } else { .Row }, action(.Pick(i)))
+    body.icon(layout.rect(x, y + 13.0, 21.0, 21.0), .Scene, style.colors.accent.clone())
+    body.label(layout.rect(x + 29.0, y + 2.0, inner - 73.0, 42.0), if save { "Save scene" } else { "Scenes" }, .Heading, .Start)
+    body.button_icon(layout.rect(x + inner - 32.0, y + 6.0, 32.0, 32.0), view.key(52, 0), "", .Close, .Row, action(.Close))
+    body.fill(layout.rect(rect.x + 1.0, y + 45.0, width - 2.0, 1.0), style.colors.border.clone())
+    foot := y + height - 46.0
+    mut top := y + 54.0
+    if !save {
+        body.tab(layout.rect(x, top, 95.0, 32.0), view.key(52, 3), "My scenes", model.library, action(.Library))
+        body.tab(layout.rect(x + 97.0, top, 107.0, 32.0), view.key(52, 5), "Browse files", !model.library, action(.Browse))
+        body.button_icon(layout.rect(x + inner - 120.0, top, 120.0, 32.0), view.key(52, 4), "New scene", .Add, .Primary, action(.New))
+        top += 41.0
     }
-    body.scroll(area, &model.scroll, move list)
-    body.label(layout.rect(x, base, inner, 24.0), "Scene filename", .Quiet, .Start)
-    body.edit_field(layout.rect(x, base + 26.0, inner, 30.0), name_key(), model.name, "level.storm.json", 4096, action(.Name))
-    label := if model.confirm.len == 0 { title } else if save { "Replace scene" } else { "Discard and open" }
-    button_w: f32 = if model.confirm.len > 0 { 143.0 } else { 107.0 }
-    body.button(layout.rect(x + inner - button_w, base + 63.0, button_w, 32.0), view.key(52, 2), label,
-        .Primary, action(.Submit))
-    body.label(layout.rect(x, base + 60.0, inner - button_w - 8.0, 38.0), model.notice, .Quiet, .Start)
+    if model.library {
+        catalog<A>(&mut body, &mut model, &layout.rect(x, top, inner, foot - top - 4.0), pointer, wheel, style, action)
+        if model.current.len > 0 && model.confirm.len == 0 {
+            body.button(layout.rect(x, foot + 4.0, 113.0, 32.0), view.key(52, 12), "Save as…", .Outline, action(.SaveAs))
+        }
+    } else {
+        destination := if model.current.len > 0 { path.dirname(model.current) } else { files.start_directory() }
+        places := if destination != files.home() && destination != path.join(files.home(), "Documents") { 3 } else { 2 }
+        for i in 0..places {
+            titles := ["Home", "Documents", if model.current.len > 0 { "Scene folder" } else { "Working folder" }]
+            bw := arrange.min(inner / 3.0, 127.0)
+            body.button(layout.rect(x + f32(i)*bw, top, bw - 4.0, 28.0), view.key(57, i64(i)), titles[i], .Outline, action(.Place(i)))
+        }
+        top += 31.0
+        body.label(layout.rect(x, top, inner, 23.0), model.directory, .Quiet, .End)
+        top += 26.0
+        base := if save { foot - 58.0 } else { foot }
+        area := layout.rect(x, top, inner, base - top - 4.0)
+        row_h := style.metrics.row_height
+        model.scroll.wheel(&area, pointer.x, pointer.y, wheel, row_h)
+        model.scroll.limit(&area, f32(model.rows.len) * row_h)
+        visible := model.scroll.visible_items(&area, model.rows.len, row_h)
+        mut list := view.View<A>::new()
+        for i in visible.first..visible.end {
+            entry := &model.rows[i]
+            list.button_icon(layout.rect(x, area.y + f32(i)*row_h, inner, row_h), view.key(53, i64(i)), entry.name,
+                if entry.folder { .Folder } else { .Scene }, if !entry.folder && model.name == entry.name { .Selected } else { .Row }, action(.Pick(i)))
+        }
+        body.scroll(area, &model.scroll, move list)
+        if save {
+            body.label(layout.rect(x, base, inner, 22.0), "Scene name", .Quiet, .Start)
+            body.edit_field(layout.rect(x, base + 23.0, inner, 30.0), name_key(), model.name, "Untitled.storm.json", 4096, action(.Name))
+        }
+    }
+    if !model.library || model.confirm.len > 0 {
+        label := if model.confirm.len > 0 { if save { "Replace scene" } else { "Discard and open" } } else if save { "Save scene" } else { "Open scene" }
+        body.button(layout.rect(x + inner - 147.0, foot + 4.0, 147.0, 32.0), view.key(52, 2), label,
+            if model.name.len > 0 { .Primary } else { .Disabled }, action(.Submit))
+    }
+    body.label(layout.rect(x, foot + 1.0, inner - 154.0, 39.0), model.notice, .Quiet, .Start)
     out.modal(rect, move body)
 }

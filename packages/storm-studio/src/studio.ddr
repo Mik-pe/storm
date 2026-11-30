@@ -2,9 +2,13 @@ capability filesystem, stdio
 
 // The material study is an optional workspace hosted by storm.app.
 import .editor
+import .editor.files
+import .editor.document as documents
+import storm.scene.codec
 import .editor.arrange
 import .editor.history_keys
 import .editor.orbit
+import .editor.gizmo
 import .editor.selection
 import .editor.picking
 import .editor.preferences
@@ -207,7 +211,7 @@ struct Workspace {
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture, geometry: []gfx.GeometryHandle,
     authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
     settings: preferences.Storage, particle_clock: time.FixedClock, exact_particles: bool,
-    study_seconds: f32, marker: selection.Marker,
+    study_seconds: f32, marker: selection.Marker, handles_ui: gizmo.Handles,
 }
 
 impl Workspace {
@@ -222,7 +226,7 @@ impl Workspace {
             agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
             authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study",
             settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true,
-            study_seconds: 0.0, marker: selection.Marker::new(),
+            study_seconds: 0.0, marker: selection.Marker::new(), handles_ui: gizmo.Handles::new(),
         }
     }
 
@@ -235,7 +239,12 @@ impl Workspace {
     }
 
     fn open_document<B: gfx.Device>(&mut self, window: &mut B, path: string) -> Result<(), string> {
-        mut document := scene_file.load(path)?
+        document := scene_file.load(path)?
+        self.install(&mut window, move document, path, files.scene_title(path))
+    }
+
+    fn install<B: gfx.Device>(&mut self, window: &mut B, move decoded: codec.Document, path: string, title: string) -> Result<(), string> {
+        mut document := move decoded
         handles := assets.hydrate(&mut window, &mut document.graph, filepath.dirname(path))?
         geometry := match assets.retain_scene_geometry(&mut window, &mut document.graph) {
             .Ok(retained) => retained,
@@ -252,15 +261,17 @@ impl Workspace {
         self.authored_camera = document.camera
         self.graph = move document.graph
         self.marker = selection.Marker::new()
+        self.handles_ui = gizmo.Handles::new()
         self.particle_clock = time.FixedClock::new()
         self.exact_particles = true
         self.first_frame = true
         self.orbit = orbit.Orbit::new(self.initial_camera(), self.reference)
-        self.title = filepath.basename(path)
+        self.title = title.clone()
         self.agent.epoch += 1
         editor.reset_document(&mut self.editor, &self.graph)
-        self.editor.document.saved(path, self.editor.history.version())
-        self.editor.music.directory = filepath.dirname(self.editor.document.current)
+        if path.len == 0 { self.editor.document.suggested = title.clone() }
+        else { self.editor.document.saved(path, self.editor.history.version()) }
+        self.editor.music.directory = if path.len == 0 { "" } else { filepath.dirname(self.editor.document.current) }
         .Ok
     }
 
@@ -272,7 +283,7 @@ impl Workspace {
         scene_file.save_graph(&self.graph, &self.lighting, camera, path)?
         self.editor.document.saved(path, self.editor.history.version())
         self.editor.music.directory = filepath.dirname(self.editor.document.current)
-        self.title = filepath.basename(path)
+        self.title = files.scene_title(path)
         .Ok
     }
 
@@ -384,7 +395,16 @@ fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool 
             result := match request.operation {
                 .Save => workspace.save_document(filename),
                 .Open => workspace.open_document(&mut window, filename),
+                .Example => {
+                    i := workspace.editor.document.example
+                    source := if i < 0 { documents.BLANK.clone() } else { workspace.editor.document.examples[i].source.clone() }
+                    match codec.decode(source) {
+                        .Ok(doc) => workspace.install(&mut window, move doc, "", filename),
+                        .Err(why) => Result<(), string>.Err(why.clone()),
+                    }
+                },
             }
+            if !result.is_ok() && workspace.editor.document.mode.is_none() { _ := workspace.editor.document.command(.Show(.Save), false) }
             workspace.editor.document.notice = match result {
                 .Ok => (if request.operation == .Save { "Saved " } else { "Opened " }) + filepath.basename(filename),
                 .Err(why) => why.clone(),
@@ -481,7 +501,11 @@ impl runtime.Workspace for Workspace {
             self.orbit.center(self.marker.center(&self.graph, self.editor.selected))
         }
         aperture := editor.viewport(&self.editor, f32(frame.width), f32(frame.height))
-        click := self.orbit.update(keys, &aperture, enabled)
+        step := replace(&mut self.editor.orbit_step, 0)
+        if step != 0 { self.orbit.camera.yaw += f32(step)*0.2617994; self.orbit.center(self.orbit.pivot) }
+        moving := self.handles_ui.update(&mut self.editor, &mut self.graph, keys, enabled)
+        if moving { self.graph.propagate() }
+        click := self.orbit.update(keys, &aperture, enabled && !moving)
         camera := &self.orbit.camera
         aspect := f32(frame.width) / f32(frame.height)
         mut result := runtime.Output::new(camera, aspect, lighting(&self.lighting))
@@ -490,6 +514,8 @@ impl runtime.Workspace for Workspace {
         result.view.inverse_projection = projected.inverse
         if click { picking.select_at(&mut self.editor, &self.graph, camera, &result.view.inverse_projection, frame) }
         self.editor.selection_bounds = self.marker.project(&self.graph, self.editor.selected, &result.view.projection, camera, f32(frame.width), f32(frame.height))
+        center := if self.graph.is_alive(self.editor.selected) { self.marker.center(&self.graph, self.editor.selected) } else { core.vec3(0.0, 0.0, 0.0) }
+        self.handles_ui.place(&self.graph, self.editor.selected, center, camera, &result.view.projection, &aperture, f32(frame.width), f32(frame.height))
         result.shadows = self.editor.shadows
         result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
         result
@@ -512,6 +538,7 @@ impl runtime.Workspace for Workspace {
         navigation := if shortcut { view_ui.Navigation.None } else { runtime.navigation(&details.keys) }
         entry := view_ui.Entry { text: if shortcut { "" } else { details.text.clone() },
             erase: !shortcut && details.keys.hit(.Backspace) }
+        self.handles_ui.draw(&mut canvas, atlas)
         editor.draw(&mut self.editor, &mut canvas, atlas, &mut self.graph, pointer, &editor.Frame {
             w: details.width, h: details.height, wheel: details.wheel, navigation: navigation,
             entry: entry, title: self.title.clone(),
@@ -565,6 +592,7 @@ fn workspace_for(session: &Option<mailbox.Session>, argv: &[]string, launch: run
     }
     match storage {
         .Ok(config) => {
+            workspace.editor.document.recent.open(config.file + ".recent")
             workspace.editor.workspace = config.initial()
             workspace.settings = move config
         },
@@ -579,9 +607,15 @@ fn workspace_for(session: &Option<mailbox.Session>, argv: &[]string, launch: run
 
 pub fn run<B: gfx.Backend, P: runtime.Project>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
     argv: &[]string, move initial: P, hooks: runtime.ProjectLifecycle<B, P>, launch: runtime.Launch, shot: string) -> Result<(), string> {
+    run_with_examples<B, P>(open, title, argv, move initial, hooks, launch, shot, [])
+}
+
+pub fn run_with_examples<B: gfx.Backend, P: runtime.Project>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
+    argv: &[]string, move initial: P, hooks: runtime.ProjectLifecycle<B, P>, launch: runtime.Launch, shot: string, move examples: []documents.Example) -> Result<(), string> {
     mut session := open_session(argv, launch, shot)?
     defer { close_session(&mut session) }
-    workspace := workspace_for(&session, argv, launch, shot)?
+    mut workspace := workspace_for(&session, argv, launch, shot)?
+    workspace.editor.document.examples = move examples
     workspace_hooks := runtime.WorkspaceLifecycle<B, Workspace> { setup: .Some(setup<B>), poll: .Some(poll_tools<B>), release: .Some(release_workspace<B>) }
     runtime.drive<B, P, Workspace>(open, title, argv, move initial, move workspace, move hooks, move workspace_hooks, launch, shot)
 }
