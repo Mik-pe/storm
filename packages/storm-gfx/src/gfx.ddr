@@ -4,8 +4,8 @@
 // Backend combines both roles for callers that open a native window.
 //
 // Nothing here needs an API's name to be described: no image views, no
-// render-pass objects, no pipelines. Those are how a backend keeps the
-// promises made here, and they stay inside it.
+// render-pass objects, or native resource pointers. Each backend maps the
+// same shader and resource descriptions to the native device.
 //
 // Coordinates are the same everywhere: Storm's clip space has x to the
 // right, y DOWN and z in [0, 1]; screen and UI coordinates are points from
@@ -381,6 +381,155 @@ pub struct PipelineDraw {
     parameters: [f32; 16],
 }
 
+pub struct Buffer { id: i64 }
+pub struct BufferUsage { vertex: bool, index: bool, uniform: bool, storage: bool }
+pub struct BufferDesc { size: i32, usage: BufferUsage }
+
+pub fn vertex_buffer() -> BufferUsage { BufferUsage { vertex: true, index: false, uniform: false, storage: false } }
+pub fn index_buffer() -> BufferUsage { BufferUsage { vertex: false, index: true, uniform: false, storage: false } }
+pub fn uniform_buffer() -> BufferUsage { BufferUsage { vertex: false, index: false, uniform: true, storage: false } }
+pub fn storage_buffer() -> BufferUsage { BufferUsage { vertex: false, index: false, uniform: false, storage: true } }
+
+pub struct ColorTargetDesc { width: i32, height: i32, colors: []Encoding }
+
+pub fn validate_color_target(desc: &ColorTargetDesc) -> Result<(), string> {
+    validate_target_desc(RenderTargetDesc { width: desc.width, height: desc.height })?
+    if desc.colors.len < 1 || desc.colors.len > shaders.MAX_COLOR_ATTACHMENTS { return .Err("a color target requires one to four attachments") }
+    .Ok
+}
+
+pub fn validate_color_clears(count: i32, clears: &[][f32; 4]) -> Result<(), string> {
+    if count != clears.len { return .Err("each color attachment needs its own clear value") }
+    for color in clears { validate_target_clear(color)? }
+    .Ok
+}
+
+pub fn validate_buffer_desc(desc: &BufferDesc, initial_bytes: i32) -> Result<(), string> {
+    if desc.size <= 0 { return .Err("buffer size must be positive") }
+    if !desc.usage.vertex && !desc.usage.index && !desc.usage.uniform && !desc.usage.storage { return .Err("a buffer needs a usage") }
+    if desc.usage.index && desc.size % 4 != 0 { return .Err("an index buffer contains 32-bit indices") }
+    if initial_bytes != 0 && initial_bytes != desc.size { return .Err("initial buffer data must fill the buffer") }
+    .Ok
+}
+
+pub fn validate_buffer_range(size: i32, offset: i32, count: i32) -> Result<(), string> {
+    if offset < 0 || count < 0 || i64(offset) + i64(count) > i64(size) { return .Err("buffer range is out of bounds") }
+    .Ok
+}
+
+pub enum BindingResource { Texture(Texture), Buffer(Buffer) }
+pub struct Binding { binding: i32, resource: BindingResource }
+
+pub fn bind_texture(binding: i32, texture: Texture) -> Binding { Binding { binding: binding, resource: .Texture(texture) } }
+pub fn bind_buffer(binding: i32, buffer: Buffer) -> Binding { Binding { binding: binding, resource: .Buffer(buffer) } }
+
+pub fn validate_bound_buffer(resource: &shaders.Resource, desc: &BufferDesc) -> Result<(), string> {
+    if desc.size < resource.min_bytes { return .Err("buffer is smaller than the shader block") }
+    match resource.kind {
+        .UniformBuffer => { if !desc.usage.uniform { return .Err("binding requires a uniform buffer") } },
+        .StorageBuffer => { if !desc.usage.storage { return .Err("binding requires a storage buffer") } },
+        .SampledImage => { return .Err("binding requires a sampled image") },
+    }
+    .Ok
+}
+
+@repr(C)
+pub struct BindingLayout { count: i32, resources: [shaders.Resource; 16] }
+
+pub fn binding_layout(expected: &[]shaders.Resource) -> Result<BindingLayout, string> {
+    if expected.len > shaders.MAX_BINDINGS { return .Err("too many shader bindings") }
+    unused := shaders.Resource { binding: 0, kind: .SampledImage, vertex: false, fragment: false,
+        compute: false, read: false, write: false, min_bytes: 0 }
+    mut layout := BindingLayout { count: expected.len, resources: [unused; 16] }
+    mut occupied: [bool; 16] = [false; 16]
+    for i in 0..expected.len {
+        slot := expected[i].binding
+        if slot < 0 || slot >= shaders.MAX_BINDINGS || occupied[slot] { return .Err("invalid or duplicate shader binding") }
+        occupied[slot] = true
+        layout.resources[i] = expected[i]
+    }
+    .Ok(layout)
+}
+
+pub fn validate_bindings(expected: &[]shaders.Resource, supplied: &[]Binding) -> Result<(), string> {
+    layout := binding_layout(expected)?
+    validate_binding_layout(&layout, supplied)
+}
+
+pub fn validate_binding_layout(layout: &BindingLayout, supplied: &[]Binding) -> Result<(), string> {
+    if layout.count != supplied.len || supplied.len > shaders.MAX_BINDINGS { return .Err("binding count differs from shader layout") }
+    mut slots: [i32; 16] = [-1; 16]
+    for i in 0..supplied.len {
+        slot := supplied[i].binding
+        if slot < 0 || slot >= shaders.MAX_BINDINGS || slots[slot] >= 0 { return .Err("invalid or duplicate binding") }
+        slots[slot] = i
+    }
+    mut buffer_ids: [i64; 16] = [0; 16]
+    mut writes: [bool; 16] = [false; 16]
+    for i in 0..layout.count {
+        need := &layout.resources[i]
+        slot := need.binding
+        if slot < 0 || slot >= shaders.MAX_BINDINGS || slots[slot] < 0 { return .Err("missing shader binding") }
+        match supplied[slots[slot]].resource {
+            .Texture(texture) => {
+                if need.kind != .SampledImage || texture.id <= 0 { return .Err("invalid sampled texture binding") }
+            },
+            .Buffer(buffer) => {
+                if need.kind == .SampledImage || buffer.id <= 0 { return .Err("invalid shader buffer binding") }
+                for j in 0..i {
+                    if buffer_ids[j] == buffer.id && (need.write || writes[j]) { return .Err("a writable shader buffer must have a unique binding") }
+                }
+                buffer_ids[i] = buffer.id
+                writes[i] = need.write
+            },
+        }
+        slots[slot] = -1
+    }
+    .Ok
+}
+
+pub struct VertexAttribute { location: i32, offset: i32, components: i32 }
+pub struct VertexLayout { stride: i32, attributes: []VertexAttribute }
+pub enum ColorOutputs { Scene, Attachments([]Encoding) }
+pub struct RasterDesc { state: PipelineDesc, vertices: VertexLayout, outputs: ColorOutputs }
+
+pub fn validate_raster(desc: &RasterDesc, code: &shaders.Graphics) -> Result<(), string> {
+    layout := &desc.vertices
+    if layout.attributes.len != code.attributes.len || layout.attributes.len > shaders.MAX_ATTRIBUTES { return .Err("vertex layout differs from the shader inputs") }
+    if layout.stride < 0 || layout.stride > 2048 || layout.stride % 4 != 0 ||
+        (layout.attributes.len == 0 && layout.stride != 0) { return .Err("invalid vertex stride") }
+    mut components: [i32; 16] = [0; 16]
+    for attr in layout.attributes {
+        if attr.location < 0 || attr.location >= shaders.MAX_ATTRIBUTES || components[attr.location] != 0 { return .Err("invalid or duplicate vertex location") }
+        if attr.components < 1 || attr.components > 4 || attr.offset < 0 || attr.offset % 4 != 0 ||
+            i64(attr.offset) + i64(attr.components) * 4 > i64(layout.stride) { return .Err("vertex attribute exceeds its stride") }
+        components[attr.location] = attr.components
+    }
+    for attr in code.attributes {
+        if attr.location < 0 || attr.location >= shaders.MAX_ATTRIBUTES || attr.components < 1 || components[attr.location] != attr.components {
+            return .Err("vertex attribute differs from the shader input")
+        }
+        components[attr.location] = 0
+    }
+    colors := match &desc.outputs {
+        .Scene => 1,
+        .Attachments(formats) => formats.len,
+    }
+    if colors != code.color_count || colors < 1 || colors > shaders.MAX_COLOR_ATTACHMENTS { return .Err("shader color outputs differ from the pass attachments") }
+    .Ok
+}
+
+pub struct RasterPipeline { id: i64 }
+pub struct ComputePipeline { id: i64 }
+pub struct RasterDraw {
+    pipeline: RasterPipeline,
+    vertices: Buffer,
+    indices: Option<Buffer>,
+    first: i32,
+    count: i32,
+    bindings: []Binding,
+}
+
 // The rendering contract. A frame is recorded like this:
 //   start_frame                     acquire a target and reserve mesh data
 //   set_sky                         the frame's light, once per frame
@@ -390,6 +539,24 @@ pub struct PipelineDraw {
 //   end()                           submit and present or read back
 pub trait Device {
     fn features(&self) -> Features { basic_features() }
+    fn create_buffer(&mut self, desc: &BufferDesc, data: &[]u8) -> Result<Buffer, string> { .Err("buffers are unavailable") }
+    fn write_buffer(&mut self, buffer: Buffer, offset: i32, data: &[]u8) -> Result<(), string> { .Err("buffers are unavailable") }
+    fn read_buffer(&mut self, buffer: Buffer) -> Result<[]u8, string> { .Err("buffers are unavailable") }
+    fn release_buffer(&mut self, buffer: Buffer) -> Result<(), string> { .Err("buffers are unavailable") }
+
+    fn create_color_target(&mut self, desc: &ColorTargetDesc) -> Result<RenderTarget, string> { .Err("color attachments are unavailable") }
+    fn resize_color_target(&mut self, target: RenderTarget, desc: &ColorTargetDesc) -> Result<RenderTarget, string> { .Err("color attachments are unavailable") }
+    fn begin_color_target(&mut self, target: RenderTarget, clears: &[][f32; 4]) -> Result<(), string> { .Err("color attachments are unavailable") }
+    fn color_texture(&self, target: RenderTarget, attachment: i32) -> Result<Texture, string> { .Err("color attachments are unavailable") }
+
+    fn create_raster_pipeline(&mut self, desc: &RasterDesc, code: &shaders.Graphics) -> Result<RasterPipeline, string> { .Err("programmable rasterization is unavailable") }
+    fn release_raster_pipeline(&mut self, pipeline: RasterPipeline) -> Result<(), string> { .Err("programmable rasterization is unavailable") }
+    fn draw_raster(&mut self, draw: &RasterDraw) -> Result<(), string> { .Err("programmable rasterization is unavailable") }
+
+    fn create_compute_pipeline(&mut self, code: &shaders.Compute) -> Result<ComputePipeline, string> { .Err("compute is unavailable") }
+    fn release_compute_pipeline(&mut self, pipeline: ComputePipeline) -> Result<(), string> { .Err("compute is unavailable") }
+    fn dispatch(&mut self, pipeline: ComputePipeline, groups: [i32; 3], bindings: &[]Binding) -> Result<(), string> { .Err("compute is unavailable") }
+
     fn device_name(&self) -> string
     fn supports_targets(&self) -> bool { false }
 
