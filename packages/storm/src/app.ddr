@@ -21,6 +21,7 @@ pub fn shadow_view(sun: core.Vec3, center: core.Vec3, radius: f32) -> core.Mat4 
 }
 
 pub enum GameLaunch { Game, Preview }
+pub enum SessionEnd { WindowClosed, ProjectQuit, Finished }
 pub enum Launch { Workspace, Game, Preview }
 
 pub struct Output {
@@ -83,6 +84,7 @@ pub trait Project {
     fn commands(&mut self, keys: &gfx.Input, move action: Action) -> Commands { Commands::from_action(move action) }
     fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {}
     fn fixed_update(&mut self, input: &gfx.Input) {}
+    // Before painting a Canvas frame, supply the fraction between simulation ticks.
     fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> Output
     fn labels(&self) -> []string { [] }
     // Preferred atlas resolution in logical points, independent of HUD layout.
@@ -252,6 +254,27 @@ pub fn run<B: gfx.Backend, P: Project>(open: fn(string, i32, i32) -> Result<B, s
     drive<B, P, NoWorkspace>(open, title, argv, move initial, NoWorkspace { graph: scenegraph.Graph::new() }, move hooks, WorkspaceLifecycle<B, NoWorkspace>::new(), mode, shot)
 }
 
+// Run one project on a window owned by the caller. On return the project
+// retains its game state, its device resources have been released, and the
+// caller can start the next project on the same window.
+pub fn session<B: gfx.Backend, P: Project>(window: &mut B, argv: &[]string, project: &mut P,
+    hooks: ProjectLifecycle<B, P>) -> Result<SessionEnd, string> {
+    mut port := Events<B, NativeEvents> { source: NativeEvents {}, poll: native_poll<B>, text: native_text<B> }
+    mut workspace := NoWorkspace { graph: scenegraph.Graph::new() }
+    run_port(&mut window, &mut port, argv, &mut project, &mut workspace, &hooks,
+        &WorkspaceLifecycle<B, NoWorkspace>::new(), .Game, "")
+}
+
+// Use an independent event source on a caller-owned graphics device.
+pub fn session_on<B: gfx.Device, H: gfx.FrameSource, P: Project>(window: &mut B, move source: H, argv: &[]string,
+    project: &mut P, hooks: ProjectLifecycle<B, P>, launch: GameLaunch, shot: string) -> Result<SessionEnd, string> {
+    mut port := Events<B, H> { source: move source, poll: host_poll<B, H>, text: host_text<B, H> }
+    mut workspace := NoWorkspace { graph: scenegraph.Graph::new() }
+    mode := if launch == .Preview { Launch.Preview } else { Launch.Game }
+    run_port(&mut window, &mut port, argv, &mut project, &mut workspace, &hooks,
+        &WorkspaceLifecycle<B, NoWorkspace>::new(), mode, shot)
+}
+
 // The original native entry point adapts a window that owns both roles.
 pub fn drive<B: gfx.Backend, P: Project, W: Workspace>(open: fn(string, i32, i32) -> Result<B, string>, title: string,
     argv: &[]string, move initial: P, move tools: W,
@@ -321,10 +344,18 @@ fn has_environment(previous: &Option<gfx.Sky>, sky: &gfx.Sky) -> bool {
 fn drive_port<B: gfx.Device, H, P: Project, W: Workspace>(move mut window: B, move mut events: Events<B, H>,
     argv: &[]string, move mut project: P, move mut workspace: W,
     hooks: ProjectLifecycle<B, P>, workspace_hooks: WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
-    result := loop_frames(&mut window, &mut events, argv, &mut project, &mut workspace, &hooks, &workspace_hooks, launch, shot)
+    result := run_port(&mut window, &mut events, argv, &mut project, &mut workspace, &hooks, &workspace_hooks, launch, shot)
+    window.close()
+    _ := result?
+    .Ok
+}
+
+fn run_port<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: &mut Events<B, H>,
+    argv: &[]string, project: &mut P, workspace: &mut W,
+    hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<SessionEnd, string> {
+    result := loop_frames(&mut window, &mut events, argv, &mut project, &mut workspace, hooks, workspace_hooks, launch, shot)
     match &hooks.release { .Some(release) => release(&mut project, &mut window), .None => {} }
     match &workspace_hooks.release { .Some(release) => release(&mut workspace, &mut window), .None => {} }
-    window.close()
     move result
 }
 
@@ -385,7 +416,7 @@ fn draw_canvas<B: gfx.Device>(window: &mut B, size: &gfx.FrameSize) -> Result<sc
 
 fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: &mut Events<B, H>,
     argv: &[]string, project: &mut P, workspace: &mut W,
-    hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<(), string> {
+    hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, launch: Launch, shot: string) -> Result<SessionEnd, string> {
     has_tools := workspace.available() && launch != .Preview && (shot.len == 0 || launch == .Workspace)
     playing := launch != .Workspace
     exporting := launch == .Preview
@@ -428,6 +459,7 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
     mut renderer := scene_renderer.Renderer::new()
     defer { renderer.release_geometry(&mut window) }
     mut frames: i64 = 0
+    mut end := SessionEnd.Finished
     mut captured_output := false
     mut previous: Option<f64> = .None
     mut first := Option<gfx.Frame>.Some(initial_frame)
@@ -436,9 +468,10 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
             .Some(sample) => sample.clone(),
             .None => events.poll(&mut events.source, &mut window),
         }
-        if frame.closed || (!transport.playing() && workspace.wants_close(&frame.input)) { break }
+        if frame.closed { end = .WindowClosed; break }
+        if !transport.playing() && workspace.wants_close(&frame.input) { end = .ProjectQuit; break }
         mut commands := if transport.playing() { project.commands(&frame.input, replace(&mut action, .Idle)) } else { Commands::from_action(.Idle) }
-        if commands.quit { break }
+        if commands.quit { end = .ProjectQuit; break }
         if !has_tools { commands.workspace = false }
         elapsed := match previous { .Some(time) => frame.time - time, .None => 0.0 }
         previous = .Some(frame.time)
@@ -574,8 +607,8 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
             },
             .None => {},
         }
-        frames = match window.end() {
-            .Ok(count) => count,
+        match window.end() {
+            .Ok(_) => { frames += 1 },
             .Err(message) => {
                 error := gfx.cancel_after_error(&mut window, message)
                 if tool_capture.len > 0 { workspace.captured(.Err(error.clone())) }
@@ -602,5 +635,5 @@ fn loop_frames<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, event
         workspace.captured(.Err("the session ended before a capture could be delivered"))
     }
     if !exporting { print("storm frames=" + frames.str()) }
-    .Ok
+    .Ok(end)
 }
