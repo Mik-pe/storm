@@ -1950,3 +1950,23 @@ En metod på `Pair` kan göra samma anrop med `self.counter` och `self.pending`.
 Signal Leap använder en sådan metod för ljudbanken och enheten.
 Lånekontrollen bör bevara projektionen till respektive fält även när ägaren
 kommer från mönsterbindningen.
+
+**158. `Map.insert(nyckel, värde)` accepteras men lagrar inte värdet för uppslag.**
+Med Dunder 1.0.0 på arm64-macOS skrev följande program `1` följt av `0`.
+Vid kontroll av Signal Leaps partitur fick därför alla tre fotsteg variant 1.
+
+```dunder
+import std.map
+fn main() -> i32 {
+    mut m := map.Map<string, i32>::new()
+    m.insert("step", 8)
+    print(m.len().str())
+    print(m.get("step").unwrap_or(0).str())
+    0
+}
+```
+
+`m.put("step", 8)` ger det väntade uppslaget. Storm tilldelar nu varje
+ljud sitt variantnummer när partituret läses, så att JSON och uppspelning
+använder samma nummer. Typkontrollen bör avvisa `insert` med två argument
+på en map eller ge metoden dokumenterad betydelse med uppslag av värdet.

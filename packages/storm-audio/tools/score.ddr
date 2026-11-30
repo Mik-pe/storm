@@ -3,15 +3,21 @@ import ..src.audio
 import ..src.desktop
 import ..src.score
 import ..src.wav
+import std.bytes
+import std.io
+import std.json
 import std.parse
 import sys
 
-fn audition(cue: &score.Cue) -> Result<(), string> {
+const TEMPLATE: string = @embed_file("examples/sista-farjan.stormscore")
+const USAGE: string = "score --template | --check FILE | FILE [CUE --play|OUT.wav [VARIANT]] | --part FILE CUE INDEX --play|OUT.wav [VARIANT]"
+
+fn audition(move sound: audio.Clip, looped: bool) -> Result<(), string> {
     mut mixer := audio.Mixer::new()
-    clip := mixer.add(cue.render())
-    length := i64(cue.frames())
+    length := i64(sound.frames())
+    clip := mixer.add(move sound)
     _ := mixer.play(clip, audio.once())?
-    end := if cue.mode() == .Loop {
+    end := if looped {
         _ := mixer.schedule(clip, length, audio.once())?
         length * 2
     } else { length }
@@ -28,14 +34,100 @@ fn audition(cue: &score.Cue) -> Result<(), string> {
     .Ok
 }
 
+fn load(path: string) -> Result<score.Score, score.Diagnostic> {
+    data := if path == "-" {
+        match io.read_stdin_limit(i64(score.MAX_BYTES)) {
+            .Ok(raw) => bytes.decode(&raw), .Err(e) => .Err(e),
+        }
+    } else { sys.read_limit(path, i64(score.MAX_BYTES)) }
+    match data {
+        .Ok(s) => score.validate(path, s),
+        .Err(e) => .Err(score.Diagnostic { source: path.clone(), line: 0, message: e.message() }),
+    }
+}
+
+fn describe(path: string, bank: &score.Score) -> string {
+    mut out: []u8 = []
+    mut root := json.begin_obj(&mut out)
+    json.field_bool(&mut out, &mut root, "ok", true)
+    json.field_str(&mut out, &mut root, "source", path)
+    json.field_i32(&mut out, &mut root, "sample_rate", audio.RATE)
+    mut cues := json.begin_field_arr(&mut out, &mut root, "cues")
+    for i in 0..bank.len() {
+        cue := bank.cue(i)
+        json.sep_elem(&mut out, &mut cues)
+        mut obj := json.begin_obj(&mut out)
+        json.field_str(&mut out, &mut obj, "name", cue.name())
+        json.field_i32(&mut out, &mut obj, "variant", cue.variant())
+        json.field_str(&mut out, &mut obj, "mode", if cue.mode() == .Loop { "loop" } else { "once" })
+        json.field_i32(&mut out, &mut obj, "bpm", cue.tempo())
+        json.field_i32(&mut out, &mut obj, "steps_per_beat", cue.steps_per_beat())
+        json.field_i32(&mut out, &mut obj, "notes", cue.note_count())
+        json.field_i32(&mut out, &mut obj, "frames", cue.frames())
+        mut parts := json.begin_field_arr(&mut out, &mut obj, "parts")
+        for idx in 0..cue.parts().len {
+            part := &cue.parts()[idx]
+            json.sep_elem(&mut out, &mut parts)
+            mut fields := json.begin_obj(&mut out)
+            json.field_i32(&mut out, &mut fields, "index", idx + 1)
+            json.field_str(&mut out, &mut fields, "name", part.name)
+            json.field_i32(&mut out, &mut fields, "start_frame", part.start_frame)
+            json.field_i32(&mut out, &mut fields, "end_frame", part.end_frame)
+            json.end_obj(&mut out)
+        }
+        json.end_arr(&mut out)
+        json.end_obj(&mut out)
+    }
+    json.end_arr(&mut out)
+    json.end_obj(&mut out)
+    json.finish_text(&out)
+}
+
+fn check(path: string) -> i32 {
+    match load(path) {
+        .Ok(bank) => { print(describe(path, &bank)); 0 },
+        .Err(e) => {
+            print("{\"ok\":false,\"source\":" + json.quote(e.source) + ",\"line\":" + e.line.str() + ",\"message\":" + json.quote(e.message) + "}")
+            1
+        },
+    }
+}
+
+fn render(cue: &score.Cue, part: Option<i32>) -> Result<audio.Clip, string> {
+    match part {
+        .None => .Ok(cue.render()),
+        .Some(n) => {
+            if n < 1 || n > cue.parts().len { return .Err("no part " + n.str() + " in '" + cue.name() + "'") }
+            span := &cue.parts()[n - 1]
+            master := cue.render()
+            mut samples: []audio.Sample = []
+            samples.reserve(span.end_frame - span.start_frame)
+            for i in span.start_frame..span.end_frame { samples.push(master.samples()[i]) }
+            audio.Clip::new(audio.RATE, move samples)
+        },
+    }
+}
+
 fn run() -> Result<(), string> {
     argc := sys.arg_count()
-    if argc != 2 && argc != 4 && argc != 5 { return .Err("usage: score FILE [CUE --play|OUTPUT.wav [VARIANT]]") }
-    path := sys.arg(1)
-    data := match sys.read_limit(path, i64(score.MAX_BYTES)) {
-        .Ok(s) => s, .Err(e) => { return .Err(path + ": " + e.message()) },
+    if argc < 2 { return .Err(USAGE) }
+    command := sys.arg(1)
+    if command == "--help" && argc == 2 {
+        print(USAGE)
+        print("--template writes an editable song to stdout. --check reads FILE or stdin (-) and writes JSON.")
+        print("Use the one-based index from cues[].parts[] for --part. VARIANT also starts at 1.")
+        return .Ok
     }
-    bank := score.read(path, data)?
+    if command == "--template" && argc == 2 {
+        mut out := io.stdout()
+        return match io.write_str(&mut out, TEMPLATE) { .Ok => .Ok, .Err(e) => .Err(e.message()) }
+    }
+    part_mode := command == "--part"
+    if part_mode {
+        if argc != 6 && argc != 7 { return .Err(USAGE) }
+    } else if command == "--check" || (argc != 2 && argc != 4 && argc != 5) { return .Err(USAGE) }
+    path := if part_mode { sys.arg(2) } else { command.clone() }
+    bank := match load(path) { .Ok(value) => move value, .Err(e) => { return .Err(e.describe()) } }
     if argc == 2 {
         for i in 0..bank.len() {
             cue := bank.cue(i)
@@ -43,20 +135,22 @@ fn run() -> Result<(), string> {
         }
         return .Ok
     }
-    target := sys.arg(2)
-    take := if argc == 5 { parse.value<i32>(sys.arg(4))? } else { 1 }
-    mut found := 0
+    target := sys.arg(if part_mode { 3 } else { 2 })
+    part: Option<i32> = if part_mode { .Some(parse.value<i32>(sys.arg(4))?) } else { .None }
+    destination := if part_mode { 5 } else { 3 }
+    take := if argc == destination + 2 { parse.value<i32>(sys.arg(destination + 1))? } else { 1 }
     for i in 0..bank.len() {
         cue := bank.cue(i)
-        if cue.name() != target { continue }
-        found += 1
-        if found == take {
-            if sys.arg(3) == "--play" { return audition(cue) }
-            pcm := wav.encode(&cue.render())?
-            return match sys.write_bytes(sys.arg(3), &pcm) { .Ok => .Ok, .Err(e) => .Err(e.message()) }
-        }
+        if cue.name() != target || cue.variant() != take { continue }
+        clip := render(cue, part)?
+        if sys.arg(destination) == "--play" { return audition(move clip, !part_mode && cue.mode() == .Loop) }
+        pcm := wav.encode(&clip)?
+        return match sys.write_bytes(sys.arg(destination), &pcm) { .Ok => .Ok, .Err(e) => .Err(e.message()) }
     }
     .Err("no variant " + take.str() + " for '" + target + "'")
 }
 
-fn main() -> i32 { match run() { .Ok => 0, .Err(why) => { _ := sys.eprint(why); 1 } } }
+fn main() -> i32 {
+    if sys.arg_count() == 3 && sys.arg(1) == "--check" { return check(sys.arg(2)) }
+    match run() { .Ok => 0, .Err(why) => { _ := sys.eprint(why); 1 } }
+}

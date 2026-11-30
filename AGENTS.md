@@ -60,6 +60,13 @@ Gäller alla som arbetar i repot, människor som agenter.
   upp-och-ner — har `packages/storm-metal/tools/selftest.ddr`, som läser
   pixlar och input och ska hålla grönt på en inloggad Mac.
 
+## Musik och händelseljud
+
+Skapa en redigerbar låt från reporoten med
+`dunder run packages/storm-audio/tools/score.ddr -- --template > min-lat.stormscore`.
+Samma verktyg ger radfel och tidslinje i JSON med `--check min-lat.stormscore`.
+Form, instrument, delprov och spelhändelser finns i [musikguiden](packages/storm-audio/score.md).
+
 ## Dokumentation
 
 - `docs/dogfood.md` bokför varje Dunder-brist med nummer: symptom (exakt

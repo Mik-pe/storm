@@ -6,7 +6,8 @@ för att ge varje bana en egen ton och spela ackord på en gemensam ljudklocka.
 
 Signal Leap använder samma utgång för varierade steg, händelsefanfarer och
 loopande bakgrundsmusik. Redigera tonerna i en textfil och lyssna på en
-enskild effekt eller hela spelomgången. [Skriv musik och händelseljud](score.md)
+enskild effekt eller hela spelomgången. För en egen låt finns en spelbar mall,
+återanvändbara verser och refränger samt en JSON-kontroll för agenter. [Skriv musik och händelseljud](score.md)
 
 ## Spela i Storm Arcade
 
