@@ -1,0 +1,214 @@
+// Desktop output owns one stereo source and a short queue of reusable blocks.
+// All device calls run on the application's audio owner thread.
+capability unsafe
+
+import .audio
+import std.array
+import std.dl
+
+const BLOCK: i32 = 512
+const BLOCKS: i32 = 6
+
+enum Property { Buffer = 0x1009, State = 0x1010, Processed = 0x1016, SampleOffset = 0x1025 }
+enum State { Playing = 0x1012, Stopped = 0x1014 }
+enum Format { Stereo16 = 0x1103 }
+
+struct Api {
+    open: extern fn(ptr) -> ptr, close: extern fn(ptr) -> u8, create: extern fn(ptr, ptr) -> ptr,
+    destroy: extern fn(ptr), current: extern fn() -> ptr, select: extern fn(ptr) -> u8,
+    error: extern fn() -> i32, sources: extern fn(i32, ptr), buffers: extern fn(i32, ptr),
+    delete_sources: extern fn(i32, ptr), delete_buffers: extern fn(i32, ptr),
+    get: extern fn(u32, i32, ptr), set: extern fn(u32, i32, i32), play: extern fn(u32),
+    pause: extern fn(u32), stop: extern fn(u32), rewind: extern fn(u32),
+    upload: extern fn(u32, i32, ptr, i32, i32), queue: extern fn(u32, i32, ptr), pop: extern fn(u32, i32, ptr),
+}
+
+unsafe fn bind(lib: &dl.Library) -> Result<Api, string> {
+    .Ok(Api {
+        open: ffi_fn(lib.symbol("alcOpenDevice")?), close: ffi_fn(lib.symbol("alcCloseDevice")?),
+        create: ffi_fn(lib.symbol("alcCreateContext")?), destroy: ffi_fn(lib.symbol("alcDestroyContext")?),
+        current: ffi_fn(lib.symbol("alcGetCurrentContext")?), select: ffi_fn(lib.symbol("alcMakeContextCurrent")?),
+        error: ffi_fn(lib.symbol("alGetError")?), sources: ffi_fn(lib.symbol("alGenSources")?),
+        buffers: ffi_fn(lib.symbol("alGenBuffers")?),
+        delete_sources: ffi_fn(lib.symbol("alDeleteSources")?), delete_buffers: ffi_fn(lib.symbol("alDeleteBuffers")?),
+        get: ffi_fn(lib.symbol("alGetSourcei")?),
+        set: ffi_fn(lib.symbol("alSourcei")?), play: ffi_fn(lib.symbol("alSourcePlay")?),
+        pause: ffi_fn(lib.symbol("alSourcePause")?), stop: ffi_fn(lib.symbol("alSourceStop")?),
+        rewind: ffi_fn(lib.symbol("alSourceRewind")?), upload: ffi_fn(lib.symbol("alBufferData")?),
+        queue: ffi_fn(lib.symbol("alSourceQueueBuffers")?), pop: ffi_fn(lib.symbol("alSourceUnqueueBuffers")?),
+    })
+}
+
+@resource(restore)
+opaque struct Current { previous: ptr, select: extern fn(ptr) -> u8 }
+
+impl Current {
+    fn restore(&mut self) { unsafe { if self.previous != ptr(0) { _ := self.select(self.previous) } } }
+}
+
+@resource(dispose)
+pub opaque struct Device {
+    library: dl.Library, api: Api, device: ptr, context: ptr, source: u32, pool: [u32; BLOCKS], ids: [u32; BLOCKS],
+    paused: bool, free: i32, retired: i64, clock: i64, scratch: []audio.Sample,
+}
+
+pub fn open() -> Result<Device, string> {
+    unsafe {
+        if !target_is("macos") && !target_is("linux") { return .Err("desktop audio requires macOS or Linux") }
+        name := if target_is("macos") { "/System/Library/Frameworks/OpenAL.framework/OpenAL" } else { "libopenal.so.1" }
+        lib := dl.Library::open(name)?
+        api := bind(&lib)?
+        handle := api.open(ptr(0))
+        if handle == ptr(0) { return .Err("cannot open the default audio output") }
+        mut d := Device {
+            library: move lib, api: api, device: handle, context: ptr(0),
+            source: 0, pool: [0; BLOCKS], ids: [0; BLOCKS], paused: true, free: BLOCKS, retired: 0, clock: 0, scratch: []
+        }
+        d.context = api.create(handle, ptr(0))
+        if d.context == ptr(0) { return .Err("cannot create audio context") }
+        _current := d.activate()?
+        api.sources(1, addr(&mut d.source))
+        api.buffers(BLOCKS, addr(&mut d.pool[0]))
+        d.ids = d.pool
+        d.check("creating output buffers")?
+        array.resize(&mut d.scratch, BLOCK, &audio.SILENCE)
+        .Ok(move d)
+    }
+}
+
+fn pcm(value: f32) -> i16 {
+    if value <= -1.0 { return -32768 }
+    i16((value * 32767.0).round())
+}
+
+impl Device {
+    unsafe fn activate(&self) -> Result<Current, string> {
+        // On macOS switching back to a null context suspends the output.
+        // Keep it current between frames, and restore any foreign context.
+        prior := self.api.current()
+        if prior != self.context && self.api.select(self.context) == 0 { return .Err("cannot select audio context") }
+        .Ok(Current { previous: if prior == self.context { ptr(0) } else { prior }, select: self.api.select })
+    }
+
+    fn dispose(&mut self) {
+        unsafe {
+            if self.context != ptr(0) {
+                previous := self.api.current()
+                if previous == self.context || self.api.select(self.context) != 0 {
+                    if self.source != 0 { self.api.delete_sources(1, addr(&self.source)) }
+                    if self.pool[0] != 0 { self.api.delete_buffers(BLOCKS, addr(&self.pool[0])) }
+                    _ := self.api.select(if previous == self.context { ptr(0) } else { previous })
+                }
+                self.api.destroy(self.context)
+            }
+            _ := self.api.close(self.device)
+        }
+    }
+
+    unsafe fn check(&self, operation: string) -> Result<(), string> {
+        error := self.api.error()
+        if error != 0 { return .Err("audio error " + error.str() + " while " + operation) }
+        .Ok
+    }
+
+    unsafe fn property(&self, key: Property) -> i32 {
+        mut value := 0
+        self.api.get(self.source, i32(key), addr(&mut value))
+        value
+    }
+
+    unsafe fn retire(&mut self, count: i32) -> Result<(), string> {
+        if count < 0 || count > BLOCKS - self.free { return .Err("invalid completed audio block count") }
+        if count > 0 {
+            self.api.pop(self.source, count, addr(&mut self.ids[self.free]))
+            self.check("reclaiming audio buffers")?
+            self.free += count
+            self.retired += i64(count * BLOCK)
+        }
+        .Ok
+    }
+
+    unsafe fn feed(&mut self, mixer: &mut audio.Mixer, state: i32) -> Result<(), string> {
+        count := self.free
+        mut batch: [u32; BLOCKS] = [0; BLOCKS]
+        mut data: [i16; BLOCK * 2] = [0; BLOCK * 2]
+        for index in 0..count {
+            mixer.render(&mut self.scratch)
+            for i in 0..BLOCK {
+                data[2 * i] = pcm(self.scratch[i].left)
+                data[2 * i + 1] = pcm(self.scratch[i].right)
+            }
+            self.api.upload(self.ids[index], i32(Format.Stereo16), addr(&data[0]), BLOCK * 4, audio.RATE)
+            self.check("uploading audio samples")?
+            batch[index] = self.ids[index]
+        }
+        if count > 0 {
+            self.api.queue(self.source, count, addr(&batch[0]))
+            self.check("queueing audio samples")?
+            self.free = 0
+        }
+        after := self.property(.State)
+        if after != i32(State.Playing) {
+            if state == i32(State.Playing) && after == i32(State.Stopped) {
+                // The old tail drained while the CPU prepared the batch. A
+                // stopped source restarts its entire queue. Remove that tail
+                // before starting the newly mixed frames.
+                self.retire(BLOCKS - count)?
+                if count == 0 { return .Ok }
+            }
+            self.api.play(self.source)
+            self.check("starting audio")?
+        }
+        .Ok
+    }
+}
+
+impl audio.Output for Device {
+    fn service(&mut self, mixer: &mut audio.Mixer, paused: bool) -> Result<i64, string> {
+        unsafe {
+            _current := self.activate()?
+            if mixer.cursor() != self.retired + i64((BLOCKS - self.free) * BLOCK) {
+                return .Err("audio output and mixer have different timelines")
+            }
+            if paused && self.paused { return .Ok(self.clock) }
+            self.paused = paused
+            if paused { self.api.pause(self.source) }
+            state := self.property(.State)
+            completed := self.property(.Processed)
+            self.check("querying completed audio")?
+            self.retire(completed)?
+            if state == i32(State.Stopped) {
+                // A dry queue has already played all its frames. Rewind the
+                // empty source before appending so none of them replay.
+                self.api.rewind(self.source)
+            }
+            offset := self.property(.SampleOffset)
+            self.check("reading playback position")?
+            position := self.retired + i64(offset.max(0))
+            self.clock = self.clock.max(position.min(mixer.cursor()))
+            if !paused {
+                self.feed(&mut mixer, state)?
+            }
+            .Ok(self.clock)
+        }
+    }
+
+    fn reset(&mut self, mixer: &mut audio.Mixer) -> Result<(), string> {
+        unsafe {
+            _current := self.activate()?
+            self.api.stop(self.source)
+            self.api.set(self.source, i32(Property.Buffer), 0)
+            self.api.rewind(self.source)
+            self.check("resetting output")?
+            self.free = BLOCKS
+            self.retired = 0
+            self.clock = 0
+            self.paused = true
+            // Reclaim writes free IDs over slots that once held queued IDs.
+            // Rebuild the pool from its immutable allocation order on reset.
+            self.ids = self.pool
+            mixer.reset()
+            .Ok
+        }
+    }
+}
