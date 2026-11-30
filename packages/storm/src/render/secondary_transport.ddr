@@ -2,11 +2,12 @@ import ..math as core
 import ..scene
 import .light_transport as transport
 import gfx
-import std.math as _
+import std.math
 
 const RAYS_PER_HIT: i32 = 4
 const GUIDING_PATHS: i32 = 16
 const GUIDING_EMITTERS: i32 = 8
+const EMITTER_RANK_SAMPLES: i32 = 16
 const PI: f32 = 3.14159265359
 const AZIMUTH: [[f32; 2]; RAYS_PER_HIT] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
 const RADIAL_STRATA: [f32; RAYS_PER_HIT] = [0.0, 2.0, 1.0, 3.0]
@@ -66,6 +67,60 @@ pub fn hit_instances(samples: &ProbeSamples) -> u64 {
         .Some(cache) => primary.bit_or(cache.hit_instances),
         .None => primary,
     }
+}
+
+fn emitter_exposure(bounds: &Option<transport.Bounds>, point: core.Vec3, normal: &Option<core.Vec3>) -> f32 {
+    match bounds {
+        .None => 0.0,
+        .Some(box) => {
+            dims := core.sub(box.high, box.low)
+            center := core.add(core.scale(box.low, 0.5), core.scale(box.high, 0.5))
+            delta := core.sub(center, point)
+            span := core.dot(delta, delta)
+            area := dims.x * dims.y + dims.y * dims.z + dims.x * dims.z
+            denom := span + 0.25 * area
+            if dims.x < 0.0 || dims.y < 0.0 || dims.z < 0.0 ||
+                !(area > 0.0) || !area.is_finite() || !(denom > 0.0) || !denom.is_finite() { return 0.0 }
+            facing: f32 = match normal {
+                .None => 1.0,
+                .Some(n) => f32(math.max(0.0, f64(core.dot(n, delta) / (span + 0.000001).sqrt()))),
+            }
+            facing * area / denom
+        },
+    }
+}
+
+// Rank the change in direct exposure and in exposure reflected by previous
+// probe hits. This sees new source positions even without cached donor paths.
+// The ranking never contributes radiance to the atlas. Older hits can still
+// guide ordering if their triangles exist in the current geometry.
+pub fn emitter_potential(world: &transport.World, samples: &ProbeSamples, motions: &[]transport.Motion) -> f32 {
+    mut score: f32 = 0.0
+    position := world.sample_position(&samples.primary)
+    all_directions: Option<core.Vec3> = .None
+    for edit in motions {
+        power := world.emitter_power(edit.instance)
+        if power <= 0.0 { continue }
+        direct := (emitter_exposure(&edit.after, position, &all_directions) -
+            emitter_exposure(&edit.before, position, &all_directions)).abs()
+        mut reflected: f32 = 0.0
+        for s in 0..EMITTER_RANK_SAMPLES {
+            index := s * samples.primary.ray_count() / EMITTER_RANK_SAMPLES + 4
+            match world.sample_hit(&samples.primary, index) {
+                .Some(hit) => {
+                    if !world.can_read_hit(&hit) || transport.moved_instance(motions, hit.instance_index()) { continue }
+                    point := world.hit_position(&hit, position, world.sample_direction(&samples.primary, index))
+                    normal: Option<core.Vec3> = .Some(world.hit_normal(&hit))
+                    d := world.hit_surface(&hit).diffuse
+                    delta := (emitter_exposure(&edit.after, point, &normal) - emitter_exposure(&edit.before, point, &normal)).abs()
+                    reflected += delta * f32(math.max(f64(d.x), math.max(f64(d.y), f64(d.z))))
+                },
+                .None => {},
+            }
+        }
+        score += power * (direct + reflected * (PI / f32(EMITTER_RANK_SAMPLES)))
+    }
+    if score.is_finite() { score } else { 0.0 }
 }
 
 fn crosses(path: &GuidingPath, bounds: &Option<transport.Bounds>) -> bool {
