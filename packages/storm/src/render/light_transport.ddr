@@ -1,0 +1,401 @@
+import ..math as core
+import ..scene
+import gfx
+import std.math as _
+
+const RAY_COUNT: i32 = 96
+const RAY_LIMIT: f32 = 3.402823466e38
+const PI: f32 = 3.14159265359
+
+// Axes are +X, -X, +Y, -Y, +Z, -Z. Irradiance is linear, before the
+// receiver's Lambert BRDF. The visibility moments use world units.
+pub struct Probe {
+    irradiance: [core.Vec3; 6],
+    mean_distance: [f32; 6],
+    mean_squared_distance: [f32; 6],
+}
+
+// Samples are tied to the geometry that produced them. Materials and lighting
+// can change without invalidating the first hits or distance moments.
+pub opaque struct ProbeSamples {
+    position: core.Vec3,
+    hits: [Hit; RAY_COUNT],
+    mean_distance: [f32; 6],
+    mean_squared_distance: [f32; 6],
+    sun_direction: Option<core.Vec3>,
+    sun_visible: [u32; 3],
+}
+
+struct Surface {
+    diffuse: core.Vec3,
+    emission: core.Vec3,
+}
+
+struct Bounds { low: core.Vec3, high: core.Vec3 }
+
+struct Triangle {
+    a: core.Vec3,
+    edge_ab: core.Vec3,
+    edge_ac: core.Vec3,
+    normal: core.Vec3,
+    bounds: Bounds,
+    surface: i32,
+}
+
+enum Node {
+    Leaf(i32, i32),
+    Branch(i32, i32),
+}
+
+struct BvhNode { bounds: Bounds, node: Node }
+
+pub opaque struct WorldBuilder {
+    triangles: []Triangle,
+    surfaces: []Surface,
+}
+
+pub opaque struct World {
+    triangles: []Triangle,
+    surfaces: []Surface,
+    nodes: []BvhNode,
+    directions: [DirectionSample; RAY_COUNT],
+}
+
+fn greater(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn lesser(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn min_position(a: core.Vec3, b: core.Vec3) -> core.Vec3 {
+    core.vec3(lesser(a.x, b.x), lesser(a.y, b.y), lesser(a.z, b.z))
+}
+
+fn max_position(a: core.Vec3, b: core.Vec3) -> core.Vec3 {
+    core.vec3(greater(a.x, b.x), greater(a.y, b.y), greater(a.z, b.z))
+}
+
+fn finite(v: core.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn component(v: core.Vec3, axis: i32) -> f32 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+fn vertex_position(vertices: &[]f32, offset: i32, model: &core.Mat4) -> core.Vec3 {
+    vertex := gfx.vertex_at(vertices, offset)
+    core.transform_point(model, core.vec3(vertex.x, vertex.y, vertex.z))
+}
+
+fn normal_orientation(model: &core.Mat4) -> f32 {
+    m := &model.m
+    determinant := f64(m[0]) * (f64(m[5]) * f64(m[10]) - f64(m[6]) * f64(m[9])) +
+    f64(m[1]) * (f64(m[6]) * f64(m[8]) - f64(m[4]) * f64(m[10])) +
+    f64(m[2]) * (f64(m[4]) * f64(m[9]) - f64(m[5]) * f64(m[8]))
+    if determinant < 0.0 { -1.0 } else { 1.0 }
+}
+
+fn surface_for(material: &scene.Material) -> Surface {
+    base := core.vec3(material.base.r, material.base.g, material.base.b)
+    albedo := min_position(max_position(base, core.vec3(0.0, 0.0, 0.0)), core.vec3(1.0, 1.0, 1.0))
+    metallic := lesser(greater(material.metallic, 0.0), 1.0)
+    factor := &material.emissive_factor
+    emission := core.add(core.scale(base, greater(material.emissive, 0.0)),
+        core.scale(core.vec3(factor[0], factor[1], factor[2]), factor[3]))
+    Surface { diffuse: core.scale(albedo, (1.0 - metallic) * 0.96 / PI), emission: max_position(emission, core.vec3(0.0, 0.0, 0.0)) }
+}
+
+impl WorldBuilder {
+    pub fn new() -> Self { Self { triangles: [], surfaces: [] } }
+
+    pub fn add_triangles(&mut self, vertices: &[]f32, model: &core.Mat4, material: &scene.Material) {
+        surface := self.surfaces.len
+        self.surfaces.push(surface_for(material))
+        if material.base.a < 0.999 { return }
+        stride := 3 * gfx.VERTEX_FLOATS
+        if vertices.len == 0 || vertices.len % stride != 0 { return }
+        orientation := normal_orientation(model)
+        for i in 0..vertices.len / stride {
+            a := vertex_position(vertices, i * stride, model)
+            b := vertex_position(vertices, i * stride + gfx.VERTEX_FLOATS, model)
+            c := vertex_position(vertices, i * stride + 2 * gfx.VERTEX_FLOATS, model)
+            if !finite(a) || !finite(b) || !finite(c) { continue }
+            ab := core.sub(b, a)
+            ac := core.sub(c, a)
+            perpendicular := core.cross(ab, ac)
+            area := core.length(perpendicular)
+            if area == 0.0 || !area.is_finite() { continue }
+            bounds := Bounds { low: min_position(a, min_position(b, c)), high: max_position(a, max_position(b, c)) }
+            self.triangles.push(Triangle { a: a, edge_ab: ab, edge_ac: ac, normal: core.scale(perpendicular, orientation / area), bounds: bounds, surface: surface })
+        }
+    }
+
+    pub fn build(move self) -> World {
+        mut world := World { triangles: move self.triangles, surfaces: move self.surfaces, nodes: [], directions: probe_directions() }
+        if world.triangles.len > 0 { _ := build_bvh(&mut world.triangles, &mut world.nodes, 0, world.triangles.len) }
+        move world
+    }
+}
+
+fn longest_axis(v: core.Vec3) -> i32 {
+    if v.x >= v.y && v.x >= v.z { 0 } else if v.y >= v.z { 1 } else { 2 }
+}
+
+fn center(triangle: &Triangle) -> core.Vec3 {
+    core.add(core.scale(triangle.bounds.low, 0.5), core.scale(triangle.bounds.high, 0.5))
+}
+
+fn center_coordinate(triangle: &Triangle, axis: i32) -> f32 {
+    component(triangle.bounds.low, axis) * 0.5 + component(triangle.bounds.high, axis) * 0.5
+}
+
+fn partition_median(triangles: &mut []Triangle, start: i32, end: i32, middle: i32, axis: i32) {
+    mut low := start
+    mut high := end - 1
+    while low < high {
+        pivot := center_coordinate(&triangles[low + (high - low) / 2], axis)
+        mut left := low
+        mut right := high
+        while left <= right {
+            while center_coordinate(&triangles[left], axis) < pivot { left += 1 }
+            while center_coordinate(&triangles[right], axis) > pivot { right -= 1 }
+            if left <= right {
+                triangles.swap(left, right)
+                left += 1
+                right -= 1
+            }
+        }
+        if middle <= right { high = right }
+        else if middle >= left { low = left }
+        else { return }
+    }
+}
+
+fn build_bvh(triangles: &mut []Triangle, nodes: &mut []BvhNode, start: i32, end: i32) -> i32 {
+    mut bounds := triangles[start].bounds.clone()
+    mut centers := Bounds { low: center(&triangles[start]), high: center(&triangles[start]) }
+    for i in start + 1..end {
+        bounds.low = min_position(bounds.low, triangles[i].bounds.low)
+        bounds.high = max_position(bounds.high, triangles[i].bounds.high)
+        point := center(&triangles[i])
+        centers.low = min_position(centers.low, point)
+        centers.high = max_position(centers.high, point)
+    }
+    index := nodes.len
+    nodes.push(BvhNode { bounds: bounds, node: .Leaf(start, end) })
+    if end - start > 8 {
+        middle := start + (end - start) / 2
+        partition_median(&mut triangles, start, end, middle, longest_axis(core.sub(centers.high, centers.low)))
+        left := build_bvh(&mut triangles, &mut nodes, start, middle)
+        right := build_bvh(&mut triangles, &mut nodes, middle, end)
+        nodes[index].node = .Branch(left, right)
+    }
+    index
+}
+
+struct Ray { origin: core.Vec3, direction: core.Vec3, inverse: core.Vec3 }
+struct Hit { distance: f32, triangle: i32 }
+struct Interval { near: f32, far: f32 }
+enum RayPurpose { Probe, Shadow(i32) }
+
+struct DirectionSample {
+    direction: core.Vec3,
+    inverse: core.Vec3,
+    axes: [i32; 3],
+    light_weights: [f32; 3],
+    distance_weights: [f32; 3],
+}
+
+fn inverse(v: f32) -> f32 { if v == 0.0 { 0.0 } else { 1.0 / v } }
+
+fn ray(origin: core.Vec3, direction: core.Vec3) -> Ray {
+    Ray { origin: origin, direction: direction, inverse: core.vec3(inverse(direction.x), inverse(direction.y), inverse(direction.z)) }
+}
+
+fn slab(origin: f32, inverse_direction: f32, low: f32, high: f32, interval: &mut Interval) -> bool {
+    if inverse_direction == 0.0 { return origin >= low && origin <= high }
+    a := (low - origin) * inverse_direction
+    b := (high - origin) * inverse_direction
+    interval.near = greater(interval.near, lesser(a, b))
+    interval.far = lesser(interval.far, greater(a, b))
+    interval.near <= interval.far
+}
+
+fn box_entry(bounds: &Bounds, ray: &Ray, limit: f32) -> f32 {
+    mut interval := Interval { near: 0.0, far: limit }
+    if !slab(ray.origin.x, ray.inverse.x, bounds.low.x, bounds.high.x, &mut interval) ||
+    !slab(ray.origin.y, ray.inverse.y, bounds.low.y, bounds.high.y, &mut interval) ||
+    !slab(ray.origin.z, ray.inverse.z, bounds.low.z, bounds.high.z, &mut interval) { return limit }
+    interval.near
+}
+
+fn intersection(triangle: &Triangle, ray: &Ray, limit: f32) -> f32 {
+    p := core.cross(ray.direction, triangle.edge_ac)
+    det := core.dot(triangle.edge_ab, p)
+    if det == 0.0 { return limit }
+    inv := 1.0 / det
+    from_a := core.sub(ray.origin, triangle.a)
+    u := core.dot(from_a, p) * inv
+    if u < 0.0 || u > 1.0 { return limit }
+    q := core.cross(from_a, triangle.edge_ab)
+    v := core.dot(ray.direction, q) * inv
+    if v < 0.0 || u + v > 1.0 { return limit }
+    distance := core.dot(triangle.edge_ac, q) * inv
+    if distance > 0.0 && distance < limit { distance } else { limit }
+}
+
+impl World {
+    // The material order is the order of add_triangles calls. Only the
+    // factors can change here. Geometry or opacity changes need a new world.
+    pub fn replace_surfaces(&mut self, materials: &[]scene.Material) -> bool {
+        if materials.len != self.surfaces.len { return false }
+        for i in 0..materials.len { self.surfaces[i] = surface_for(&materials[i]) }
+        true
+    }
+
+    fn trace(&self, ray: &Ray, purpose: RayPurpose) -> Hit {
+        mut hit := Hit { distance: RAY_LIMIT, triangle: -1 }
+        if self.nodes.len > 0 && box_entry(&self.nodes[0].bounds, ray, hit.distance) < hit.distance {
+            excluded := match purpose { .Probe => -1, .Shadow(index) => index }
+            self.visit(0, ray, &mut hit, excluded)
+        }
+        hit
+    }
+
+    fn visit(&self, index: i32, ray: &Ray, hit: &mut Hit, excluded: i32) {
+        match self.nodes[index].node {
+            .Leaf(first, last) => {
+                for i in first..last {
+                    if i == excluded { continue }
+                    distance := intersection(&self.triangles[i], ray, hit.distance)
+                    if distance < hit.distance {
+                        hit.distance = distance
+                        hit.triangle = i
+                        if excluded >= 0 { return }
+                    }
+                }
+            },
+            .Branch(left, right) => {
+                left_entry := box_entry(&self.nodes[left].bounds, ray, hit.distance)
+                right_entry := box_entry(&self.nodes[right].bounds, ray, hit.distance)
+                left_first := left_entry <= right_entry
+                near := if left_first { left } else { right }
+                far := if left_first { right } else { left }
+                if lesser(left_entry, right_entry) < hit.distance { self.visit(near, ray, &mut hit, excluded) }
+                if excluded >= 0 && hit.triangle >= 0 { return }
+                if greater(left_entry, right_entry) < hit.distance { self.visit(far, ray, &mut hit, excluded) }
+            },
+        }
+    }
+
+    // Transport sees the entire scene. Only the visibility moments saturate
+    // at moment_distance, since they compare against nearby receivers.
+    pub fn sample_probe(&self, position: core.Vec3, moment_distance: f32) -> ProbeSamples {
+        mut result := ProbeSamples {
+            position: position, hits: [Hit { distance: RAY_LIMIT, triangle: -1 }; RAY_COUNT],
+            mean_distance: [0.0; 6], mean_squared_distance: [0.0; 6], sun_direction: .None, sun_visible: [0; 3],
+        }
+        for i in 0..RAY_COUNT {
+            s := &self.directions[i]
+            probe_ray := Ray { origin: position, direction: s.direction, inverse: s.inverse }
+            hit := self.trace(&probe_ray, .Probe)
+            // Back faces still block visibility. Only fronts emit towards the probe.
+            if hit.triangle >= 0 && core.dot(self.triangles[hit.triangle].normal, s.direction) < 0.0 {
+                result.hits[i] = hit
+            }
+            distance := lesser(hit.distance, moment_distance)
+            for j in 0..3 {
+                axis := s.axes[j]
+                weight := s.distance_weights[j]
+                result.mean_distance[axis] += weight * distance
+                result.mean_squared_distance[axis] += weight * distance * distance
+            }
+        }
+        result
+    }
+
+    fn refresh_sun_visibility(&self, samples: &mut ProbeSamples, sun: core.Vec3) {
+        match samples.sun_direction {
+            .Some(previous) => { if previous.x == sun.x && previous.y == sun.y && previous.z == sun.z { return } },
+            .None => {},
+        }
+        samples.sun_direction = .Some(sun)
+        samples.sun_visible = [0; 3]
+        for i in 0..RAY_COUNT {
+            hit := &samples.hits[i]
+            if hit.triangle < 0 { continue }
+            triangle := &self.triangles[hit.triangle]
+            if core.dot(triangle.normal, sun) <= 0.0 { continue }
+            position := core.add(samples.position, core.scale(self.directions[i].direction, hit.distance))
+            // Snap round-off from the primary ray back onto its hit plane.
+            // The shadow ray ignores that triangle explicitly.
+            plane_error := core.dot(core.sub(position, triangle.a), triangle.normal)
+            shadow := ray(core.sub(position, core.scale(triangle.normal, plane_error)), sun)
+            if self.trace(&shadow, .Shadow(hit.triangle)).triangle < 0 {
+                samples.sun_visible[i / 32] = samples.sun_visible[i / 32].bit_or(u32(1).shl(i % 32))
+            }
+        }
+    }
+
+    pub fn shade_probe(&self, samples: &mut ProbeSamples, sky: &gfx.Sky) -> Probe {
+        sun := core.normalize(core.vec3(sky.sun[0], sky.sun[1], sky.sun[2]))
+        self.refresh_sun_visibility(&mut samples, sun)
+        sun_color := core.scale(core.vec3(sky.sun_color[0], sky.sun_color[1], sky.sun_color[2]), greater(sky.sun[3], 0.0))
+        mut irradiance := [core.vec3(0.0, 0.0, 0.0); 6]
+        for i in 0..RAY_COUNT {
+            hit := &samples.hits[i]
+            if hit.triangle < 0 { continue }
+            triangle := &self.triangles[hit.triangle]
+            surface := &self.surfaces[triangle.surface]
+            mut light := surface.emission
+            if samples.sun_visible[i / 32].bit_and(u32(1).shl(i % 32)) != 0 {
+                bounce := core.vec3(surface.diffuse.x * sun_color.x, surface.diffuse.y * sun_color.y, surface.diffuse.z * sun_color.z)
+                light = core.add(light, core.scale(bounce, core.dot(triangle.normal, sun)))
+            }
+            s := &self.directions[i]
+            for j in 0..3 {
+                axis := s.axes[j]
+                irradiance[axis] = core.add(irradiance[axis], core.scale(light, s.light_weights[j]))
+            }
+        }
+        Probe { irradiance: irradiance, mean_distance: samples.mean_distance.clone(), mean_squared_distance: samples.mean_squared_distance.clone() }
+    }
+}
+
+fn probe_directions() -> [DirectionSample; RAY_COUNT] {
+    zero := core.vec3(0.0, 0.0, 0.0)
+    mut directions := [DirectionSample {
+        direction: zero, inverse: zero, axes: [0; 3],
+        light_weights: [0.0; 3], distance_weights: [0.0; 3]
+    }; RAY_COUNT]
+    mut total_light_weight := [0.0; 6]
+    mut total_distance_weight := [0.0; 6]
+    for i in 0..RAY_COUNT {
+        y := 1.0 - 2.0 * (f32(i) + 0.5) / f32(RAY_COUNT)
+        radial := (1.0 - y * y).sqrt()
+        phi := f32(i) * 2.39996322973
+        direction := core.vec3(radial * phi.cos(), y, radial * phi.sin())
+        s := &mut directions[i]
+        s.direction = direction
+        s.inverse = ray(zero, direction).inverse
+        for j in 0..3 {
+            c := component(direction, j)
+            axis := 2 * j + if c < 0.0 { 1 } else { 0 }
+            cosine := c.abs()
+            // A narrower lobe keeps nearby blockers from bleeding across axes.
+            squared := cosine * cosine
+            fourth := squared * squared
+            weight := fourth * fourth
+            s.axes[j] = axis
+            s.light_weights[j] = cosine
+            s.distance_weights[j] = weight
+            total_light_weight[axis] += cosine
+            total_distance_weight[axis] += weight
+        }
+    }
+    for i in 0..RAY_COUNT {
+        s := &mut directions[i]
+        for j in 0..3 {
+            axis := s.axes[j]
+            s.light_weights[j] *= PI / total_light_weight[axis]
+            s.distance_weights[j] /= total_distance_weight[axis]
+        }
+    }
+    directions
+}

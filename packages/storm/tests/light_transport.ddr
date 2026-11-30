@@ -1,0 +1,137 @@
+import ..src.math as core
+import ..src.render.light_transport as transport
+import ..src.scene
+import gfx
+
+fn floor(extent: f32) -> []f32 {
+    mut vertices: []f32 = []
+    gfx.plane(&mut vertices, extent)
+    vertices
+}
+
+fn sun() -> gfx.Sky {
+    mut light := gfx.no_sky()
+    light.sun = [0.0, 1.0, 0.0, 2.0]
+    light.sun_color = [1.0, 0.5, 0.25, 0.0]
+    light
+}
+
+fn solve(world: &transport.World, position: core.Vec3, sky: &gfx.Sky, distance: f32) -> transport.Probe {
+    mut samples := world.sample_probe(position, distance)
+    world.shade_probe(&mut samples, sky)
+}
+
+@test fn empty_space_has_no_local_light_and_saturated_moments() {
+    world := transport.WorldBuilder::new().build()
+    probe := solve(&world, core.vec3(2.0, 4.0, 6.0), &sun(), 3.0)
+    for axis in 0..6 {
+        assert(core.length(probe.irradiance[axis]) == 0.0)
+        assert((probe.mean_distance[axis] - 3.0).abs() < 0.00001)
+        assert((probe.mean_squared_distance[axis] - 9.0).abs() < 0.00001)
+    }
+}
+
+@test fn sunlight_bounces_using_the_surface_albedo_and_receiver_direction() {
+    mut builder := transport.WorldBuilder::new()
+    builder.add_triangles(&floor(1000.0), &core.identity(), &scene.material(0.5, 1.0, 0.0, 1.0, 0.0, 0.5))
+    world := builder.build()
+    probe := solve(&world, core.vec3(0.0, 1.0, 0.0), &sun(), 5.0)
+    down := probe.irradiance[3]
+    assert((down.x - 0.96).abs() < 0.00001 && (down.y - 0.96).abs() < 0.00001 && down.z == 0.0)
+    assert(core.length(probe.irradiance[2]) == 0.0)
+    assert(probe.mean_distance[3] > 1.0 && probe.mean_distance[3] < 1.25)
+    assert(probe.mean_squared_distance[3] >= probe.mean_distance[3] * probe.mean_distance[3])
+    assert((probe.mean_distance[2] - 5.0).abs() < 0.00001)
+}
+
+@test fn distant_geometry_casts_indirect_shadows_while_glass_does_not() {
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    geometry := floor(1000.0)
+    ceiling := core.translation(0.0, 50.0, 0.0)
+    glass := scene.material(1.0, 1.0, 1.0, 0.5, 0.0, 0.5)
+    mut opaque := transport.WorldBuilder::new()
+    opaque.add_triangles(&geometry, &core.identity(), &white)
+    opaque.add_triangles(&geometry, &ceiling, &white)
+    mut transparent := transport.WorldBuilder::new()
+    transparent.add_triangles(&geometry, &core.identity(), &white)
+    transparent.add_triangles(&geometry, &ceiling, &glass)
+    point := core.vec3(0.0, 1.0, 0.0)
+    assert(core.length(solve(&opaque.build(), point, &sun(), 2.0).irradiance[3]) == 0.0)
+    assert(solve(&transparent.build(), point, &sun(), 2.0).irradiance[3].x > 1.0)
+}
+
+@test fn emission_crosses_the_moment_limit_and_the_nearest_surface_wins() {
+    mut builder := transport.WorldBuilder::new()
+    geometry := floor(1000.0)
+    red := scene.emissive_mapped(scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 0.5), [1.0, 0.0, 0.0, 2.0])
+    blue := scene.emissive_material(0.0, 0.0, 1.0, 1.0, 0.0, 0.5, 2.0)
+    for i in 0..12 {
+        material := if i == 7 { red.clone() } else { blue.clone() }
+        builder.add_triangles(&geometry, &core.translation(0.0, if i == 7 { -4.0 } else { -10.0 - f32(i) }, 0.0), &material)
+    }
+    world := builder.build()
+    probe := solve(&world, core.vec3(0.0, 0.0, 0.0), &gfx.no_sky(), 2.0)
+    down := probe.irradiance[3]
+    assert(down.x > 6.0 && down.y == 0.0 && down.z == 0.0)
+    assert((probe.mean_distance[3] - 2.0).abs() < 0.00001)
+    assert((probe.mean_squared_distance[3] - 4.0).abs() < 0.00001)
+}
+
+@test fn a_metallic_surface_does_not_reflect_diffuse_sunlight() {
+    mut builder := transport.WorldBuilder::new()
+    builder.add_triangles(&floor(10.0), &core.identity(), &scene.material(1.0, 0.7, 0.4, 1.0, 1.0, 0.5))
+    probe := solve(&builder.build(), core.vec3(0.0, 1.0, 0.0), &sun(), 5.0)
+    assert(core.length(probe.irradiance[3]) == 0.0)
+    assert(probe.mean_distance[3] < 1.3)
+}
+
+@test fn material_and_sun_changes_relight_the_same_probe_samples() {
+    mut builder := transport.WorldBuilder::new()
+    white := scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5)
+    builder.add_triangles(&floor(1000.0), &core.identity(), &white)
+    builder.add_triangles(&floor(1000.0), &core.translation(0.0, 20.0, 0.0), &white)
+    mut world := builder.build()
+    mut samples := world.sample_probe(core.vec3(0.0, 1.0, 0.0), 3.0)
+    mut light := sun()
+    blocked := world.shade_probe(&mut samples, &light)
+    assert(core.length(blocked.irradiance[3]) == 0.0)
+
+    light.sun = [0.0, 0.01, 1.0, 2.0]
+    unblocked := world.shade_probe(&mut samples, &light)
+    assert(unblocked.irradiance[3].x > 0.0)
+    assert(unblocked.mean_distance == blocked.mean_distance)
+    assert(unblocked.mean_squared_distance == blocked.mean_squared_distance)
+
+    light.sun[3] = 4.0
+    stronger := world.shade_probe(&mut samples, &light)
+    assert((stronger.irradiance[3].x - unblocked.irradiance[3].x * 2.0).abs() < 0.00001)
+
+    lamp := scene.emissive_material(0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 1.0)
+    assert(!world.replace_surfaces(&[lamp.clone()]))
+    assert(world.replace_surfaces(&[lamp, white]))
+    painted := world.shade_probe(&mut samples, &light)
+    assert(painted.irradiance[3].x == 0.0 && painted.irradiance[3].y > 3.0 && painted.irradiance[3].z == 0.0)
+    assert(painted.mean_distance == blocked.mean_distance)
+}
+
+@test fn a_mirrored_plane_preserves_its_shading_normal() {
+    mut builder := transport.WorldBuilder::new()
+    mut model := core.identity()
+    model.m[0] = -1.0
+    builder.add_triangles(&floor(1000.0), &model, &scene.material(1.0, 1.0, 1.0, 1.0, 0.0, 0.5))
+    world := builder.build()
+    assert(solve(&world, core.vec3(0.0, 1.0, 0.0), &sun(), 5.0).irradiance[3].x > 1.9)
+    assert(solve(&world, core.vec3(0.0, -1.0, 0.0), &sun(), 5.0).irradiance[2].x == 0.0)
+}
+
+@test fn small_receivers_and_blockers_do_not_disappear_at_the_ray_origin() {
+    mut builder := transport.WorldBuilder::new()
+    material := scene.material(1.0, 0.0, 0.0, 1.0, 0.0, 0.5)
+    geometry := floor(0.002)
+    builder.add_triangles(&geometry, &core.identity(), &material)
+    builder.add_triangles(&geometry, &core.translation(0.0, 0.000035, 0.0), &material)
+    probe := solve(&builder.build(), core.vec3(0.0, 0.00001, 0.0), &sun(), 0.0001)
+    assert(core.length(probe.irradiance[3]) == 0.0)
+    assert(probe.mean_distance[3] > 0.00001 && probe.mean_distance[3] < 0.000013)
+    assert(probe.mean_distance[2] > 0.000025 && probe.mean_distance[2] < 0.00003)
+}
