@@ -202,6 +202,69 @@ utseendet och spelträffen följer ändringen.
 [Beacons scen- och träffprov](../examples/arcade/tests/beacon.ddr) ·
 [Prism Reachs prov för mus, regler och tangentbordsrepetition](../examples/arcade/tests/tactics.ddr)
 
+## Paketera och dela
+
+Kör från Storms reporot. Paketverktyget läser spelets namn och version ur
+`dunder.toml`, bygger med `--locked` och skriver arkivets absoluta sökväg.
+
+```sh
+dunder run --locked tools/ship.ddr -- examples/nattpost
+dunder run --locked tools/ship.ddr -- examples/arcade --target x86_64-linux
+```
+
+| Mål | Vad du skickar | Vad spelaren gör |
+| --- | --- | --- |
+| `arm64-macos` | `storm-nattpost-0.1.0-arm64-macos.zip` | Packa upp och öppna **Nattpost.app** på en Mac med Apple Silicon. |
+| `x86_64-linux` | `storm-nattpost-0.1.0-x86_64-linux.tar.gz` | Packa upp och kör `./Nattpost/storm-nattpost` på x86-64 Linux. |
+
+Förvalt mål är byggdatorns plattform. Mac kan bygga båda arkiven. Linux
+bygger Linux-arkivet. Filerna hamnar i spelets `build/dist/`.
+`--output DIR` väljer en annan katalog, relativt den som kör kommandot.
+En lyckad ompaketering ersätter arkivet för samma spel, version och mål.
+
+### Använd i ett eget spelrepo
+
+Du kan ange en extern projektkatalog direkt. Om du paketerar ofta kan du
+bygga verktyget en gång som ett Dunder-tillägg. Kör första raden från
+Storms reporot och den sista i katalogen med ditt eget `dunder.toml`.
+
+```sh
+dunder build --locked tools/ship.ddr -o "$HOME/.dunder/bin/dunder-ship"
+cd /sökväg/till/spelet
+dunder ship
+```
+
+Katalogen `content/` följer med automatiskt om den finns. Resurser som
+använder `@embed_file` eller `@embed_bytes` ingår redan i den byggda
+binären. För att välja visningsnamn och andra externa filer, lägg en
+valfri `ship.toml` bredvid spelets `dunder.toml`.
+
+```toml
+name = "Min hamn"
+resources = ["levels", "textures", "fonts/ui.ttf"]
+```
+
+Resurslistan ersätter förvalet. Lägg till `"content"` om den också ska
+följa med. Filernas relativa sökvägar bevaras. I ett installerat spel ger
+`storm.app.package.resources()` den absoluta resursroten även när spelet
+startas från en annan katalog. Modulen behöver `filesystem` och `process`.
+`SavePath.User` ger sparfiler en egen plats under användarens datakatalog,
+så att en ny spelversion kan ersätta den förra på disk.
+[Nattposts sökvägar och spelstart](../examples/nattpost/src/main.ddr) ·
+[Spelarens sparfiler](../packages/storm/src/app/package.ddr)
+
+### På spelarens dator
+
+Nattpost och Arcade använder systemets Metal på Mac. På Linux använder
+de glibc. För att öppna ett spelfönster på Linux behövs SDL2
+(`libSDL2-2.0.so.0`), Vulkan (`libvulkan.so.1`) med en drivrutin som
+stöder minst 224 byte push-konstanter och ett typsnitt som DejaVu Sans
+eller Liberation Sans. Nattposts textläge går att spela med `--headless`.
+
+Mac-verktyget kontrollerar appens ad hoc-signatur. För publik distribution
+med Apples Gatekeeper behöver utgivaren signera med Developer ID och
+notarisera appen hos Apple. [Apples guide till distribution och notarisering](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
 ## Nuvarande gränser
 
 Storms publika spelinmatning täcker tangentbord och pekare. Handkontroll

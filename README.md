@@ -108,6 +108,19 @@ kapitel går att provspela från terminalen.
 
 ![Nattpost med kajen, berättelsen och tre spelbara vägval](docs/nattpost.jpg)
 
+## Paketera ett spel
+
+```sh
+dunder run --locked tools/ship.ddr -- examples/nattpost
+```
+
+På Mac får du en ZIP med **Nattpost.app**. På Linux får du en tar.gz med
+spelet och kapitlen. Kommandot skriver sökvägen till det färdiga arkivet
+i spelets `build/dist/`. Mottagaren packar upp och startar spelet utan
+att installera Dunder eller Storm. Byt till `examples/arcade` för att
+paketera alla tolv arkadspel tillsammans.
+[Egna spel, resurser och plattformar](docs/spelutveckling.md#paketera-och-dela)
+
 ## Använd motorn i ett spel
 
 Ett spel väljer de moduler det använder ur `storm`. Det behöver också

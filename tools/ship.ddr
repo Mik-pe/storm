@@ -1,0 +1,381 @@
+capability filesystem, process, stdio
+
+import std.fs as fs
+import std.io as io
+import std.json as json
+import std.path as path
+import std.process as process
+import std.text as text
+import std.toml as toml
+import sys
+
+const MARKER: string = "storm.package"
+const STAGE_PREFIX: string = ".storm-ship."
+
+enum Target { Mac, Linux }
+
+impl Target {
+    fn triple(self) -> string {
+        match self { .Mac => "arm64-macos", .Linux => "x86_64-linux" }
+    }
+
+    fn extension(self) -> string {
+        match self { .Mac => ".zip", .Linux => ".tar.gz" }
+    }
+}
+
+struct Options {
+    project: string,
+    output: string,
+    target: Target,
+}
+
+struct Project {
+    name: string,
+    version: string,
+    display: string,
+    resources: []string,
+}
+
+fn help() {
+    print("Usage: dunder ship [--target arm64-macos|x86_64-linux] [--output DIR] [PROJECT]")
+    print("       dunder run --locked tools/ship.ddr -- [OPTIONS] [PROJECT]")
+    print("PROJECT defaults to the current directory. The target defaults to the host.")
+    print("Archives go to PROJECT/build/dist unless --output is supplied.")
+}
+
+fn arguments() -> Result<Option<Options>, string> {
+    mut project := ""
+    mut output := ""
+    mut target := ""
+    mut positional := false
+    mut index := 1
+    while index < sys.arg_count() {
+        arg := sys.arg(index)
+        index += 1
+        if !positional {
+            if arg == "--help" || arg == "-h" { return .Ok(.None) }
+            if arg == "--" { positional = true; continue }
+            if arg == "--target" || arg == "--output" {
+                if index >= sys.arg_count() { return .Err(arg + " needs a value") }
+                value := sys.arg(index)
+                if value == "" || text.starts_with(value, "--") { return .Err(arg + " needs a value") }
+                index += 1
+                if arg == "--target" {
+                    if target != "" { return .Err("--target can be specified once") }
+                    target = move value
+                } else {
+                    if output != "" { return .Err("--output can be specified once") }
+                    output = move value
+                }
+                continue
+            }
+            if text.starts_with(arg, "-") { return .Err("unknown option " + arg + " (see --help)") }
+        }
+        if arg == "" || project != "" { return .Err("expected one project directory (see --help)") }
+        project = move arg
+    }
+    if target == "" { target = process.host_target() }
+    selected: Target = match target {
+        "arm64-macos" => .Mac,
+        "x86_64-linux" => .Linux,
+        _ => { return .Err("unsupported target " + target + " (choose arm64-macos or x86_64-linux)") },
+    }
+    if selected == .Mac && !target_is("macos") { return .Err("arm64-macos packaging requires a Mac") }
+    if project == "" { project = "." }
+    .Ok(.Some(Options { project: move project, output: move output, target: selected }))
+}
+
+fn safe_component(value: string) -> bool {
+    if text.trim(value) == "" || value == "." || value == ".." { return false }
+    for byte in value.bytes() {
+        if byte < 32 || byte == 127 || byte == 47 || byte == 58 || byte == 92 { return false }
+    }
+    true
+}
+
+fn read_table(file: string) -> Result<json.Doc, string> {
+    source := match sys.read_limit(file, 4194304) {
+        .Ok(value) => value,
+        .Err(err) => { return .Err(file + ": " + err.str()) },
+    }
+    parsed := toml.parse(source)
+    if !parsed.ok { return .Err(file + ": " + parsed.error) }
+    doc := json.Doc::parse_text(parsed.json)
+    if !doc.ok { return .Err(file + ": " + doc.error) }
+    .Ok(move doc)
+}
+
+fn component_field(doc: &json.Doc, field: string, file: string) -> Result<string, string> {
+    value := doc.get_str(doc.root, field).unwrap_or_default()
+    if !safe_component(value) { return .Err(file + ": " + field + " must be a filename component") }
+    .Ok(move value)
+}
+
+fn entry(file: string) -> Result<Option<sys.Metadata>, string> {
+    match fs.lstat(file) {
+        .Ok(meta) => {
+            if meta.is_symlink { return .Err("symbolic link: " + file) }
+            .Ok(.Some(meta))
+        },
+        .Err(.NotFound) => .Ok(.None),
+        .Err(err) => .Err(file + ": " + err.str()),
+    }
+}
+
+fn load_project(root: string) -> Result<Project, string> {
+    manifest := path.join(root, "dunder.toml")
+    match entry(manifest)? {
+        .Some(meta) => { if !meta.is_file { return .Err("expected a regular file: " + manifest) } },
+        .None => { return .Err("missing manifest: " + manifest) },
+    }
+    doc := read_table(manifest)?
+    name := component_field(&doc, "name", manifest)?
+    version := component_field(&doc, "version", manifest)?
+    mut display := name.clone()
+    config := path.join(root, "ship.toml")
+    config_entry := entry(config)?
+    if config_entry.is_some() {
+        if !config_entry.unwrap().is_file { return .Err("expected a regular file: " + config) }
+        doc := read_table(config)?
+        for index in 0..doc.count(doc.root) {
+            key := doc.key_at(doc.root, index).unwrap_or_default()
+            if key != "name" && key != "resources" { return .Err(config + ": unknown field " + key) }
+        }
+        if doc.field(doc.root, "name") >= 0 { display = component_field(&doc, "name", config)? }
+        array := doc.field(doc.root, "resources")
+        if array >= 0 {
+            if doc.kind(array) != .Array { return .Err(config + ": resources must be an array of paths") }
+            mut resources: []string = []
+            for node in doc.children(array) {
+                match doc.as_str(node) {
+                    .Some(value) => resources.push(move value),
+                    .None => { return .Err(config + ": resources must be an array of paths") },
+                }
+            }
+            return .Ok(Project { name: move name, version: move version, display: move display, resources: move resources })
+        }
+    }
+    mut resources: []string = []
+    match entry(path.join(root, "content"))? {
+        .Some(meta) => { if meta.is_dir { resources.push("content") } },
+        .None => {},
+    }
+    .Ok(Project { name: move name, version: move version, display: move display, resources: move resources })
+}
+
+fn mkdir(file: string) -> Result<(), string> {
+    made := fs.mkdir_all(file)
+    if !made.ok { return .Err(file + ": " + sys.IoError::from_code(made.error).str()) }
+    .Ok
+}
+
+fn resource_directory(directory: string) -> Result<(), string> {
+    made := sys.mkdir(directory)
+    if made.ok { return .Ok }
+    if sys.IoError::from_code(made.error) != .AlreadyExists {
+        return .Err(directory + ": " + sys.IoError::from_code(made.error).str())
+    }
+    existing := fs.realpath(directory)
+    if !existing.ok || existing.value != directory || !sys.metadata(directory).is_dir {
+        return .Err("resource path collision: " + directory)
+    }
+    .Ok
+}
+
+fn copy_file(source: string, destination: string) -> Result<(), string> {
+    mut options := fs.OpenOptions::read_only()
+    options.set_nofollow(true)
+    mut input := match fs.File::open(source, options) {
+        .Ok(file) => file,
+        .Err(err) => { return .Err(source + ": " + err.str()) },
+    }
+    mut create := fs.OpenOptions::write_only()
+    create.set_create_new(true)
+    mut output := match fs.File::open(destination, create) {
+        .Ok(file) => file,
+        .Err(err) => { return .Err(destination + ": " + err.str()) },
+    }
+    match io.copy(&mut input, &mut output) {
+        .Ok(_) => {},
+        .Err(err) => { return .Err(source + ": " + err.str()) },
+    }
+    match output.close() {
+        .Ok => .Ok,
+        .Err(err) => .Err(destination + ": " + err.str()),
+    }
+}
+
+fn required_entry(file: string) -> Result<sys.Metadata, string> {
+    match entry(file)? {
+        .Some(meta) => .Ok(meta),
+        .None => .Err("missing resource: " + file),
+    }
+}
+
+fn copy_tree(source: string, destination: string, output: string, staging: string) -> Result<(), string> {
+    info := required_entry(source)?
+    if info.is_file { return copy_file(source, destination) }
+    if !info.is_dir { return .Err("expected a regular file or directory: " + source) }
+    resource_directory(destination)?
+    children := match fs.list_dir(source) {
+        .Ok(items) => items,
+        .Err(err) => { return .Err(source + ": " + err.str()) },
+    }
+    for child in &children {
+        child_source := path.join(source, child)
+        if child_source == output || child_source == staging { continue }
+        if !safe_component(child) { return .Err("invalid resource entry: " + child_source) }
+        copy_tree(child_source, path.join(destination, child), output, staging)?
+    }
+    .Ok
+}
+
+fn resolve_resource(root: string, resource: string, output: string) -> Result<string, string> {
+    parts := text.split(resource, "/")
+    top := text.lower(parts[0])
+    if top == MARKER || top == "build" || top == ".git" {
+        return .Err("reserved resource path: " + resource)
+    }
+    mut source := root.clone()
+    for index in 0..parts.len {
+        part := parts[index].clone()
+        if !safe_component(part) { return .Err("invalid resource path: " + resource) }
+        source = path.join(source, part)
+        meta := required_entry(source)?
+        if index + 1 < parts.len && !meta.is_dir { return .Err("expected a directory: " + source) }
+    }
+    resolved := fs.realpath(source)
+    prefix := if root == "/" { root.clone() } else { root + "/" }
+    if !resolved.ok || !text.starts_with(resolved.value, prefix) {
+        return .Err("resource escapes the project directory: " + resource)
+    }
+    if resolved.value == output { return .Err("resource is the output directory: " + resource) }
+    .Ok(resolved.value[prefix.len..resolved.value.len])
+}
+
+fn covered(paths: &[]string, index: i32) -> bool {
+    selected := paths[index].clone()
+    for other in 0..paths.len {
+        if other < index && selected == paths[other] { return true }
+        if text.starts_with(selected, paths[other] + "/") { return true }
+    }
+    false
+}
+
+fn copy_resources(project: &Project, root: string, destination: string, output: string, staging: string) -> Result<(), string> {
+    mkdir(destination)?
+    mut selected: []string = []
+    for resource in &project.resources {
+        selected.push(resolve_resource(root, resource, output)?)
+    }
+    for index in 0..selected.len {
+        if covered(&selected, index) { continue }
+        resource := selected[index].clone()
+        parts := text.split(resource, "/")
+        mut parent := destination.clone()
+        for component in 0..parts.len - 1 {
+            parent = path.join(parent, parts[component].clone())
+            resource_directory(parent)?
+        }
+        copy_tree(path.join(root, resource), path.join(destination, resource), output, staging)?
+    }
+    match sys.write(path.join(destination, MARKER), "") {
+        .Ok => .Ok,
+        .Err(err) => .Err("cannot write " + MARKER + ": " + err.str()),
+    }
+}
+
+fn built(root: string, binary: string, target: Target) -> process.Output {
+    mut args := ["build", "--locked", "--target", target.triple(), "-o", binary.clone()]
+    if target == .Mac { args.push("--app") }
+    mut result := process.run_in("dunder", args.clone(), root)
+    if !result.ok && result.code == 127 {
+        match process.env("HOME") {
+            .Some(home) => { result = process.run_in(path.join(home, ".dunder/bin/dunder"), move args, root) },
+            .None => {},
+        }
+    }
+    result
+}
+
+fn succeeded(label: string, result: &process.Output) -> Result<(), string> {
+    if result.succeeded() { return .Ok }
+    for stream in [result.stdout_text(), result.stderr_text()] {
+        if stream != "" { _ := sys.eprint(text.trim(stream)) }
+    }
+    .Err(label + " failed (exit " + result.code.str() + ")")
+}
+
+fn archive(project: &Project, root: string, output: string, payload: string, pending: string, target: Target) -> Result<(), string> {
+    if target == .Mac {
+        bundle := path.join(payload, project.display + ".app")
+        copy_resources(project, root, path.join(bundle, "Contents/Resources"), output, payload)?
+        succeeded("dunder build --app", &built(root, bundle, target))?
+        succeeded("codesign --verify", &process.run("/usr/bin/codesign", ["--verify", "--strict", bundle.clone()]))?
+        succeeded("ditto", &process.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "--norsrc", bundle, pending.clone()]))?
+    } else {
+        if text.lower(project.name) == "resources" { return .Err("the executable name 'resources' is reserved") }
+        directory := path.join(payload, project.display)
+        copy_resources(project, root, path.join(directory, "resources"), output, payload)?
+        succeeded("dunder build", &built(root, path.join(directory, project.name), target))?
+        program := if target_is("macos") { "/usr/bin/tar" } else { "tar" }
+        mut tar := process.Command::new(program, ["-czf", pending.clone()])
+        if target_is("macos") {
+            tar.set_env("COPYFILE_DISABLE", "1")
+            tar.add_args(["--no-mac-metadata", "--no-xattrs", "--no-acls", "--no-fflags"])
+        }
+        tar.add_args(["-C", payload.clone(), "--", project.display.clone()])
+        tar.unset_env("TAR_OPTIONS")
+        succeeded("tar", &tar.exec())?
+    }
+    .Ok
+}
+
+fn ship(options: &Options) -> Result<string, string> {
+    root := fs.realpath(options.project)
+    if !root.ok || !sys.metadata(root.value).is_dir { return .Err("invalid project directory: " + options.project) }
+    project := load_project(root.value)?
+    mut destination := options.output.clone()
+    if destination == "" {
+        build := path.join(root.value, "build")
+        destination = path.join(build, "dist")
+        _ := entry(build)?
+        _ := entry(destination)?
+    }
+    mkdir(destination)?
+    output := fs.realpath(destination)
+    if !output.ok { return .Err("cannot resolve output directory: " + destination) }
+    final := path.join(output.value, project.name + "-" + project.version + "-" + options.target.triple() + options.target.extension())
+    payload_temp := fs.temp_dir("storm-ship-")
+    if !payload_temp.ok {
+        return .Err("cannot stage package: " + sys.IoError::from_code(payload_temp.error).str())
+    }
+    defer { _ := fs.remove_all(payload_temp.value) }
+    payload := fs.realpath(payload_temp.value)
+    if !payload.ok { return .Err("cannot resolve package staging directory") }
+    staged := process.run("mktemp", ["-d", path.join(output.value, STAGE_PREFIX + "XXXXXXXX")])
+    succeeded("mktemp", &staged)?
+    stage := text.trim(staged.stdout_text())
+    defer { _ := fs.remove_all(stage) }
+    pending := path.join(stage, "archive" + options.target.extension())
+    archive(&project, root.value, output.value, payload.value, pending, options.target)?
+    published := sys.rename(pending, final)
+    if !published.ok { return .Err(final + ": " + sys.IoError::from_code(published.error).str()) }
+    .Ok(move final)
+}
+
+fn run() -> Result<(), string> {
+    match arguments()? {
+        .Some(options) => { print(ship(&options)?) },
+        .None => { help() },
+    }
+    .Ok
+}
+
+fn main() -> i32 {
+    match run() {
+        .Ok => 0,
+        .Err(error) => { _ := sys.eprint("storm ship: " + error); 1 },
+    }
+}
