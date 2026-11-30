@@ -5,6 +5,9 @@ import ..math as core
 import gfx
 import std.array as array
 import ..scene as scenegraph
+import .light_transport as transport
+import .probe_material
+import .probes
 
 // A surface is transparent when its base colour has alpha. Opaque items rely
 // on the depth buffer; only transparent items are sorted back to front.
@@ -158,6 +161,21 @@ impl Primitives {
         counts
     }
 
+    fn probe_world<B: gfx.Device>(&self, device: &B, world: &scenegraph.Graph, frame: &FrameGeometry) -> transport.World {
+        mut builder := transport.WorldBuilder::new()
+        for item in &frame.solids {
+            vertices := match item.shape {
+                .Cube => &self.streams[0],
+                .Plane => &self.streams[1],
+                .Sphere => &self.streams[2],
+                .Mesh => &frame.mesh(world, item.mesh_index).vertices,
+            }
+            material := probe_material.resolved(device, &item.material)
+            builder.add_triangles(vertices, &item.model, &material)
+        }
+        builder.build()
+    }
+
     fn draw<B: gfx.Device>(&self, window: &mut B, world: &scenegraph.Graph, frame: &FrameGeometry, items: &[]scenegraph.Drawable,
         view: &View, shadows: bool, pass: graph.PassKind) -> Result<(), string> {
         record_items(&mut window, world, frame, items,
@@ -241,6 +259,9 @@ pub enum Draw { Ready(i32), Skipped }
 pub struct Renderer {
     geometry: FrameGeometry,
     primitives: Primitives,
+    probes: probes.Cache,
+    indirect: gfx.IrradianceVolume,
+    complete_indirect: bool,
     plan: graph.Compiled,
     shadows: bool,
     transparent: bool,
@@ -250,13 +271,23 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Self {
         Self { geometry: FrameGeometry::new(), primitives: Primitives::new(),
+            probes: probes.Cache::new(), indirect: gfx.no_irradiance(), complete_indirect: false,
             plan: graph.Compiled { ok: true, error: "", steps: [] },
             shadows: false, transparent: false, filtered: false }
     }
 
     pub fn release_geometry<B: gfx.Device>(&mut self, window: &mut B) {
+        self.release_indirect(&mut window)
         self.primitives.release(&mut window)
     }
+
+    pub fn release_indirect<B: gfx.Device>(&mut self, window: &mut B) {
+        self.probes.release(&mut window)
+        self.indirect = gfx.no_irradiance()
+    }
+
+    // An explicitly captured frame needs a complete atlas for its current pose.
+    pub fn complete_indirect_for_next_frame(&mut self) { self.complete_indirect = true }
 
     pub fn draw_scene<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph,
         frame: &gfx.Frame, view: &View, shadows_enabled: bool,
@@ -287,7 +318,32 @@ impl Renderer {
     pub fn prepare_view<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph, view: &View,
         shadows_enabled: bool, finish: &gfx.PostProcess) -> Result<u64, string> {
         self.primitives.prepare(&mut window)?
-        self.measure_view(&window, world, view, shadows_enabled, finish)
+        bytes := self.measure_view(&window, world, view, shadows_enabled, finish)?
+        self.prepare_probes(&mut window, world, &view.sky)?
+        .Ok(bytes)
+    }
+
+    fn prepare_probes<B: gfx.Device>(&mut self, window: &mut B, world: &scenegraph.Graph, sky: &gfx.Sky) -> Result<(), string> {
+        self.indirect = gfx.no_irradiance()
+        complete := replace(&mut self.complete_indirect, false)
+        requested := if window.features().irradiance { world.indirect_volume() } else { .None }
+        volume := match requested {
+            .Some(volume) => volume,
+            .None => {
+                self.probes.release(&mut window)
+                return .Ok
+            },
+        }
+        if !self.probes.geometry_matches(world, &self.geometry.solids) {
+            transport := self.primitives.probe_world(&window, world, &self.geometry)
+            self.probes.set_world(world, &self.geometry.solids, move transport)
+        }
+        if self.probes.updating() || !window.texture_live(self.probes.volume().atlas) ||
+            !self.probes.lighting_matches(&volume, &self.geometry.solids, sky) {
+            self.probes.publish(&mut window, &volume, &self.geometry.solids, sky, complete)?
+        }
+        self.indirect = self.probes.volume()
+        .Ok
     }
 
     // The project can update its scene between sizing and recording. Rebuild
@@ -296,6 +352,10 @@ impl Renderer {
         shadows_enabled: bool, finish: &gfx.PostProcess, budget: u64) -> Result<(), string> {
         bytes := self.measure_view(window, world, view, shadows_enabled, finish)?
         if bytes > budget { return .Err("the scene grew beyond its acquired vertex budget") }
+        // Texture uploads require an idle device. A changed scene can draw
+        // this frame without the stale volume and prepares its own next time.
+        if self.indirect.atlas.id != 0 && (!window.texture_live(self.indirect.atlas) ||
+            !self.probes.compatible(world, &self.geometry.solids, &view.sky)) { self.indirect = gfx.no_irradiance() }
         .Ok
     }
 
@@ -324,6 +384,8 @@ impl Renderer {
     }
 
     pub fn record_view<B: gfx.Device>(&self, window: &mut B, world: &scenegraph.Graph, view: &View) -> Result<(), string> {
+        mut shaded := view.clone()
+        shaded.mesh.indirect = self.indirect.clone()
         for step in &self.plan.steps {
             match step.kind {
                 .Shadow => {
@@ -335,8 +397,8 @@ impl Renderer {
                     window.begin_scene(self.filtered)?
                     window.sky(&view.inverse_projection.m)?
                 },
-                .Opaque => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.solids, view, self.shadows, .Opaque)?,
-                .Transparent => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.glass, view, false, .Transparent)?,
+                .Opaque => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.solids, &shaded, self.shadows, .Opaque)?,
+                .Transparent => self.primitives.draw(&mut window, world, &self.geometry, &self.geometry.glass, &shaded, false, .Transparent)?,
                 .PostProcess | .Ui => return .Ok,
             }
         }

@@ -29,6 +29,10 @@ struct Recorder {
     fail_cancel: bool,
     recording: bool,
     cancels: i32,
+    atlases: []i64,
+    atlas_pixels: []u8,
+    atlas_bound: i64,
+    textures_freed: i32,
 }
 
 impl Recorder {
@@ -36,7 +40,8 @@ impl Recorder {
         Self {
             passes: [], meshes: 0, shadows: 0, skies: 0, posts: 0, began: 0, mesh_bytes: 0,
             size: .None, capabilities: capabilities, unavailable: false, fail_start: false,
-            fail_step: "", fail_cancel: false, recording: false, cancels: 0
+            fail_step: "", fail_cancel: false, recording: false, cancels: 0,
+            atlases: [], atlas_pixels: [], atlas_bound: 0, textures_freed: 0,
         }
     }
     fn check(&self, step: string) -> Result<(), string> {
@@ -51,10 +56,25 @@ impl gfx.Device for Recorder {
     fn features(&self) -> gfx.Features { self.capabilities }
     fn device_name(&self) -> string { "recorder" }
     fn upload_texture(&mut self, pixels: []u8, width: i32, height: i32, encoding: gfx.Encoding, sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
-        _ := pixels.len; _ := width; _ := height; _ := encoding; _ := sampler
-        .Ok(gfx.no_texture())
+        assert(!self.recording && self.capabilities.irradiance)
+        assert(width % 6 == 0 && height % 2 == 0 && pixels.len == 4 * width * height && encoding == gfx.Encoding.Linear)
+        assert(sampler.mag == gfx.Filter.Nearest && sampler.min == gfx.Filter.Nearest &&
+            sampler.wrap == gfx.Wrap.ClampToEdge && sampler.mips == gfx.MipFilter.None)
+        if self.fail_step == "upload" { return .Err("upload refused") }
+        id := i64(self.atlases.len + 1)
+        self.atlases.push(id)
+        self.atlas_pixels = pixels.clone()
+        .Ok(gfx.Texture { id: id })
     }
-    fn free_texture(&mut self, texture: gfx.Texture) { _ := texture.id }
+    fn texture_live(&self, texture: gfx.Texture) -> bool {
+        for id in &self.atlases { if id != 0 && id == texture.id { return true } }
+        false
+    }
+    fn free_texture(&mut self, texture: gfx.Texture) {
+        assert(!self.recording && self.texture_live(texture))
+        self.atlases[i32(texture.id) - 1] = 0
+        self.textures_freed += 1
+    }
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
         assert(!self.recording)
         self.began += 1
@@ -83,6 +103,8 @@ impl gfx.Device for Recorder {
     }
     fn draw_mesh(&mut self, vertices: &[]f32, draw: &gfx.MeshDraw) -> Result<(), string> {
         assert(vertices.len > 0)
+        self.atlas_bound = draw.view.indirect.atlas.id
+        assert(self.atlas_bound == 0 || self.texture_live(draw.view.indirect.atlas))
         if draw.surface == gfx.Surface.Blended && (self.passes.len == 0 || self.passes[self.passes.len - 1] != "transparent") {
             self.passes.push("transparent".clone())
         } else if draw.surface == gfx.Surface.Opaque && (self.passes.len == 0 || self.passes[self.passes.len - 1] != "opaque") {
@@ -388,4 +410,121 @@ fn draw(r: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegra
     result := draw(&mut renderer, &mut window, &world, false, &plain())
     assert(result.is_err() && result.unwrap_err() == "mesh refused; canceling the frame failed: target could not be released")
     assert(window.cancels == 1)
+}
+
+fn indirect_world() -> (scenegraph.Graph, ecs.Entity) {
+    mut world := scenegraph.Graph::new()
+    light := shape(&mut world, .Cube, core.vec3(0.0, 0.0, 0.0), 1.0)
+    _ := world.set_material(light, scenegraph.emissive_material(1.0, 0.0, 0.0, 1.0, 0.0, 0.5, 4.0))
+    volume := scenegraph.ProbeVolume { origin: core.vec3(-1.3, -0.25, -0.25), spacing: 0.5, counts: [2, 2, 2] }
+    assert(world.set_indirect_volume(.Some(volume)))
+    world.propagate()
+    (move world, light)
+}
+
+@test fn indirect_atlas_reuses_camera_independent_work_and_replaces_edited_light() {
+    (mut world, light) := indirect_world()
+    mut device := Recorder::new(gfx.full_features())
+    mut renderer := scene_renderer.Renderer::new()
+    settings := plain()
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &settings)) == 3)
+    assert(device.atlas_bound == 1 && device.atlases.len == 1)
+    _ := device.end().unwrap()
+    initial := device.atlas_pixels.clone()
+    assert(initial.len == 12 * 8 * 4)
+    mut lit := false
+    for x in 0..12 {
+        if initial[x * 4] > 0 { lit = true }
+        assert(initial[x * 4 + 1] == 0 && initial[x * 4 + 2] == 0)
+    }
+    assert(lit)
+
+    mut camera := view()
+    camera.mesh.eye = [5.0, 1.0, 3.0]
+    assert(ready(renderer.draw_view(&mut device, &world, &size(), &camera, false, &settings)) == 3)
+    assert(device.atlas_bound == 1 && device.atlases.len == 1)
+    _ := device.end().unwrap()
+
+    _ := world.set_material(light, scenegraph.emissive_material(0.0, 0.0, 1.0, 1.0, 0.0, 0.5, 4.0))
+    device.fail_step = "upload"
+    failed := renderer.draw_view(&mut device, &world, &size(), &camera, false, &settings)
+    assert(failed.is_err() && failed.unwrap_err() == "upload refused")
+    assert(!device.recording && device.atlases == [1] && device.textures_freed == 0)
+    device.fail_step = ""
+
+    assert(ready(renderer.draw_view(&mut device, &world, &size(), &camera, false, &settings)) == 3)
+    assert(device.atlas_bound == 2 && device.atlases == [0, 2] && device.textures_freed == 1)
+    assert(device.atlas_pixels != initial)
+    _ := device.end().unwrap()
+    assert(world.set_indirect_volume(.None))
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &settings)) == 3)
+    assert(device.atlas_bound == 0 && device.atlases == [0, 0] && device.textures_freed == 2)
+    _ := device.end().unwrap()
+}
+
+@test fn indirect_edits_during_an_auxiliary_pass_skip_the_old_atlas_for_that_frame() {
+    (mut world, light) := indirect_world()
+    mut device := Recorder::new(gfx.full_features())
+    mut renderer := scene_renderer.Renderer::new()
+    camera := view()
+    settings := plain()
+    bytes := renderer.prepare_view(&mut device, &world, &camera, false, &settings).unwrap()
+    assert(scene_renderer.begin_view(&mut device, &size(), &camera, bytes).is_ok())
+    world.set_position(light, core.vec3(8.0, 0.0, 0.0))
+    world.propagate()
+    assert(renderer.refresh_view(&device, &world, &camera, false, &settings, bytes).is_ok())
+    assert(renderer.record_view(&mut device, &world, &camera).is_ok())
+    assert(device.atlas_bound == 0 && device.atlases == [1])
+    _ := device.end().unwrap()
+
+    assert(ready(draw(&mut renderer, &mut device, &world, false, &settings)) == 3)
+    assert(device.atlas_bound == 2 && device.atlases == [0, 2])
+    _ := device.end().unwrap()
+    renderer.release_geometry(&mut device)
+    assert(device.atlases == [0, 0])
+
+    mut basic := Recorder::new(gfx.basic_features())
+    assert(ready(draw(&mut renderer, &mut basic, &world, false, &settings)) == 3)
+    assert(basic.atlas_bound == 0 && basic.atlases.len == 0)
+    _ := basic.end().unwrap()
+}
+
+fn present_indirect(renderer: &mut scene_renderer.Renderer, window: &mut Recorder, world: &scenegraph.Graph) {
+    assert(ready(draw(&mut renderer, &mut window, world, false, &plain())) == 3)
+    _ := window.end().unwrap()
+}
+
+@test fn a_moving_volume_converges_and_a_requested_capture_finishes_in_one_upload() {
+    (mut world, light) := indirect_world()
+    world.set_scale(light, core.vec3(1.0, 8.0, 8.0))
+    volume := scenegraph.ProbeVolume { origin: core.vec3(-1.3, -0.25, -0.25), spacing: 0.5, counts: [2, 2, 8] }
+    assert(world.set_indirect_volume(.Some(volume)))
+    world.propagate()
+    mut renderer := scene_renderer.Renderer::new()
+    mut device := Recorder::new(gfx.full_features())
+    present_indirect(&mut renderer, &mut device, &world)
+    first := device.atlas_pixels.clone()
+
+    world.set_position(light, core.vec3(3.0, 0.0, 0.0))
+    world.propagate()
+    present_indirect(&mut renderer, &mut device, &world)
+    partial := device.atlas_pixels.clone()
+    assert(partial != first && device.atlases.len == 2)
+
+    mut reference := scene_renderer.Renderer::new()
+    mut fresh := Recorder::new(gfx.full_features())
+    present_indirect(&mut reference, &mut fresh, &world)
+    assert(partial != fresh.atlas_pixels)
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlas_pixels == fresh.atlas_pixels && device.atlases.len == 3)
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 3)
+
+    world.set_position(light, core.vec3(0.0, 0.0, 0.0))
+    world.propagate()
+    renderer.complete_indirect_for_next_frame()
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlas_pixels == first && device.atlases.len == 4)
+    present_indirect(&mut renderer, &mut device, &world)
+    assert(device.atlases.len == 4)
 }
