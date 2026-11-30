@@ -6,7 +6,6 @@
 import ..src.render.frame as scene_renderer
 import ..src.render.light_transport as transport
 import ..src.render.probe_blockers as blockers
-import ..src.render.secondary_transport as diffuse
 import ..src.math as core
 import ..src.ecs
 import ..src.particles.effect
@@ -769,13 +768,13 @@ fn present_indirect(renderer: &mut scene_renderer.Renderer, window: &mut Recorde
 
     world.set_position(light, core.vec3(3.0, 0.0, 0.0))
     world.propagate()
-    budget := 24 * diffuse.rays_per_probe(.One)
-    cost := diffuse.rays_per_probe(.Two)
-    updates := if budget < cost { 32 } else { (32 * cost + budget - 1) / budget }
-    for update in 0..updates {
+    mut updates := 0
+    while updates < 32 {
         present_indirect(&mut renderer, &mut device, &world)
-        assert(device.atlases.len == update + 2)
+        if device.atlases.len == updates + 1 { break }
+        updates += 1
     }
+    assert(updates > 0 && updates < 32)
     present_indirect(&mut renderer, &mut device, &world)
     assert(device.atlases.len == updates + 1)
 
@@ -791,6 +790,19 @@ fn present_indirect(renderer: &mut scene_renderer.Renderer, window: &mut Recorde
     assert(device.atlas_pixels == initial && device.atlases.len == updates + 2)
     present_indirect(&mut renderer, &mut device, &world)
     assert(device.atlases.len == updates + 2)
+
+    for frame in 1..7 {
+        world.set_position(light, core.vec3(f32(frame) * 0.5, 0.0, 0.0))
+        world.propagate()
+        present_indirect(&mut renderer, &mut device, &world)
+    }
+    // Some samples still describe poses older than the two latest updates.
+    for _ in 0..32 {
+        previous := device.atlases.len
+        present_indirect(&mut renderer, &mut device, &world)
+        if device.atlases.len == previous { break }
+    }
+    assert(device.atlas_pixels == fresh.atlas_pixels)
 }
 
 @test fn cell_visibility_atlas_encodes_shared_records_and_overflow() {
@@ -851,4 +863,59 @@ fn present_indirect(renderer: &mut scene_renderer.Renderer, window: &mut Recorde
     exhausted := blockers.pack(&builder.build(), &volume)
     assert(exhausted[7] == 255 && exhausted[15] == 2)
     assert(exhausted[9] == 0 && exhausted[17] == 0)
+}
+
+@test fn moved_blocker_cells_match_a_fresh_atlas() {
+    volume := scenegraph.ProbeVolume { origin: core.vec3(0.0, 0.0, 0.0), spacing: 1.0, counts: [4, 2, 2] }
+    material := scenegraph.material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8)
+    mut builder := transport.WorldBuilder::new()
+    mut wall: []f32 = []
+    gfx.plane(&mut wall, 0.75)
+    builder.add_triangles(&wall, &core.translation(0.3, 0.35, 0.5), &material)
+    mut detail: []f32 = []
+    gfx.plane(&mut detail, 0.12)
+    dense := core.translation(2.8, 0.45, 0.5)
+    builder.add_triangles(&detail, &dense, &material)
+    for _ in 0..16 { builder.share_triangles(1, &dense, &material) }
+    mut world := builder.build()
+    mut cache := blockers.Cache::new(&world, &volume)
+    initial := cache.pixels().clone()
+    for x in [0.6, 1.35, 2.45, 8.0, 9.0, 0.3] {
+        before := world.instance_bounds(0)
+        world.update_instance(0, &core.translation(f32(x), 0.35, 0.5))
+        motions: []transport.Motion = [transport.Motion { instance: 0, before: before, after: world.instance_bounds(0) }]
+        world.rebuild_instances()
+        cache.update(&world, &motions)
+        assert(cache.pixels() == blockers.Cache::new(&world, &volume).pixels())
+    }
+    assert(cache.pixels() == initial)
+}
+
+@test fn material_changes_during_motion_relight_later_probes() {
+    (mut world, light) := indirect_world()
+    distant := shape(&mut world, .Cube, core.vec3(593.0, 719.0, 991.0), 1.0)
+    volume := scenegraph.ProbeVolume { origin: core.vec3(-1.3, -0.25, -0.25), spacing: 0.5, counts: [2, 2, 8] }
+    assert(world.set_indirect_lighting(.Some(scenegraph.IndirectLighting { volume: volume, bounces: .Two })))
+    world.propagate()
+    mut renderer := scene_renderer.Renderer::new()
+    mut device := Recorder::new(gfx.full_features())
+    present_indirect(&mut renderer, &mut device, &world)
+    initial := device.atlas_pixels.clone()
+
+    world.set_position(distant, core.vec3(594.0, 719.0, 991.0))
+    assert(world.set_material(light, scenegraph.emissive_material(0.0, 0.0, 1.0, 1.0, 0.0, 0.5, 4.0)))
+    world.propagate()
+    mut settled := false
+    for _ in 0..64 {
+        uploads := device.atlases.len
+        present_indirect(&mut renderer, &mut device, &world)
+        if device.atlases.len == uploads { settled = true; break }
+    }
+    assert(settled)
+
+    mut reference := scene_renderer.Renderer::new()
+    mut fresh := Recorder::new(gfx.full_features())
+    present_indirect(&mut reference, &mut fresh, &world)
+    assert(fresh.atlas_pixels != initial)
+    assert(device.atlas_pixels == fresh.atlas_pixels)
 }

@@ -3,10 +3,12 @@ import ..scene
 import .light_transport as transport
 import .probe_blockers as blockers
 import .probe_material
+import .probe_receivers as receivers
 import .secondary_transport as diffuse
 import gfx
 import std.array
 import std.bytes
+import std.map
 import std.math
 
 struct Shape {
@@ -156,11 +158,148 @@ pub struct Cache {
     lighting: Option<Lighting>,
 }
 
+pub struct ReceiverView {
+    projection: core.Mat4,
+    inverse_projection: core.Mat4,
+    eye: core.Vec3,
+}
+
+fn same_view(a: &ReceiverView, b: &ReceiverView) -> bool {
+    a.projection.m == b.projection.m && a.inverse_projection.m == b.inverse_projection.m &&
+    a.eye.x == b.eye.x && a.eye.y == b.eye.y && a.eye.z == b.eye.z
+}
+
 const PROBES_PER_UPDATE: i32 = 24
+const MAX_REPAIR_INSTANCES: i32 = 8
 
 struct Sample {
     epoch: i64,
+    shading_epoch: i64,
     hit: diffuse.ProbeSamples,
+}
+
+struct RankedProbe { index: i32, visible: bool, receiver: bool, group: i32, distance: f32, influence: f32 }
+
+fn rank_probe(a: &RankedProbe, b: &RankedProbe) -> Ordering {
+    if a.visible != b.visible { return if a.visible { .Less } else { .Greater } }
+    if a.influence > b.influence { return .Less }
+    if a.influence < b.influence { return .Greater }
+    if a.receiver != b.receiver { return if a.receiver { .Less } else { .Greater } }
+    if a.distance < b.distance { return .Less }
+    if a.distance > b.distance { return .Greater }
+    if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+}
+
+fn diversify(ranked: &mut []RankedProbe, previous_receiver: i32) {
+    mut seen := map.Map<i32, bool>::new()
+    mut front: []RankedProbe = []
+    mut rest: []RankedProbe = []
+    for i in 0..ranked.len {
+        candidate := &ranked[i]
+        if candidate.group >= 0 && candidate.influence > 0.0 && seen.put_new(candidate.group, true) {
+            front.push(candidate.clone())
+        } else { rest.push(candidate.clone()) }
+    }
+    if front.len > 1 && front[0].group == previous_receiver { front.swap(0, 1) }
+    ranked.clear()
+    for candidate in front { ranked.push(candidate) }
+    for candidate in rest { ranked.push(candidate) }
+}
+
+fn clip_extent(projection: &core.Mat4, spacing: f32) -> [f32; 4] {
+    mut extent: [f32; 4] = [0.0; 4]
+    for row in 0..4 {
+        direction := core.vec3(projection.m[row], projection.m[row + 4], projection.m[row + 8])
+        extent[row] = core.length(direction) * (1.7320508 * spacing)
+    }
+    extent
+}
+
+fn supports_visible_receiver(projection: &core.Mat4, extent: &[f32; 4], point: core.Vec3) -> bool {
+    mut clip: [f32; 4] = [0.0; 4]
+    for row in 0..4 {
+        clip[row] = projection.m[row] * point.x + projection.m[row + 4] * point.y +
+        projection.m[row + 8] * point.z + projection.m[row + 12]
+    }
+    far := clip[3] + extent[3]
+    clip[0].abs() - extent[0] <= far && clip[1].abs() - extent[1] <= far &&
+    clip[2] + extent[2] >= 0.0 && clip[2] - extent[2] <= far
+}
+
+fn outside_axis(value: f32, low: f32, high: f32) -> f32 {
+    if value < low { low - value } else if value > high { value - high } else { 0.0 }
+}
+
+fn distance_to_bounds(point: core.Vec3, bounds: &transport.Bounds, spacing: f32) -> f32 {
+    dx := outside_axis(point.x, bounds.low.x, bounds.high.x)
+    dy := outside_axis(point.y, bounds.low.y, bounds.high.y)
+    dz := outside_axis(point.z, bounds.low.z, bounds.high.z)
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+        x := math.min(f64(point.x - bounds.low.x), f64(bounds.high.x - point.x))
+        y := math.min(f64(point.y - bounds.low.y), f64(bounds.high.y - point.y))
+        z := math.min(f64(point.z - bounds.low.z), f64(bounds.high.z - point.z))
+        depth := f32(math.min(x, math.min(y, z))) + 0.5 * spacing
+        return depth * depth
+    }
+    dx * dx + dy * dy + dz * dz
+}
+
+fn nearest_change(point: core.Vec3, motions: &[]transport.Motion, spacing: f32) -> f32 {
+    mut nearest: f32 = 3.402823466e38
+    for motion in motions {
+        match &motion.before {
+            .Some(bounds) => { nearest = f32(math.min(f64(nearest), f64(distance_to_bounds(point, bounds, spacing)))) },
+            .None => {},
+        }
+        match &motion.after {
+            .Some(bounds) => { nearest = f32(math.min(f64(nearest), f64(distance_to_bounds(point, bounds, spacing)))) },
+            .None => {},
+        }
+    }
+    nearest
+}
+
+struct MotionJournal { changes: []transport.Motion, overflowed: bool }
+
+impl MotionJournal {
+    fn new() -> Self { Self { changes: [], overflowed: false } }
+
+    fn add(&mut self, motions: &[]transport.Motion) {
+        if self.overflowed { return }
+        for motion in motions {
+            mut existing := -1
+            for i in 0..self.changes.len {
+                if self.changes[i].instance == motion.instance { existing = i; break }
+            }
+            if existing >= 0 {
+                prior := &mut self.changes[existing]
+                // A stale probe could start from any of the previous poses.
+                // Only the instance's latest bounds can introduce a current hit.
+                match &motion.before {
+                    .Some(before) => {
+                        prior.before = match &prior.before {
+                            .Some(older) => .Some(older.union(before)),
+                            .None => .Some(before.clone()),
+                        }
+                    },
+                    .None => {},
+                }
+                prior.after = motion.after.clone()
+            } else {
+                if self.changes.len == MAX_REPAIR_INSTANCES {
+                    self.changes.clear()
+                    self.overflowed = true
+                    return
+                }
+                self.changes.push(motion.clone())
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.changes.clear()
+        self.overflowed = false
+    }
 }
 
 struct Atlas {
@@ -168,9 +307,19 @@ struct Atlas {
     samples: []Sample,
     pixels: []u8,
     epoch: i64,
+    shading_epoch: i64,
     cursor: i32,
     remaining: i32,
     unused_rays: i32,
+    latest_motions: []transport.Motion,
+    journal: MotionJournal,
+    ranked: []RankedProbe,
+    ranked_view: Option<ReceiverView>,
+    rank_cursor: i32,
+    prefer_visible: bool,
+    opening_emitter_jobs: i32,
+    moved_emitter: bool,
+    previous_receiver: i32,
 }
 
 fn sample_position(volume: &scene.ProbeVolume, index: i32) -> core.Vec3 {
@@ -183,26 +332,38 @@ impl Atlas {
     fn new(settings: &scene.IndirectLighting, world: &transport.World, sky: &gfx.Sky) -> Self {
         volume := &settings.volume
         count := volume.counts[0] * volume.counts[1] * volume.counts[2]
-        mut atlas := Self { settings: settings.clone(), samples: [], pixels: [], epoch: 0, cursor: 0, remaining: 0, unused_rays: 0 }
+        mut atlas := Self {
+            settings: settings.clone(), samples: [], pixels: [], epoch: 0, shading_epoch: 0, cursor: 0, remaining: 0, unused_rays: 0,
+            latest_motions: [], journal: MotionJournal::new(), ranked: [], ranked_view: .None, rank_cursor: 0, prefer_visible: true,
+            opening_emitter_jobs: 0, moved_emitter: false, previous_receiver: -1,
+        }
         atlas.samples.reserve(count)
         array.resize(&mut atlas.pixels, count * 6 * 2 * 4, 0)
         for i in 0..count {
             hit := diffuse.sample_probe(world, sample_position(volume, i), 2.0 * volume.spacing, settings.bounces)
-            atlas.samples.push(Sample { epoch: atlas.epoch, hit: move hit })
+            atlas.samples.push(Sample { epoch: atlas.epoch, shading_epoch: 0, hit: move hit })
             atlas.shade(world, sky, i)
         }
         atlas
     }
 
-    fn invalidate_hits(&mut self) {
+    fn invalidate_hits(&mut self, move motions: []transport.Motion, moved_emitter: bool) {
         // Triangle indices belong to the old world. Keep only the displayed
         // bytes and resume sampling at the next probe in the rotation.
         self.epoch += 1
+        if self.remaining == 0 && moved_emitter { self.opening_emitter_jobs = 3 }
         self.remaining = self.samples.len
+        if self.settings.bounces == .Two {
+            self.moved_emitter = moved_emitter
+            self.journal.add(&motions)
+            self.latest_motions = move motions
+            self.ranked_view = .None
+        }
     }
 
     fn shade(&mut self, world: &transport.World, sky: &gfx.Sky, index: i32) {
         probe := diffuse.shade_probe(world, &mut self.samples[index].hit, sky)
+        self.samples[index].shading_epoch = self.shading_epoch
         volume := &self.settings.volume
         width := volume.counts[0] * 6
         row := 2 * (index / volume.counts[0])
@@ -229,21 +390,131 @@ impl Atlas {
         if self.remaining < budget { self.remaining } else { budget }
     }
 
-    fn update(&mut self, world: &transport.World, sky: &gfx.Sky, light_changed: bool, complete: bool) {
-        count := self.batch_size(complete)
-        for _ in 0..count {
-            index := self.cursor
-            volume := &self.settings.volume
-            hit := diffuse.sample_probe(world, sample_position(volume, index), 2.0 * volume.spacing, self.settings.bounces)
-            self.samples[index] = Sample { epoch: self.epoch, hit: move hit }
-            self.cursor = (index + 1) % self.samples.len
-            if !light_changed { self.shade(world, sky, index) }
+    fn rank_motion(&mut self, world: &transport.World, view: &ReceiverView) {
+        match &self.ranked_view {
+            .Some(previous) => { if same_view(previous, view) { return } },
+            .None => {},
         }
-        self.remaining -= count
+        self.ranked.clear()
+        self.ranked.reserve(self.samples.len)
+        self.ranked_view = .Some(view.clone())
+        self.rank_cursor = 0
+        volume := &self.settings.volume
+        extent := clip_extent(&view.projection, volume.spacing)
+        coverage := receivers.supports(world, volume, &view.inverse_projection, view.eye, self.moved_emitter, &self.latest_motions)
+        mut moved: u64 = 0
+        for motion in &self.latest_motions { moved = moved.bit_or(transport.instance_bit(motion.instance)) }
+        for index in 0..self.samples.len {
+            if self.samples[index].epoch == self.epoch { continue }
+            point := sample_position(volume, index)
+            connected := diffuse.hit_instances(&self.samples[index].hit).bit_and(moved) != 0
+            distance := nearest_change(point, &self.latest_motions, volume.spacing)
+            support := &coverage[index]
+            receiver := if self.moved_emitter { support.receiver >= 0 } else { support.total > 0.0 }
+            age := self.epoch - self.samples[index].epoch
+            aging := if age < 16 { f32(age).sqrt() } else { 4.0 }
+            weight := (if self.moved_emitter { support.share } else { support.total }).sqrt() * aging
+            // Rays that reached the object can be important even from further away.
+            proximity := if connected { 0.25 * distance } else { distance }
+            influence := if receiver { weight * diffuse.motion_influence(&self.samples[index].hit, &self.latest_motions) } else { 0.0 }
+            self.ranked.push(RankedProbe {
+                index: index, visible: receiver || supports_visible_receiver(&view.projection, &extent, point), receiver: receiver,
+                group: support.receiver, distance: (proximity + volume.spacing * volume.spacing) / (1.0 + weight), influence: influence
+            })
+        }
+        array.sort_by(&mut self.ranked, rank_probe)
+        if self.moved_emitter { diversify(&mut self.ranked, self.previous_receiver) }
+    }
+
+    fn next_rotating(&mut self) -> i32 {
+        while true {
+            index := self.cursor
+            self.cursor = (index + 1) % self.samples.len
+            if self.samples[index].epoch != self.epoch { return index }
+        }
+        0
+    }
+
+    fn next_motion(&mut self) -> i32 {
+        // Keep the rotating share even if a new pose arrives every frame.
+        prefer := self.opening_emitter_jobs > 0 || self.prefer_visible
+        if self.opening_emitter_jobs > 0 {
+            self.opening_emitter_jobs -= 1
+            self.prefer_visible = false
+        } else { self.prefer_visible = !prefer }
+        if prefer {
+            while self.rank_cursor < self.ranked.len {
+                chosen := &self.ranked[self.rank_cursor]
+                index := chosen.index
+                self.rank_cursor += 1
+                if self.samples[index].epoch != self.epoch {
+                    self.previous_receiver = chosen.group
+                    return index
+                }
+            }
+        }
+        self.next_rotating()
+    }
+
+    fn resample(&mut self, world: &transport.World, sky: &gfx.Sky, index: i32, light_changed: bool) {
+        volume := &self.settings.volume
+        hit := diffuse.sample_probe(world, sample_position(volume, index), 2.0 * volume.spacing, self.settings.bounces)
+        self.samples[index] = Sample { epoch: self.epoch, shading_epoch: self.shading_epoch, hit: move hit }
+        self.remaining -= 1
+        if !light_changed { self.shade(world, sky, index) }
+    }
+
+    fn move_sample(&mut self, world: &transport.World, sky: &gfx.Sky, index: i32, light_changed: bool, full_cost: i32) -> i32 {
+        age := self.epoch - self.samples[index].epoch
+        if (age == 1 && self.latest_motions.len > MAX_REPAIR_INSTANCES) || (age > 1 && self.journal.overflowed) {
+            self.resample(world, sky, index, light_changed)
+            return full_cost
+        }
+        work := if age == 1 {
+            diffuse.repair_probe(world, &mut self.samples[index].hit, &self.latest_motions, sky)
+        } else {
+            diffuse.repair_probe(world, &mut self.samples[index].hit, &self.journal.changes, sky)
+        }
+        self.samples[index].epoch = self.epoch
+        self.remaining -= 1
+        if !light_changed && (work.changed || self.samples[index].shading_epoch != self.shading_epoch) {
+            self.shade(world, sky, index)
+        }
+        // Checking cached segments and shading hits also costs time when no rays need retracing.
+        traced := work.rays + work.shadows
+        if traced < full_cost / 4 { full_cost / 4 } else { traced }
+    }
+
+    fn update(&mut self, world: &transport.World, sky: &gfx.Sky, view: &ReceiverView, light_changed: bool, complete: bool) {
+        if light_changed {
+            self.shading_epoch += 1
+            self.ranked_view = .None
+        }
+        if self.settings.bounces == .Two && self.remaining > 0 && !complete {
+            self.rank_motion(world, view)
+            full_cost := diffuse.rays_per_probe(.Two)
+            mut budget := PROBES_PER_UPDATE * diffuse.rays_per_probe(.One) + self.unused_rays
+            while self.remaining > 0 && budget >= full_cost {
+                index := self.next_motion()
+                budget -= self.move_sample(world, sky, index, light_changed, full_cost)
+            }
+            self.unused_rays = if budget > 0 { budget % full_cost } else { 0 }
+        } else {
+            count := self.batch_size(complete)
+            for _ in 0..count {
+                index := self.next_rotating()
+                self.resample(world, sky, index, light_changed)
+            }
+        }
         if light_changed {
             for i in 0..self.samples.len {
                 if self.samples[i].epoch == self.epoch { self.shade(world, sky, i) }
             }
+        }
+        if self.remaining == 0 {
+            self.journal.clear()
+            self.opening_emitter_jobs = 0
+            self.previous_receiver = -1
         }
     }
 }
@@ -253,37 +524,43 @@ struct Trace {
     world: transport.World,
     surfaces: []Surface,
     atlas: Option<Atlas>,
-    blockers: Option<Blockers>,
+    blockers: Option<blockers.Cache>,
 }
-
-struct Blockers { volume: scene.ProbeVolume, pixels: []u8 }
 
 impl Trace {
     fn update_poses(&mut self, world: &scene.Graph, items: &[]scene.Drawable, posed: &[]scene.Mesh) {
         static_count := world.static_meshes().len
         mut joint_index := 0
+        mut motions: []transport.Motion = []
+        mut moved_emitter := false
         for slot in 0..items.len {
             item := &items[slot]
             cached := &mut self.geometry.shapes[slot]
-            if item.model.m != cached.model {
+            transformed := item.model.m != cached.model
+            mut deformed := false
+            if cached.joint_count > 0 {
+                for joint in &world.skin(item.entity).palette {
+                    matrix := world.skin_joint_matrix(joint).m
+                    if matrix != self.geometry.joints[joint_index] {
+                        self.geometry.joints[joint_index] = matrix
+                        deformed = true
+                    }
+                    joint_index += 1
+                }
+            }
+            if !transformed && !deformed { continue }
+            moved_emitter = moved_emitter || self.world.is_emitter(slot)
+            before := self.world.instance_bounds(slot)
+            if transformed {
                 self.world.update_instance(slot, &item.model)
                 cached.model = item.model.m.clone()
             }
-            if cached.joint_count == 0 { continue }
-            mut deformed := false
-            for joint in &world.skin(item.entity).palette {
-                matrix := world.skin_joint_matrix(joint).m
-                if matrix != self.geometry.joints[joint_index] {
-                    self.geometry.joints[joint_index] = matrix
-                    deformed = true
-                }
-                joint_index += 1
-            }
             if deformed { self.world.update_deform(slot, &posed[item.mesh_index - static_count].vertices) }
+            motions.push(transport.Motion { instance: slot, before: before, after: self.world.instance_bounds(slot) })
         }
         self.world.rebuild_instances()
-        match &mut self.atlas { .Some(atlas) => atlas.invalidate_hits(), .None => {} }
-        self.blockers = .None
+        match &mut self.blockers { .Some(cache) => cache.update(&self.world, &motions), .None => {} }
+        match &mut self.atlas { .Some(atlas) => atlas.invalidate_hits(move motions, moved_emitter), .None => {} }
     }
 
     fn prepare_surfaces<B: gfx.Device>(&mut self, device: &B, items: &[]scene.Drawable) -> Result<(), string> {
@@ -296,11 +573,11 @@ impl Trace {
         .Ok
     }
 
-    fn paint(&mut self, settings: &scene.IndirectLighting, sky: &gfx.Sky, light_changed: bool, complete: bool) -> []u8 {
+    fn paint(&mut self, settings: &scene.IndirectLighting, sky: &gfx.Sky, view: &ReceiverView, light_changed: bool, complete: bool) -> []u8 {
         match &mut self.atlas {
             .Some(atlas) => {
                 if same_settings(&atlas.settings, settings) {
-                    atlas.update(&self.world, sky, light_changed, complete)
+                    atlas.update(&self.world, sky, view, light_changed, complete)
                     return atlas.pixels.clone()
                 }
             },
@@ -315,16 +592,16 @@ impl Trace {
     fn append_blockers(&mut self, volume: &scene.ProbeVolume, pixels: &mut []u8) {
         match &self.blockers {
             .Some(previous) => {
-                if same_volume(&previous.volume, volume) {
-                    bytes.extend(&mut pixels, &previous.pixels)
+                if previous.matches(volume) {
+                    bytes.extend(&mut pixels, previous.pixels())
                     return
                 }
             },
             .None => {},
         }
-        tail := blockers.pack(&self.world, volume)
-        bytes.extend(&mut pixels, &tail)
-        self.blockers = .Some(Blockers { volume: volume.clone(), pixels: move tail })
+        cache := blockers.Cache::new(&self.world, volume)
+        bytes.extend(&mut pixels, cache.pixels())
+        self.blockers = .Some(move cache)
     }
 }
 
@@ -396,7 +673,7 @@ impl Cache {
     }
 
     pub fn publish<B: gfx.Device>(&mut self, device: &mut B, settings: &scene.IndirectLighting,
-        items: &[]scene.Drawable, sky: &gfx.Sky, complete: bool) -> Result<(), string> {
+        items: &[]scene.Drawable, sky: &gfx.Sky, view: &ReceiverView, complete: bool) -> Result<(), string> {
         volume := &settings.volume
         width := 6 * volume.counts[0]
         light_changed := !self.lighting_matches(settings, items, sky)
@@ -404,7 +681,7 @@ impl Cache {
         pixels := match &mut self.trace {
             .Some(trace) => {
                 trace.prepare_surfaces(&device, items)?
-                mut pixels := trace.paint(settings, sky, light_changed, complete)
+                mut pixels := trace.paint(settings, sky, view, light_changed, complete)
                 trace.append_blockers(volume, &mut pixels)
                 move pixels
             },
@@ -434,4 +711,44 @@ impl Cache {
         self.trace = .None
         self.lighting = .None
     }
+}
+
+@test fn repeated_motion_gives_visible_probes_and_the_rotating_cursor_a_turn() {
+    settings := scene.IndirectLighting {
+        bounces: .Two,
+        volume: scene.ProbeVolume { origin: core.vec3(0.0, 0.0, 0.0), spacing: 1.0, counts: [2, 2, 8] }
+    }
+    world := transport.WorldBuilder::new().build()
+    mut atlas := Atlas::new(&settings, &world, &gfx.no_sky())
+    mut projection := core.identity()
+    projection.m[10] = 0.1
+    view := ReceiverView { projection: projection, inverse_projection: core.identity(), eye: core.vec3(0.0, 0.0, 15.0) }
+    motion := transport.Motion {
+        instance: 0, before: .None, after: .Some(transport.Bounds {
+            low: core.vec3(0.45, 0.45, 6.8), high: core.vec3(0.55, 0.55, 7.2),
+        })
+    }
+    mut advanced: [bool; 32] = [false; 32]
+    for frame in 0..64 {
+        atlas.invalidate_hits([motion.clone()], false)
+        atlas.rank_motion(&world, &view)
+        chosen := atlas.next_motion()
+        if frame % 2 == 0 { assert(chosen >= 28) }
+        else { advanced[chosen] = true }
+    }
+    for visible in advanced { assert(visible) }
+}
+
+@test fn an_emitter_edit_services_distinct_receivers_before_repeating_one() {
+    mut ranked: []RankedProbe = []
+    for i in 0..4 {
+        ranked.push(RankedProbe {
+            index: i, visible: true, receiver: true, group: if i < 2 { 10 } else { i + 10 },
+            distance: 0.0, influence: f32(4 - i)
+        })
+    }
+    diversify(&mut ranked, -1)
+    assert(ranked[0].index == 0 && ranked[1].index == 2 && ranked[2].index == 3 && ranked[3].index == 1)
+    diversify(&mut ranked, 10)
+    assert(ranked[0].index == 2 && ranked[1].index == 0 && ranked[2].index == 3 && ranked[3].index == 1)
 }
