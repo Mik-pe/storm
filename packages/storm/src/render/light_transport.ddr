@@ -445,11 +445,39 @@ struct VisitOrder { near: i32, far: i32, near_distance: f32, far_distance: f32 }
 struct CellQuery {
     bounds: Bounds,
     limit: i32,
+    minimum_projected_double_area: f64,
     triangles: []TriangleRef,
 }
 
 fn overlaps(a: &Bounds, b: &Bounds) -> bool {
     a.low.x <= b.high.x && a.high.x >= b.low.x && a.low.y <= b.high.y && a.high.y >= b.low.y && a.low.z <= b.high.z && a.high.z >= b.low.z
+}
+
+impl CellQuery {
+    fn overlaps_candidate(&self, bounds: &Bounds) -> bool {
+        if !overlaps(&self.bounds, bounds) { return false }
+        minimum := self.minimum_projected_double_area
+        if minimum == 0.0 { return true }
+        // The largest double-area of a triangle in a rectangle is the
+        // rectangle's area. Apply that bound to all three projections.
+        x := f64(bounds.high.x) - f64(bounds.low.x)
+        y := f64(bounds.high.y) - f64(bounds.low.y)
+        z := f64(bounds.high.z) - f64(bounds.low.z)
+        x * y >= minimum || x * z >= minimum || y * z >= minimum
+    }
+}
+
+fn reaches_projected_area(a: core.Vec3, b: core.Vec3, c: core.Vec3, minimum: f64) -> bool {
+    if minimum == 0.0 { return true }
+    ab_x := f64(b.x) - f64(a.x)
+    ab_y := f64(b.y) - f64(a.y)
+    ab_z := f64(b.z) - f64(a.z)
+    ac_x := f64(c.x) - f64(a.x)
+    ac_y := f64(c.y) - f64(a.y)
+    ac_z := f64(c.z) - f64(a.z)
+    (ab_y * ac_z - ab_z * ac_y).abs() >= minimum ||
+    (ab_z * ac_x - ab_x * ac_z).abs() >= minimum ||
+    (ab_x * ac_y - ab_y * ac_x).abs() >= minimum
 }
 
 fn world_bounds(instance: &Instance, bounds: &Bounds) -> Option<Bounds> {
@@ -505,7 +533,7 @@ impl Mesh {
     fn cell_candidates(&self, index: i32, instance: &Instance, slot: i32, query: &mut CellQuery) -> bool {
         node := &self.hierarchy.nodes[index]
         match world_bounds(instance, &node.bounds) {
-            .Some(bounds) => { if !overlaps(&query.bounds, &bounds) { return true } },
+            .Some(bounds) => { if !query.overlaps_candidate(&bounds) { return true } },
             .None => { return true },
         }
         match node.node {
@@ -517,7 +545,7 @@ impl Mesh {
                     b := world_position(instance, source.b)
                     c := world_position(instance, source.c)
                     bounds := Bounds { low: min_position(a, min_position(b, c)), high: max_position(a, max_position(b, c)) }
-                    if overlaps(&query.bounds, &bounds) {
+                    if query.overlaps_candidate(&bounds) && reaches_projected_area(a, b, c, query.minimum_projected_double_area) {
                         if query.triangles.len == query.limit { return false }
                         query.triangles.push(TriangleRef { instance: slot, triangle: triangle })
                     }
@@ -633,15 +661,24 @@ impl World {
     // A conservative broad phase. If a cell would need more than limit
     // triangles, None tells the caller to use its coarser visibility estimate.
     pub fn cell_candidates(&self, low: core.Vec3, high: core.Vec3, limit: i32) -> Option<[]TriangleRef> {
-        if limit < 0 { return .None }
-        mut query := CellQuery { bounds: Bounds { low: low, high: high }, limit: limit, triangles: [] }
+        self.cell_blockers(low, high, limit, 0.0)
+    }
+
+    // Apply one world-space threshold before counting towards the cell's
+    // budget. The same triangle qualifies in every cell it overlaps.
+    pub fn cell_blockers(&self, low: core.Vec3, high: core.Vec3, limit: i32, minimum_projected_double_area: f64) -> Option<[]TriangleRef> {
+        if limit < 0 || !minimum_projected_double_area.is_finite() || minimum_projected_double_area < 0.0 { return .None }
+        mut query := CellQuery {
+            bounds: Bounds { low: low, high: high }, limit: limit,
+            minimum_projected_double_area: minimum_projected_double_area, triangles: []
+        }
         if self.hierarchy.nodes.len > 0 && !self.gather_cell(0, &mut query) { return .None }
         .Some(move query.triangles)
     }
 
     fn gather_cell(&self, index: i32, query: &mut CellQuery) -> bool {
         node := &self.hierarchy.nodes[index]
-        if !overlaps(&query.bounds, &node.bounds) { return true }
+        if !query.overlaps_candidate(&node.bounds) { return true }
         match node.node {
             .Leaf(first, last) => {
                 for position in first..last {
@@ -666,6 +703,12 @@ impl World {
         triangle := &self.mesh(reference.instance).triangles[reference.triangle]
         instance := &self.instances[reference.instance]
         [world_position(instance, triangle.a), world_position(instance, triangle.b), world_position(instance, triangle.c)]
+    }
+
+    pub fn is_cell_blocker(&self, reference: &TriangleRef, minimum_projected_double_area: f64) -> bool {
+        if !minimum_projected_double_area.is_finite() || minimum_projected_double_area < 0.0 { return false }
+        vertices := self.triangle_vertices(reference)
+        reaches_projected_area(vertices[0], vertices[1], vertices[2], minimum_projected_double_area)
     }
 
     pub fn hit_normal(&self, hit: &Hit) -> core.Vec3 {

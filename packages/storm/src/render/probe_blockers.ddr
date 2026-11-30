@@ -65,6 +65,7 @@ struct Pack {
     locations: map.Map<u64, i32>,
     data_base: i32,
     max_texels: i32,
+    hard_complete: bool,
 }
 
 fn triangle_key(reference: &transport.TriangleRef) -> u64 {
@@ -77,11 +78,32 @@ impl Pack {
 
     fn add(&mut self, index: i32, cell: &Cell, world: &transport.World, volume: &scene.ProbeVolume) -> bool {
         head := cell_head(index)
-        refs := match world.cell_candidates(cell.low, cell.high, CANDIDATES) {
+        // A triangle covering half a cell cross-section can block more than
+        // one neighboring cage. Its classification is independent of the cell.
+        minimum_area := f64(volume.spacing) * f64(volume.spacing)
+        mut complete := true
+        mut refs := match world.cell_candidates(cell.low, cell.high, CANDIDATES) {
             .Some(refs) => move refs,
-            .None => { self.directory[head + 3] = 255; return true },
+            .None => {
+                complete = false
+                self.directory[head + 3] = 255
+                match world.cell_blockers(cell.low, cell.high, CANDIDATES, minimum_area) {
+                    .Some(blockers) => move blockers,
+                    .None => { self.hard_complete = false; return true },
+                }
+            },
         }
         if refs.len == 0 { return true }
+        mut hard_count := refs.len
+        if complete {
+            hard_count = 0
+            for i in 0..refs.len {
+                if world.is_cell_blocker(&refs[i], minimum_area) {
+                    refs.swap(hard_count, i)
+                    hard_count += 1
+                }
+            }
+        }
         start := self.cursor()
         if start + refs.len > self.max_texels { return false }
         refs_offset := self.data.len
@@ -95,6 +117,7 @@ impl Pack {
                 if record + 9 > self.max_texels { return false }
                 if !write_triangle(&mut self.data, world.triangle_vertices(reference), volume) {
                     self.directory[head + 3] = 255
+                    self.hard_complete = false
                     return true
                 }
                 self.locations.put(key, record)
@@ -102,7 +125,8 @@ impl Pack {
             set_word(&mut self.data, refs_offset + 4 * i, record)
         }
         set_word(&mut self.directory, head, start)
-        self.directory[head + 3] = u8(refs.len)
+        self.directory[head + 3] = if complete { u8(refs.len) } else { 255 }
+        self.directory[head + 5] = u8(hard_count)
         true
     }
 }
@@ -137,8 +161,8 @@ fn add_corner_coverage(directory: &mut []u8, cells: [i32; 3], counts: [i32; 3]) 
 
 // The existing irradiance and moment rows go first. `CELL` identifies the
 // directory, followed by cell-local references to shared triangle records.
-// The second texel of each cell records which corners share only complete
-// lists. Shared corner coverage makes transitions to distance moments continuous.
+// The second texel records shared corner coverage and the length of the
+// large-blocker prefix. An overflowing cell retains only that prefix.
 pub fn pack(world: &transport.World, volume: &scene.ProbeVolume) -> []u8 {
     if !volume.valid() { return [] }
     width := 6 * volume.counts[0]
@@ -148,7 +172,7 @@ pub fn pack(world: &transport.World, volume: &scene.ProbeVolume) -> []u8 {
     directory_texels := 1 + 2 * cell_count
     mut pack := Pack {
         directory: bytes.zeroed(4 * directory_texels), data: [], locations: map.Map<u64, i32>::new(),
-        data_base: prefix_texels + directory_texels, max_texels: width * MAX_ATLAS_HEIGHT,
+        data_base: prefix_texels + directory_texels, max_texels: width * MAX_ATLAS_HEIGHT, hard_complete: true,
     }
     set_word(&mut pack.directory, 0, 0x4c4c4543)
     mut index := 0
@@ -162,6 +186,11 @@ pub fn pack(world: &transport.World, volume: &scene.ProbeVolume) -> []u8 {
         }
     }
     add_corner_coverage(&mut pack.directory, counts, volume.counts)
+    // A hard blocker must be represented in every cage it overlaps. If the
+    // hard budget ran out, use shared coverage throughout the volume.
+    if !pack.hard_complete {
+        for cell in 0..cell_count { pack.directory[cell_head(cell) + 5] = 0 }
+    }
     texels := pack.cursor()
     tail := (width - texels % width) % width
     bytes.extend(&mut pack.directory, &pack.data)

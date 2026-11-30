@@ -334,8 +334,9 @@ bool crosses_triangle(float3 direction, float3 determinant_axis, float3 u_axis, 
 // A complete cell contains every triangle whose bounds overlap a possible
 // receiver-to-probe segment. The mask records the corners reachable by a ray.
 uint reachable_probes(texture2d<float, access::read> atlas, uint2 size, uint start, int3 cage, int3 first,
-    float3 grid, float3 fraction, float3 n_geo, thread float& coverage) {
+    float3 grid, float3 fraction, float3 n_geo, thread float& coverage, thread uint& hard_visible) {
     coverage = 1.0;
+    hard_visible = 0xffu;
     uint width = size.x;
     uint end = width * size.y;
     uint count = uint(cage.x * cage.y * cage.z);
@@ -348,10 +349,15 @@ uint reachable_probes(texture2d<float, access::read> atlas, uint2 size, uint sta
     uint packed = probe_word(atlas, header, width);
     uint entries = packed >> 24;
     uint list = packed & 0x00ffffffu;
-    if (entries == 255u) { coverage = 0.0; return 0xffu; }
-    if (entries > 32u || (entries > 0u && (list < data_start || list > end - entries))) { return 0u; }
-    uint corners = probe_word(atlas, header + 1, width) & 255u;
-    if (corners != 255u) {
+    uint metadata = probe_word(atlas, header + 1, width);
+    uint hard_count = (metadata >> 8) & 255u;
+    uint corners = metadata & 255u;
+    bool complete = entries != 255u;
+    if (!complete) { entries = hard_count; }
+    if (entries > 32u || hard_count > entries || (entries > 0u && (list < data_start || list > end - entries))) { return 0u; }
+    if (!complete) {
+        coverage = 0.0;
+    } else if (corners != 255u) {
         // Adjacent cells share these corner values. Blending from them
         // matches at a face or edge, including next to an overflowing cell.
         float3 within = clamp(float3(first - cell) + fraction, 0.0, 1.0);
@@ -363,7 +369,8 @@ uint reachable_probes(texture2d<float, access::read> atlas, uint2 size, uint sta
         }
         coverage = smoothstep(0.0, 1.0, strength);
     }
-    if (entries == 0u || coverage == 0.0) { return 0xffu; }
+    if (coverage == 0.0) { entries = hard_count; }
+    if (entries == 0u) { return 0xffu; }
 
     float3 biased = grid + n_geo * 0.0005;
     float3 first_direction = float3(first) - biased;
@@ -394,6 +401,7 @@ uint reachable_probes(texture2d<float, access::read> atlas, uint2 size, uint sta
                 visible &= ~bit;
             }
         }
+        if (j < hard_count) { hard_visible = visible; }
     }
     return visible;
 }
@@ -419,18 +427,21 @@ float3 probe_irradiance(texture2d<float, access::read> atlas, constant MeshPush&
     int3 first = int3(floor(lookup));
     float3 fraction = lookup - float3(first);
     uint visible = 0xffu;
+    uint hard_visible = 0xffu;
     float coverage = 0.0;
     if (has_cells) {
         if (any(counts < float3(2.0))) { return float3(0.0); }
         visible = reachable_probes(atlas, size, uint(float(size.x) * probe_rows), int3(counts) - 1,
-                                   first, grid, fraction, n_geo, coverage);
+                                   first, grid, fraction, n_geo, coverage, hard_visible);
         if (visible == 0u && coverage == 1.0) { return float3(0.0); }
     }
     float3 n2 = normal * normal;
     float3 irradiance = float3(0.0);
     float support = 0.0;
     for (int i = 0; i < 8; ++i) {
-        bool reachable = (visible & (1u << i)) != 0u;
+        uint bit = 1u << i;
+        if ((hard_visible & bit) == 0u) { continue; }
+        bool reachable = (visible & bit) != 0u;
         if (!reachable && coverage == 1.0) { continue; }
         int3 corner = probe_corner(i);
         int3 cell = first + corner;

@@ -92,8 +92,9 @@ bool crosses_triangle(vec3 direction, vec3 determinant_axis, vec3 u_axis, vec3 v
 // A complete cell contains every triangle whose bounds overlap a possible
 // receiver-to-probe segment. The mask records the corners reachable by a ray.
 uint reachable_probes(ivec2 size, uint start, ivec3 cage, ivec3 first,
-                     vec3 grid, vec3 fraction, vec3 n_geo, out float coverage) {
+                     vec3 grid, vec3 fraction, vec3 n_geo, out float coverage, out uint hard_visible) {
     coverage = 1.0;
+    hard_visible = 0xffu;
     uint width = uint(size.x);
     uint end = width * uint(size.y);
     uint count = uint(cage.x * cage.y * cage.z);
@@ -106,10 +107,15 @@ uint reachable_probes(ivec2 size, uint start, ivec3 cage, ivec3 first,
     uint packed = probe_word(header, width);
     uint entries = packed >> 24;
     uint list = packed & 0x00ffffffu;
-    if (entries == 255u) { coverage = 0.0; return 0xffu; }
-    if (entries > 32u || (entries > 0u && (list < data_start || list > end - entries))) { return 0u; }
-    uint corners = probe_word(header + 1, width) & 255u;
-    if (corners != 255u) {
+    uint metadata = probe_word(header + 1, width);
+    uint hard_count = (metadata >> 8) & 255u;
+    uint corners = metadata & 255u;
+    bool complete = entries != 255u;
+    if (!complete) { entries = hard_count; }
+    if (entries > 32u || hard_count > entries || (entries > 0u && (list < data_start || list > end - entries))) { return 0u; }
+    if (!complete) {
+        coverage = 0.0;
+    } else if (corners != 255u) {
         // Adjacent cells share these corner values. Blending from them
         // matches at a face or edge, including next to an overflowing cell.
         vec3 within = clamp(vec3(first - cell) + fraction, 0.0, 1.0);
@@ -121,7 +127,8 @@ uint reachable_probes(ivec2 size, uint start, ivec3 cage, ivec3 first,
         }
         coverage = smoothstep(0.0, 1.0, strength);
     }
-    if (entries == 0u || coverage == 0.0) { return 0xffu; }
+    if (coverage == 0.0) { entries = hard_count; }
+    if (entries == 0u) { return 0xffu; }
 
     vec3 biased = grid + n_geo * 0.0005;
     vec3 first_direction = vec3(first) - biased;
@@ -152,6 +159,7 @@ uint reachable_probes(ivec2 size, uint start, ivec3 cage, ivec3 first,
                 visible &= ~bit;
             }
         }
+        if (j < hard_count) { hard_visible = visible; }
     }
     return visible;
 }
@@ -176,18 +184,21 @@ vec3 probe_irradiance(vec3 world_pos, vec3 normal, vec3 n_geo) {
     ivec3 first = ivec3(floor(lookup));
     vec3 fraction = lookup - vec3(first);
     uint visible = 0xffu;
+    uint hard_visible = 0xffu;
     float coverage = 0.0;
     if (has_cells) {
         if (any(lessThan(counts, vec3(2.0)))) { return vec3(0.0); }
         visible = reachable_probes(size, uint(float(size.x) * probe_rows), ivec3(counts) - 1,
-                                   first, grid, fraction, n_geo, coverage);
+                                   first, grid, fraction, n_geo, coverage, hard_visible);
         if (visible == 0u && coverage == 1.0) { return vec3(0.0); }
     }
     vec3 n2 = normal * normal;
     vec3 irradiance = vec3(0.0);
     float support = 0.0;
     for (int i = 0; i < 8; ++i) {
-        bool reachable = (visible & (1u << i)) != 0u;
+        uint bit = 1u << i;
+        if ((hard_visible & bit) == 0u) { continue; }
+        bool reachable = (visible & bit) != 0u;
         if (!reachable && coverage == 1.0) { continue; }
         ivec3 corner = probe_corner(i);
         ivec3 cell = first + corner;
