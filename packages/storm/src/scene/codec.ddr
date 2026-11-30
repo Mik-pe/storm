@@ -1,6 +1,7 @@
 import ..scene
 import ..math as core
 import ..ecs
+import ..particles.effect.timeline
 import gfx
 import std.base64 as base64
 import std.json as json
@@ -119,6 +120,21 @@ fn texture(doc: &json.Doc, node: i32, key: string) -> Result<Option<scene.Textur
     .Ok(.Some(scene.TextureRef { path: move name, image: subresource, sampler: sampler(doc, doc.field(field, "sampler"))? }))
 }
 
+fn read_particle_effect(doc: &json.Doc, node: i32) -> Result<scene.ParticleEffect, string> {
+    fields(doc, node, ["path", "seed", "start_tick"])?
+    filename := doc.get_str(node, "path").unwrap_or_default()
+    if !valid_path(filename) { return .Err("path requires a nonempty particle effect filename without NUL") }
+    seed_field := doc.field(node, "seed")
+    seed: u64 = if seed_field < 0 { 0 } else { doc.as_u64(seed_field).unwrap_or(4294967296) }
+    if seed > 4294967295 { return .Err("seed requires an integer from 0 to 4294967295") }
+    tick_field := doc.field(node, "start_tick")
+    tick: i64 = if tick_field < 0 { 0 } else { doc.as_i64(tick_field).unwrap_or(-1) }
+    if tick < 0 || tick > i64(timeline.MAX_SEEK_TICKS) {
+        return .Err("start_tick requires an integer from 0 to " + timeline.MAX_SEEK_TICKS.str())
+    }
+    .Ok(scene.ParticleEffect { path: move filename, seed: u32(seed), start_tick: i32(tick) })
+}
+
 fn read_material(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: i32) -> Result<(), string> {
     fields(doc, node, ["base", "metallic", "roughness", "emissive", "emissive_factor", "occlusion", "normal_scale", "textures"])?
     base := four(doc, node, "base", [0.5, 0.5, 0.5, 1.0])?
@@ -230,6 +246,15 @@ fn read_node(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, node: 
     if collider >= 0 && !graph.set_collider(entity, .Some(read_collider(doc, collider)?)) {
         return .Err("collider dimensions must be finite and positive")
     }
+    particles := doc.field(node, "particles")
+    if particles >= 0 {
+        if graph.document_version() == .Legacy { return .Err("particles require Storm scene version 2") }
+        descriptor := match read_particle_effect(doc, particles) {
+            .Ok(value) => value,
+            .Err(error) => { return .Err("particles: " + error) },
+        }
+        graph.set_particle_effect(entity, move descriptor)?
+    }
     lens := doc.field(node, "camera")
     if lens >= 0 {
         fields(doc, lens, ["fov", "near_clip", "far_clip"])?
@@ -319,7 +344,7 @@ pub fn decode(source: string) -> Result<Document, string> {
     mut node_children := doc.children(nodes)
     while true {
         node := match node_children.next() { .Some(value) => value, .None => { break } }
-        fields(&doc, node, ["parent", "name", "role", "collider", "position", "rotation", "scale", "visible", "sightline_occluder", "shape", "mesh", "material", "camera", "skin"])?
+        fields(&doc, node, ["parent", "name", "role", "collider", "position", "rotation", "scale", "visible", "sightline_occluder", "shape", "mesh", "material", "camera", "skin", "particles"])?
         position := vector(&doc, node, "position", core.vec3(0.0, 0.0, 0.0))?
         parent := doc.field(node, "parent")
         entity := if parent < 0 { graph.create_root(position) }
@@ -399,6 +424,11 @@ fn relative_to(directory: string, filename: string) -> string {
     if name.len > 0 { name } else { "." }
 }
 
+fn persistent_name(filename: string, paths: &SavePaths) -> string {
+    if paths.directory.len == 0 { return filename.clone() }
+    relative_to(paths.directory, path.normalize(path.join(paths.cwd, filename)))
+}
+
 fn write_texture(w: &mut json.Writer, key: string, source: &Option<scene.TextureRef>, handle: gfx.Texture,
     paths: &SavePaths) -> Result<(), string> {
     ref := match source {
@@ -409,12 +439,10 @@ fn write_texture(w: &mut json.Writer, key: string, source: &Option<scene.Texture
         },
     }
     if !valid_path(ref.path) { return .Err(key + " has an invalid texture path") }
-    name := if paths.directory.len == 0 { ref.path.clone() }
-    else { relative_to(paths.directory, path.normalize(path.join(paths.cwd, ref.path))) }
     w.key(key)
     w.object()
     w.key("path")
-    w.string(name)
+    w.string(persistent_name(ref.path, paths))
     match ref.image {
         .Some(i) => {
             if i < 0 || i == 2147483647 { return .Err(key + " has an invalid image index") }
@@ -553,6 +581,25 @@ fn write_collider(w: &mut json.Writer, collider: scene.Collider) {
     w.end()
 }
 
+fn write_particle_effect(w: &mut json.Writer, effect: &scene.ParticleEffect, paths: &SavePaths) -> Result<(), string> {
+    if effect.path.len == 0 { return .Err("particle effect has no persistent source") }
+    if !valid_path(effect.path) { return .Err("invalid particle effect path") }
+    w.key("particles")
+    w.object()
+    w.key("path")
+    w.string(persistent_name(effect.path, paths))
+    if effect.seed != 0 {
+        w.key("seed")
+        w.integer(i64(effect.seed))
+    }
+    if effect.start_tick != 0 {
+        w.key("start_tick")
+        w.integer(i64(effect.start_tick))
+    }
+    w.end()
+    .Ok
+}
+
 fn write_node(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids: &[]i32, paths: &SavePaths) -> Result<(), string> {
     w.object()
     match graph.parent_of(entity) {
@@ -569,6 +616,18 @@ fn write_node(w: &mut json.Writer, graph: &scene.Graph, entity: ecs.Entity, ids:
     }
     match graph.collider(entity) {
         .Some(collider) => write_collider(&mut w, collider),
+        .None => {},
+    }
+    match graph.particle_effect(entity) {
+        .Some(effect) => {
+            match write_particle_effect(&mut w, effect, paths) {
+                .Ok => {},
+                .Err(error) => {
+                    id := entity_id(graph, ids, entity)?
+                    return .Err("nodes[" + id.str() + "].particles: " + error)
+                },
+            }
+        },
         .None => {},
     }
     local := graph.local(entity)

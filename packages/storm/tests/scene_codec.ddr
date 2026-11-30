@@ -4,6 +4,7 @@ import ..src.scene.codec as codec
 import ..src.scene.file as file
 import ..src.scene
 import ..src.math as core
+import ..src.particles.effect
 import gfx
 import std.fs as fs
 import std.path as path
@@ -12,6 +13,7 @@ import sys
 
 const HEADER: string = "{\"format\":\"storm.scene\",\"version\":1,\"nodes\":"
 const HEADER_V2: string = "{\"format\":\"storm.scene\",\"version\":2,\"nodes\":"
+const PARTICLE_ASSET: string = r#"{"format":"storm.particles","version":1,"name":"Spray","emitters":[{"name":"drops","spawn":{"rate":60}}]}"#
 
 @test fn scene_document_round_trips_hierarchy_and_render_components() {
     mut graph := scene.Graph::new()
@@ -219,6 +221,102 @@ const HEADER_V2: string = "{\"format\":\"storm.scene\",\"version\":2,\"nodes\":"
     assert(reopened.graph.document_version() == .Legacy)
     new_nodes := reopened.graph.nodes()
     assert(reopened.graph.texture_sources().get(new_nodes[0]).base.clone().unwrap().path == absolute.path)
+}
+
+@test fn particle_attachments_round_trip_as_pure_version_two_scene_references() {
+    nodes := r#"[{"name":"A","particles":{"path":"effects/does-not-exist.json"}},{"name":"B","particles":{"path":"../effekt.json","seed":4294967295,"start_tick":36000}}]}"#
+    document := codec.decode(HEADER_V2 + nodes).unwrap()
+    a := document.graph.particle_effect(document.graph.find("A").unwrap()).unwrap()
+    b := document.graph.particle_effect(document.graph.find("B").unwrap()).unwrap()
+    assert(a.path == "effects/does-not-exist.json" && a.seed == 0 && a.start_tick == 0)
+    assert(b.path == "../effekt.json" && b.seed == 4294967295 && b.start_tick == 36000)
+    assert(document.graph.particle_instance(document.graph.find("A").unwrap()).is_none())
+    encoded := codec.encode(&document).unwrap()
+    assert(codec.encode(&codec.decode(encoded).unwrap()).unwrap() == encoded)
+    assert(codec.decode(HEADER + nodes).is_err())
+    for invalid in [
+        r#"null"#,
+        r#"{"path":false}"#,
+        r#"{"path":""}"#,
+        r#"{"path":"a\u0000b"}"#,
+        r#"{"path":"ok.json","path":"again.json"}"#,
+        r#"{"path":"ok.json","extra":1}"#,
+        r#"{"path":"ok.json","seed":4294967296}"#,
+        r#"{"path":"ok.json","seed":-1}"#,
+        r#"{"path":"ok.json","seed":1.0}"#,
+        r#"{"path":"ok.json","start_tick":-1}"#,
+        r#"{"path":"ok.json","start_tick":36001}"#,
+        r#"{"path":"ok.json","start_tick":"1"}"#,
+    ] {
+        malformed := codec.decode(HEADER_V2 + "[{\"particles\":" + invalid + "}]}").unwrap_err()
+        assert(text.contains(malformed, "nodes[0]: particles"))
+    }
+}
+
+@test fn particle_scene_files_bind_relative_assets_and_rebase_both_paths_on_save_as() {
+    root := fs.temp_dir("storm-particle-document-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    effects := path.join(root.value, "effects")
+    assert(sys.mkdir(effects).ok)
+    asset := path.join(effects, "spray.json")
+    assert(fs.write_private_text_atomic(asset, PARTICLE_ASSET).is_ok())
+    assert(fs.symlink("spray.json", path.join(effects, "alias.json")).ok)
+    original := path.join(root.value, "original.scene")
+    source := HEADER_V2 + r#"[{"name":"A","particles":{"path":"effects/spray.json","seed":1,"start_tick":2}},{"name":"B","particles":{"path":"effects/alias.json","seed":2,"start_tick":3}}]}"#
+    assert(fs.write_private_text_atomic(original, source).is_ok())
+    loaded := file.load(original).unwrap()
+    a := loaded.graph.find("A").unwrap()
+    b := loaded.graph.find("B").unwrap()
+    assert(loaded.graph.particle_effect(a).unwrap().path == asset)
+    assert(loaded.graph.particle_effect(b).unwrap().path == path.join(effects, "alias.json"))
+    first := loaded.graph.particle_instance(a).unwrap()
+    second := loaded.graph.particle_instance(b).unwrap()
+    assert(first.tick() == 2 && first.system().particles().len == 2)
+    assert(second.tick() == 3 && second.system().particles().len == 3)
+    assert(first.system().particles()[0].variation != second.system().particles()[0].variation)
+
+    destination := path.join(root.value, "scenes/rebased.scene")
+    assert(sys.mkdir(path.dirname(destination)).ok)
+    assert(file.save(&loaded, destination).is_ok())
+    saved := file.read_source(destination).unwrap()
+    assert(text.contains(saved, "../effects/spray.json") && text.contains(saved, "../effects/alias.json"))
+    reopened := file.load(destination).unwrap()
+    assert(reopened.graph.particle_effect(reopened.graph.find("A").unwrap()).unwrap().start_tick == 2)
+    assert(reopened.graph.particle_effect(reopened.graph.find("B").unwrap()).unwrap().seed == 2)
+    assert(reopened.graph.particle_instance(reopened.graph.find("A").unwrap()).unwrap().system().particles()[0].variation
+        == first.system().particles()[0].variation)
+    assert(sys.read_text(original).value == source)
+}
+
+@test fn particle_scene_load_and_save_fail_without_replacing_a_previous_document() {
+    root := fs.temp_dir("storm-particle-document-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    filename := path.join(root.value, "scene.json")
+    asset_filename := path.join(root.value, "spray.json")
+    source := HEADER_V2 + r#"[{"name":"A","particles":{"path":"spray.json"}}]}"#
+    assert(fs.write_private_text_atomic(filename, source).is_ok())
+    assert(fs.write_private_text_atomic(asset_filename, PARTICLE_ASSET).is_ok())
+    mut previous := file.load(filename).unwrap()
+    node := previous.graph.find("A").unwrap()
+    assert(previous.graph.particle_effect(node).unwrap().path == asset_filename)
+
+    missing := path.join(root.value, "missing.scene")
+    with_missing := HEADER_V2 + r#"[{"particles":{"path":"spray.json"}},{"particles":{"path":"absent.json"}}]}"#
+    assert(fs.write_private_text_atomic(missing, with_missing).is_ok())
+    missing_error := file.load(missing).unwrap_err()
+    assert(text.contains(missing_error, missing) && text.contains(missing_error, "nodes[1].particles") && text.contains(missing_error, "absent.json"))
+    assert(fs.write_private_text_atomic(asset_filename, "{}").is_ok())
+    invalid := file.load(filename).unwrap_err()
+    assert(text.contains(invalid, filename) && text.contains(invalid, "nodes[0].particles") && text.contains(invalid, "spray.json"))
+    assert(previous.graph.particle_effect(node).unwrap().path == asset_filename)
+
+    asset := effect.decode(PARTICLE_ASSET).unwrap()
+    assert(previous.graph.bind_particle_effect(node, scene.ParticleEffect { path: "", seed: 0, start_tick: 0 }, &asset).is_ok())
+    unsaved := file.save(&previous, filename).unwrap_err()
+    assert(text.contains(unsaved, "particle effect has no persistent source"))
+    assert(sys.read_text(filename).value == source)
 }
 
 @test fn refusing_unserializable_resources_preserves_saved_file() {
