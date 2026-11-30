@@ -6,9 +6,7 @@ och Linux. **Storm Studio** är motorns arbetsyta för scenredigering.
 eller stegas från en agent. Räven Vallmo och hennes glänta hör till spelet
 [Blomsterskogen](https://github.com/Mik-pe/blomsterskogen).
 
-![Materialstudien på macOS](docs/materialstudie-macos.jpg)
-
-[Materialstudien på Linux](docs/materialstudie-linux.jpg)
+![Storm Studio med Graphite, materialstudien och den valda mässingsringen](docs/studio-graphite.png)
 
 ## Kom igång
 
@@ -34,14 +32,21 @@ dunder run -- --help
 - **Studio.** WASD flyttar kameran. Mellanslag och Ctrl styr höjden,
   Skift ökar farten och höger musknapp låter dig titta runt. Gå in i
   de lysande kloten under **Collectibles** för att samla dem.
-- **Scenpanelen.** Vänsterklick väljer en nod. **Add cube**, **Delete**
-  och inspektörens reglage ändrar grafen. Tabb och Skift + Tabb flyttar
-  fokus, Retur aktiverar och vänster/höger ändrar ett fokuserat reglage.
-  Sökfältet söker också i stängda grenar. I smala fönster kan **Scene**
-  och **Inspector** öppnas var för sig.
+- **Urval.** Klicka på ett objekt i 3D-vyn eller välj dess rad i
+  **Outliner**. Sökningen hittar även noder i stängda grenar. I smala
+  fönster kan du växla mellan vyn, hierarkin och inspektören.
+- **Redigering.** Byt namn i **Inspector**. Dra ett reglage för att prova
+  dig fram eller klicka på talet för att skriva ett exakt värde.
+  Retur godkänner och Esc avbryter. Ångra med Cmd+Z på macOS eller
+  Ctrl+Z på Linux. Lägg till Skift för att göra om. Knapparna finns också
+  i verktygsraden. Tabb och Skift+Tabb flyttar fokus och piltangenterna
+  ändrar ett fokuserat reglage.
+- **Arbetsyta.** Öppna **Workspace** för att välja Graphite eller Paper,
+  täthet och sidopanelernas synlighet och bredd. Studio sparar valen
+  automatiskt. **Reset defaults** återställer arbetsytan.
 - **Vy.** T växlar glas, G skuggor, E färgtoning och glöd, F fokusläge
   och R återställer kameran och kloten i materialstudien. Esc lämnar
-  sökfältet eller stänger Studio.
+  pågående inmatning, stänger arbetsytans inställningar eller avslutar Studio.
 - **First light.** WASD eller piltangenterna styr spelaren och
   mellanslag hoppar. Q pausar och R börjar om.
 
@@ -57,12 +62,13 @@ dunder run -- --help
 | `--no-glass`, `--no-shadows`, `--no-aa` | Stäng av glaset i Studio, skuggorna respektive FXAA. |
 | `--effects`, `--no-post` | Aktivera respektive stäng av färgtoning och glöd vid start. `--no-post` har företräde. |
 | `--font SÖKVÄG` | Välj ett annat UI-typsnitt. |
+| `--studio-settings FIL` | Läs och spara arbetsytans inställningar i en egen fil. Kan även användas vid bildfångst. |
 | `--scene BANA.json --watch` | Öppna en sparad First light-bana och läs om den när filen ändras. |
 | `--trace` | Skriv renderarens steg. |
 
 `--help` listar även flaggorna för Studio-dokument och agentverktyg.
 Inspektören har reglage för kantutjämning samt färgtoning och glöd.
-[Jämför kantutjämningen](docs/kantutjamning.png)
+[Jämför kantutjämningen](docs/kantutjamning.png) · [Materialstudien på Metal](docs/materialstudie-macos.jpg) · [Materialstudien på Vulkan](docs/materialstudie-linux.jpg)
 
 ## Använd motorn i ett spel
 
@@ -79,7 +85,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "2da2614cbfdf4fe2b0e21009e03edc4547421a92", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "194997645a5ccfbf5c22a9efba6cb7a96a384f73", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik
@@ -118,6 +124,22 @@ Backendpaketen deklareras i det program som öppnar fönstret.
 För en fysikvärld med egna kroppshandtag, rotation och viloläge
 använder du `storm.physics.world.World`.
 [Fysikens API och mätningar](docs/physics.md)
+
+### Bygg ett eget gränssnitt
+
+Sjöljus visar två utseenden för samma dykutrustning. Byt mellan Lagun och
+Korall, ändra lampans linsöppning och dra i förhandsvyn för att vrida
+lampan. Båda utseendena använder Storms knappar, flikar och reglage.
+
+```sh
+cd examples/ui
+dunder run --locked
+dunder run --locked -- --skin korall --capture korall.ppm
+```
+
+Välj färger, typografi, avstånd och hörnradier i projektets tema.
+Komponenterna använder samma tillstånd för mus och tangentbord när temat
+byts. [Så bygger du vyn](docs/ui.md) · [Körbart exempel](examples/ui)
 
 ### ECS
 

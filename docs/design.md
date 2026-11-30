@@ -91,7 +91,9 @@ Spelet kan därför behålla tillståndet för vy, fokus och pekarfångst
 mellan bildrutorna. `ui.view.View<Action>` bygger
 vyn i logiska fönsterpunkter och lämnar typade händelser tillbaka.
 Klippta och skrollade undervyer delar klippyta för ritning, pekarträffar
-och fokus. Modala undervyer begränsar interaktion till dialogen.
+och fokus. Modala undervyer begränsar interaktion till dialogen. Temat ger samma
+kontroller färger, typgrader och mått för deras ritning och träffytor.
+[Komponenter och temaanpassning](ui.md)
 [Typade handlingar i Rune](https://github.com/anomalyco/rune/blob/938ba14f09bb3381946b3486ef8aa36363a3e8b2/examples/hello/src/main.rs) · [Blixts vygränssnitt](https://github.com/Mik-pe/blixt#write-a-native-view)
 
 Studio kopplar en arbetsyta genom `app.Workspace` och skickar egna
@@ -99,7 +101,9 @@ resurskrokar i `app.WorkspaceLifecycle`. Editorn härleder de synliga
 raderna ur hierarkin och panelens öppna grenar. Urval och
 ändringar använder entitetens generationshandtag. Atlasen rastreras i
 displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.
-[Visuella referenser för Studio](design/storm-editor-mint-reference.png) · [Editorlayout](design/storm-editor-reference.png)
+Sidopanelerna bestämmer 3D-vyns utsnitt. Scenens geometri, himmel och
+pekarmarkering använder samma kamerainramning. Användarens tema och
+panelval följer med mellan scendokument. [Arbetsytans inställningar](ui.md#arbetsytan-i-studio)
 
 ### 2.2. RHI och presentationsytor
 
@@ -324,6 +328,9 @@ och det inbyggda fönstret med `-- --window` i en grafisk session. `dunder check
 från en Mac. En pixeljämförelse kräver en körning på målplattformen.
 
 `tools/bench-frame.ddr` har mätfall för scenträdets propagering och
-editorns omritning. Budgeten för en från-scratch-byggnation mäts
-separat med `tools/build-time.ddr` på Mikparchy.
+editorns omritning. På Apple M5 tog 4 000 omritningar av materialstudiens
+gränssnitt 0,548 ms per bildruta i median över fem körningar, jämfört med
+0,975 ms i version `471e09e`. Canvas återanvänder det allokerade utrymmet
+för hörndata mellan bildrutorna. Mätningen omfattar CPU-arbetet för UI.
+Budgeten för en från-scratch-byggnation mäts separat med `tools/build-time.ddr` på Mikparchy.
 [Projektregler](../AGENTS.md) · [Kvarvarande arbete och mätningar](next-steps.md)

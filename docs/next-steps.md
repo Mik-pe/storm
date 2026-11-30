@@ -100,9 +100,9 @@ smalare internt indexformat tillför en meningsfull vinst.
 
 ## 6. Backend och presentationsytor
 
-- Prova vänsterklick i Studio och högerdrag för muslook i ett olåst
-  Linux-fönster. Plattformsöversättningen av musknappar har ett
-  headless-test. Den verkliga händelsevägen kräver ett fönster.
+- Bekräfta riktningen vid högerdrag för muslook i ett Linux-fönster.
+  Scenurval, inspektörens reglage och fönsterstorlek har provats med
+  pekarhändelser i ett Wayland-fönster på Mikparchy.
 - Bekräfta riktningen för högerdrag i AppKit med verklig musrörelse.
   Metals självtest täcker bland annat klick, storleksändring, orientering
   och djupordning.
