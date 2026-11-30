@@ -4,6 +4,10 @@ Storm Audio mixar spelens ljud i Dunder. Samma mixer kan skriva stereosamplingar
 en minnesbuffert eller spela genom datorns standardutgång. Pulse Relay använder den
 för att ge varje bana en egen ton och spela ackord på en gemensam ljudklocka.
 
+Signal Leap använder samma utgång för varierade steg, händelsefanfarer och
+loopande bakgrundsmusik. Redigera tonerna i en textfil och lyssna på en
+enskild effekt eller hela spelomgången. [Skriv musik och händelseljud](score.md)
+
 ## Spela i Storm Arcade
 
 ```sh

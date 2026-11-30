@@ -6,6 +6,10 @@ Tabb och öppna med klick eller Retur. I spelen startar **R** om och **Q**
 pausar eller fortsätter. **Esc** återgår till biblioteket. Vid direktstart
 med `--game` stänger Esc fönstret.
 
+I Signal Leap följer fotstegen spelarens rörelse och musiken växlar när den
+andra banan börjar. Välj en egen musikfil med `--game platformer --soundtrack FIL`.
+[Redigera ljuden och provlyssna](../../packages/storm-audio/score.md)
+
 ## Snabbstart
 
 Installera Dunder 1.0.0 eller senare och Git. Det första bygget hämtar de

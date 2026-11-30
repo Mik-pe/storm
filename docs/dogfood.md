@@ -1906,3 +1906,21 @@ fn main() -> i32 {
 
 UIKit-bindningarna formaterades för hand. Formaterarens lexer behöver
 behandla prefixet och strängen i `c"…"` som en token.
+
+**157. Skilda muterbara fält i en lånad enumvariant får samma låneplats.**
+Dunder 1.0.0 ger `E4003: mutable arguments must not alias another borrow
+in the same call` för raden med `.Some(p)` i detta minimala exempel.
+
+```dunder
+struct Counter { value: i32 }
+impl Counter { fn add(&mut self, other: &mut i32) { self.value += other; other = 0 } }
+struct Pair { counter: Counter, pending: i32 }
+pub fn flush(pair: &mut Option<Pair>) {
+    match &mut pair { .Some(p) => p.counter.add(&mut p.pending), .None => {} }
+}
+```
+
+En metod på `Pair` kan göra samma anrop med `self.counter` och `self.pending`.
+Signal Leap använder en sådan metod för ljudbanken och enheten.
+Lånekontrollen bör bevara projektionen till respektive fält även när ägaren
+kommer från mönsterbindningen.
