@@ -5,6 +5,8 @@ import storm.input
 import storm.math as m
 import storm.physics.world
 import storm.scene
+import storm.scene.codec
+import storm.scene.file as scene_file
 import storm.text
 import storm.time
 import storm.ui
@@ -25,22 +27,24 @@ pub enum Outcome { Ready, Running, Linked, Expired }
 @derive(Eq)
 pub enum Pulse { None, Relay, Blocked, Miss }
 
-pub struct Game {
+struct Session {
     graph_data: scene.Graph, collision: world.World, targets: []authored.Relay, barriers: []authored.Barrier, flash: ecs.Entity,
-    eye: input.Camera, spawn: m.Vec3, light: gfx.Sky, source: string, level: string,
+    eye: input.Camera, spawn: m.Vec3, light: gfx.Sky,
     elapsed: i32, linked: i32, cooldown: i32, feedback: i32,
     phase: Outcome, last: Pulse, drag: bool, over_restart: bool,
 }
 
+pub struct Game { initial: Session, session: Session }
+
 impl Game {
-    pub fn outcome(&self) -> Outcome { self.phase }
-    pub fn linked_count(&self) -> i32 { self.linked }
-    pub fn relay_count(&self) -> i32 { self.targets.len }
-    pub fn elapsed_ticks(&self) -> i32 { self.elapsed }
-    pub fn last_pulse(&self) -> Pulse { self.last }
-    pub fn camera(&self) -> input.Camera { self.eye.clone() }
+    pub fn outcome(&self) -> Outcome { self.session.phase }
+    pub fn linked_count(&self) -> i32 { self.session.linked }
+    pub fn relay_count(&self) -> i32 { self.session.targets.len }
+    pub fn elapsed_ticks(&self) -> i32 { self.session.elapsed }
+    pub fn last_pulse(&self) -> Pulse { self.session.last }
+    pub fn camera(&self) -> input.Camera { self.session.eye.clone() }
     pub fn relay_position(&self, index: i32) -> m.Vec3 {
-        authored.position(&self.graph_data.world(self.targets[index].core).matrix)
+        authored.position(&self.session.graph_data.world(self.session.targets[index].core).matrix)
     }
 }
 
@@ -53,7 +57,19 @@ pub fn new() -> Game {
 }
 
 pub fn from_level(source: string, text: string) -> Result<Game, string> {
-    file := match authored.load(text) {
+    load_document(source, codec.decode(text))
+}
+
+pub fn load(path: string) -> Result<Game, string> {
+    load_document(path, scene_file.load(path))
+}
+
+fn load_document(source: string, move document: Result<codec.Document, string>) -> Result<Game, string> {
+    parsed := match document {
+        .Ok(level) => move level,
+        .Err(error) => { return .Err(source + ": " + error) },
+    }
+    file := match authored.assemble(move parsed) {
         .Ok(level) => move level,
         .Err(error) => { return .Err(source + ": " + error) },
     }
@@ -62,14 +78,15 @@ pub fn from_level(source: string, text: string) -> Result<Game, string> {
     graph.set_visible(spark, false)
     graph.propagate()
     spawn := file.eye.position
-    .Ok(Game {
+    session := Session {
         graph_data: move graph, collision: move file.collision, targets: move file.targets, barriers: move file.barriers, flash: spark,
-        eye: file.eye, spawn: spawn, light: file.light, source: source.clone(), level: text.clone(),
+        eye: file.eye, spawn: spawn, light: file.light,
         elapsed: 0, linked: 0, cooldown: 0, feedback: 0, phase: .Ready, last: .None, drag: false, over_restart: false
-    })
+    }
+    .Ok(Game { initial: session.clone(), session: move session })
 }
 
-fn sync(game: &mut Game) {
+fn sync(game: &mut Session) {
     wave := (f32(game.elapsed) * 0.034).sin()
     mut moved := false
     for relay in &game.targets {
@@ -91,7 +108,7 @@ fn sync(game: &mut Game) {
     }
 }
 
-fn pulse(game: &mut Game) {
+fn pulse(game: &mut Session) {
     game.cooldown = PERIOD
     game.feedback = 68
     game.last = .Miss
@@ -121,7 +138,7 @@ fn pulse(game: &mut Game) {
     }
 }
 
-fn drive(game: &mut Game, keys: &gfx.Input) {
+fn drive(game: &mut Session, keys: &gfx.Input) {
     if keys.button_hit(.Right) { game.drag = true }
     if !keys.button_down(.Right) { game.drag = false }
     yaw_key := course.axis(keys, .Right, .Left)
@@ -142,16 +159,8 @@ fn drive(game: &mut Game, keys: &gfx.Input) {
         game.spawn.z - 4.2, game.spawn.z + 1.1)
 }
 
-impl app.Project for Game {
-    fn graph(&self) -> &scene.Graph from self { &self.graph_data }
-    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
-        controls.commands(keys, move action)
-    }
-    fn restart(&mut self) { self = from_level(self.source.clone(), self.level.clone()).unwrap() }
-    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
-        self.over_restart = restart_button(f32(frame.width), f32(frame.height)).contains(frame.input.mouse.x, frame.input.mouse.y)
-    }
-    fn fixed_update(&mut self, keys: &gfx.Input) {
+impl Session {
+    fn tick(&mut self, keys: &gfx.Input) {
         if self.phase == .Expired || self.phase == .Linked { return }
         shot := keys.hit(.Space) || (keys.button_hit(.Left) && !self.over_restart)
         if self.phase == .Ready {
@@ -169,15 +178,30 @@ impl app.Project for Game {
         if shot && self.cooldown == 0 { pulse(&mut self) }
         if self.elapsed >= LIMIT && self.phase == .Running { self.phase = .Expired }
     }
+}
+
+impl app.Project for Game {
+    fn graph(&self) -> &scene.Graph from self { &self.session.graph_data }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        controls.commands(keys, move action)
+    }
+    fn restart(&mut self) { self.session = self.initial.clone() }
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        self.session.over_restart = restart_button(f32(frame.width), f32(frame.height)).contains(frame.input.mouse.x, frame.input.mouse.y)
+    }
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        self.session.tick(keys)
+        self.session.graph_data.step_particle_effects()
+    }
     fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
-        self.graph_data.propagate()
-        mut output := app.Output::new(&self.eye, f32(frame.width.max(1)) / f32(frame.height.max(1)), self.light.clone())
+        self.session.graph_data.propagate()
+        mut output := app.Output::new(&self.session.eye, f32(frame.width.max(1)) / f32(frame.height.max(1)), self.session.light.clone())
         output.finish = gfx.PostProcess { antialias: true, strength: 0.0 }
         output
     }
     fn wants_hud(&self) -> bool { true }
     fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
-        hud(&mut canvas, atlas, frame, &self)
+        hud(&mut canvas, atlas, frame, &self.session)
     }
 }
 
@@ -185,7 +209,7 @@ fn restart_button(width: f32, height: f32) -> layout.Rect {
     layout.rect(width - 118.0, height - 51.0, 98.0, 32.0)
 }
 
-fn status(game: &Game, paused: bool) -> string {
+fn status(game: &Session, paused: bool) -> string {
     if paused { return "Paused" }
     if game.phase == .Linked { return "All relays linked" }
     if game.phase == .Expired { return "Signal window closed" }
@@ -195,7 +219,7 @@ fn status(game: &Game, paused: bool) -> string {
     "Link all relays"
 }
 
-fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &Game) -> app.Action {
+fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &Session) -> app.Action {
     base := ui.rgba(0.067, 0.055, 0.15, 0.94)
     ink := ui.rgb(0.87, 0.94, 1.0)
     accent := ui.rgb(0.37, 0.88, 0.98)
@@ -206,7 +230,7 @@ fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &
     header_height: f32 = if stacked { 103.0 } else { 78.0 }
     canvas.smooth_rounded_rect(16.0, 16.0, header, header_height, 8.0, &base)
     course.caption(&mut canvas, atlas, "BEACON", 29.0, 26.0, header - 24.0, 0.96, &ink)
-    count := game.linked.str() + " / " + game.relay_count().str() + " relays"
+    count := game.linked.str() + " / " + game.targets.len.str() + " relays"
     remaining := (LIMIT - game.elapsed + time.TICK_RATE - 1) / time.TICK_RATE
     course.caption(&mut canvas, atlas, count + "   /   " + remaining.str() + " s", 29.0, 59.0, header - 24.0, 0.68, &accent)
     title := status(game, frame.paused)
