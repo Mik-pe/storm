@@ -573,7 +573,7 @@ struct Constraint {
     friction: f32,
     normal_block: i32,
     anchors: [core.Vec3; 4],
-    points: [ConstraintPoint; 4],
+    point_start: i32,
     count: i32,
 }
 
@@ -601,6 +601,7 @@ pub opaque struct Solver {
     rows: []Row,
     linear: []LinearConstraint,
     constraints: []Constraint,
+    points: []ConstraintPoint,
     normal_blocks: []block.Block,
     previous_linear: map.Map<i64, CachedLinear>,
     previous: map.Map<i64, CachedPair>,
@@ -675,15 +676,6 @@ fn zero_jacobian() -> Jacobian {
     Jacobian { angular_a: z, angular_b: z, weighted_a: z, weighted_b: z }
 }
 
-fn empty_point() -> ConstraintPoint {
-    axis := zero_jacobian()
-    ConstraintPoint {
-        normal: axis, tangent_u: axis, tangent_v: axis, local_a: zero(), local_b: zero(),
-        tangent_mass: zero(), target_speed: 0.0, push_speed: 0.0, normal_impulse: 0.0,
-        tangent_impulse: core.vec2(0.0, 0.0), push_impulse: 0.0, speculative: false
-    }
-}
-
 fn make_point(c: &Constraint, a: &Body, b: &Body, basis_a: &[core.Vec3; 3], basis_b: &[core.Vec3; 3],
     inertia: &[Tensor; 2], contact: &ContactPoint, dt: f32) -> ConstraintPoint {
     arm_a := core.sub(contact.position, a.linear.position)
@@ -716,11 +708,11 @@ fn make_point(c: &Constraint, a: &Body, b: &Body, basis_a: &[core.Vec3; 3], basi
     }
 }
 
-fn restore_impulses(c: &mut Constraint, old: &CachedPair, ratio: f32) {
+fn restore_impulses(c: &Constraint, points: &mut []ConstraintPoint, old: &CachedPair, ratio: f32) {
     if core.dot(c.normal, old.normal) < 0.95 { return }
     mut used: [bool; 4] = [false; 4]
     for i in 0..c.count {
-        p := &mut c.points[i]
+        p := &mut points[c.point_start + i]
         if p.speculative { continue }
         mut closest := -1
         mut limit: f32 = 0.0018
@@ -792,22 +784,22 @@ fn apply_contact_impulse(c: &Constraint, pair: &mut PairVelocity, p: &Constraint
     apply_impulse(c, &mut pair, force, spin_a, spin_b)
 }
 
-fn warm_start(c: &Constraint, bodies: &mut []Body) {
+fn warm_start(c: &Constraint, points: &[]ConstraintPoint, bodies: &mut []Body) {
     mut pair := read_pair(c, &bodies[c.ids[0]], &bodies[c.ids[1]])
     for i in 0..c.count {
-        p := &c.points[i]
+        p := &points[c.point_start + i]
         if p.normal_impulse == 0.0 { continue }
         apply_contact_impulse(c, &mut pair, p, p.normal_impulse, p.tangent_impulse)
     }
     write_pair(c, &pair, &mut bodies)
 }
 
-fn normal_gram(c: &Constraint) -> block.Block {
+fn normal_gram(c: &Constraint, points: &[]ConstraintPoint) -> block.Block {
     mut values: [f64; 16] = [0.0; 16]
     for i in 0..c.count {
         for j in 0..i + 1 {
-            a := &c.points[i].normal
-            b := &c.points[j].normal
+            a := &points[c.point_start + i].normal
+            b := &points[c.point_start + j].normal
             value := effective_mass(c.inverse_mass[0] + c.inverse_mass[1], a, b)
             values[i * 4 + j] = f64(value)
             values[j * 4 + i] = f64(value)
@@ -816,14 +808,14 @@ fn normal_gram(c: &Constraint) -> block.Block {
     block.prepare(&values, c.count)
 }
 
-fn apply_normal(c: &Constraint, pair: &mut PairVelocity, old: &[f32; 4], next: &[f32; 4]) {
+fn apply_normal(c: &Constraint, points: &[]ConstraintPoint, pair: &mut PairVelocity, old: &[f32; 4], next: &[f32; 4]) {
     mut total: f32 = 0.0
     mut spin_a := zero()
     mut spin_b := zero()
     for i in 0..c.count {
         difference := next[i] - old[i]
         total += difference
-        n := &c.points[i].normal
+        n := &points[c.point_start + i].normal
         spin_a.x += n.weighted_a.x * difference
         spin_a.y += n.weighted_a.y * difference
         spin_a.z += n.weighted_a.z * difference
@@ -836,22 +828,22 @@ fn apply_normal(c: &Constraint, pair: &mut PairVelocity, old: &[f32; 4], next: &
     apply_impulse(c, &mut pair, force, spin_a, spin_b)
 }
 
-fn solve_velocities(c: &mut Constraint, prepared: &block.Block, bodies: &mut []Body) -> bool {
+fn solve_velocities(c: &Constraint, points: &mut []ConstraintPoint, prepared: &block.Block, bodies: &mut []Body) -> bool {
     mut pair := read_pair(&c, &bodies[c.ids[0]], &bodies[c.ids[1]])
     linear := linear_speed(&pair, c.normal)
     mut old: [f32; 4] = [0.0; 4]
     mut wanted: [f32; 4] = [0.0; 4]
     for i in 0..c.count {
-        p := &c.points[i]
+        p := &points[c.point_start + i]
         old[i] = p.normal_impulse
         wanted[i] = p.target_speed - contact_speed(&p.normal, &pair, linear)
     }
     next := block.impulses(prepared, c.count, &old, &wanted)
     mut changed := next != old
-    if changed { apply_normal(&c, &mut pair, &old, &next) }
+    if changed { apply_normal(&c, &points, &mut pair, &old, &next) }
     for i in 0..c.count {
-        c.points[i].normal_impulse = next[i]
-        p := &c.points[i]
+        p := &mut points[c.point_start + i]
+        p.normal_impulse = next[i]
         if p.speculative || c.friction == 0.0 { continue }
         before := p.tangent_impulse
         limit := c.friction * next[i]
@@ -897,38 +889,38 @@ fn solve_velocities(c: &mut Constraint, prepared: &block.Block, bodies: &mut []B
             apply_impulse(&c, &mut pair, force, spin_a, spin_b)
             changed = true
         }
-        c.points[i].tangent_impulse = limited
+        p.tangent_impulse = limited
     }
     if changed { write_pair(&c, &pair, &mut bodies) }
     changed
 }
 
-fn solve_positions(c: &mut Constraint, prepared: &block.Block, corrections: &mut []Velocity) -> bool {
+fn solve_positions(c: &Constraint, points: &mut []ConstraintPoint, prepared: &block.Block, corrections: &mut []Velocity) -> bool {
     mut pair := PairVelocity { a: corrections[c.position_ids[0]], b: corrections[c.position_ids[1]] }
     linear := linear_speed(&pair, c.normal)
     mut old: [f32; 4] = [0.0; 4]
     mut wanted: [f32; 4] = [0.0; 4]
     for i in 0..c.count {
-        p := &c.points[i]
+        p := &points[c.point_start + i]
         old[i] = p.push_impulse
         wanted[i] = p.push_speed - contact_speed(&p.normal, &pair, linear)
     }
     next := block.impulses(prepared, c.count, &old, &wanted)
     if next == old { return false }
-    apply_normal(&c, &mut pair, &old, &next)
-    for i in 0..c.count { c.points[i].push_impulse = next[i] }
+    apply_normal(&c, &points, &mut pair, &old, &next)
+    for i in 0..c.count { points[c.point_start + i].push_impulse = next[i] }
     corrections[c.position_ids[0]] = pair.a
     corrections[c.position_ids[1]] = pair.b
     true
 }
 
-fn remember(c: &Constraint) -> CachedPair {
+fn remember(c: &Constraint, points: &[]ConstraintPoint) -> CachedPair {
     mut remembered := CachedPair {
         normal: c.normal,
         points: [CachedPoint { local_a: zero(), local_b: zero(), normal_impulse: 0.0, friction_impulse: zero() }; 4], count: 0
     }
     for i in 0..c.count {
-        p := &c.points[i]
+        p := &points[c.point_start + i]
         if p.speculative { continue }
         remembered.points[remembered.count] = CachedPoint {
             local_a: p.local_a, local_b: p.local_b,
@@ -1033,21 +1025,21 @@ fn support_components(c: &Constraint, force: core.Vec3, weight: f32) -> (f32, co
         core.vec2(core.dot(force, c.tangents[0]) * weight, core.dot(force, c.tangents[1]) * weight))
 }
 
-fn trial_angular(c: &Constraint, proposal: &supports.Row, pair: &mut PairVelocity) {
+fn trial_angular(c: &Constraint, points: &[]ConstraintPoint, proposal: &supports.Row, pair: &mut PairVelocity) {
     for i in 0..c.count {
         weight := proposal.weights[i]
         if weight == 0.0 { continue }
         (normal, tangent) := support_components(c, proposal.force, weight)
-        apply_contact_impulse(c, &mut pair, &c.points[i], normal, tangent)
+        apply_contact_impulse(c, &mut pair, &points[c.point_start + i], normal, tangent)
     }
 }
 
-fn certified_angular(c: &Constraint, proposal: &supports.Row, pair: &PairVelocity, epsilon: f32) -> bool {
+fn certified_angular(c: &Constraint, points: &[]ConstraintPoint, proposal: &supports.Row, pair: &PairVelocity, epsilon: f32) -> bool {
     normal := linear_speed(pair, c.normal)
     u := linear_speed(pair, c.tangents[0])
     v := linear_speed(pair, c.tangents[1])
     for i in 0..c.count {
-        p := &c.points[i]
+        p := &points[c.point_start + i]
         (lambda, tangent) := support_components(c, proposal.force, proposal.weights[i])
         speed := contact_speed(&p.normal, pair, normal)
         if !support_normal_ok(lambda, p.target_speed - speed, epsilon) { return false }
@@ -1096,7 +1088,7 @@ fn linear_row(bodies: &[]Body, a: i32, b: i32, manifold: &Manifold, dt: f32, fri
 impl Solver {
     pub fn new() -> Self {
         Self {
-            dt: 0.0, previous_dt: 0.0, rows: [], linear: [], constraints: [], normal_blocks: [],
+            dt: 0.0, previous_dt: 0.0, rows: [], linear: [], constraints: [], points: [], normal_blocks: [],
             previous_linear: map.Map<i64, CachedLinear>::new(), previous: map.Map<i64, CachedPair>::new(),
             has_penetration: false, corrections: [], correction_bodies: [], correction_lookup: [], support: supports.Graph::new(), support_trial: [],
         }
@@ -1108,6 +1100,7 @@ impl Solver {
         self.rows.clear()
         self.linear.clear()
         self.constraints.clear()
+        self.points.clear()
         self.normal_blocks.clear()
         self.support.clear()
     }
@@ -1160,20 +1153,21 @@ impl Solver {
             inverse_mass: [wa, wb], rotating: [inertia[0].active, inertia[1].active],
             friction: friction,
             normal_block: -1, anchors: [zero(); 4],
-            points: [empty_point(); 4], count: manifold.count
+            point_start: self.points.len, count: manifold.count
         }
         for i in 0..c.count {
             if deferred { c.anchors[i] = manifold.points[i].position }
-            c.points[i] = make_point(&c, ba, bb, &basis_a, &basis_b, &inertia, &manifold.points[i], self.dt)
-            if c.points[i].push_speed > 0.0 { self.has_penetration = true }
+            point := make_point(&c, ba, bb, &basis_a, &basis_b, &inertia, &manifold.points[i], self.dt)
+            if point.push_speed > 0.0 { self.has_penetration = true }
+            self.points.push(move point)
         }
         if !deferred {
             c.normal_block = self.normal_blocks.len
-            self.normal_blocks.push(normal_gram(&c))
+            self.normal_blocks.push(normal_gram(&c, &self.points))
         }
         if !deferred && ratio > 0.0 {
             match self.previous.get_ref(pair_id(a, b)) {
-                .Some(old) => { restore_impulses(&mut c, old, ratio) },
+                .Some(old) => { restore_impulses(&c, &mut self.points, old, ratio) },
                 .None => {},
             }
         }
@@ -1234,10 +1228,10 @@ impl Solver {
                 .Angular(k) => {
                     c := &self.constraints[k]
                     mut center := zero()
-                    mut target := c.points[0].target_speed
+                    mut target := self.points[c.point_start].target_speed
                     for j in 0..c.count {
                         center = core.add(center, c.anchors[j])
-                        target = max(target, c.points[j].target_speed)
+                        target = max(target, self.points[c.point_start + j].target_speed)
                     }
                     ids := c.ids
                     normal := c.normal
@@ -1275,7 +1269,7 @@ impl Solver {
                     c := &self.constraints[k]
                     self.support.place(i, &c.anchors, c.count, &basis)
                     mut pair := self.support_pair(bodies, c.ids, nodes)
-                    trial_angular(c, &self.support.rows[i], &mut pair)
+                    trial_angular(c, &self.points, &self.support.rows[i], &mut pair)
                     self.store_support_pair(nodes, &pair)
                 },
             }
@@ -1295,7 +1289,7 @@ impl Solver {
                 .Angular(k) => {
                     c := &self.constraints[k]
                     pair := self.support_pair(bodies, c.ids, nodes)
-                    certified_angular(c, proposal, &pair, epsilon)
+                    certified_angular(c, &self.points, proposal, &pair, epsilon)
                 },
             }
             if !epsilon.is_finite() || !valid {
@@ -1331,17 +1325,17 @@ impl Solver {
                     c := &mut self.constraints[k]
                     if !accepted || self.has_penetration {
                         c.normal_block = self.normal_blocks.len
-                        self.normal_blocks.push(normal_gram(c))
+                        self.normal_blocks.push(normal_gram(c, &self.points))
                     }
                     if accepted {
                         for j in 0..c.count {
                             (normal, tangent) := support_components(c, proposal.force, proposal.weights[j])
-                            c.points[j].normal_impulse = normal
-                            c.points[j].tangent_impulse = tangent
+                            self.points[c.point_start + j].normal_impulse = normal
+                            self.points[c.point_start + j].tangent_impulse = tangent
                         }
                     } else if ratio > 0.0 {
                         match self.previous.get_ref(pair_id(c.ids[0], c.ids[1])) {
-                            .Some(old) => { restore_impulses(c, old, ratio) },
+                            .Some(old) => { restore_impulses(c, &mut self.points, old, ratio) },
                             .None => {},
                         }
                     }
@@ -1370,7 +1364,7 @@ impl Solver {
                             apply_linear(c, &mut bodies, impulse)
                         }
                     },
-                    .Angular(i) => { warm_start(&self.constraints[i], &mut bodies) },
+                    .Angular(i) => { warm_start(&self.constraints[i], &self.points, &mut bodies) },
                 }
             }
             for _ in 0..8 {
@@ -1382,7 +1376,7 @@ impl Solver {
                         .Linear(i) => solve_linear_velocity(&mut self.linear[i], &mut bodies),
                         .Angular(i) => {
                             prepared := &self.normal_blocks[self.constraints[i].normal_block]
-                            solve_velocities(&mut self.constraints[i], prepared, &mut bodies)
+                            solve_velocities(&self.constraints[i], &mut self.points, prepared, &mut bodies)
                         },
                     }
                     if update { changed = true }
@@ -1410,7 +1404,7 @@ impl Solver {
                         .Linear(i) => solve_linear_position(&mut self.linear[i], &mut self.corrections),
                         .Angular(i) => {
                             prepared := &self.normal_blocks[self.constraints[i].normal_block]
-                            solve_positions(&mut self.constraints[i], prepared, &mut self.corrections)
+                            solve_positions(&self.constraints[i], &mut self.points, prepared, &mut self.corrections)
                         },
                     }
                     if update { changed = true }
@@ -1433,12 +1427,13 @@ impl Solver {
             })
         }
         for c in &self.constraints {
-            previous := remember(c)
+            previous := remember(c, &self.points)
             if previous.count > 0 { self.previous.put(pair_id(c.ids[0], c.ids[1]), move previous) }
         }
         self.rows.clear()
         self.linear.clear()
         self.constraints.clear()
+        self.points.clear()
         self.normal_blocks.clear()
     }
 }
