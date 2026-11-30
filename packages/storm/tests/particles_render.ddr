@@ -1,5 +1,6 @@
 import ..src.input
 import ..src.math
+import ..src.particles.effect
 import ..src.particles.render
 import ..src.particles.trail
 import gfx
@@ -54,6 +55,118 @@ fn sample(x: f32, z: f32) -> render.Sample {
 }
 
 fn close(actual: f32, expected: f32) { assert((actual - expected).abs() < 0.00001) }
+
+fn compare_vertices(actual: &[]f32, expected: &[]f32) {
+    assert(actual.len == expected.len)
+    for i in 0..actual.len { close(actual[i], expected[i]) }
+}
+
+const SUBMISSION_EFFECT: string = """
+    {
+        "format": "storm.particles", "version": 1, "name": "Submission",
+        "emitters": [
+            { "name": "dot", "spawn": { "shape": "point", "offset": [1, 2, -3] },
+              "appearance": { "shape": "soft", "radius": [0.5, 0.5], "opacity": [[0, 1]] } },
+            { "name": "streak", "spawn": { "shape": "point", "offset": [1, 2, -3], "velocity": [4, -2, 1] },
+              "appearance": { "shape": "streak", "streak_seconds": 0.5, "radius": [0.5, 0.5], "opacity": [[0, 1]] } }
+        ]
+    }
+    """
+
+fn launch(asset: &effect.Asset, emitter: string, seed: u32) -> effect.Instance {
+    mut instance := asset.instantiate(seed).unwrap()
+    id := instance.emitter(emitter).unwrap()
+    assert(instance.system_mut().burst(id, 1) == 1)
+    assert(instance.step())
+    assert(instance.step())
+    move instance
+}
+
+@test fn particle_instance_identity_preserves_samples_and_affine_models_transform_streaks() {
+    asset := effect.decode(SUBMISSION_EFFECT).unwrap()
+    instance := launch(&asset, "streak", 271)
+    look := instance.appearance(instance.emitter("streak").unwrap()).unwrap()
+    local := look.sample(&instance.system().particles()[0], 0.25)
+    camera := camera()
+    identity := math.identity()
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    renderer.push(&camera, &local, &look.style)
+    renderer.draw(&mut device, &identity).unwrap()
+    renderer.clear()
+    instance.submit(&mut renderer, &camera, &identity, 0.25)
+    renderer.draw(&mut device, &identity).unwrap()
+    assert(device.draws[0].vertices == device.draws[1].vertices)
+
+    // Rotation and reflection in XY, with a length-five, sheared Z axis.
+    model := math.Mat4 { m: [0.0, -2.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0, 4.0, 0.0, 3.0, 0.0, 7.0, -3.0, -8.0, 1.0] }
+    renderer.clear()
+    instance.submit(&mut renderer, &camera, &model, 0.25)
+    assert(renderer.mesh_bytes() == u64(QUAD_FLOATS) * 4)
+    renderer.draw(&mut device, &identity).unwrap()
+    renderer.clear()
+    mut expected := local
+    expected.position = math.vec3(7.0 - 3.0 * local.position.y + 4.0 * local.position.z,
+        -3.0 - 2.0 * local.position.x, -8.0 + 3.0 * local.position.z)
+    expected.velocity = math.vec3(10.0, -8.0, 3.0)
+    expected.size = 2.5
+    renderer.push(&camera, &expected, &look.style)
+    renderer.draw(&mut device, &identity).unwrap()
+    compare_vertices(&device.draws[2].vertices, &device.draws[3].vertices)
+}
+
+@test fn particle_instances_share_sorting_and_keep_circular_sprites_under_partial_scale() {
+    asset := effect.decode(SUBMISSION_EFFECT).unwrap()
+    near := launch(&asset, "dot", 3)
+    far := launch(&asset, "dot", 7)
+    camera := camera()
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    identity := math.identity()
+    flat := math.Mat4 { m: [0.0, 0.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.5, 1.0, -1.0, 1.0] }
+    collapsed := math.Mat4 { m: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 8.0, 7.0, 1.0] }
+    near.submit(&mut renderer, &camera, &identity, 0.5)
+    far.submit(&mut renderer, &camera, &flat, 0.5)
+    near.submit(&mut renderer, &camera, &collapsed, 0.5)
+    assert(renderer.mesh_bytes() == 2 * u64(QUAD_FLOATS) * 4)
+    renderer.draw(&mut device, &identity).unwrap()
+    assert(device.draws.len == 1 && device.draws[0].id == 1)
+    vertices := &device.draws[0].vertices
+    a := gfx.vertex_at(vertices, 0)
+    b := gfx.vertex_at(vertices, gfx.VERTEX_FLOATS)
+    c := gfx.vertex_at(vertices, 2 * gfx.VERTEX_FLOATS)
+    close((a.x + c.x) * 0.5, 0.5)
+    close((a.y + c.y) * 0.5, -3.0)
+    assert(a.z == -10.0 && b.z == -10.0 && c.z == -10.0)
+    close(math.length(math.vec3(b.x - a.x, b.y - a.y, b.z - a.z)), 3.0)
+    close(math.length(math.vec3(c.x - b.x, c.y - b.y, c.z - b.z)), 3.0)
+    assert(gfx.vertex_at(vertices, QUAD_FLOATS).z == -3.0)
+}
+
+@test fn particle_camera_from_inverse_projection_preserves_rotated_billboards_in_framed_views() {
+    mut view := input.Camera::new(math.vec3(3.0, -1.0, 4.0))
+    view.yaw = 0.48; view.pitch = -0.27; view.roll = 0.63
+    direct := render.Camera::from_view(&view)
+    inverse := input.inverse_view_projection(&view, 1.7)
+    framed := view.framed_projection(1.7, [0.46, 1.27], [0.38, -0.16])
+    projection := math.identity()
+    mut renderer := render.Renderer::new()
+    mut device := Recorder::new()
+    renderer.prepare(&mut device).unwrap()
+    particle := sample(-1.0, -3.0)
+    style := render.Style::soft()
+    for camera in [direct, render.Camera::from_inverse_projection(view.position, &inverse),
+        render.Camera::from_inverse_projection(view.position, &framed.inverse)] {
+        renderer.clear()
+        renderer.push(&camera, &particle, &style)
+        renderer.draw(&mut device, &projection).unwrap()
+    }
+    assert(device.draws.len == 3)
+    compare_vertices(&device.draws[0].vertices, &device.draws[1].vertices)
+    compare_vertices(&device.draws[0].vertices, &device.draws[2].vertices)
+}
 
 @test fn particle_ramps_hold_endpoints_and_interpolate_linear_values() {
     curve := render.Curve::new([render.Key { time: 0.2, value: 2.0 }, render.Key { time: 0.6, value: 6.0 }]).unwrap()
