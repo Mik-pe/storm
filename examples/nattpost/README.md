@@ -17,6 +17,8 @@ tryck mellanslag för att läsa vidare. **S** sparar, **F** fortsätter
 från sparfilen och **R** börjar om. Du kan även använda knapparna i
 fönstrets överkant. Standardfilen heter `nattpost.save` i katalogen där
 spelet startas. Med `--save FIL` kan flera personer ha egna sparningar.
+I korta fönster växlar Tabb mellan **Berättelse** och **Val**. Din plats
+i den rullade texten följer med när du växlar tillbaka.
 
 Spela två val, spara och öppna samma scen i en ny process.
 
