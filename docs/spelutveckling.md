@@ -217,8 +217,10 @@ dunder run --locked tools/ship.ddr -- examples/arcade --target x86_64-linux
 | `arm64-macos` | `storm-nattpost-0.1.0-arm64-macos.zip` | Packa upp och öppna **Nattpost.app** på en Mac med Apple Silicon. |
 | `x86_64-linux` | `storm-nattpost-0.1.0-x86_64-linux.tar.gz` | Packa upp och kör `./Nattpost/storm-nattpost` på x86-64 Linux. |
 
-Förvalt mål är byggdatorns plattform. Mac kan bygga båda arkiven. Linux
-bygger Linux-arkivet. Filerna hamnar i spelets `build/dist/`.
+Förvalt mål är byggdatorns plattform. Mac kan bygga båda arkiven. Med
+`--target x86_64-linux` korskompilerar Dunder direkt på Mac till en
+x86-64 ELF-binär och packar den lokalt med spelets resurser. Linux kan
+också bygga Linux-arkivet. Filerna hamnar i spelets `build/dist/`.
 `--output DIR` väljer en annan katalog, relativt den som kör kommandot.
 En lyckad ompaketering ersätter arkivet för samma spel, version och mål.
 
@@ -261,9 +263,25 @@ de glibc. För att öppna ett spelfönster på Linux behövs SDL2
 stöder minst 224 byte push-konstanter och ett typsnitt som DejaVu Sans
 eller Liberation Sans. Nattposts textläge går att spela med `--headless`.
 
-Mac-verktyget kontrollerar appens ad hoc-signatur. För publik distribution
-med Apples Gatekeeper behöver utgivaren signera med Developer ID och
-notarisera appen hos Apple. [Apples guide till distribution och notarisering](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+### Publicera en nedladdningsbar Mac-app
+
+Standardpaketet har en ad hoc-signatur för lokal provning. För distribution
+med Gatekeeper behöver du ett Developer ID Application-certifikat i
+nyckelringen och en profil för Apples notarietjänst. Med dem kan samma
+verktyg färdigställa en ZIP för nedladdning.
+
+```sh
+dunder ship --target arm64-macos --output build/release \
+  --developer-id "Developer ID Application: Företag (TEAMID)" \
+  --notary-profile "spelutgivning"
+```
+
+Byt till ditt certifikatnamn och din nyckelringsprofil. Med
+`--developer-id` signeras appen med Hardened Runtime och en tidsstämpel.
+`--notary-profile` skickar arkivet till Apple och väntar på besked.
+Efter godkännande fästs biljetten på appen och verktyget skapar den
+slutliga ZIP-filen. Om Apple avslår ansökan finns det tidigare arkivet kvar.
+[Skapa en profil och förbered appen för notarisering](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 ## Nuvarande gränser
 

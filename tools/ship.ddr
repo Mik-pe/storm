@@ -1,5 +1,6 @@
 capability filesystem, process, stdio
 
+import std.bytes as bytes
 import std.fs as fs
 import std.io as io
 import std.json as json
@@ -11,6 +12,9 @@ import sys
 
 const MARKER: string = "storm.package"
 const STAGE_PREFIX: string = ".storm-ship."
+const DEVELOPER_ID_NAME: string = "Developer ID Application: "
+// Apple TN3127 identifies the Developer ID issuer and Application leaf by these extensions.
+const DEVELOPER_ID_REQUIREMENT: string = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
 
 enum Target { Mac, Linux }
 
@@ -28,6 +32,12 @@ struct Options {
     project: string,
     output: string,
     target: Target,
+    distribution: Option<Distribution>,
+}
+
+struct Distribution {
+    identity: string,
+    profile: string,
 }
 
 struct Project {
@@ -38,16 +48,50 @@ struct Project {
 }
 
 fn help() {
-    print("Usage: dunder ship [--target arm64-macos|x86_64-linux] [--output DIR] [PROJECT]")
+    print("Usage: dunder ship [OPTIONS] [PROJECT]")
     print("       dunder run --locked tools/ship.ddr -- [OPTIONS] [PROJECT]")
-    print("PROJECT defaults to the current directory. The target defaults to the host.")
-    print("Archives go to PROJECT/build/dist unless --output is supplied.")
+    print("PROJECT defaults to the current directory.")
+    print("  --target arm64-macos|x86_64-linux  Build for this target (default: host).")
+    print("  --output DIR                     Write archives here (default: PROJECT/build/dist).")
+    print("  --developer-id IDENTITY          macOS Developer ID Application name or SHA-1 hash.")
+    print("  --notary-profile PROFILE         Notarize and staple through this Keychain profile.")
+    print("                                   Requires --developer-id. macOS only.")
+    print("  --help                           Show this help.")
+}
+
+fn developer_id(identity: string) -> bool {
+    if text.starts_with(identity, DEVELOPER_ID_NAME) {
+        return text.trim(identity[DEVELOPER_ID_NAME.len..identity.len]) != ""
+    }
+    if identity.len != 40 { return false }
+    for byte in text.lower(identity).bytes() {
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
+    }
+    true
+}
+
+fn distribution(target: Target, identity: string, profile: string) -> Result<Option<Distribution>, string> {
+    if identity == "" && profile == "" { return .Ok(.None) }
+    if target != .Mac { return .Err("--developer-id and --notary-profile are only supported for arm64-macos") }
+    if identity == "" { return .Err("--notary-profile requires --developer-id") }
+    if !developer_id(identity) { return .Err("--developer-id requires a full Developer ID Application name or a SHA-1 certificate hash") }
+    if profile != "" && text.trim(profile) == "" { return .Err("--notary-profile needs a nonempty profile name") }
+    .Ok(.Some(Distribution { identity: identity.clone(), profile: profile.clone() }))
+}
+
+fn set_flag(slot: &mut string, flag: string, value: string) -> Result<(), string> {
+    if slot != "" { return .Err(flag + " can be specified once") }
+    if value == "" || text.starts_with(value, "--") { return .Err(flag + " needs a value") }
+    slot = value.clone()
+    .Ok
 }
 
 fn arguments() -> Result<Option<Options>, string> {
     mut project := ""
     mut output := ""
     mut target := ""
+    mut identity := ""
+    mut profile := ""
     mut positional := false
     mut index := 1
     while index < sys.arg_count() {
@@ -56,21 +100,18 @@ fn arguments() -> Result<Option<Options>, string> {
         if !positional {
             if arg == "--help" || arg == "-h" { return .Ok(.None) }
             if arg == "--" { positional = true; continue }
-            if arg == "--target" || arg == "--output" {
-                if index >= sys.arg_count() { return .Err(arg + " needs a value") }
-                value := sys.arg(index)
-                if value == "" || text.starts_with(value, "--") { return .Err(arg + " needs a value") }
-                index += 1
-                if arg == "--target" {
-                    if target != "" { return .Err("--target can be specified once") }
-                    target = move value
-                } else {
-                    if output != "" { return .Err("--output can be specified once") }
-                    output = move value
+            if text.starts_with(arg, "-") {
+                value := if index < sys.arg_count() { sys.arg(index) } else { "" }
+                match arg {
+                    "--target" => { set_flag(&mut target, arg, value)? },
+                    "--output" => { set_flag(&mut output, arg, value)? },
+                    "--developer-id" => { set_flag(&mut identity, arg, value)? },
+                    "--notary-profile" => { set_flag(&mut profile, arg, value)? },
+                    _ => { return .Err("unknown option " + arg + " (see --help)") },
                 }
+                index += 1
                 continue
             }
-            if text.starts_with(arg, "-") { return .Err("unknown option " + arg + " (see --help)") }
         }
         if arg == "" || project != "" { return .Err("expected one project directory (see --help)") }
         project = move arg
@@ -83,7 +124,8 @@ fn arguments() -> Result<Option<Options>, string> {
     }
     if selected == .Mac && !target_is("macos") { return .Err("arm64-macos packaging requires a Mac") }
     if project == "" { project = "." }
-    .Ok(.Some(Options { project: move project, output: move output, target: selected }))
+    signing := distribution(selected, identity, profile)?
+    .Ok(.Some(Options { project: move project, output: move output, target: selected, distribution: move signing }))
 }
 
 fn safe_component(value: string) -> bool {
@@ -307,13 +349,55 @@ fn succeeded(label: string, result: &process.Output) -> Result<(), string> {
     .Err(label + " failed (exit " + result.code.str() + ")")
 }
 
-fn archive(project: &Project, root: string, output: string, payload: string, pending: string, target: Target) -> Result<(), string> {
+fn require_accepted(result: &process.Output) -> Result<(), string> {
+    succeeded("xcrun notarytool submit", result)?
+    reply := result.stdout_text()
+    doc := json.Doc::parse_text(reply)
+    if doc.ok && doc.get_str(doc.root, "status").unwrap_or_default() == "Accepted" { return .Ok }
+    details := text.trim(reply + "\n" + result.stderr_text())
+    if details == "" { return .Err("notarytool submit returned no response") }
+    .Err("notarytool submit did not return Accepted:\n" + details)
+}
+
+fn zip_bundle(bundle: string, destination: string, preserve_metadata: bool, run: fn(string, []string) -> process.Output) -> Result<(), string> {
+    metadata := if preserve_metadata { "--rsrc" } else { "--norsrc" }
+    succeeded("ditto", &run("/usr/bin/ditto", ["-c", "-k", "--keepParent", metadata, bundle.clone(), destination.clone()]))
+}
+
+fn archive_macos(bundle: string, payload: string, pending: string, signing: &Option<Distribution>, run: fn(string, []string) -> process.Output) -> Result<(), string> {
+    release := match signing {
+        .None => {
+            succeeded("codesign --verify", &run("/usr/bin/codesign", ["--verify", "--strict", bundle.clone()]))?
+            return zip_bundle(bundle, pending, false, run)
+        },
+        .Some(value) => value,
+    }
+    succeeded("Developer ID signing", &run("/usr/bin/codesign", [
+        "--force", "--sign", release.identity.clone(), "--options", "runtime", "--timestamp", "--preserve-metadata=entitlements", bundle.clone(),
+        ]))?
+    succeeded("Developer ID signature verification", &run("/usr/bin/codesign", [
+        "--verify", "--strict", "--test-requirement", "=" + DEVELOPER_ID_REQUIREMENT, bundle.clone(),
+        ]))?
+    if release.profile == "" { return zip_bundle(bundle, pending, false, run) }
+
+    archive := path.join(payload, "notarization.zip")
+    zip_bundle(bundle, archive, false, run)?
+    require_accepted(&run("/usr/bin/xcrun", [
+        "notarytool", "submit", archive, "--keychain-profile", release.profile.clone(), "--wait", "--output-format", "json",
+        ]))?
+    succeeded("xcrun stapler staple", &run("/usr/bin/xcrun", ["stapler", "staple", bundle.clone()]))?
+    succeeded("xcrun stapler validate", &run("/usr/bin/xcrun", ["stapler", "validate", bundle.clone()]))?
+    // Archive the app with its ticket attached.
+    zip_bundle(bundle, pending, true, run)
+}
+
+fn archive(project: &Project, root: string, output: string, payload: string, pending: string, options: &Options) -> Result<(), string> {
+    target := options.target
     if target == .Mac {
         bundle := path.join(payload, project.display + ".app")
         copy_resources(project, root, path.join(bundle, "Contents/Resources"), output, payload)?
         succeeded("dunder build --app", &built(root, bundle, target))?
-        succeeded("codesign --verify", &process.run("/usr/bin/codesign", ["--verify", "--strict", bundle.clone()]))?
-        succeeded("ditto", &process.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "--norsrc", bundle, pending.clone()]))?
+        archive_macos(bundle, payload, pending, &options.distribution, process.run)?
     } else {
         if text.lower(project.name) == "resources" { return .Err("the executable name 'resources' is reserved") }
         directory := path.join(payload, project.display)
@@ -359,7 +443,7 @@ fn ship(options: &Options) -> Result<string, string> {
     stage := text.trim(staged.stdout_text())
     defer { _ := fs.remove_all(stage) }
     pending := path.join(stage, "archive" + options.target.extension())
-    archive(&project, root.value, output.value, payload.value, pending, options.target)?
+    archive(&project, root.value, output.value, payload.value, pending, options)?
     published := sys.rename(pending, final)
     if !published.ok { return .Err(final + ": " + sys.IoError::from_code(published.error).str()) }
     .Ok(move final)
@@ -378,4 +462,83 @@ fn main() -> i32 {
         .Ok => 0,
         .Err(error) => { _ := sys.eprint("storm ship: " + error); 1 },
     }
+}
+
+@test fn distribution_requires_macos_and_a_developer_id() {
+    assert(distribution(.Mac, "", "").unwrap().is_none())
+    assert(distribution(.Mac, "", "release").is_err())
+    assert(distribution(.Mac, "-", "").is_err())
+    assert(distribution(.Linux, "Developer ID Application: Company", "").is_err())
+    assert(distribution(.Mac, "Developer ID Application: Company", "").unwrap().is_some())
+    assert(distribution(.Mac, "0123456789ABCDEF0123456789ABCDEF01234567", "release").unwrap().is_some())
+    assert(distribution(.Mac, "0123456789ABCDEF0123456789ABCDEF0123456Z", "release").is_err())
+}
+
+fn fake_reply(reply: string) -> process.Output {
+    process.Output { ok: true, error: 0, code: 0, signal: 0, timed_out: false, stdout: bytes.from_text(reply), stderr: [] }
+}
+
+fn fake_macos(program: string, args: []string) -> process.Output {
+    destination := args[args.len - 1].clone()
+    if program == "/usr/bin/ditto" {
+        bundle := args[args.len - 2].clone()
+        assert(args[0] == "-c" && args[1] == "-k" && args[2] == "--keepParent")
+        if text.ends_with(destination, "/notarization.zip") {
+            assert(args[3] == "--norsrc" && sys.read(bundle + "/state").unwrap() == "verified")
+            assert(sys.write(destination, "submission").is_ok())
+        } else {
+            assert(args[3] == "--rsrc" && sys.read(bundle + "/state").unwrap() == "validated")
+            assert(sys.write(destination, "release").is_ok())
+        }
+    } else if program == "/usr/bin/codesign" {
+        if args[0] == "--force" {
+            assert(args == ["--force", "--sign", "Developer ID Application: Company", "--options", "runtime", "--timestamp", "--preserve-metadata=entitlements", destination.clone()])
+            assert(sys.write(destination + "/state", "signed").is_ok())
+        } else {
+            assert(args == ["--verify", "--strict", "--test-requirement", "=" + DEVELOPER_ID_REQUIREMENT, destination.clone()])
+            assert(sys.read(destination + "/state").unwrap() == "signed")
+            assert(sys.write(destination + "/state", "verified").is_ok())
+        }
+    } else {
+        assert(program == "/usr/bin/xcrun")
+        if args[0] == "notarytool" {
+            assert(args[1] == "submit" && args[3] == "--keychain-profile" && args[5] == "--wait" && args[6] == "--output-format" && args[7] == "json")
+            assert(sys.read(args[2]).unwrap() == "submission")
+            if args[4] == "reject" { return fake_reply("{\"status\":\"Invalid\",\"id\":\"example-submission\"}") }
+            assert(args[4] == "accept")
+            return fake_reply("{\"status\":\"Accepted\"}")
+        }
+        assert(args[0] == "stapler")
+        if args[1] == "staple" {
+            assert(sys.read(destination + "/state").unwrap() == "verified")
+            assert(sys.write(destination + "/state", "stapled").is_ok())
+        } else {
+            assert(args[1] == "validate" && sys.read(destination + "/state").unwrap() == "stapled")
+            assert(sys.write(destination + "/state", "validated").is_ok())
+        }
+    }
+    fake_reply("")
+}
+
+@test fn notarization_packages_only_after_stapling_and_validation() {
+    temp := fs.temp_dir("storm-notary-test-")
+    assert(temp.ok)
+    defer { _ := fs.remove_all(temp.value) }
+    bundle := path.join(temp.value, "Example.app")
+    pending := path.join(temp.value, "release.zip")
+    assert(sys.mkdir(bundle).ok && sys.write(pending, "existing").is_ok())
+    rejected := distribution(.Mac, "Developer ID Application: Company", "reject").unwrap()
+    result := archive_macos(bundle, temp.value, pending, &rejected, fake_macos)
+    assert(result.is_err() && text.contains(result.unwrap_err(), "\"status\":\"Invalid\""))
+    assert(sys.read(pending).unwrap() == "existing")
+    accepted := distribution(.Mac, "Developer ID Application: Company", "accept").unwrap()
+    assert(archive_macos(bundle, temp.value, pending, &accepted, fake_macos).is_ok())
+    assert(sys.read(pending).unwrap() == "release")
+}
+
+@test fn notarization_requires_an_explicit_accepted_status() {
+    assert(require_accepted(&fake_reply("{\"status\":\"Accepted\"}")).is_ok())
+    assert(require_accepted(&fake_reply("{\"status\":\"In Progress\"}")).is_err())
+    assert(require_accepted(&fake_reply("{\"message\":\"Accepted\"}")).is_err())
+    assert(require_accepted(&fake_reply("Accepted")).is_err())
 }
