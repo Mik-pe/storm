@@ -3,8 +3,73 @@ import storm.text
 import storm.ui
 import storm.ui.layout as layout
 import storm.ui.view as view
+import storm.ui.widgets as widgets
+import std.math as _
+import .play
 
 pub struct Playbar { title: string, tick: i64, has_player: bool, has_goal: bool, won: bool, restarts: i64 }
+
+pub struct Pad { x: f32, y: f32, radius: f32 }
+
+pub fn touch_pad(width: f32, height: f32) -> Pad {
+    mut radius: f32 = 56.0
+    if width * 0.18 < radius { radius = width * 0.18 }
+    if height * 0.17 < radius { radius = height * 0.17 }
+    Pad { x: radius + 24.0, y: height - radius - 24.0, radius: radius }
+}
+
+pub struct Touch {
+    capture: Option<Pad>,
+    x: f32, z: f32,
+    outside: bool,
+    jump: Option<play.Input>,
+}
+
+impl Touch {
+    pub fn new() -> Self { Self { capture: .None, x: 0.0, z: 0.0, outside: false, jump: .None } }
+
+    pub fn sample(&mut self, pad: Pad, pointer: &widgets.Pointer, paused: bool) {
+        changed := match &self.capture {
+            .Some(previous) => previous.x != pad.x || previous.y != pad.y || previous.radius != pad.radius,
+            .None => false,
+        }
+        if paused || changed {
+            self = Self::new()
+        }
+        if paused { return }
+        if !pointer.down {
+            self.capture = .None
+            self.x = 0.0
+            self.z = 0.0
+            self.outside = false
+            return
+        }
+        if pad.radius <= 0.0 || !pointer.x.is_finite() || !pointer.y.is_finite() { return }
+        dx := pointer.x - pad.x
+        dy := pointer.y - pad.y
+        distance := (dx * dx + dy * dy).sqrt()
+        if pointer.pressed {
+            self = Self::new()
+            if distance <= pad.radius { self.capture = .Some(pad) }
+        }
+        if self.capture.is_none() { return }
+        dead_zone := pad.radius * 0.17
+        full_speed := pad.radius * 0.66
+        speed: f32 = if distance <= dead_zone { 0.0 } else if distance >= full_speed { 1.0 }
+            else { (distance - dead_zone) / (full_speed - dead_zone) }
+        self.x = if speed > 0.0 { speed * dx / distance } else { 0.0 }
+        self.z = if speed > 0.0 { speed * dy / distance } else { 0.0 }
+        if !self.outside && distance > pad.radius {
+            self.outside = true
+            self.jump = .Some(play.Input { x: self.x, z: self.z, jump: true })
+        }
+        if self.outside && distance < pad.radius * 0.77 { self.outside = false }
+    }
+
+    pub fn step(&mut self) -> play.Input {
+        replace(&mut self.jump, .None).unwrap_or(play.Input { x: self.x, z: self.z, jump: false })
+    }
+}
 
 // The status line names a fall for the second after the playtest restarted
 // itself, so a player who sees themselves back at the start knows why; the
@@ -67,6 +132,47 @@ pub fn draw_view(state: &mut view.State, canvas: &mut ui.Canvas, atlas: &text.At
     help_x := (frame.width - help_w) * 0.5
     if help_x > status_end + 16.0 && help_x + help_w < clock_x - 16.0 {
         hud.label(layout.rect(help_x - 2.0, bottom, help_w + 4.0, 32.0), help, .Quiet, .Center)
+    }
+
+    match view.frame(&hud, &mut state, &mut canvas, atlas, &frame.pointer, &style, frame.navigation, &frame.entry) {
+        .Some(.Press(action)) => action,
+        _ => .Idle,
+    }
+}
+
+fn disk(hud: &mut view.View<runtime.Action>, x: f32, y: f32, radius: f32, color: ui.Color) {
+    if radius <= 0.0 { return }
+    hud.rounded(layout.rect(x - radius, y - radius, radius * 2.0, radius * 2.0), radius, move color)
+}
+
+pub fn draw_mobile(state: &mut view.State, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &runtime.HudFrame,
+    game: &Playbar, touch: &Touch) -> runtime.Action {
+    style := view.dark()
+    mut hud := view.View<runtime.Action>::new()
+    hud.fill(layout.rect(0.0, 0.0, frame.width, 66.0), style.chrome.clone())
+    hud.fill(layout.rect(0.0, 65.0, frame.width, 1.0), style.border.clone())
+    buttons := frame.width - 160.0
+    hud.label(layout.rect(16.0, 8.0, buttons - 24.0, 28.0), game.title, .Heading, .Start)
+    hud.label(layout.rect(16.0, 35.0, buttons - 24.0, 23.0), status(game), .Quiet, .Start)
+    hud.button(layout.rect(buttons, 10.0, 70.0, 46.0), view.key(1, 2),
+        if frame.paused { "Resume" } else { "Pause" }, .Outline, .TogglePause)
+    hud.button(layout.rect(buttons + 78.0, 10.0, 70.0, 46.0), view.key(1, 4), "Restart", .Outline, .Restart)
+
+    if game.has_player {
+        pad := touch_pad(frame.width, frame.height)
+        r := pad.radius
+        ring := if touch.outside { style.accent.clone() } else { style.quiet.clone() }
+        disk(&mut hud, pad.x, pad.y, r, ring)
+        disk(&mut hud, pad.x, pad.y, r - 2.0, style.chrome.clone())
+        for marker in [[f32(-1.0), 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]] {
+            disk(&mut hud, pad.x + marker[0] * r * 0.75, pad.y + marker[1] * r * 0.75, 2.5, style.quiet.clone())
+        }
+        disk(&mut hud, pad.x + touch.x * r * 0.50, pad.y + touch.z * r * 0.50, r * 0.21, style.accent.clone())
+        help_x := pad.x + r + 12.0
+        help_w := if frame.width - help_x - 12.0 < 180.0 { frame.width - help_x - 12.0 } else { 180.0 }
+        hud.rounded(layout.rect(help_x, pad.y - 31.0, help_w, 62.0), 9.0, style.chrome.clone())
+        hud.label(layout.rect(help_x + 10.0, pad.y - 24.0, help_w - 20.0, 22.0), "Drag to move", .Normal, .Start)
+        hud.label(layout.rect(help_x + 10.0, pad.y + 1.0, help_w - 20.0, 22.0), "Past ring to jump", .Quiet, .Start)
     }
 
     match view.frame(&hud, &mut state, &mut canvas, atlas, &frame.pointer, &style, frame.navigation, &frame.entry) {

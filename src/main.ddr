@@ -1,27 +1,70 @@
 // The composition root selects a graphics backend for both the window and agent previews.
-capability stdio
+capability stdio, unsafe
 
 import .first_light.app as app
 import storm.app as runtime
+import storm.app.mobile
 import studio
 import studio.agent as agent
 import storm.app.args as args
 import storm.app.watch as watch
 import .first_light.agent as first_light_mcp
 import .first_light.play as play
+import gfx
 import metal
 import vulkan
+import vulkan.android
 import sys
 
-fn preview(session: &play.Session, path: string) -> Result<(), string> {
-    argv: []string = []
+fn render_preview<B: gfx.Backend>(open: fn(string, i32, i32) -> Result<B, string>, session: &play.Session, path: string) -> Result<(), string> {
     project := app.project(session.clone(), watch.new("", ""))?
-    if target_is("macos") { return runtime.run<metal.Renderer, app.Game>(metal.open_preview, "Storm", &argv, move project, app.lifecycle<metal.Renderer>(), .Preview, path) }
-    if target_is("linux") { return runtime.run<vulkan.Window, app.Game>(vulkan.open_preview, "Storm", &argv, move project, app.lifecycle<vulkan.Window>(), .Preview, path) }
+    runtime.run<B, app.Game>(open, "Storm", &[], move project, app.lifecycle<B>(), .Preview, path)
+}
+
+fn preview(session: &play.Session, path: string) -> Result<(), string> {
+    if target_is("macos") { return render_preview<metal.Renderer>(metal.open_preview, session, path) }
+    if target_is("linux") { return render_preview<vulkan.Window>(vulkan.open_preview, session, path) }
     .Err("this target has no configured Storm graphics backend")
 }
 
+@export("ANativeActivity_onCreate")
+extern "C" fn android_activity(activity: ptr, _saved: ptr, _saved_size: usize) {
+    if target_is("android") {
+        unsafe {
+            match start_android(activity) {
+                .Err(message) => { android.fail(activity, message) },
+                .Ok => {},
+            }
+        }
+    }
+}
+
+unsafe fn start_android(activity: ptr) -> Result<(), string> {
+    game := app.mobile_project()?
+    state := mobile.player<vulkan.Window, app.Game>(move game, app.lifecycle<vulkan.Window>())
+    android.install_game(activity, move state, mobile.callbacks<vulkan.Window, app.Game>())
+}
+
+fn start_ios() -> Result<(), string> {
+    game := app.mobile_project()?
+    state := mobile.player<metal.Renderer, app.Game>(move game, app.lifecycle<metal.Renderer>())
+    metal.run_ios(move state, mobile.callbacks<metal.Renderer, app.Game>())
+}
+
 fn main() -> i32 {
+    if target_is("ios") {
+        match start_ios() {
+            .Ok => { return 0 },
+            .Err(message) => { _ := sys.eprint("storm: " + message); return 1 },
+        }
+    }
+    if target_is("macos") { return desktop<metal.Renderer>(metal.open, metal.open_preview) }
+    if target_is("linux") { return desktop<vulkan.Window>(vulkan.open, vulkan.open_preview) }
+    1
+}
+
+fn desktop<B: gfx.Backend>(open_window: fn(string, i32, i32) -> Result<B, string>,
+    open_preview: fn(string, i32, i32) -> Result<B, string>) -> i32 {
     argv := args.from_process()
     flags := app.flags(studio.flags())
     if args.flag(&argv, "--help") || args.flag(&argv, "-h") {
@@ -61,15 +104,8 @@ fn main() -> i32 {
     }
     launch := studio.launch_mode(&argv, .Workspace)
     shot := args.value(&argv, "--capture")
-    result := if target_is("macos") {
-        open := if capture || headless { metal.open_preview } else { metal.open }
-        studio.run<metal.Renderer, app.Game>(open, "Storm", &argv, move project, app.lifecycle<metal.Renderer>(), launch, shot)
-    } else if target_is("linux") {
-        open := if capture || headless { vulkan.open_preview } else { vulkan.open }
-        studio.run<vulkan.Window, app.Game>(open, "Storm", &argv, move project, app.lifecycle<vulkan.Window>(), launch, shot)
-    } else {
-        Result<(), string>.Err("this target has no configured Storm graphics backend")
-    }
+    open := if capture || headless { open_preview } else { open_window }
+    result := studio.run<B, app.Game>(open, "Storm", &argv, move project, app.lifecycle<B>(), launch, shot)
     match result {
         .Ok => 0,
         .Err(message) => { _ := sys.eprint("storm: " + message); 1 },
