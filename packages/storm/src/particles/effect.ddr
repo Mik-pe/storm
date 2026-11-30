@@ -1,0 +1,421 @@
+import ..math
+import ..particles as sim
+import .render
+import std.json as json
+
+const FORMAT: string = "storm.particles"
+const VERSION: i64 = 1
+pub const MAX_BYTES: i32 = 1048576
+const DEFAULT_CAPACITY: i32 = 4096
+const MAX_EMITTERS: i32 = 128
+
+pub struct Appearance {
+    style: render.Style,
+    radius_min: f32,
+    radius_max: f32,
+    tint: [f32; 4],
+}
+
+impl Appearance {
+    pub fn radius(&self, variation: f32) -> f32 {
+        self.radius_min + (self.radius_max - self.radius_min) * variation
+    }
+}
+
+struct Emitter {
+    name: string,
+    definition: sim.Emitter,
+    appearance: Appearance,
+}
+
+struct Link {
+    source: i32,
+    event: sim.EventKind,
+    target: i32,
+    count: i32,
+}
+
+pub opaque struct Asset {
+    name: string,
+    limits: sim.Limits,
+    emitters: []Emitter,
+    links: []Link,
+}
+
+struct Binding {
+    name: string,
+    id: sim.EmitterId,
+    appearance: Appearance,
+}
+
+pub opaque struct Instance {
+    system: sim.System,
+    bindings: []Binding,
+}
+
+impl Instance {
+    pub fn system(&self) -> &sim.System from self { &self.system }
+    pub fn system_mut(&mut self) -> &mut sim.System from self { &mut self.system }
+
+    pub fn emitter(&self, name: string) -> Option<sim.EmitterId> {
+        for binding in &self.bindings {
+            if binding.name == name { return .Some(binding.id) }
+        }
+        .None
+    }
+
+    pub fn appearance(&self, id: sim.EmitterId) -> Option < &Appearance > from self {
+        if id.index < 0 || id.index >= self.bindings.len { return .None }
+        .Some(&self.bindings[id.index].appearance)
+    }
+}
+
+impl Asset {
+    pub fn name(&self) -> string { self.name.clone() }
+
+    pub fn appearance(&self, name: string) -> Option<Appearance> {
+        match index_of(&self.emitters, name) {
+            .Some(index) => .Some(self.emitters[index].appearance.clone()),
+            .None => .None,
+        }
+    }
+
+    pub fn instantiate(&self, seed: u32) -> Result<Instance, string> {
+        mut system := sim.System::new(self.limits.clone(), seed)?
+        mut bindings: []Binding = []
+        for emitter in &self.emitters {
+            id := system.add_emitter(emitter.definition.clone())?
+            if id.index != bindings.len { return .Err("invalid runtime ID for emitter '" + emitter.name + "'") }
+            bindings.push(Binding { name: emitter.name.clone(), id: id, appearance: emitter.appearance.clone() })
+        }
+        for link in &self.links {
+            from := &bindings[link.source]
+            to := &bindings[link.target]
+            if !system.route(from.id, link.event, to.id, link.count) {
+                return .Err("could not install event link from '" + from.name + "' to '" + to.name + "'")
+            }
+        }
+        .Ok(Instance { system: move system, bindings: move bindings })
+    }
+}
+
+fn fields(doc: &json.Doc, node: i32, allowed: []string) -> Result<(), string> {
+    if doc.kind(node) != .Object { return .Err("expected an object") }
+    mut seen: []string = []
+    for i in 0..doc.count(node) {
+        key := doc.key_at(node, i).unwrap_or_default()
+        mut known := false
+        for expected in allowed {
+            if key == expected { known = true; break }
+        }
+        if !known { return .Err("unknown field '" + key + "'") }
+        for prior in seen {
+            if prior == key { return .Err("duplicate field '" + key + "'") }
+        }
+        seen.push(move key)
+    }
+    .Ok
+}
+
+fn name_at(doc: &json.Doc, node: i32, key: string) -> Result<string, string> {
+    name := doc.get_str(node, key).unwrap_or_default()
+    if name.len == 0 { return .Err(key + " requires a nonempty string") }
+    for byte in name.bytes() {
+        if byte < 32 || byte == 127 { return .Err(key + " cannot contain control characters") }
+    }
+    .Ok(name)
+}
+
+fn integer(doc: &json.Doc, node: i32, key: string, fallback: i32) -> Result<i32, string> {
+    entry := doc.field(node, key)
+    if entry < 0 { return .Ok(fallback) }
+    value := doc.as_i64(entry).unwrap_or(-1)
+    if value < 0 || value > 2147483647 { return .Err(key + " requires a nonnegative integer") }
+    .Ok(i32(value))
+}
+
+fn scalar(doc: &json.Doc, node: i32, label: string) -> Result<f32, string> {
+    value := f32(doc.as_f64(node).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+    if !value.is_finite() { return .Err(label + " requires a finite number") }
+    .Ok(value)
+}
+
+fn number(doc: &json.Doc, node: i32, key: string, fallback: f32) -> Result<f32, string> {
+    entry := doc.field(node, key)
+    if entry < 0 { return .Ok(fallback) }
+    scalar(doc, entry, key)
+}
+
+fn array_size(doc: &json.Doc, node: i32, size: i32, label: string) -> Result<(), string> {
+    if doc.kind(node) != .Array || doc.count(node) != size {
+        return .Err(label + " requires an array of " + size.str() + " elements")
+    }
+    .Ok
+}
+
+fn vector(doc: &json.Doc, node: i32, key: string, fallback: math.Vec3) -> Result<math.Vec3, string> {
+    entry := doc.field(node, key)
+    if entry < 0 { return .Ok(fallback) }
+    array_size(doc, entry, 3, key)?
+    .Ok(math.vec3(scalar(doc, doc.at(entry, 0), key)?, scalar(doc, doc.at(entry, 1), key)?, scalar(doc, doc.at(entry, 2), key)?))
+}
+
+fn color_at(doc: &json.Doc, node: i32, key: string) -> Result < [f32; 4], string > {
+    array_size(doc, node, 4, key)?
+    mut color: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        color[i] = scalar(doc, doc.at(node, i), key)?
+        if color[i] < 0.0 || (i == 3 && color[i] > 1.0) {
+            return .Err(key + " requires nonnegative RGB and alpha in [0, 1]")
+        }
+    }
+    .Ok(color)
+}
+
+fn curve(doc: &json.Doc, node: i32, label: string, opacity: bool) -> Result<render.Curve, string> {
+    if doc.kind(node) != .Array { return .Err(label + " requires an array of [time, value] keys") }
+    mut keys: []render.Key = []
+    mut children := doc.children(node)
+    while true {
+        entry := match children.next() { .Some(value) => value, .None => { break } }
+        array_size(doc, entry, 2, label)?
+        time := scalar(doc, doc.at(entry, 0), label)?
+        value := scalar(doc, doc.at(entry, 1), label)?
+        if value < 0.0 || (opacity && value > 1.0) {
+            return .Err(if opacity { "opacity values must be in [0, 1]" } else { "size values must be nonnegative" })
+        }
+        keys.push(render.Key { time: time, value: value })
+    }
+    match render.Curve::new(move keys) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(label + ": " + error),
+    }
+}
+
+fn gradient(doc: &json.Doc, node: i32) -> Result<render.Gradient, string> {
+    if doc.kind(node) != .Array { return .Err("color requires an array of [time, rgba] keys") }
+    mut keys: []render.ColorKey = []
+    mut children := doc.children(node)
+    while true {
+        entry := match children.next() { .Some(value) => value, .None => { break } }
+        array_size(doc, entry, 2, "color")?
+        keys.push(render.ColorKey {
+            time: scalar(doc, doc.at(entry, 0), "color time")?,
+            color: color_at(doc, doc.at(entry, 1), "color")?,
+        })
+    }
+    match render.Gradient::new(move keys) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err("color: " + error),
+    }
+}
+
+fn read_appearance(doc: &json.Doc, node: i32) -> Result<Appearance, string> {
+    mut appearance := Appearance { style: render.Style::glow(), radius_min: 0.1, radius_max: 0.1, tint: [1.0; 4] }
+    if node < 0 { return .Ok(appearance) }
+    fields(doc, node, ["shape", "streak_seconds", "blend", "radius", "tint", "size", "opacity", "color"])?
+    shape := if doc.field(node, "shape") < 0 { "glow" } else { doc.get_str(node, "shape").unwrap_or_default() }
+    appearance.style = match shape {
+        "soft" => render.Style::soft(),
+        "glow" => render.Style::glow(),
+        "streak" => {
+            seconds := number(doc, node, "streak_seconds", 0.08)?
+            if seconds <= 0.0 { return .Err("streak_seconds must be positive") }
+            render.Style::streak(seconds)
+        },
+        _ => { return .Err("shape must be 'soft', 'glow' or 'streak'") },
+    }
+    if shape != "streak" && doc.field(node, "streak_seconds") >= 0 {
+        return .Err("streak_seconds requires shape 'streak'")
+    }
+    if doc.field(node, "blend") >= 0 {
+        appearance.style.blend = match doc.get_str(node, "blend").unwrap_or_default() {
+            "alpha" => .Alpha,
+            "additive" => .Additive,
+            _ => { return .Err("blend must be 'alpha' or 'additive'") },
+        }
+    }
+    radius := doc.field(node, "radius")
+    if radius >= 0 {
+        array_size(doc, radius, 2, "radius")?
+        appearance.radius_min = scalar(doc, doc.at(radius, 0), "radius")?
+        appearance.radius_max = scalar(doc, doc.at(radius, 1), "radius")?
+        if appearance.radius_min <= 0.0 || appearance.radius_max < appearance.radius_min {
+            return .Err("radius requires positive minimum and maximum in ascending order")
+        }
+    }
+    tint := doc.field(node, "tint")
+    if tint >= 0 { appearance.tint = color_at(doc, tint, "tint")? }
+    size := doc.field(node, "size")
+    if size >= 0 { appearance.style.size = curve(doc, size, "size", false)? }
+    opacity := doc.field(node, "opacity")
+    if opacity >= 0 { appearance.style.opacity = curve(doc, opacity, "opacity", true)? }
+    color := doc.field(node, "color")
+    if color >= 0 { appearance.style.color = gradient(doc, color)? }
+    .Ok(appearance)
+}
+
+fn read_limits(doc: &json.Doc, node: i32) -> Result<sim.Limits, string> {
+    if node < 0 { return .Ok(sim.limits(DEFAULT_CAPACITY)) }
+    fields(doc, node, ["capacity", "spawn_budget", "event_budget"])?
+    mut limits := sim.limits(integer(doc, node, "capacity", DEFAULT_CAPACITY)?)
+    limits.spawn_budget = integer(doc, node, "spawn_budget", limits.spawn_budget)?
+    limits.event_budget = integer(doc, node, "event_budget", limits.event_budget)?
+    sim.validate_limits(limits.clone())?
+    .Ok(limits)
+}
+
+fn read_spawn(doc: &json.Doc, node: i32, mut spawn: sim.Spawn) -> Result<sim.Spawn, string> {
+    if node < 0 { return .Ok(spawn) }
+    fields(doc, node, ["rate", "life_min", "life_max", "offset", "shape", "spread", "velocity", "velocity_spread", "radial_speed", "inherit"])?
+    spawn.rate = number(doc, node, "rate", spawn.rate)?
+    spawn.life_min = number(doc, node, "life_min", spawn.life_min)?
+    spawn.life_max = number(doc, node, "life_max", spawn.life_max)?
+    spawn.offset = vector(doc, node, "offset", spawn.offset)?
+    if doc.field(node, "shape") >= 0 {
+        spawn.shape = match doc.get_str(node, "shape").unwrap_or_default() {
+            "point" => .Point,
+            "box" => .Box,
+            "sphere_volume" => .SphereVolume,
+            "sphere_shell" => .SphereShell,
+            "ring" => .Ring,
+            _ => { return .Err("spawn shape must be 'point', 'box', 'sphere_volume', 'sphere_shell' or 'ring'") },
+        }
+    }
+    spawn.spread = vector(doc, node, "spread", spawn.spread)?
+    spawn.velocity = vector(doc, node, "velocity", spawn.velocity)?
+    spawn.velocity_spread = vector(doc, node, "velocity_spread", spawn.velocity_spread)?
+    spawn.radial_speed = number(doc, node, "radial_speed", spawn.radial_speed)?
+    spawn.inherit = number(doc, node, "inherit", spawn.inherit)?
+    .Ok(spawn)
+}
+
+fn read_motion(doc: &json.Doc, node: i32, mut motion: sim.Motion) -> Result<sim.Motion, string> {
+    if node < 0 { return .Ok(motion) }
+    fields(doc, node, ["gravity", "drag", "vortex", "turbulence", "frequency"])?
+    motion.gravity = vector(doc, node, "gravity", motion.gravity)?
+    motion.drag = number(doc, node, "drag", motion.drag)?
+    motion.vortex = number(doc, node, "vortex", motion.vortex)?
+    motion.turbulence = number(doc, node, "turbulence", motion.turbulence)?
+    motion.frequency = number(doc, node, "frequency", motion.frequency)?
+    .Ok(motion)
+}
+
+fn read_collision(doc: &json.Doc, node: i32) -> Result<Option<sim.Plane>, string> {
+    if node < 0 { return .Ok(.None) }
+    fields(doc, node, ["normal", "offset", "restitution", "friction", "min_impact_speed", "kill"])?
+    kill := if doc.field(node, "kill") < 0 { false } else {
+        match doc.get_bool(node, "kill") {
+            .Some(value) => value,
+            .None => { return .Err("kill requires a boolean") },
+        }
+    }
+    .Ok(.Some(sim.Plane {
+        normal: vector(doc, node, "normal", math.vec3(0.0, 1.0, 0.0))?,
+        offset: number(doc, node, "offset", 0.0)?,
+        restitution: number(doc, node, "restitution", 0.5)?,
+        friction: number(doc, node, "friction", 0.0)?,
+        min_impact_speed: number(doc, node, "min_impact_speed", 0.0)?,
+        kill: kill,
+    }))
+}
+
+fn read_emitter(doc: &json.Doc, node: i32) -> Result<Emitter, string> {
+    fields(doc, node, ["name", "spawn", "motion", "collision", "appearance"])?
+    defaults := sim.emitter()
+    definition := sim.Emitter {
+        spawn: read_spawn(doc, doc.field(node, "spawn"), defaults.spawn)?,
+        motion: read_motion(doc, doc.field(node, "motion"), defaults.motion)?,
+        collision: read_collision(doc, doc.field(node, "collision"))?,
+    }
+    sim.validate_emitter(&definition)?
+    .Ok(Emitter {
+        name: name_at(doc, node, "name")?,
+        definition: definition,
+        appearance: read_appearance(doc, doc.field(node, "appearance"))?,
+    })
+}
+
+fn index_of(emitters: &[]Emitter, name: string) -> Option<i32> {
+    for i in 0..emitters.len {
+        if emitters[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn endpoint(doc: &json.Doc, node: i32, key: string, emitters: &[]Emitter) -> Result<i32, string> {
+    name := name_at(doc, node, key)?
+    match index_of(emitters, name) {
+        .Some(index) => .Ok(index),
+        .None => .Err(key + " references unknown emitter '" + name + "'"),
+    }
+}
+
+fn read_link(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<Link, string> {
+    fields(doc, node, ["source", "event", "target", "count"])?
+    event := match doc.get_str(node, "event").unwrap_or_default() {
+        "impact" => sim.EventKind.Impact,
+        "death" => sim.EventKind.Death,
+        _ => { return .Err("event must be 'impact' or 'death'") },
+    }
+    count := integer(doc, node, "count", 0)?
+    if count == 0 { return .Err("count must be a positive integer") }
+    .Ok(Link {
+        source: endpoint(doc, node, "source", emitters)?,
+        event: event,
+        target: endpoint(doc, node, "target", emitters)?,
+        count: count,
+    })
+}
+
+pub fn decode(source: string) -> Result<Asset, string> {
+    if source.len > MAX_BYTES { return .Err("particle effect exceeds 1 MiB") }
+    doc := match json.Doc::parse(source) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err(error.str()) },
+    }
+    root := doc.root
+    fields(&doc, root, ["format", "version", "name", "limits", "emitters", "links"])?
+    if doc.get_str(root, "format").unwrap_or_default() != FORMAT { return .Err("expected format '" + FORMAT + "'") }
+    if doc.get_i64(root, "version").unwrap_or(0) != VERSION { return .Err("unsupported Storm particle effect version") }
+    name := name_at(&doc, root, "name")?
+    limits := match read_limits(&doc, doc.field(root, "limits")) {
+        .Ok(value) => value,
+        .Err(error) => { return .Err("limits: " + error) },
+    }
+    list := doc.field(root, "emitters")
+    if doc.kind(list) != .Array || doc.count(list) < 1 || doc.count(list) > MAX_EMITTERS {
+        return .Err("emitters requires an array of 1 to " + MAX_EMITTERS.str() + " emitters")
+    }
+    mut emitters: []Emitter = []
+    mut emitter_nodes := doc.children(list)
+    while true {
+        node := match emitter_nodes.next() { .Some(value) => value, .None => { break } }
+        emitter := match read_emitter(&doc, node) {
+            .Ok(value) => value,
+            .Err(error) => { return .Err("emitters[" + emitters.len.str() + "]: " + error) },
+        }
+        if index_of(&emitters, emitter.name).is_some() {
+            return .Err("emitters[" + emitters.len.str() + "]: duplicate emitter '" + emitter.name + "'")
+        }
+        emitters.push(move emitter)
+    }
+    routes := doc.field(root, "links")
+    if routes >= 0 && doc.kind(routes) != .Array { return .Err("links requires an array") }
+    mut links: []Link = []
+    mut route_nodes := doc.children(routes)
+    while true {
+        node := match route_nodes.next() { .Some(value) => value, .None => { break } }
+        link := match read_link(&doc, node, &emitters) {
+            .Ok(value) => value,
+            .Err(error) => { return .Err("links[" + links.len.str() + "]: " + error) },
+        }
+        for prior in &links {
+            if prior.source == link.source && prior.event == link.event && prior.target == link.target {
+                return .Err("links[" + links.len.str() + "]: duplicate event link from '" + emitters[link.source].name + "' to '" + emitters[link.target].name + "'")
+            }
+        }
+        links.push(link)
+    }
+    .Ok(Asset { name: move name, limits: limits, emitters: move emitters, links: move links })
+}

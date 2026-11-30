@@ -1,0 +1,124 @@
+capability filesystem
+
+import ..src.particles as sim
+import ..src.particles.effect
+import ..src.particles.effect.file
+import std.fs
+import std.path
+import std.text
+
+const HEADER: string = "{\"format\":\"storm.particles\",\"version\":1,\"name\":\"Blixt\",\"limits\":{\"capacity\":16,\"spawn_budget\":4,\"event_budget\":4},\"emitters\":"
+const PARENT: string = "{\"name\":\"flash\",\"spawn\":{\"life_min\":0.001,\"life_max\":0.001,\"offset\":[1,2,3]}}"
+const CHILDREN: string = ",{\"name\":\"glow\"},{\"name\":\"ember\"}]"
+const LINK: string = "{\"source\":\"flash\",\"event\":\"death\",\"target\":\"glow\",\"count\":2}"
+const FAN_OUT: string = ",{\"source\":\"flash\",\"event\":\"death\",\"target\":\"ember\",\"count\":1}"
+
+@test fn reusable_particle_asset_instantiates_independent_systems_and_routes_fan_out() {
+    asset := effect.decode(HEADER + "[" + PARENT + CHILDREN + ",\"links\":[" + LINK + FAN_OUT + "]}").unwrap()
+    assert(asset.name() == "Blixt")
+    mut active := asset.instantiate(8).unwrap()
+    idle := asset.instantiate(8).unwrap()
+    flash := active.emitter("flash").unwrap()
+    glow := active.emitter("glow").unwrap()
+    ember := active.emitter("ember").unwrap()
+    assert(active.emitter("absent").is_none())
+    assert(active.system_mut().burst(flash, 1) == 1)
+    active.system_mut().step()
+    assert(active.system().particles().len == 1)
+    active.system_mut().step()
+    assert(active.system().events().len == 1)
+    particles := active.system().particles()
+    assert(particles.len == 3)
+    assert(particles[0].emitter == glow && particles[1].emitter == glow && particles[2].emitter == ember)
+    for particle in particles {
+        assert(particle.position.x == 1.0 && particle.position.y == 2.0 && particle.position.z == 3.0)
+    }
+    assert(idle.system().particles().len == 0)
+}
+
+@test fn particle_asset_binds_authored_appearance_to_the_runtime_emitter() {
+    source := HEADER + "[{\"name\":\"ion\",\"appearance\":{\"shape\":\"streak\",\"streak_seconds\":0.125," +
+    "\"blend\":\"alpha\",\"radius\":[0.125,0.375],\"tint\":[2,0.5,1,1]," +
+    "\"size\":[[0,1],[1,3]],\"opacity\":[[0.25,1],[0.75,0]]," +
+    "\"color\":[[0,[2,4,8,1]],[1,[4,8,16,0]]]}}]}"
+    asset := effect.decode(source).unwrap()
+    active := asset.instantiate(0).unwrap()
+    appearance := active.appearance(active.emitter("ion").unwrap()).unwrap()
+    assert(appearance.radius(0.5) == 0.25)
+    assert(appearance.tint[0] == 2.0 && appearance.tint[1] == 0.5)
+    match appearance.style.blend { .Alpha => {}, _ => { assert(false) } }
+    match appearance.style.shape { .VelocityStreak(seconds) => { assert(seconds == 0.125) }, _ => { assert(false) } }
+    assert(appearance.style.size.sample(0.5) == 2.0)
+    assert(appearance.style.opacity.sample(0.5) == 0.5)
+    color := appearance.style.color.sample(0.5)
+    assert(color[0] == 3.0 && color[1] == 6.0 && color[2] == 12.0 && color[3] == 0.5)
+    assert(asset.appearance("ion").unwrap().style.opacity.sample(0.5) == 0.5)
+    assert(active.appearance(sim.EmitterId { index: -1 }).is_none())
+    assert(active.appearance(sim.EmitterId { index: 1 }).is_none())
+}
+
+@test fn particle_asset_applies_authored_spawn_shape_and_radial_speed() {
+    source := HEADER + "[{\"name\":\"ring\",\"spawn\":{\"shape\":\"ring\",\"spread\":[3,2,3],\"radial_speed\":4}}]}"
+    asset := effect.decode(source).unwrap()
+    mut active := asset.instantiate(29).unwrap()
+    ring := active.emitter("ring").unwrap()
+    assert(active.system_mut().burst(ring, 3) == 3)
+    active.system_mut().step()
+    particles := active.system().particles()
+    assert(particles.len == 3)
+    for particle in particles {
+        pos := particle.position
+        vel := particle.velocity
+        assert(pos.y == 0.0 && vel.y == 0.0)
+        assert((pos.x * pos.x + pos.z * pos.z - 9.0).abs() < 0.001)
+        assert((pos.x * vel.x + pos.z * vel.z - 12.0).abs() < 0.001)
+    }
+}
+
+@test fn particle_asset_rejects_unknown_names_and_duplicate_links_with_context() {
+    emitters := HEADER + "[" + PARENT + CHILDREN
+    missing := "{\"source\":\"flash\",\"event\":\"death\",\"target\":\"ash\",\"count\":1}"
+    detail := effect.decode(emitters + ",\"links\":[" + LINK + "," + missing + "]}").unwrap_err()
+    assert(text.contains(detail, "links[1]") && text.contains(detail, "unknown emitter 'ash'"))
+    duplicate_link := effect.decode(emitters + ",\"links\":[" + LINK + "," + LINK + "]}").unwrap_err()
+    assert(text.contains(duplicate_link, "duplicate event link from 'flash' to 'glow'"))
+    duplicate_name := effect.decode(HEADER + "[" + PARENT + "," + PARENT + "]}").unwrap_err()
+    assert(text.contains(duplicate_name, "duplicate emitter 'flash'"))
+    assert(effect.decode(emitters + ",\"links\":[{\"source\":\"flash\",\"event\":\"birth\",\"target\":\"glow\",\"count\":1}]}").is_err())
+    assert(effect.decode(emitters + ",\"links\":[{\"source\":\"flash\",\"event\":\"death\",\"target\":\"glow\",\"count\":0}]}").is_err())
+}
+
+@test fn particle_asset_rejects_invalid_schema_and_parameters_at_decode_time() {
+    for emitter in [
+        "{\"name\":\"a\",\"name\":\"b\"}",
+        "{\"name\":\"a\",\"appearance\":{\"colour\":[]}}",
+        "{\"name\":\"a\",\"appearance\":{\"opacity\":[[0,1.1]]}}",
+        "{\"name\":\"a\",\"appearance\":{\"color\":[[0.5,[1,1,1,1]],[0.5,[1,1,1,1]]]}}",
+        "{\"name\":\"a\",\"appearance\":{\"radius\":[1,0.5]}}",
+        "{\"name\":\"a\",\"appearance\":{\"streak_seconds\":0.1}}",
+        "{\"name\":\"a\",\"spawn\":{\"life_min\":2,\"life_max\":1}}",
+        "{\"name\":\"a\",\"spawn\":{\"shape\":\"cube\"}}",
+        "{\"name\":\"a\",\"spawn\":{\"offset\":[1e100,0,0]}}",
+        "{\"name\":\"a\",\"motion\":{\"gravity\":[0,1]}}",
+        "{\"name\":\"a\",\"collision\":{\"normal\":[0,0,0]}}",
+        "{\"name\":\"a\",\"collision\":{\"kill\":1}}",
+    ] {
+        detail := effect.decode(HEADER + "[" + emitter + "]}").unwrap_err()
+        assert(text.contains(detail, "emitters[0]"))
+    }
+    assert(effect.decode(HEADER + "[]}").is_err())
+    assert(effect.decode("{\"format\":\"storm.particles\",\"version\":2,\"name\":\"Blixt\",\"emitters\":[{\"name\":\"a\"}]}").is_err())
+    assert(effect.decode("{\"format\":\"storm.particles\",\"version\":1,\"name\":\"Blixt\",\"limits\":{\"capacity\":2147483647},\"emitters\":[{\"name\":\"a\"}]}").is_err())
+}
+
+@test fn particle_asset_load_reports_the_path_and_schema_error() {
+    directory := fs.temp_dir("storm-particle-effect-")
+    assert(directory.ok)
+    defer { _ := fs.remove_all(directory.value) }
+    filename := path.join(directory.value, "authored.storm.particles.json")
+    assert(fs.write_private_text_atomic(filename, HEADER + "[" + PARENT + "]}").is_ok())
+    assert(file.load(filename).unwrap().name() == "Blixt")
+    assert(fs.write_private_text_atomic(filename, HEADER + "[]}").is_ok())
+    detail := file.load(filename).unwrap_err()
+    assert(text.contains(detail, filename) && text.contains(detail, "emitters"))
+}
