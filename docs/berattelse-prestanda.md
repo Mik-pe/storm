@@ -37,6 +37,17 @@ Varje tal är medianen av nio prov. Grafbygge innebär parsning, länkning och v
 | Mikparchy | 1 000 | 4,349 ms | 70 ns | 90 ns |
 | Mikparchy | 10 000 | 38,046 ms | 308 ns | 121 ns |
 
+## Författarens kontroll av 10 000 scener
+
+Vi byggde `examples/nattpost/tools/story.ddr` från Storm `2406b27` med Dunder `4c219c2`. Varje prov startade det färdiga verktyget på nytt med `audit KATALOG route.0 --max-states 10000`. Tiden omfattar processstart, filinläsning, grafbygge och genomgång av alla nåbara speltillstånd fram till att verktyget avslutas. Efter varje prov kontrollerades antalet tillstånd och slutscenen i svaret. Tabellen visar sju körningars median efter en uppvärmning med varm filcache.
+
+| Manus med en väg genom 10 000 scener | Apple M5 | Mikparchy |
+| --- | ---: | ---: |
+| Tre flaggor som sätts och prövas längre fram, 327 831 byte | 7,9 ms | 20,2 ms |
+| En ny flagga vid vart och ett av 9 999 val, 456 640 byte | 14,5 ms | 37,0 ms |
+
+Båda proven nådde `route.9999` som enda slut. I en separat körning av det flaggrika manuset var högsta residenta minne 19,6 MiB på M5 och 18,4 MiB på Mikparchy. Förgrenade manus kan ge flera tillstånd per scen. Nattposts 55 scener ger till exempel 371 nåbara tillstånd. Om nästa tillstånd överskrider gränsen avslutas kontrollen med fel och författaren får veta att analysen är ofullständig.
+
 ## Återskapa proven
 
 Använd separata kataloger skapade från `git archive`. Arcade före är `85e03b5f65f87a95d5243d89e2dd0180e2cad00a`. Arcade efter och Nattpost är `be71bc853aacc78ab19c67f5f25fca186991c28b`.
