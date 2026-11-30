@@ -1,10 +1,12 @@
 // Watch the path, not an open file descriptor: agent saves can replace it atomically.
 enum Failure { Clear, Content(string), Read(string) }
 
-pub struct Watch { path: string, accepted: string, failure: Failure, next_check: f64 }
+pub struct Watch { path: string, accepted: string, staged: Option<string>, failure: Failure, next_check: f64 }
+
+pub enum Review<S> { Waiting, Current, Staged, Replacement(S) }
 
 pub fn new(path: string, initial_text: string) -> Watch {
-    Watch { path: path.clone(), accepted: initial_text.clone(), failure: .Clear, next_check: 0.0 }
+    Watch { path: path.clone(), accepted: initial_text.clone(), staged: .None, failure: .Clear, next_check: 0.0 }
 }
 
 pub fn failed(w: &Watch) -> bool {
@@ -12,41 +14,63 @@ pub fn failed(w: &Watch) -> bool {
 }
 
 pub fn poll<S>(w: &mut Watch, now: f64, read: fn(string) -> Result<string, string>, decode: fn(string) -> Result<S, string>) -> Result<Option<S>, string> {
-    poll_with(&mut w, now, "scene", read, &decode, decode_without_context < S >)
+    match review(&mut w, now, false, "scene", read, &decode, decode_without_context < S >)? {
+        .Replacement(ready) => {
+            accept_staged(&mut w)
+            .Ok(.Some(move ready))
+        },
+        _ => .Ok(.None),
+    }
 }
 
 fn decode_without_context<S>(source: string, decode: &fn(string) -> Result<S, string>) -> Result<S, string> {
     decode(source)
 }
 
-pub fn poll_with<S, C>(w: &mut Watch, now: f64, kind: string, read: fn(string) -> Result<string, string>,
-    context: &C, prepare: fn(string, &C) -> Result<S, string>) -> Result<Option<S>, string> {
-    if !now.is_finite() || now < w.next_check { return .Ok(.None) }
+// Staging validates a version without publishing it. A later review reports a
+// revert, failure or superseding version until the consumer accepts the stage.
+pub fn review<S, C>(w: &mut Watch, now: f64, force: bool, kind: string, read: fn(string) -> Result<string, string>,
+    context: &C, prepare: fn(string, &C) -> Result<S, string>) -> Result<Review<S>, string> {
+    if !now.is_finite() || (!force && now < w.next_check) { return .Ok(.Waiting) }
     w.next_check = now + 0.5
     source := match read(w.path) {
-        .Ok(text) => text,
+        .Ok(text) => move text,
         .Err(err) => {
+            w.staged = .None
             repeated := match w.failure { .Read(old) => old == err, _ => false }
-            if repeated { return .Ok(.None) }
+            if repeated { return .Ok(.Current) }
             w.failure = Failure.Read(err.clone())
             return .Err(err)
         },
     }
     if source == w.accepted {
+        w.staged = .None
         w.failure = .Clear
-        return .Ok(.None)
+        return .Ok(.Current)
     }
+    match &w.staged {
+        .Some(old) => { if old == source { return .Ok(.Staged) } },
+        .None => {},
+    }
+    w.staged = .None
     repeated := match w.failure { .Content(old) => old == source, _ => false }
-    if repeated { return .Ok(.None) }
+    if repeated { return .Ok(.Current) }
     match prepare(source, context) {
-        .Ok(scene) => {
-            w.accepted = source
+        .Ok(replacement) => {
+            w.staged = .Some(source)
             w.failure = .Clear
-            .Ok(.Some(scene))
+            .Ok(.Replacement(move replacement))
         },
         .Err(err) => {
             w.failure = Failure.Content(source)
             .Err("cannot reload " + kind + " '" + w.path + "': " + err)
         },
+    }
+}
+
+pub fn accept_staged(w: &mut Watch) {
+    match replace(&mut w.staged, .None) {
+        .Some(source) => { w.accepted = move source },
+        .None => {},
     }
 }

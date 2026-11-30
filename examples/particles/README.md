@@ -39,6 +39,8 @@ Välj puls med vänster- och högerpil. Klicka för att utlösa den vid pekaren
 eller tryck mellanslag för att utlösa den vid källan. Pausa med **T**.
 I pausläge går **S** fram ett steg och upp- och nedpil spolar en sekund
 framåt eller bakåt i den författade effekten. **R** återställer startläget.
+Längre spolningar visar både aktuellt steg och målsteg. Den färdiga bilden
+visas när simuleringen når målet.
 Med `--clean` döljs titeln, partikelräknaren och tangenttipsen.
 
 Spara samma bild på nytt med kommandot nedan. [Se Tidvatten i rörelse](../../docs/tidvatten.mp4)

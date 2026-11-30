@@ -1,5 +1,6 @@
 import gfx
 import std.text.grapheme
+import std.time as clock
 import storm.app
 import storm.app.args
 import storm.app.watch
@@ -15,18 +16,29 @@ import storm.ui
 import .preview_hud
 
 const SEEK_TICKS: i64 = 60
-const BURST_SAMPLE_TICKS: i32 = 14
+const BURST_SAMPLE_TICKS: i64 = 14
+const REPLAY_SLICE_NS: i64 = 6000000
+const REPLAY_SLICE_TICKS: i32 = 24
+const CHECKPOINT_PARTICLES: i32 = 16384
 const NAME_GRAPHEMES: i32 = 100
 const NAME_BYTES: i32 = 512
 const ELLIPSIS: string = "…"
 
 struct Settings { seed: u32, tick: i32, burst: bool }
 
-struct Active { instance: effect.Instance, label: string, trigger_labels: []string, selected: i32 }
+struct Revision { asset: effect.Asset, label: string, trigger_labels: []string }
+
+struct Active { revision: Revision, instance: effect.Instance, selected: i32, canonical: bool }
+
+struct Plan { tick: i64, burst: Option<string> }
+
+struct Replay { instance: effect.Instance, plan: Plan, replacement: Option<Revision>, canonical: bool }
+
+pub struct ReplayProgress { tick: i64, target: i64 }
 
 pub struct Preview {
     world: scene.Graph, batch: particles.Renderer, active: Active, settings: Settings,
-    watcher: watch.Watch, click: Option<m.Vec3>, paused: bool, clean: bool,
+    watcher: watch.Watch, replay: Option<Replay>, swapped: bool, click: Option<m.Vec3>, paused: bool, clean: bool,
 }
 
 fn display_name(value: string) -> string {
@@ -51,34 +63,56 @@ fn trigger_labels(instance: &effect.Instance) -> []string {
     labels
 }
 
-fn seek(active: &mut Active, settings: &Settings) -> Result<(), string> {
-    pulse := if settings.burst { active.instance.trigger_name(0) } else { Option < string > .None }
-    if settings.burst && pulse.is_none() {
-        return .Err("--burst kräver en namngiven trigger i effektens tidslinje")
-    }
-    if !active.instance.seek(settings.seed, settings.tick) {
-        return .Err("kan inte spola till steg " + settings.tick.str())
-    }
-    match pulse {
-        .Some(trigger) => {
-            _ := active.instance.trigger(trigger)
-            for _ in 0..BURST_SAMPLE_TICKS { _ := active.instance.step() }
-        },
-        .None => {},
-    }
-    .Ok
+fn plan(instance: &effect.Instance, tick: i64, burst: bool) -> Result<Plan, string> {
+    if tick < 0 || tick > i64(timeline.MAX_SEEK_TICKS) { return .Err("kan inte spola till steg " + tick.str()) }
+    pulse := if burst { instance.trigger_name(0) } else { Option < string > .None }
+    if burst && pulse.is_none() { return .Err("--burst kräver en namngiven trigger i effektens tidslinje") }
+    .Ok(Plan { tick: tick, burst: move pulse })
 }
 
-fn prepare(source: string, settings: &Settings) -> Result<Active, string> {
+fn prepare(source: string, settings: &Settings) -> Result<Replay, string> {
     asset := effect.decode(source)?
     instance := asset.instantiate(settings.seed)?
+    start := plan(&instance, i64(settings.tick), settings.burst)?
     labels := trigger_labels(&instance)
-    mut active := Active {
-        instance: move instance, label: display_name(asset.name()),
-        trigger_labels: move labels, selected: 0
+    label := display_name(asset.name())
+    revision := Revision { asset: move asset, label: move label, trigger_labels: move labels }
+    .Ok(Replay { instance: move instance, plan: move start, replacement: .Some(move revision), canonical: true })
+}
+
+impl Replay {
+    fn target(&self) -> i64 {
+        self.plan.tick + (if self.plan.burst.is_some() { BURST_SAMPLE_TICKS } else { i64(0) })
     }
-    seek(&mut active, settings)?
-    .Ok(move active)
+
+    fn done(&self) -> bool { self.instance.tick() == self.target() }
+
+    fn step(&mut self) {
+        if self.instance.tick() == self.plan.tick {
+            match &self.plan.burst {
+                .Some(name) => { if self.instance.trigger(name.clone()) > 0 { self.canonical = false } },
+                .None => {},
+            }
+        }
+        _ := self.instance.step()
+    }
+
+    fn run_slice(&mut self) {
+        start := clock.MonotonicClock.Raw.now_ns()
+        for _ in 0..REPLAY_SLICE_TICKS {
+            if self.done() { break }
+            self.step()
+            if start >= 0 && clock.MonotonicClock.Raw.now_ns() - start >= REPLAY_SLICE_NS { break }
+        }
+    }
+
+    fn retarget(&mut self, move next: Plan, seed: u32) {
+        if !self.canonical || self.instance.tick() > next.tick {
+            self.instance.reset(seed)
+            self.canonical = true
+        }
+        self.plan = move next
+    }
 }
 
 impl Active {
@@ -97,20 +131,25 @@ impl Active {
 
     fn cycle(&mut self, keys: &gfx.Input) {
         if keys.hit(.Left) && self.selected > 0 { self.selected -= 1 }
-        if keys.hit(.Right) && self.selected + 1 < self.trigger_labels.len { self.selected += 1 }
+        if keys.hit(.Right) && self.selected + 1 < self.revision.trigger_labels.len { self.selected += 1 }
     }
 }
 
 pub fn new(path: string, seed: u32, tick: i32, burst: bool, clean: bool) -> Result<Preview, string> {
     source := effect_file.read_source(path)?
     settings := Settings { seed: seed, tick: tick, burst: burst }
-    active := match prepare(source, &settings) {
+    mut job := match prepare(source, &settings) {
         .Ok(ready) => move ready,
         .Err(error) => { return .Err("kan inte öppna '" + path + "': " + error) },
     }
+    while !job.done() { job.step() }
+    active := Active {
+        revision: job.replacement.unwrap(), instance: move job.instance,
+        selected: 0, canonical: job.canonical
+    }
     .Ok(Preview {
-        world: scene.Graph::new(), batch: particles.Renderer::new(), active: move active,
-        settings: settings, watcher: watch.new(path, source), click: .None, paused: false, clean: clean
+        world: scene.Graph::new(), batch: particles.Renderer::new(), active: move active, settings: settings,
+        watcher: watch.new(path, source), replay: .None, swapped: false, click: .None, paused: false, clean: clean
     })
 }
 
@@ -158,7 +197,7 @@ impl app.Project for Preview {
         if keys.hit(.Escape) { return app.Commands::from_action(.Quit) }
         if keys.hit(.R) { return app.Commands::from_action(.Restart) }
         if keys.hit(.T) { return app.Commands::from_action(.TogglePause) }
-        if keys.hit(.S) { return app.Commands::from_action(.Step) }
+        if keys.hit(.S) && self.replay.is_none() { return app.Commands::from_action(.Step) }
         app.Commands::from_action(move action)
     }
 
@@ -173,41 +212,40 @@ impl app.Project for Preview {
     }
 
     fn fixed_update(&mut self, keys: &gfx.Input) {
+        if self.paused && self.replay.is_some() { return }
         if !self.paused && (self.click.is_some() || keys.hit(.Space)) {
             match self.active.trigger() {
                 .Some(trigger) => {
-                    match self.click {
-                        .Some(point) => { _ := self.active.instance.trigger_at(trigger, point) },
-                        .None => { _ := self.active.instance.trigger(trigger) },
+                    queued := match self.click {
+                        .Some(point) => self.active.instance.trigger_at(trigger, point),
+                        .None => self.active.instance.trigger(trigger),
                     }
+                    if queued > 0 { self.active.canonical = false }
                 },
                 .None => {},
             }
         }
         self.click = .None
-        _ := self.active.instance.step()
+        if !self.swapped { _ := self.active.instance.step() }
     }
 
     fn suspend(&mut self) { self.click = .None }
 
     fn restart(&mut self) {
         self.click = .None
-        _ := seek(&mut self.active, &self.settings)
+        self.queue(i64(self.settings.tick), self.settings.burst)
     }
 
     fn reload(&mut self, now: f64) -> Result<bool, string> {
-        match watch.poll_with(&mut self.watcher, now, "particle effect", effect_file.read_source, &self.settings, prepare)? {
-            .Some(mut fresh) => {
-                match self.active.trigger() {
-                    .Some(name) => { fresh.select(name) },
-                    .None => {},
-                }
-                self.active = move fresh
-                self.click = .None
-                .Ok(true)
-            },
-            .None => .Ok(false),
+        self.swapped = false
+        _ := self.review_file(now, false)?
+        match &mut self.replay {
+            .Some(job) => { job.run_slice() },
+            .None => { return .Ok(false) },
         }
+        if !self.ready() { return .Ok(false) }
+        if self.replacing() && !self.review_file(now, true)? { return .Ok(false) }
+        .Ok(self.publish())
     }
 
     fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
@@ -215,13 +253,14 @@ impl app.Project for Preview {
         view := particles.Camera::from_view(&camera)
         aspect := f32(frame.width) / f32(frame.height)
         framed := projection(&camera, aspect)
+        interpolation: f32 = if self.swapped { 1.0 } else { alpha }
         self.batch.clear()
         for p in self.active.instance.system().particles() {
             look := match self.active.instance.appearance(p.emitter) {
                 .Some(appearance) => appearance,
                 .None => { continue },
             }
-            sample := look.sample(&p, alpha)
+            sample := look.sample(&p, interpolation)
             self.batch.push(&view, &sample, &look.style)
         }
         mut output := app.Output::new(&camera, aspect, sky())
@@ -240,15 +279,17 @@ impl app.Project for Preview {
     }
 
     fn optional_labels(&self) -> []string {
-        mut labels: []string = [self.active.label.clone()]
-        for label in &self.active.trigger_labels { labels.push(label.clone()) }
+        mut labels: []string = [self.active.revision.label.clone()]
+        for label in &self.active.revision.trigger_labels { labels.push(label.clone()) }
         labels
     }
 
     fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
-        trigger := if self.active.selected < self.active.trigger_labels.len { self.active.trigger_labels[self.active.selected].clone() } else { "" }
-        preview_hud.draw(&mut canvas, atlas, frame, self.active.label.clone(), self.tick(),
-            self.particle_count(), trigger, self.active.trigger_labels.len > 1, watch.failed(&self.watcher))
+        trigger := if self.active.selected < self.active.revision.trigger_labels.len { self.active.revision.trigger_labels[self.active.selected].clone() } else { "" }
+        progress := self.replay_progress().unwrap_or(ReplayProgress { tick: 0, target: -1 })
+        preview_hud.draw(&mut canvas, atlas, frame, self.active.revision.label.clone(), self.tick(),
+            self.particle_count(), trigger, self.active.revision.trigger_labels.len > 1, watch.failed(&self.watcher),
+            progress.tick, progress.target)
     }
 }
 
@@ -257,11 +298,89 @@ impl Preview {
 
     pub fn particle_count(&self) -> i32 { self.active.instance.system().particles().len }
 
+    pub fn replay_progress(&self) -> Option<ReplayProgress> {
+        match &self.replay {
+            .Some(job) => .Some(ReplayProgress { tick: job.instance.tick(), target: job.target() }),
+            .None => .None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        match &self.replay { .Some(job) => job.done(), .None => false }
+    }
+
+    fn replacing(&self) -> bool {
+        match &self.replay { .Some(job) => job.replacement.is_some(), .None => false }
+    }
+
+    fn cancel_replacement(&mut self) {
+        if self.replacing() { self.replay = .None }
+    }
+
+    fn review_file(&mut self, now: f64, force: bool) -> Result<bool, string> {
+        review := watch.review(&mut self.watcher, now, force, "particle effect", effect_file.read_source,
+            &self.settings, prepare)
+        match review {
+            .Ok(.Replacement(job)) => {
+                self.replay = .Some(move job)
+                .Ok(true)
+            },
+            .Ok(.Staged) => .Ok(true),
+            .Ok(.Current) => {
+                self.cancel_replacement()
+                .Ok(false)
+            },
+            .Ok(.Waiting) => .Ok(false),
+            .Err(error) => {
+                self.cancel_replacement()
+                .Err(move error)
+            },
+        }
+    }
+
+    fn publish(&mut self) -> bool {
+        if !self.ready() { return false }
+        mut job := replace(&mut self.replay, .None).unwrap()
+        self.click = .None
+        self.swapped = true
+        selected := if job.replacement.is_some() { self.active.trigger() } else { Option < string > .None }
+        self.active.instance = move job.instance
+        self.active.canonical = job.canonical
+        match replace(&mut job.replacement, .None) {
+            .Some(revision) => {
+                // Trigger selection belongs to the enclosing editor rather than the simulation.
+                self.active.revision = move revision
+                self.active.selected = 0
+                match selected { .Some(name) => { self.active.select(name) }, .None => {} }
+                watch.accept_staged(&mut self.watcher)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn queue(&mut self, tick: i64, burst: bool) {
+        match &mut self.replay {
+            .Some(job) => {
+                next := plan(&job.instance, tick, burst).unwrap()
+                job.retarget(move next, self.settings.seed)
+                return
+            },
+            .None => {},
+        }
+        next := plan(&self.active.instance, tick, burst).unwrap()
+        use_checkpoint := self.active.canonical && self.tick() <= tick && self.particle_count() <= CHECKPOINT_PARTICLES
+        instance := if use_checkpoint { self.active.instance.clone() }
+        else { self.active.revision.asset.instantiate(self.settings.seed).unwrap() }
+        self.replay = .Some(Replay { instance: move instance, plan: move next, replacement: .None, canonical: true })
+    }
+
     fn seek_by(&mut self, delta: i64) {
-        next := self.tick() + delta
+        current := match self.replay_progress() { .Some(progress) => progress.target, .None => self.tick() }
         limit := i64(timeline.MAX_SEEK_TICKS)
+        next := (if current > limit { limit } else { current }) + delta
         target := if next < 0 { i64(0) } else if next > limit { limit } else { next }
-        if target != self.tick() { _ := self.active.instance.seek(self.settings.seed, i32(target)) }
+        if target != current { self.queue(target, false) }
     }
 }
 

@@ -21,9 +21,10 @@ slumpfrö. En pausad bild förblir pausad. Om filen innehåller ett fel
 fortsätter den senast fungerande versionen och terminalen visar var felet
 finns. Spara rättningen för att prova igen.
 
-Förhandsvisningen kan öppna en effekt med en enda sändare. Kameran ser mot
-origo med Y uppåt. Klick lägger en namngiven puls vid pekaren i planet
-Z = 0. Mellanslag utlöser den vid sändarens position på tidslinjen.
+Förhandsvisningen kan öppna en effekt med en enda sändare. Kameran har Y
+uppåt. I standardfönstret ryms cirka 13 × 8 världsenheter kring
+`[0, 0.55, 0]`. Klick lägger en namngiven puls vid pekaren i planet Z = 0.
+Mellanslag utlöser den vid sändarens position på tidslinjen.
 
 ## Prova egna värden i Jonstorm
 

@@ -24,6 +24,14 @@ fn frame(key: gfx.Key) -> gfx.Frame {
     gfx.Frame { width: 880, height: 600, scale: 1.0, time: 0.0, closed: false, resized: false, input: input }
 }
 
+fn finish(view: &mut preview.Preview, now: f64) {
+    for i in 0..2000 {
+        if view.replay_progress().is_none() { return }
+        _ := view.reload(now + f64(i) * 0.001).unwrap()
+    }
+    assert(false)
+}
+
 @test fn the_preview_plays_any_emitter_names_and_selects_and_replays_triggers() {
     root := fs.temp_dir("storm-preview-play-")
     assert(root.ok)
@@ -50,12 +58,16 @@ fn frame(key: gfx.Key) -> gfx.Frame {
     assert(view.particle_count() == 8)
 
     view.restart()
+    finish(&mut view, 0.0)
     assert(view.tick() == 2 && view.particle_count() == 2)
     before := frame(.Down)
     view.sample(&before, 0.0, true)
+    finish(&mut view, 0.01)
     assert(view.tick() == 0 && view.particle_count() == 0)
     ahead := frame(.Up)
     view.sample(&ahead, 0.0, true)
+    finish(&mut view, 0.02)
+    assert(view.reload(0.08) == .Ok(false))
     view.fixed_update(&pulse.input)
     assert(view.tick() == 61 && view.particle_count() == 2)
 }
@@ -125,4 +137,133 @@ fn frame(key: gfx.Key) -> gfx.Frame {
     for label in view.labels() { assert(!text.contains(label, prefix)) }
     view.fixed_update(&frame(.Space).input)
     assert(view.particle_count() == 5)
+}
+
+@test fn paused_seeks_fold_over_an_unpublished_target_and_ignore_single_steps() {
+    root := fs.temp_dir("storm-preview-seek-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    file := root.value + "/flow.json"
+    assert(fs.write_private_text_atomic(file, document(2, true)).is_ok())
+    mut view := preview.new(file, 119, 200, false, true).unwrap()
+    down := frame(.Down)
+    up := frame(.Up)
+    view.sample(&down, 0.0, true)
+    assert(view.replay_progress().unwrap().target == 140 && view.tick() == 200)
+    assert(view.reload(0.0) == .Ok(false))
+    progress := view.replay_progress().unwrap()
+    assert(progress.tick > 0 && progress.tick <= 24 && view.particle_count() == 2)
+    view.sample(&down, 0.0, true)
+    folded := view.replay_progress().unwrap()
+    assert(folded.tick == progress.tick && folded.target == 80)
+    view.sample(&up, 0.0, true)
+    assert(view.replay_progress().unwrap().target == 140)
+    view.fixed_update(&frame(.S).input)
+    assert(view.tick() == 200)
+    finish(&mut view, 0.1)
+    assert(view.tick() == 140 && view.particle_count() == 2)
+    view.restart()
+    assert(view.tick() == 140 && view.replay_progress().unwrap().tick == 140)
+    finish(&mut view, 0.2)
+    assert(view.tick() == 200 && view.particle_count() == 2)
+}
+
+@test fn a_staged_revision_must_still_match_the_file_when_its_replay_finishes() {
+    root := fs.temp_dir("storm-preview-draft-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    file := root.value + "/flow.json"
+    original := document(2, true)
+    replacement := document(5, true)
+    assert(fs.write_private_text_atomic(file, original).is_ok())
+    mut view := preview.new(file, 12, 120, false, true).unwrap()
+    assert(fs.write_private_text_atomic(file, replacement).is_ok())
+    assert(view.reload(0.0) == .Ok(false) && view.replay_progress().is_some())
+    assert(view.tick() == 120 && view.particle_count() == 2)
+
+    // Finishing inside the normal poll interval still re-reads the path.
+    assert(fs.write_private_text_atomic(file, original).is_ok())
+    finish(&mut view, 0.02)
+    assert(view.tick() == 120 && view.particle_count() == 2)
+
+    assert(fs.write_private_text_atomic(file, replacement).is_ok())
+    assert(view.reload(1.0) == .Ok(false) && view.replay_progress().is_some())
+    assert(sys.write_text(file, "{").ok)
+    assert(view.reload(1.6).is_err() && view.replay_progress().is_none())
+    assert(view.particle_count() == 2 && view.reload(2.2) == .Ok(false))
+
+    // The staged five-particle version was never accepted and retries.
+    assert(fs.write_private_text_atomic(file, replacement).is_ok())
+    assert(view.reload(2.8) == .Ok(false) && view.replay_progress().is_some())
+    assert(fs.write_private_text_atomic(file, document(8, true)).is_ok())
+    assert(view.reload(3.4) == .Ok(false) && view.particle_count() == 2)
+    progress := view.replay_progress().unwrap()
+    assert(progress.tick > 0 && progress.tick <= 24)
+    finish(&mut view, 3.5)
+    assert(view.tick() == 120 && view.particle_count() == 8)
+}
+
+fn moving_effect() -> string {
+    "{\"format\":\"storm.particles\",\"version\":1,\"name\":\"Motion\"," +
+    "\"emitters\":[{\"name\":\"spray\",\"spawn\":{\"rate\":17,\"life_min\":1,\"life_max\":4,\"spread\":[0.2,0.4,0.5]},\"motion\":{\"gravity\":[0,-2,0]}}]," +
+    "\"timeline\":{\"loop_ticks\":12,\"tracks\":[{\"emitter\":\"spray\",\"position\":[[0,[0,0,0]],[6,[1,2,3]]]}]," +
+    "\"bursts\":[{\"tick\":3,\"emitter\":\"spray\",\"count\":2}]" + TRIGGERS + "}}"
+}
+
+fn same_playback(actual: &preview.Preview, expected: &preview.Preview) {
+    assert(actual.tick() == expected.tick() && actual.particle_count() == expected.particle_count())
+    seen := actual.active.instance.system().particles()
+    correct := expected.active.instance.system().particles()
+    for i in 0..seen.len {
+        assert(seen[i].variation == correct[i].variation && seen[i].birth_tick == correct[i].birth_tick)
+        assert(seen[i].position.x == correct[i].position.x && seen[i].position.y == correct[i].position.y && seen[i].position.z == correct[i].position.z)
+        assert(seen[i].velocity.y == correct[i].velocity.y && seen[i].age == correct[i].age)
+    }
+}
+
+@test fn forward_checkpoints_and_rebuilt_replays_match_a_fresh_seeded_seek() {
+    root := fs.temp_dir("storm-preview-equivalence-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    file := root.value + "/flow.json"
+    assert(fs.write_private_text_atomic(file, moving_effect()).is_ok())
+    mut view := preview.new(file, 27, 125, false, true).unwrap()
+    exact := preview.new(file, 27, 185, false, true).unwrap()
+    up := frame(.Up)
+    down := frame(.Down)
+    view.sample(&up, 0.0, true)
+    assert(view.replay_progress().unwrap().tick == 125)
+    assert(view.reload(0.0) == .Ok(false))
+    assert(view.tick() == 125 && view.replay_progress().unwrap().tick > 125)
+    finish(&mut view, 0.1)
+    same_playback(&view, &exact)
+
+    view.sample(&frame(.W), 0.0, false)
+    assert(view.reload(0.3) == .Ok(false))
+    view.fixed_update(&frame(.Space).input)
+    assert(view.tick() == 186)
+    view.sample(&up, 0.0, true)
+    assert(view.replay_progress().unwrap().tick == 0 && view.replay_progress().unwrap().target == 246)
+    view.sample(&down, 0.0, true)
+    assert(view.replay_progress().unwrap().target == 186)
+    finish(&mut view, 0.4)
+    rebuilt := preview.new(file, 27, 186, false, true).unwrap()
+    same_playback(&view, &rebuilt)
+}
+
+@test fn a_running_pulse_on_the_publish_frame_is_applied_at_the_next_tick() {
+    root := fs.temp_dir("storm-preview-swap-input-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    file := root.value + "/flow.json"
+    assert(fs.write_private_text_atomic(file, document(2, true)).is_ok())
+    mut view := preview.new(file, 11, 2, false, true).unwrap()
+    view.restart()
+    finish(&mut view, 0.0)
+    pulse := frame(.Space)
+    view.fixed_update(&pulse.input)
+    assert(view.tick() == 2 && view.particle_count() == 2)
+    assert(view.reload(0.01) == .Ok(false))
+    view.fixed_update(&gfx.Input::empty())
+    assert(view.tick() == 3 && view.particle_count() == 3)
 }
