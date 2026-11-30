@@ -40,7 +40,7 @@ stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
   Skift och dra för att panorera, eller dra med höger- eller mittenknappen.
   Klicka på **Center selection** eller tryck C för att centrera det valda objektet.
 - **Urval.** Klicka på ett objekt i 3D-vyn eller välj dess rad i
-  **Outliner**. Hörnmarkeringarna i 3D-vyn visar urvalet. Sökresultaten visar objektens plats i hierarkin, även i stängda grenar. I smala
+  **Outliner**. Hörnmarkeringarna i 3D-vyn visar urvalet. Dra i X, Y eller Z för att flytta objektet längs en axel. Sökresultaten visar objektens plats i hierarkin, även i stängda grenar. I smala
   fönster kan du växla mellan vyn, hierarkin och inspektören.
 - **Redigering.** Byt namn i **Inspector**. Dra ett reglage för att prova
   dig fram eller klicka på talet för att skriva ett exakt värde.
@@ -48,13 +48,15 @@ stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
   Ctrl+Z på Linux. Lägg till Skift för att göra om. Knapparna finns också
   i verktygsraden. Tabb och Skift+Tabb flyttar fokus och piltangenterna
   ändrar ett fokuserat reglage.
-- **Scenen.** **Open** och **Save** bredvid scennamnet öppnar en filväljare.
+- **Scenen.** Öppna **Scenes** för att välja bland dina senaste scener och tre
+  medföljande exempel, bläddra bland filer eller skapa en tom scen med **New scene**.
+  **Save** frågar efter namn och mapp första gången. Därefter sparar den till samma fil.
   **Play scene** startar den öppna scenen med de senaste ändringarna.
   I provspelningen styr WASD kameran och högerdrag vrider den.
   **Stop** eller Esc tar dig tillbaka till redigeringen.
-- **Musik.** Välj **Scene music**, klicka på en låt i **Library** och
-  provlyssna med **Preview**. **Audio files** visar egna WAV- och
-  `.stormscore`-filer. Stäng musikpanelen och spara scenen med **Save**.
+- **Musik.** Välj **Scene music**, öppna *Mimikpanik* eller välj **New song**.
+  **Listen** spelar låten och markerar steget som hörs. Klicka på en ruta och
+  välj ton eller paus. **Use in scene** kopplar låten till banan. Spara med **Save**.
   [Musik i din egen bana](docs/spelutveckling.md#musik-på-banan)
 - **Arbetsyta.** Öppna **Layout** för att välja Graphite eller Paper,
   täthet och sidopanelernas synlighet och bredd. Studio sparar valen

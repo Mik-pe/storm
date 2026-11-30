@@ -136,7 +136,10 @@ Studio kopplar en arbetsyta genom `app.Workspace` och skickar egna
 resurskrokar i `app.WorkspaceLifecycle`. Vid **Play scene** lämnar Studio
 en kopia av den öppna grafen, dess musik, kamera och ljus till samma
 spelloop som ett fristående projekt använder. Grafen i editorn äger de
-gemensamma grafikresurserna. Ett dokumentbyte avslutar provspelningen.
+gemensamma grafikresurserna. Musik kan vara en biblioteksreferens, en ljudfil
+eller ett inbäddat `.stormscore` i dokumentets fält `music.score`. Ett redigerat
+partitur använder samma syntes och arrangemang vid provlyssning och banstart.
+Ett dokumentbyte avslutar provspelningen.
 **Stop** återvänder till samma urval och historik. Editorn härleder de synliga
 raderna ur hierarkin och panelens öppna grenar. Urval och
 ändringar använder entitetens generationshandtag. Atlasen rastreras i

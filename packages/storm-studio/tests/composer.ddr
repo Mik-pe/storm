@@ -1,0 +1,90 @@
+import ..src.editor.composition
+import ..src.editor.document
+import audio.music
+import audio.music_library
+import audio.score
+import storm.scene.codec
+import storm.scene.music_file
+import std.text
+
+@test fn editing_a_chord_and_a_hold_preserves_the_other_cues_and_their_arrangement() {
+    source := "cue battle loop 150 2\narrange a*2\nsection a 2 # section\npulse 0.18 -0.3 | C4+E4:3 . # lead\ncue step once 120 4\ndrum 0.1 0 | C2\n"
+    sheet := composition.read(source, "battle").unwrap()
+    assert(sheet.patterns[0].lanes[0].cells[0] == "C4+E4" && sheet.patterns[0].lanes[0].cells[1] == "-")
+    assert(sheet.note(0, 0, 0, "-").is_err())
+    changed := sheet.note(0, 0, 1, ".").unwrap()
+    assert(text.contains(changed, "C4+E4 . . . # lead") && text.contains(changed, "cue step once 120 4\ndrum 0.1 0 | C2"))
+    edited := composition.read(changed, "battle").unwrap()
+    longer := composition.read(edited.add_bar(0), "battle").unwrap()
+    assert(longer.patterns[0].steps == 12 && longer.parts.len == 2 && longer.frames == sheet.frames*3)
+    extra := composition.read(longer.add_lane(0, "bell"), "battle").unwrap()
+    assert(extra.patterns[0].lanes.len == 2 && extra.patterns[0].lanes[1].cells.len == 12)
+    assert(text.contains(extra.tempo(-1), "cue battle loop 149 2"))
+    assert(extra.rename("step").is_err() && text.contains(extra.rename("crypt").unwrap(), "cue crypt loop 150 2"))
+}
+
+@test fn a_scene_carries_the_notes_used_to_render_its_custom_soundtrack() {
+    silent := composition.read(composition.STARTER, "my-song").unwrap()
+    assert(silent.patterns[0].lanes[0].cells[0] == ".")
+    changed := silent.note(0, 0, 0, "D4").unwrap()
+    mut original := codec.decode(document.BLANK).unwrap()
+    _ := original.graph.replace_music(.Some(music.Track { source: .Score(changed.clone()), cue: "my-song" }))
+    reopened := codec.decode(codec.encode(&original).unwrap()).unwrap()
+    song := reopened.graph.music().clone().unwrap()
+    assert(music.same(&song, &original.graph.music().clone().unwrap()))
+    rendered := music_file.load(&song).unwrap()
+    assert(rendered.looped && rendered.clip.frames() == silent.frames)
+    mut peak: f32 = 0.0
+    for sample in rendered.clip.samples() { if sample.left.abs() > peak { peak = sample.left.abs() } }
+    assert(peak > 0.01)
+    bank := score.read("saved", music_file.score_text(&song.source).unwrap()).unwrap()
+    assert(bank.cue(0).note_count() == 1)
+}
+
+@test fn the_playhead_follows_the_real_arrangement_including_repeated_patterns() {
+    entry := music_library.LIBRARY[0].clone()
+    sheet := composition.read(entry.score, entry.name).unwrap()
+    assert(sheet.cursor(0)[1] == 0 && sheet.cursor(i64(sheet.frames))[1] == 0)
+    for part in &sheet.parts {
+        cursor := sheet.cursor(i64(part.start_frame))
+        assert(sheet.patterns[cursor[0]].name == part.name && cursor[1] == 0)
+        last := sheet.cursor(i64(part.end_frame - 1))
+        assert(last[1] == sheet.patterns[last[0]].steps - 1)
+    }
+}
+
+@test fn examples_and_new_scenes_protect_unsaved_edits_without_a_filename() {
+    mut d := document.Dialog::new()
+    d.examples = [document.Example { name: "Arena", detail: "", source: document.BLANK.clone() }]
+    d.command(.Show(.Open), true).unwrap()
+    assert(d.library && d.name.len == 0)
+    d.command(.Example(0), true).unwrap()
+    assert(d.request.is_none() && d.confirm == "Arena")
+    d.command(.Submit, true).unwrap()
+    assert(d.request.clone().unwrap().operation == .Example && d.example == 0)
+    d.request = .None
+    d.command(.Show(.Open), false).unwrap()
+    d.command(.New, false).unwrap()
+    assert(d.request.clone().unwrap().operation == .Example && d.example == -1)
+}
+import ..src.editor as editor
+import storm.scene
+import storm.math
+
+@test fn draft_undo_and_redo_preserve_the_original_library_reference_until_applied() {
+    mut graph := scene.Graph::new()
+    mut state := editor.new(graph.create_root(math.vec3(0.0, 0.0, 0.0)), true, true, true)
+    state.music.command(.Open, &mut graph, &mut state.history).unwrap()
+    state.music.command(.Pick(0), &mut graph, &mut state.history).unwrap()
+    state.music.command(.Tempo(1), &mut graph, &mut state.history).unwrap()
+    assert(state.music.modified && graph.music().is_none())
+    state.music.undo_edit(false).unwrap()
+    assert(!state.music.modified && state.music.sheet.clone().unwrap().bpm == 168)
+    state.music.undo_edit(true).unwrap()
+    assert(state.music.modified && state.music.sheet.clone().unwrap().bpm == 169)
+    state.music.command(.Apply, &mut graph, &mut state.history).unwrap()
+    song := graph.music().clone().unwrap()
+    match song.source { .Score(_) => {}, _ => assert(false) }
+    editor.undo(&mut state, &mut graph).unwrap()
+    assert(graph.music().is_none())
+}

@@ -1,0 +1,137 @@
+// The tracker edits one source line at a time. Other cues and arrangements stay intact.
+import audio.audio
+import audio.score
+import audio.score.notation
+import std.array
+import std.text
+
+pub const STARTER: string = "cue my-song loop 120 4\narrange verse\nsection verse 4\npulse 0.18 0 | .:16\nbass 0.23 0 | .:16\ndrum 0.30 0 | .:16\nbrush 0.21 0 | .:16\n"
+pub const PITCHES: []string = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+pub struct Lane { name: string, line: i32, prefix: string, cells: []string }
+pub struct Pattern { line: i32, name: string, lanes: []Lane, steps: i32 }
+pub struct Sheet {
+    lines: []string, header: i32, name: string, bpm: i32, division: i32, frames: i32,
+    parts: []score.Part, patterns: []Pattern,
+}
+
+fn pattern(line: i32, name: string) -> Pattern { Pattern { line: line, name: name.clone(), lanes: [], steps: 0 } }
+
+pub fn read(contents: string, name: string) -> Result<Sheet, string> {
+    bank := score.read("Music editor", contents)?
+    mut which := -1
+    for i in 0..bank.len() { if bank.cue(i).name() == name { which = i; break } }
+    if which < 0 { return .Err("Cue missing: " + name) }
+    cue := bank.cue(which)
+    mut sheet := Sheet { lines: text.split(contents, "\n"), header: -1, name: name.clone(), bpm: cue.tempo(),
+        division: cue.steps_per_beat(), frames: cue.frames(), parts: cue.parts().clone(), patterns: [] }
+    for i in 0..sheet.lines.len {
+        row := notation.words(sheet.lines[i])
+        if row.len == 0 { continue }
+        if row[0] == "cue" {
+            if sheet.header >= 0 { break }
+            if row[1] == name { sheet.header = i }
+            continue
+        }
+        if sheet.header < 0 || row[0] == "arrange" { continue }
+        if row[0] == "section" { sheet.patterns.push(pattern(i, row[1])); continue }
+        if sheet.patterns.len == 0 { sheet.patterns.push(pattern(-1, "Pattern")) }
+        mut lane := Lane { name: row[0].clone(), line: i, prefix: row[0] + " " + row[1] + " " + row[2] + " |", cells: [] }
+        for j in 4..row.len {
+            if row[j] == "|" { continue }
+            token := notation.counted(row[j], ":", 262144)?
+            lane.cells.push(token.name.clone())
+            for _ in 1..token.count { lane.cells.push(if token.name == "." { "." } else { "-" }) }
+        }
+        group := &mut sheet.patterns[sheet.patterns.len - 1]
+        group.steps = group.steps.max(lane.cells.len)
+        group.lanes.push(move lane)
+    }
+    .Ok(move sheet)
+}
+
+impl Sheet {
+    fn replace_line(&self, line: i32, content: string) -> string {
+        mut lines := self.lines.clone()
+        // A comment starts at a word boundary. Sharps inside note names are pitches.
+        original := text.replace(lines[line], "\t", " ")
+        comment := match text.find(original, " #") { .Some(at) => original[at..].clone(), .None => "" }
+        lines[line] = content + comment
+        array.join(&lines, "\n")
+    }
+
+    pub fn rename(&self, title: string) -> Result<string, string> {
+        if title.len == 0 || title.len > 64 || notation.words(title).len != 1 || notation.words(title)[0] != title {
+            return .Err("Choose a song name of 1–64 characters. Use a dash between words.")
+        }
+        for i in 0..self.lines.len {
+            if i == self.header { continue }
+            row := notation.words(self.lines[i])
+            if row.len == 5 && row[0] == "cue" && row[1] == title { return .Err("That song name already exists") }
+        }
+        row := notation.words(self.lines[self.header])
+        .Ok(self.replace_line(self.header, "cue " + title + " " + row[2] + " " + row[3] + " " + row[4]))
+    }
+
+    pub fn add_lane(&self, pattern: i32, instrument: string) -> string {
+        group := &self.patterns[pattern]
+        last := group.lanes[group.lanes.len - 1].line
+        mut lines: []string = []
+        for i in 0..self.lines.len {
+            lines.push(self.lines[i].clone())
+            if i == last { lines.push(instrument + " 0.18 0 | .:" + group.steps.str()) }
+        }
+        array.join(&lines, "\n")
+    }
+
+    pub fn add_bar(&self, pattern: i32) -> string {
+        group := &self.patterns[pattern]
+        mut lines := self.lines.clone()
+        if group.line >= 0 {
+            line := text.replace(lines[group.line], "\t", " ")
+            at := text.find(line, " #").unwrap_or(line.len)
+            lines[group.line] = "section " + group.name + " " + ((group.steps / self.division) + 4).str() + line[at..].clone()
+        }
+        for lane in &group.lanes {
+            line := text.replace(lines[lane.line], "\t", " ")
+            at := text.find(line, " #").unwrap_or(line.len)
+            lines[lane.line] = line[..at].clone() + " .:" + (group.steps - lane.cells.len + 4*self.division).str() + line[at..].clone()
+        }
+        array.join(&lines, "\n")
+    }
+
+    pub fn tempo(&self, delta: i32) -> string {
+        row := notation.words(self.lines[self.header])
+        self.replace_line(self.header, "cue " + self.name + " " + row[2] + " " + (self.bpm + delta).clamp(30, 360).str() + " " + self.division.str())
+    }
+
+    pub fn note(&self, pattern: i32, row: i32, step: i32, token: string) -> Result<string, string> {
+        part := &self.patterns[pattern]
+        lane := &part.lanes[row]
+        if step < 0 || step >= part.steps { return .Err("Select a step first") }
+        mut cells := lane.cells.clone()
+        while cells.len <= step { cells.push(".") }
+        if token == "-" && (step == 0 || cells[step - 1] == ".") { return .Err("Hold needs a note on the previous step") }
+        cells[step] = token.clone()
+        if token == "." {
+            mut next := step + 1
+            while next < cells.len && cells[next] == "-" { cells[next] = "."; next += 1 }
+        }
+        .Ok(self.replace_line(lane.line, lane.prefix + " " + array.join(&cells, " ")))
+    }
+
+    pub fn cursor(&self, position: i64) -> [i32; 2] {
+        sample := i32(position % i64(self.frames))
+        mut pattern := 0
+        mut start := 0
+        if self.parts.len > 0 {
+            mut which := self.parts.len - 1
+            for i in 0..self.parts.len { if sample < self.parts[i].end_frame { which = i; break } }
+            part := &self.parts[which]
+            for i in 0..self.patterns.len { if self.patterns[i].name == part.name { pattern = i; break } }
+            start = part.start_frame
+        }
+        step := i32((i64(sample - start) * i64(self.bpm * self.division) + i64(self.bpm * self.division / 2)) / (60 * i64(audio.RATE)))
+        [pattern, step.min(self.patterns[pattern].steps - 1)]
+    }
+}

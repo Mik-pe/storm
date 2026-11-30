@@ -36,17 +36,27 @@ därmed oberoende av spelreglerna.
 
 ### Musik på banan
 
-Öppna **Scene music** i Studios verktygsrad. I **Library** finns *Mimikpanik* och
-*Sista färjan*. Under **Audio files** kan du bläddra till en egen WAV eller
-`.stormscore`. Om partituret innehåller flera ljud visas deras namn så att
-du kan välja ett. Klicka på låten och sedan på **Preview**. **Stop** avslutar
-provlyssningen. **Clear** tar bort musikvalet från scenen.
+Öppna **Scenes** för att skapa en tom scen, prova en exempelscen eller
+öppna en egen fil. **My scenes** visar även dina senast sparade och öppnade
+scener. Exempelscenerna följer med appen och blir egna dokument när du sparar.
+Cmd+N, Cmd+O och Cmd+S skapar, öppnar och sparar. På Linux används Ctrl.
 
-Stäng musikpanelen och välj **Save** vid scennamnet. Välj mapp och skriv
-exempelvis `kryptan.storm.json`. **Open** bredvid scennamnet öppnar en sparad bana.
-Bibliotekets låtar följer med motorn. Lägg egna ljudfiler i spelprojektet
-och distribuera dem tillsammans med scenen. Studio sparar filreferenser
-relativt scenen, även när scenen sparas i en annan mapp.
+1. Öppna **Scene music**. Välj *Mimikpanik* eller *Sista färjan* för att
+   utgå från en låt, eller **New song** för ett tomt rutnät.
+2. Tryck **Listen**. Varje rad är ett instrument. Markören följer aktuellt
+   steg och avsnitt i låten. Klicka på ett avsnitt för att redigera det.
+   Klicka på en ruta och välj en ton eller **Rest**. **Hold** förlänger
+   föregående ton. **Add track** lägger till ett instrument och **Add bar**
+   förlänger det aktuella avsnittet med fyra slag. Klicka på låtnamnet
+   för att döpa om den.
+3. Välj **Use in scene**, sedan **Save** i verktygsraden. Scenen innehåller
+   noterna när du komponerar själv eller ändrar en befintlig låt.
+   **Scenes → Save as…** sparar en kopia av ett tidigare sparat dokument.
+
+Under **Audio files** kan du också välja en egen WAV eller ett
+`.stormscore`-partitur. Vid flera ljud i samma partitur får du välja vilket
+som ska spelas. En WAV visas som en vågform. Distribuera externa ljudfiler
+tillsammans med spelet. Studio sparar deras sökvägar relativt scenen.
 
 Klicka på **Play scene** för att prova scenen med sin musik. Studio använder
 scenens egen kamera om den har en, annars redigeringsvyns kamera.
