@@ -1,0 +1,139 @@
+capability stdio
+
+import storm.story
+import std.array
+import std.bytes
+import std.time
+import sys
+
+const SAMPLES: i32 = 9
+const LOOKUPS: i32 = 100000
+const MIN_STEPS: i32 = 100000
+const CHAPTER: i32 = 1000
+const CLOCK: time.MonotonicClock = .Raw
+
+struct Fixture { sources: []story.Source, ids: []string, size: i64 }
+
+// Generate the same linear route at each size. The first choice sets a
+// flag, and later choices require it, including the links across chapters.
+fn fixture(count: i32) -> Fixture {
+    mut ids: []string = []
+    ids.reserve(count)
+    for i in 0..count { ids.push("bench.n" + i.str()) }
+    mut sources: []story.Source = []
+    mut size: i64 = 0
+    for chapter in 0..count / CHAPTER {
+        mut raw: []u8 = []
+        for i in chapter * CHAPTER..(chapter + 1) * CHAPTER {
+            bytes.append_utf8(&mut raw, "@ " + ids[i] + "\n= Station " + i.str() + "\n")
+            bytes.append_utf8(&mut raw, "The way continues through the next station.\n")
+            if i < count - 1 {
+                modifier := if i == 0 { "+ticket" } else { "?ticket" }
+                bytes.append_utf8(&mut raw, "> " + ids[i + 1] + " | Continue | " + modifier + "\n")
+            }
+            bytes.append_utf8(&mut raw, "\n")
+        }
+        size += i64(raw.len)
+        sources.push(story.Source { name: "chapter-" + chapter.str() + ".story", text: bytes.decode(&raw).unwrap() })
+    }
+    Fixture { sources: move sources, ids: move ids, size: size }
+}
+
+fn compiled(sources: &[]story.Source) -> Result<story.Graph, string> {
+    match story.compile(sources) {
+        .Ok(graph) => .Ok(graph),
+        .Err(error) => .Err(error.describe()),
+    }
+}
+
+fn elapsed(start: i64) -> i64 {
+    end := CLOCK.now_ns()
+    assert(start >= 0 && end >= start)
+    end - start
+}
+
+fn summary(phase: string, operations: i32, move samples: []i64) {
+    mut ordered := move samples
+    array.sort(&mut ordered)
+    ops := i64(operations)
+    print(phase + " samples=" + ordered.len.str() + " operations=" + operations.str() +
+        " median_ns_per_op=" + (ordered[ordered.len / 2] / ops).str() +
+        " min_ns_per_op=" + (ordered[0] / ops).str() +
+        " max_ns_per_op=" + (ordered[ordered.len - 1] / ops).str())
+}
+
+fn lookup(graph: &story.Graph, ids: &[]string, sample: i32) -> i64 {
+    mut sum: i64 = 0
+    for i in 0..LOOKUPS {
+        index := (i * 37 + sample) % ids.len
+        sum += i64(graph.index(ids[index]).unwrap())
+    }
+    sum
+}
+
+fn traverse(graph: &story.Graph, start: string, steps: i32, rounds: i32) -> Result<i64, string> {
+    mut sum: i64 = 0
+    for _ in 0..rounds {
+        mut state := graph.start(start)?
+        for _ in 0..steps {
+            state.choose(graph, 0)?
+            sum += i64(state.position())
+        }
+    }
+    .Ok(sum)
+}
+
+fn measure(count: i32) -> Result<(), string> {
+    workload := fixture(count)
+    graph := compiled(&workload.sources)?
+    if graph.node_count() != count { return .Err("the compiled fixture has an unexpected node count") }
+    steps := count - 1
+    rounds := (MIN_STEPS + steps - 1) / steps
+    _ := lookup(&graph, &workload.ids, 0)
+    _ := traverse(&graph, workload.ids[0], steps, 1)?
+    mut compiles: []i64 = []
+    mut lookups: []i64 = []
+    mut traversals: []i64 = []
+    mut checksum: i64 = 0
+    for sample in 0..SAMPLES {
+        start := CLOCK.now_ns()
+        parsed := compiled(&workload.sources)?
+        compiles.push(elapsed(start))
+        checksum += i64(parsed.node_count())
+
+        lookup_start := CLOCK.now_ns()
+        found := lookup(&graph, &workload.ids, sample)
+        lookups.push(elapsed(lookup_start))
+        checksum += found
+
+        walk_start := CLOCK.now_ns()
+        visited := traverse(&graph, workload.ids[0], steps, rounds)?
+        traversals.push(elapsed(walk_start))
+        checksum += visited
+    }
+    print("nodes=" + count.str() + " chapters=" + workload.sources.len.str() +
+        " source_bytes=" + workload.size.str() + " checksum=" + checksum.str())
+    summary("compile", 1, move compiles)
+    summary("lookup", LOOKUPS, move lookups)
+    summary("traverse", steps * rounds, move traversals)
+    .Ok
+}
+
+fn run(choice: string) -> Result<(), string> {
+    if choice == "all" || choice == "1k" { measure(1000)? }
+    if choice == "all" || choice == "10k" { measure(10000)? }
+    .Ok
+}
+
+fn main() -> i32 {
+    choice := if sys.arg_count() > 1 { sys.arg(1) } else { "all" }
+    if sys.arg_count() > 2 || (choice != "all" && choice != "1k" && choice != "10k") {
+        _ := sys.eprint("Usage: dunder run --locked tools/bench-story.ddr -- [all|1k|10k]")
+        return 2
+    }
+    print("clock=monotonic_raw sources=in_memory traversal=start_and_choices")
+    match run(choice) {
+        .Ok => 0,
+        .Err(reason) => { _ := sys.eprint(reason); 1 },
+    }
+}
