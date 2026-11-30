@@ -1,7 +1,5 @@
-// Storm's Metal backend: a CAMetalLayer in an AppKit window on macOS,
-// through the Objective-C runtime. It implements gfx.Backend; what it
-// promises is written there. Nothing outside this package needs to know that
-// Metal, AppKit or Objective-C exist, and nothing has to be installed for it.
+// Storm's Metal backend, through the Objective-C runtime. It can present
+// through AppKit on macOS, UIKit on iOS, or a host-owned presentation layer.
 //
 // A frame records its shadow map, scene and optional fullscreen color pass
 // in one command buffer. Two frames may be in flight at once (`IN_FLIGHT`),
@@ -23,6 +21,7 @@ import gfx.readback
 import gfx.shaders
 import std.bytes as bytes
 import std.dl as dl
+import std.ffi as ffi
 import std.sys as sys
 import .appkit as appkit
 import .capture as capture
@@ -39,6 +38,7 @@ import .pass as pass
 import .program as program
 import .program_bindings as program_bindings
 import .texture as texture
+import .uikit
 import .records as records
 import .shader as shader
 import .ui as ui
@@ -135,7 +135,8 @@ pub struct Renderer {
 enum Target { Window, Offscreen, Layer(ptr) }
 
 pub fn open(title: string, width: i32, height: i32) -> Result<Renderer, string> {
-    unsafe { open_renderer(title, width, height, .Window) }
+    if target_is("macos") { unsafe { return open_renderer(title, width, height, .Window) } }
+    .Err("opening a desktop window requires macOS")
 }
 
 // The preview size is in pixels. No application, window, or layer is created.
@@ -147,6 +148,60 @@ pub fn open_preview(title: string, width: i32, height: i32) -> Result<Renderer, 
 pub unsafe fn open_layer(layer: ptr, width: i32, height: i32) -> Result<Renderer, string> {
     if layer == ptr(0) { return .Err("a presentation layer is required") }
     open_renderer("", width, height, .Layer(layer))
+}
+
+struct IosRun<S> {
+    callbacks: gfx.SurfaceCallbacks<Renderer, S>,
+    state: S,
+}
+
+fn ios_start<S>(context: ptr, layer: ptr, size: &gfx.FrameSize) -> Result<(), string> {
+    unsafe {
+        extent := size.pixels()?
+        renderer := open_layer(layer, extent.width, extent.height)?
+        mut owner: u8 = 0
+        run := ffi.from_ptr_mut<IosRun<S>>(context).as_mut(&mut owner).unwrap()
+        run.callbacks.attach(&mut run.state, move renderer, size)
+    }
+}
+
+fn ios_frame<S>(context: ptr, frame: &gfx.Frame) -> Result<bool, string> {
+    unsafe {
+        mut owner: u8 = 0
+        run := ffi.from_ptr_mut<IosRun<S>>(context).as_mut(&mut owner).unwrap()
+        run.callbacks.frame(&mut run.state, frame)
+    }
+}
+
+fn ios_suspend<S>(context: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        run := ffi.from_ptr_mut<IosRun<S>>(context).as_mut(&mut owner).unwrap()
+        run.callbacks.suspend(&mut run.state)
+    }
+}
+
+fn ios_finish<S>(context: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        run := ffi.from_ptr_mut<IosRun<S>>(context).as_mut(&mut owner).unwrap()
+        run.callbacks.detach(&mut run.state)
+    }
+}
+
+// UIApplicationMain owns the main thread until shutdown. Detach closes the
+// renderer before UIKit releases its layer, and state survives reconnects.
+pub fn run_ios<S>(move state: S, callbacks: gfx.SurfaceCallbacks<Renderer, S>) -> Result<(), string> {
+    if target_is("ios") {
+        mut run := IosRun<S> { callbacks: callbacks, state: move state }
+        unsafe {
+            return uikit.run(uikit.Callbacks {
+                context: addr(&mut run), start: ios_start<S>, frame: ios_frame<S>,
+                suspend: ios_suspend<S>, finish: ios_finish<S>,
+            })
+        }
+    }
+    .Err("UIKit requires iOS")
 }
 
 unsafe fn empty() -> Renderer {
@@ -182,7 +237,13 @@ unsafe fn open_renderer(title: string, width: i32, height: i32, target: Target) 
     if width < 1 || width > 8192 || height < 1 || height > 8192 {
         return .Err("window dimensions must be between 1 and 8192")
     }
-    runtime := match target { .Window => objc.load()?, _ => objc.load_metal()? }
+    runtime := match target {
+        .Window => {
+            if target_is("macos") { objc.load()? }
+            else { return .Err("opening a desktop window requires macOS") }
+        },
+        _ => objc.load_metal()?,
+    }
     pool := runtime.poolPush()
     outcome := create(runtime, title, width, height, &target)
     runtime.poolPop(pool)
@@ -193,7 +254,7 @@ unsafe fn create(runtime: objc.Runtime, title: string, width: i32, height: i32, 
     // MTLCreateSystemDefaultDevice: the one C function Storm needs from Metal.
     create_device: extern fn() -> ptr = ffi_fn(dl.symbol(runtime.metal, ptr(c"MTLCreateSystemDefaultDevice".as_ptr().addr())))
     chosen := create_device()
-    if chosen == ptr(0) { return .Err("this Mac has no GPU Metal can draw with") }
+    if chosen == ptr(0) { return .Err("this device has no GPU Metal can draw with") }
     mut made := empty()
     made.objc = runtime
     made.device = chosen
@@ -223,7 +284,9 @@ unsafe fn prepare(r: &mut Renderer, title: string, width: i32, height: i32, targ
             r.width = u64(width)
             r.height = u64(height)
         },
-        .Window => { r.window = appkit.open(&r.objc, title, width, height, r.device)? },
+        .Window => {
+            if target_is("macos") { r.window = appkit.open(&r.objc, title, width, height, r.device)? }
+        },
     }
     r.queue = objc.send(&r.objc, r.device, r.objc.sel.new_command_queue)
     if r.queue == ptr(0) { return .Err("the device could not make a command queue") }
@@ -360,7 +423,7 @@ unsafe fn record_begin(r: &mut Renderer, vertex_bytes: u64) -> Result<gfx.FrameS
     if r.preview_target != ptr(0) {
         r.target = r.preview_target
     } else {
-        if r.window.window != ptr(0) { appkit.sync(&r.objc, &r.window) }
+        if target_is("macos") && r.window.window != ptr(0) { appkit.sync(&r.objc, &r.window) }
         r.drawable = objc.send(&r.objc, presentation_layer(&r), r.objc.sel.next_drawable)
         if r.drawable == ptr(0) {
             release_recording(&mut r)
@@ -822,13 +885,29 @@ unsafe fn record_ui(r: &mut Renderer, vertices: &[]f32, batches: &[]gfx.UiBatch,
     ui.draw(&r.objc, &mut r.atlas, r.device, r.encoder, r.depth_off, &r.textures, vertices, batches, screen)
 }
 
-// The frame's pixels, BGRA8, read back from its drawable.
-unsafe fn read_pixels(r: &mut Renderer) -> Result<(), string> {
+// Drawable storage can be private. Copy into CPU-visible storage before
+// submitting the command buffer so capture reads the same rendered frame.
+unsafe fn capture_texture(r: &Renderer) -> Result<ptr, string> {
+    mode := objc.selector(&r.objc, c"storageMode")
+    if objc.number(&r.objc, r.target, mode) == enums.storage_mode(.Shared) { return .Ok(r.target) }
+    copy := offscreen_texture(r, r.width, r.height)?
+    encoder := objc.send(&r.objc, r.command_buffer, r.objc.sel.blit_encoder)
+    if encoder == ptr(0) {
+        r.objc.release(copy)
+        return .Err("the GPU could not create a capture blit encoder")
+    }
+    blit: extern fn(ptr, ptr, ptr, ptr) = ffi_fn(r.objc.msgSend)
+    blit(encoder, objc.selector(&r.objc, c"copyFromTexture:toTexture:"), r.target, copy)
+    pass.end(&r.objc, encoder)
+    .Ok(copy)
+}
+
+unsafe fn read_pixels(r: &mut Renderer, source: ptr) -> Result<(), string> {
     count := i32(r.width * r.height * 4)
     pixels := bytes.zeroed(count)
-    if target_is("macos") {
+    if target_is("macos") || target_is("ios") {
         read := r.objc.get_bytes
-        read(r.target, r.objc.sel.get_bytes, addr(&pixels[0]), r.width * 4, records.region(0, 0, r.width, r.height), 0)
+        read(source, r.objc.sel.get_bytes, addr(&pixels[0]), r.width * 4, records.region(0, 0, r.width, r.height), 0)
     }
     image := capture.pixels(&pixels, i32(r.width), i32(r.height))?
     r.captured = .Some(move image)
@@ -840,14 +919,16 @@ unsafe fn finish(r: &mut Renderer, color: bool) -> Result<(), string> {
     // Device-owned uploads are independent of frame cancellation. This
     // queue executes their mip generation before rendering or compute reads.
     texture.submit_mips(&r.objc, &mut r.mip_uploads)
+    source := if color && r.capturing == 1 { capture_texture(&r)? } else { ptr(0) }
+    defer { if source != ptr(0) && source != r.target { r.objc.release(source) } }
     if color && r.capturing == 0 && r.drawable != ptr(0) { objc.tell_to(&r.objc, r.command_buffer, r.objc.sel.present_drawable, r.drawable) }
     slot := r.frame_slot
     r.submitted[slot] = objc.send(&r.objc, r.command_buffer, r.objc.sel.retain)
     objc.tell(&r.objc, r.command_buffer, r.objc.sel.commit)
     if !color { return .Ok }
-    if r.capturing == 1 {
+    if source != ptr(0) {
         retire_slot(&mut r, slot)?
-        return read_pixels(&mut r)
+        return read_pixels(&mut r, source)
     }
     if r.trace != 0 { trace(r, "presented") }
     .Ok
@@ -920,7 +1001,7 @@ unsafe fn destroy(r: &mut Renderer) {
     r.queue = ptr(0)
     r.preview_target = ptr(0)
     r.external_layer = ptr(0)
-    appkit.close(&r.objc, &mut r.window)
+    if target_is("macos") { appkit.close(&r.objc, &mut r.window) }
     if r.device != ptr(0) {
         r.objc.release(r.device)
         r.device = ptr(0)
@@ -931,7 +1012,7 @@ impl Renderer {
     // Size the window's content, in points; the next frame is drawn at the
     // new size. For tools: an application has the user for this.
     pub fn resize(&mut self, width: i32, height: i32) {
-        unsafe { appkit.resize(&self.objc, &self.window, width, height) }
+        if target_is("macos") { unsafe { appkit.resize(&self.objc, &self.window, width, height) } }
     }
 }
 
@@ -940,21 +1021,21 @@ impl Renderer {
 impl gfx.FrameSource for Renderer {
     fn poll(&mut self) -> gfx.Frame {
         unsafe {
-            if self.window.window == ptr(0) {
-                return gfx.Frame {
-                    closed: false, width: i32(self.width), height: i32(self.height), scale: 1.0,
-                    time: f64(sys.now_ms()) / 1000.0, resized: false, input: gfx.Input::empty(),
-                }
+            if target_is("macos") && self.window.window != ptr(0) {
+                return appkit.poll(&self.objc, &mut self.window)
             }
-            appkit.poll(&self.objc, &mut self.window)
+        }
+        gfx.Frame {
+            closed: false, width: i32(self.width), height: i32(self.height), scale: 1.0,
+            time: f64(sys.now_ms()) / 1000.0, resized: false, input: gfx.Input::empty(),
         }
     }
 
     fn take_text(&mut self) -> string {
-        unsafe {
-            if self.window.window == ptr(0) { return "" }
-            appkit.take_text()
+        if target_is("macos") {
+            unsafe { if self.window.window != ptr(0) { return appkit.take_text() } }
         }
+        ""
     }
 
 }

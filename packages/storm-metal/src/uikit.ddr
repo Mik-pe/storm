@@ -1,0 +1,443 @@
+capability unsafe, stdio
+
+import gfx
+import std.dl as dl
+import std.ffi as ffi
+import std.sys as sys
+import .objc
+import .records
+
+pub struct Callbacks {
+    context: ptr,
+    start: fn(ptr, ptr, &gfx.FrameSize) -> Result<(), string>,
+    frame: fn(ptr, &gfx.Frame) -> Result<bool, string>,
+    suspend: fn(ptr),
+    finish: fn(ptr),
+}
+
+pub enum TouchPhase { Began, Moved, Ended, Cancelled }
+
+pub struct Pointer {
+    touch: usize,
+    input: gfx.Input,
+}
+
+impl Pointer {
+    pub fn new() -> Pointer { Pointer { touch: 0, input: gfx.Input::empty() } }
+
+    pub fn update(&mut self, id: usize, phase: TouchPhase, x: f32, y: f32) {
+        if id == 0 { return }
+        if phase == .Began {
+            if self.touch != 0 { return }
+            self.touch = id
+            self.input.mouse.x = x
+            self.input.mouse.y = y
+            self.input.mouse.dx = 0.0
+            self.input.mouse.dy = 0.0
+            self.input.mouse.buttons = gfx.button_bit(.Left)
+            self.input.mouse.pressed = gfx.button_bit(.Left)
+            return
+        }
+        if id != self.touch { return }
+        if phase == .Cancelled {
+            self.reset()
+            return
+        }
+        self.input.mouse.dx += x - self.input.mouse.x
+        self.input.mouse.dy += y - self.input.mouse.y
+        self.input.mouse.x = x
+        self.input.mouse.y = y
+        if phase == .Ended {
+            self.touch = 0
+            self.input.mouse.buttons = 0
+        }
+    }
+
+    pub fn take(&mut self) -> gfx.Input {
+        input := self.input
+        self.input.mouse.pressed = 0
+        self.input.mouse.dx = 0.0
+        self.input.mouse.dy = 0.0
+        input
+    }
+
+    pub fn reset(&mut self) {
+        self.touch = 0
+        self.input = gfx.Input::empty()
+    }
+}
+
+enum GameState { Pending, Running, Finished }
+
+enum InterfaceStyle { Dark = 2 }
+
+struct Host {
+    callbacks: Callbacks,
+    rt: objc.Runtime,
+    libobjc: ptr,
+    view_class: ptr,
+    scene_delegate_class: ptr,
+    scene: ptr,
+    window: ptr,
+    view: ptr,
+    layer: ptr,
+    display_link: ptr,
+    active: bool,
+    state: GameState,
+    size: gfx.FrameSize,
+    pointer: Pointer,
+    error: string,
+}
+
+// UIKit sends all these callbacks on the main thread during UIApplicationMain,
+// while the caller's Host and typed game state are alive.
+unsafe fn host_slot() -> ptr { static_bytes("native", 8) }
+
+unsafe fn current_host() -> ptr { load_ptr(host_slot()) }
+
+unsafe fn sel(rt: &objc.Runtime, name: &ffi.CStr) -> ptr { objc.selector(rt, name) }
+
+unsafe fn c_ptr(value: &ffi.CStr) -> ptr { ptr(value.as_ptr().addr()) }
+
+unsafe fn tell_flag(rt: &objc.Runtime, object: ptr, name: &ffi.CStr, value: bool) {
+    tell: extern fn(ptr, ptr, u8) = ffi_fn(rt.msgSend)
+    tell(object, sel(rt, name), if value { 1 } else { 0 })
+}
+
+unsafe fn class(rt: &objc.Runtime, name: &ffi.CStr) -> ptr { objc.class(rt, c_ptr(name)) }
+
+unsafe fn pause(host: &mut Host) {
+    if !host.active { return }
+    host.active = false
+    tell_flag(&host.rt, host.display_link, c"setPaused:", true)
+    host.pointer.reset()
+    if host.state == .Running { host.callbacks.suspend(host.callbacks.context) }
+}
+
+unsafe fn finish(host: &mut Host) {
+    pause(&mut host)
+    was_running := host.state == .Running
+    host.state = .Finished
+    if was_running { host.callbacks.finish(host.callbacks.context) }
+}
+
+unsafe fn close_scene(host: &mut Host) {
+    finish(&mut host)
+    link := host.display_link
+    window := host.window
+    host.display_link = ptr(0)
+    host.window = ptr(0)
+    host.scene = ptr(0)
+    host.layer = ptr(0)
+    host.view = ptr(0)
+    if link != ptr(0) {
+        objc.tell(&host.rt, link, sel(&host.rt, c"invalidate"))
+        host.rt.release(link)
+    }
+    if window != ptr(0) {
+        tell_flag(&host.rt, window, c"setHidden:", true)
+        host.rt.release(window)
+    }
+}
+
+unsafe fn fail(host: &mut Host, move message: string) {
+    _ := sys.eprint("storm: " + message + "\n")
+    host.error = move message
+    finish(&mut host)
+}
+
+unsafe fn layout(host: &Host) -> gfx.FrameSize {
+    area := objc.bounds(&host.rt, host.view, host.rt.sel.bounds)
+    traits := objc.send(&host.rt, host.view, sel(&host.rt, c"traitCollection"))
+    scale := objc.decimal(&host.rt, traits, sel(&host.rt, c"displayScale"))
+    gfx.FrameSize { width: i32(area.size.width.round()), height: i32(area.size.height.round()), scale: f32(scale) }
+}
+
+unsafe fn tick(host: &mut Host, link: ptr) -> Result<bool, string> {
+    if !host.active || host.display_link != link || host.state == .Finished { return .Ok(true) }
+    size := layout(&host)
+    if size.width == 0 || size.height == 0 { return .Ok(true) }
+    resized := host.size.width != size.width || host.size.height != size.height || host.size.scale != size.scale
+    if host.state == .Pending {
+        host.callbacks.start(host.callbacks.context, host.layer, &size)?
+        host.state = .Running
+    }
+    if resized {
+        objc.tell_decimal(&host.rt, host.view, sel(&host.rt, c"setContentScaleFactor:"), f64(size.scale))
+        host.size = size
+    }
+    frame := gfx.Frame {
+        closed: false, width: size.width, height: size.height, scale: size.scale,
+        time: objc.decimal(&host.rt, link, sel(&host.rt, c"timestamp")), resized: resized,
+        input: host.pointer.take(),
+    }
+    host.callbacks.frame(host.callbacks.context, &frame)
+}
+
+unsafe fn make_link(rt: &objc.Runtime, scene: ptr, delegate: ptr) -> ptr {
+    selector := sel(rt, c"displayLinkWithTarget:selector:")
+    responds: extern fn(ptr, ptr, ptr) -> u8 = ffi_fn(rt.msgSend)
+    source := if responds(scene, rt.sel.responds_to_selector, selector) != 0 {
+        scene
+    } else {
+        objc.send(rt, scene, sel(rt, c"screen"))
+    }
+    make: extern fn(ptr, ptr, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+    make(source, selector, delegate, sel(rt, c"stormFrame:"))
+}
+
+unsafe fn pin_to_safe_area(rt: &objc.Runtime, container: ptr, view: ptr) {
+    objc.tell_to(rt, container, sel(rt, c"addSubview:"), view)
+    tell_flag(rt, view, c"setTranslatesAutoresizingMaskIntoConstraints:", false)
+    guide := objc.send(rt, container, sel(rt, c"safeAreaLayoutGuide"))
+    equal := sel(rt, c"constraintEqualToAnchor:")
+    for edge in [c"leadingAnchor", c"trailingAnchor", c"topAnchor", c"bottomAnchor"] {
+        anchor := sel(rt, edge)
+        constraint := objc.send_to(rt, objc.send(rt, view, anchor), equal, objc.send(rt, guide, anchor))
+        tell_flag(rt, constraint, c"setActive:", true)
+    }
+}
+
+unsafe fn prepare_scene(host: &mut Host, delegate: ptr, scene: ptr) -> Result<ptr, string> {
+    host.scene = scene
+    rt := &host.rt
+    window := objc.send_to(rt, objc.send(rt, class(rt, c"UIWindow"), rt.sel.alloc),
+        sel(rt, c"initWithWindowScene:"), scene)
+    if window == ptr(0) { return .Err("UIKit could not create a window") }
+    host.window = window
+    controller := objc.make(rt, class(rt, c"UIViewController"))
+    defer { rt.release(controller) }
+    container := objc.send(rt, controller, sel(rt, c"view"))
+    view := objc.make(rt, host.view_class)
+    defer { rt.release(view) }
+    layer := objc.send(rt, view, sel(rt, c"layer"))
+    if container == ptr(0) || view == ptr(0) || layer == ptr(0) { return .Err("UIKit could not create a game view") }
+    host.view = view
+    host.layer = layer
+    objc.set_srgb_colorspace(rt, layer)
+    black := objc.send(rt, class(rt, c"UIColor"), sel(rt, c"blackColor"))
+    objc.tell_to(rt, container, sel(rt, c"setBackgroundColor:"), black)
+    objc.tell_number(rt, window, sel(rt, c"setOverrideUserInterfaceStyle:"), u64(i32(InterfaceStyle.Dark)))
+    pin_to_safe_area(rt, container, view)
+    objc.tell_to(rt, window, sel(rt, c"setRootViewController:"), controller)
+
+    link := make_link(rt, scene, delegate)
+    if link == ptr(0) { return .Err("UIKit could not create a display link") }
+    mode := dl.symbol(rt.foundation, c_ptr(c"NSRunLoopCommonModes"))
+    if mode == ptr(0) { return .Err("Foundation is missing NSRunLoopCommonModes") }
+    host.display_link = objc.send(rt, link, rt.sel.retain)
+    tell_flag(rt, link, c"setPaused:", true)
+    run_loop := objc.send(rt, class(rt, c"NSRunLoop"), sel(rt, c"mainRunLoop"))
+    add: extern fn(ptr, ptr, ptr, ptr) = ffi_fn(rt.msgSend)
+    add(link, sel(rt, c"addToRunLoop:forMode:"), run_loop, load_ptr(mode))
+    host.state = .Pending
+    host.size = gfx.FrameSize { width: 0, height: 0, scale: 0.0 }
+    .Ok(window)
+}
+
+extern "C" fn connect_scene(delegate: ptr, method: ptr, scene: ptr, session: ptr, options: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        if host.scene != ptr(0) { return }
+        match prepare_scene(&mut host, delegate, scene) {
+            .Ok(window) => { objc.tell(&host.rt, window, sel(&host.rt, c"makeKeyAndVisible")) },
+            .Err(message) => { fail(&mut host, move message); close_scene(&mut host) },
+        }
+    }
+}
+
+extern "C" fn activate_scene(delegate: ptr, method: ptr, scene: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        if scene != host.scene || host.state == .Finished { return }
+        host.active = true
+        tell_flag(&host.rt, host.display_link, c"setPaused:", false)
+    }
+}
+
+extern "C" fn deactivate_scene(delegate: ptr, method: ptr, scene: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        if scene == host.scene { pause(&mut host) }
+    }
+}
+
+extern "C" fn disconnect_scene(delegate: ptr, method: ptr, scene: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        if scene == host.scene { close_scene(&mut host) }
+    }
+}
+
+extern "C" fn will_terminate(delegate: ptr, method: ptr, application: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        close_scene(ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap())
+    }
+}
+
+unsafe fn adopt_scene_protocol(host: &Host) -> Result<(), string> {
+    // UIKit requires protocol conformance when it instantiates the scene
+    // delegate. It has loaded its protocol metadata by this callback.
+    lib := host.libobjc
+    find: extern fn(ptr) -> ptr = ffi_fn(dl.symbol(lib, c_ptr(c"objc_getProtocol")))
+    add: extern fn(ptr, ptr) -> u8 = ffi_fn(dl.symbol(lib, c_ptr(c"class_addProtocol")))
+    conforms: extern fn(ptr, ptr) -> u8 = ffi_fn(dl.symbol(lib, c_ptr(c"class_conformsToProtocol")))
+    protocol := find(c_ptr(c"UIWindowSceneDelegate"))
+    if protocol == ptr(0) { return .Err("UIKit is missing the UIWindowSceneDelegate protocol") }
+    cls := host.scene_delegate_class
+    require(conforms(cls, protocol) != 0 || add(cls, protocol) != 0, "UIWindowSceneDelegate")
+}
+
+extern "C" fn configuration(delegate: ptr, method: ptr, application: ptr, session: ptr, options: ptr) -> ptr {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        rt := &host.rt
+        init: extern fn(ptr, ptr, ptr, ptr) -> ptr = ffi_fn(rt.msgSend)
+        config := init(objc.send(rt, class(rt, c"UISceneConfiguration"), rt.sel.alloc),
+            sel(rt, c"initWithName:sessionRole:"), ptr(0), objc.send(rt, session, sel(rt, c"role")))
+        keep := rt.autorelease(config)
+        match adopt_scene_protocol(&host) {
+            .Ok => { objc.tell_to(rt, config, sel(rt, c"setDelegateClass:"), host.scene_delegate_class) },
+            .Err(message) => { fail(&mut host, move message) },
+        }
+        keep
+    }
+}
+
+extern "C" fn scene_window(delegate: ptr, method: ptr) -> ptr {
+    unsafe {
+        owner: u8 = 0
+        ffi.from_ptr<Host>(current_host()).as_ref(&owner).unwrap().window
+    }
+}
+
+extern "C" fn layer_class(view: ptr, method: ptr) -> ptr {
+    unsafe {
+        owner: u8 = 0
+        host := ffi.from_ptr<Host>(current_host()).as_ref(&owner).unwrap()
+        class(&host.rt, c"CAMetalLayer")
+    }
+}
+
+extern "C" fn display_frame(delegate: ptr, method: ptr, link: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        match tick(&mut host, link) {
+            .Ok(true) => {},
+            .Ok(false) => { finish(&mut host) },
+            .Err(message) => { fail(&mut host, move message) },
+        }
+    }
+}
+
+extern "C" fn view_touches(view: ptr, method: ptr, touches: ptr, event: ptr) {
+    unsafe {
+        mut owner: u8 = 0
+        host := ffi.from_ptr_mut<Host>(current_host()).as_mut(&mut owner).unwrap()
+        if view != host.view || !host.active { return }
+        rt := &host.rt
+        phase := if method == sel(rt, c"touchesBegan:withEvent:") { TouchPhase.Began }
+            else if method == sel(rt, c"touchesMoved:withEvent:") { TouchPhase.Moved }
+            else if method == sel(rt, c"touchesEnded:withEvent:") { TouchPhase.Ended }
+            else { TouchPhase.Cancelled }
+        touch := if phase == .Began {
+            objc.send(rt, touches, sel(rt, c"anyObject"))
+        } else {
+            active := ptr(host.pointer.touch)
+            if active == ptr(0) { return }
+            contains: extern fn(ptr, ptr, ptr) -> u8 = ffi_fn(rt.msgSend)
+            if contains(touches, sel(rt, c"containsObject:"), active) == 0 { return }
+            active
+        }
+        point: extern fn(ptr, ptr, ptr) -> records.Point = ffi_fn(rt.msgSend)
+        where := point(touch, sel(rt, c"locationInView:"), view)
+        host.pointer.update(usize(touch), phase, f32(where.x), f32(where.y))
+    }
+}
+
+fn require(added: bool, name: string) -> Result<(), string> {
+    if added { return .Ok }
+    .Err("could not register UIKit " + name)
+}
+
+unsafe fn make_app_delegate(rt: &objc.Runtime, name: &ffi.CStr) -> Result<ptr, string> {
+    cls := objc.subclass(rt, class(rt, c"NSObject"), c_ptr(name))?
+    add_config: extern fn(ptr, ptr, extern fn(ptr, ptr, ptr, ptr, ptr) -> ptr, ptr) -> u8 = ffi_fn(rt.addMethod)
+    require(add_config(cls, sel(rt, c"application:configurationForConnectingSceneSession:options:"), configuration, c_ptr(c"@@:@@@")) != 0, "scene configuration")?
+    require(objc.add_method(rt, cls, sel(rt, c"applicationWillTerminate:"), will_terminate), "applicationWillTerminate:")?
+    objc.register_class(rt, cls)
+    .Ok(cls)
+}
+
+unsafe fn make_scene_delegate(rt: &objc.Runtime) -> Result<ptr, string> {
+    cls := objc.subclass(rt, class(rt, c"NSObject"), c_ptr(c"StormSceneDelegate"))?
+    add_connect: extern fn(ptr, ptr, extern fn(ptr, ptr, ptr, ptr, ptr), ptr) -> u8 = ffi_fn(rt.addMethod)
+    add_window: extern fn(ptr, ptr, extern fn(ptr, ptr) -> ptr, ptr) -> u8 = ffi_fn(rt.addMethod)
+    require(add_connect(cls, sel(rt, c"scene:willConnectToSession:options:"), connect_scene, c_ptr(c"v@:@@@")) != 0, "scene connection")?
+    require(add_window(cls, sel(rt, c"window"), scene_window, c_ptr(c"@@:")) != 0, "scene window")?
+    require(objc.add_method(rt, cls, sel(rt, c"sceneDidBecomeActive:"), activate_scene), "sceneDidBecomeActive:")?
+    require(objc.add_method(rt, cls, sel(rt, c"sceneWillResignActive:"), deactivate_scene), "sceneWillResignActive:")?
+    require(objc.add_method(rt, cls, sel(rt, c"sceneDidDisconnect:"), disconnect_scene), "sceneDidDisconnect:")?
+    require(objc.add_method(rt, cls, sel(rt, c"stormFrame:"), display_frame), "display link callback")?
+    objc.register_class(rt, cls)
+    .Ok(cls)
+}
+
+unsafe fn make_view(rt: &objc.Runtime, library: ptr) -> Result<ptr, string> {
+    cls := objc.subclass(rt, class(rt, c"UIView"), c_ptr(c"StormMetalView"))?
+    get_metaclass: extern fn(ptr) -> ptr = ffi_fn(dl.symbol(library, c_ptr(c"object_getClass")))
+    add_layer: extern fn(ptr, ptr, extern fn(ptr, ptr) -> ptr, ptr) -> u8 = ffi_fn(rt.addMethod)
+    require(add_layer(get_metaclass(cls), sel(rt, c"layerClass"), layer_class, c_ptr(c"#@:")) != 0, "layerClass")?
+    add_touch: extern fn(ptr, ptr, extern fn(ptr, ptr, ptr, ptr), ptr) -> u8 = ffi_fn(rt.addMethod)
+    for name in [c"touchesBegan:withEvent:", c"touchesMoved:withEvent:", c"touchesEnded:withEvent:", c"touchesCancelled:withEvent:"] {
+        require(add_touch(cls, sel(rt, name), view_touches, c_ptr(c"v@:@@")) != 0, objc.from_cstring(c_ptr(name)))?
+    }
+    objc.register_class(rt, cls)
+    .Ok(cls)
+}
+
+@link("c")
+extern "C" {
+    fn _NSGetArgc() -> ptr
+    fn _NSGetArgv() -> ptr
+}
+
+pub unsafe fn run(callbacks: Callbacks) -> Result<(), string> {
+    if current_host() != ptr(0) { return .Err("UIKit already has a Storm host") }
+    ui := dl.open(c_ptr(c"/System/Library/Frameworks/UIKit.framework/UIKit"), 2)
+    if ui == ptr(0) { return .Err("UIKit could not be loaded") }
+    main := dl.symbol(ui, c_ptr(c"UIApplicationMain"))
+    if main == ptr(0) { return .Err("UIKit is missing UIApplicationMain") }
+    rt := objc.load_metal()?
+    lib := dl.open(c_ptr(c"/usr/lib/libobjc.A.dylib"), 2)
+    if lib == ptr(0) { return .Err("the Objective-C runtime could not be loaded") }
+    defer { _ := dl.close(lib) }
+    name := c"StormApplicationDelegate"
+    _ := make_app_delegate(&rt, name)?
+    scene_delegate_class := make_scene_delegate(&rt)?
+    view_class := make_view(&rt, lib)?
+    mut host := Host {
+        callbacks: callbacks, rt: rt, libobjc: lib, view_class: view_class, scene_delegate_class: scene_delegate_class,
+        scene: ptr(0), window: ptr(0), view: ptr(0), layer: ptr(0), display_link: ptr(0), active: false,
+        state: .Pending, size: gfx.FrameSize { width: 0, height: 0, scale: 0.0 }, pointer: Pointer::new(), error: "",
+    }
+    store_ptr(host_slot(), addr(&mut host))
+    defer { store_ptr(host_slot(), ptr(0)) }
+    pool := rt.poolPush()
+    delegate_name := objc.nsstring(&rt, objc.from_cstring(c_ptr(name)))
+    call: extern fn(i32, ptr, ptr, ptr) -> i32 = ffi_fn(main)
+    argc := load_i32(_NSGetArgc())
+    exit := call(argc, load_ptr(_NSGetArgv()), ptr(0), delegate_name)
+    close_scene(&mut host)
+    rt.poolPop(pool)
+    if host.error != "" { return .Err(host.error) }
+    if exit != 0 { return .Err("UIApplicationMain returned " + exit.str()) }
+    .Ok
+}
