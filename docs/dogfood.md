@@ -1906,3 +1906,29 @@ fn main() -> i32 {
 
 UIKit-bindningarna formaterades för hand. Formaterarens lexer behöver
 behandla prefixet och strängen i `c"…"` som en token.
+
+**156. En tilldelning mellan heltalsarrayer når verifieraren med olika elementtyper.**
+När solmasken för ljusprober byggdes underkände `dunder check main.ddr`
+filen nedan på arm64-macOS med Dunder 1.0.0. Diagnosen vid `mask.words = visible`
+var `error[E9001]: mir_verify(refresh): Assign type mismatch: place 27 != rvalue 126`.
+
+```dunder
+const WORDS: i32 = 8
+struct Mask { words: [u32; WORDS] }
+
+fn refresh(mask: &mut Mask) {
+    mut visible := [0; WORDS]
+    visible[0] = visible[0].bit_or(u32(1))
+    mask.words = visible
+}
+
+fn main() -> i32 {
+    mut mask := Mask { words: [0; WORDS] }
+    refresh(&mut mask)
+    i32(mask.words[0])
+}
+```
+
+`mut visible: [u32; WORDS] = [0; WORDS]` gör att samma fil passerar
+typkontrollen. Kontrollera elementtyperna vid arraytilldelningen före
+kodgenerering så att en kvarstående typmismatch ger E3001 vid tilldelningen.
