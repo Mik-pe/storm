@@ -31,6 +31,7 @@ Klicka på **Animate light** i startscenens 3D-vy eller tryck **Q** för att
 låta lampan svepa över kalkstenssockeln. När ljusfläcken passerar under
 porslinsklotet får undersidan en turkos ton från stenen. **Pause light**
 stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
+[Jämför porslinet med och utan den andra studsen](docs/startscen-tvastudsljus.png)
 
 ### Styrning
 

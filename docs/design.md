@@ -395,29 +395,51 @@ siktprovet börjar fortfarande på mottagarytan.
 En ny volym eller ett ändrat studstal ger en komplett atlas på första
 bildrutan. Kamerarörelse återanvänder atlasen. Byten av ytmaterial,
 solfärg och solstyrka använder sparade strålträffar. En vriden sol
-kräver nya skuggprov. När geometri rör sig fördelas uppdateringen av
-proberna över flera bildrutor. En begärd skärmbild färdigställer fältet
-direkt. Ändringar efter att bildrutans hjälppass börjat kan slå igenom
-vid nästa förberedelse.
+kräver nya skuggprov. När geometri rör sig prövar motorn båda studsar
+och solskuggorna mot instansernas gamla och nya utsträckning. En strålväg
+kan återanvändas om träffen fortfarande gäller och ingen flyttad instans
+kan ha kommit emellan. Samma flyttar avgör vilka cellers triangellistor
+som behöver uppdateras.
 
-Med 400 prober kräver en studs ytterligare 16 bildrutor efter sista
-rörelsen. Två studsar kräver 222 med samma strålbudget. I båda fallen
-blir slutatlasen byteidentisk med en ny full beräkning.
+Vid två studsar kastar schemaläggaren ett glest rutnät av kamerastrålar.
+De träffade ytorna ger vikt åt proberna på ytornas framsidor. Prober som
+bidrar till bilden och vars tidigare ljusstarka strålvägar berörs av
+rörelsen kommer först. För en rörlig ljuskälla uppskattas förändringen
+i infallande ljus vid proben och vid ett urval av dess diffusa träffytor.
+Synliga föremål delar på de första uppdateringarna, så att exempelvis ett
+stort golv och en liten porslinsyta båda kan reagera. En del av arbetet
+går i turordning så att även skymda ytor får rätt ljus. Varje vald prob
+använder hela sitt strålunderlag. En begärd skärmbild färdigställer
+hela fältet direkt.
 
-I tvåkammarscenen med 34 272 ritade trianglar på Mikparchy tog
-CPU-förberedelsen av en rörlig vägg 147,1 ms i median på `5b8eda3`.
-Med instansträd och cellvis synlighet tog en studs 17,7 ms
-(p95 22,3 ms) och två studsar 23,3 ms (p95 27,2 ms). Varje jämförelse
-omfattade tre växlade serier med 31 rörelserutor. I Ljusschaktet med
-810 prober kräver två studsar 449 ytterligare bildrutor efter rörelse.
-På Apple M5 tog en färdig bildruta av det stilla tvåkammarsrummet med
-skuggor och FXAA i 1280 × 800 i median 0,93 ms med GI av och 1,71 ms
-med GI på. Varje mätbatch väntade in grafikenhetens sista bildruta.
+`dunder run tools/indirect-response/src/main.ddr` flyttar en lucka i
+Ljusschaktet och jämför varje renderad ruta med en full tvåstudsbild
+från samma kameraposition och objektläge. Provet mäter bildfelet på
+ett stillastående porslinsklot samt en kontroll i den andra kammaren.
+Det följer också en bana där luckan flyttas varje ruta. Slutbilden måste
+matcha den fulla beräkningen byte för byte åtta rutor i följd.
 
-`dunder run tools/bench-indirect.ddr -- --motion` mäter CPU-tiden när
-en vägg flyttas i det lilla rummet och bland 30 extra meshinstanser.
-`--motion-two` mäter två studsar. Efter ett nativebygge till
-`build/storm` körs bildproven med
+I Ljusschaktet med 810 prober gav två olika luckförflyttningar sin första
+synliga ändring i ruta 1 på både Apple M5 och Intel Iris Plus. Efter två
+rutor hade 49 respektive 56 procent av porslinets ursprungliga bildfel
+försvunnit. Båda nådde bestående 90 procent senast i ruta 5. På
+`54499e6` syntes den första ändringen i ruta 237 och båda nådde 90
+procent i ruta 329. Under en bana med 14 förflyttningar jämförs varje
+ruta med sin egen färdiga referens.
+
+I Studios startscen rör sig i stället själva lampan över kalkstenen. På
+Apple M5 vid 1280 × 800 hade porslinet fått 53–63 procent av sitt
+slutliga färgskifte i andra rutan. Över två långa flyttar och en kort
+nåddes bestående 90 procent i ruta 3–5. Med fem upprepningar per flytt
+var mediantiden till första GPU-färdiga ruta 6,3–7,8 ms och till
+90 procent 15–30 ms utan väntan på skärmuppdatering. Hela bilden
+matchade den kalla målbilden efter 23–25 rutor.
+
+`dunder run tools/bench-indirect.ddr -- --motion-two` mäter CPU-tiden när
+en vägg flyttas i ett rum med upp till 34 272 ritade trianglar.
+`--local-two` mäter återhämtningen i probfältet kring väggen och tiden
+tills hela atlasen är byteidentisk med en ny beräkning. Efter ett nativebygge
+till `build/storm` körs de statiska bildproven med
 `dunder run tools/check-indirect-lighting.ddr -- ./build/storm build/qa/lighting`.
 
 [Diffus ljustransport och sampling](https://pbr-book.org/4ed/Light_Transport_I_Surface_Reflection/Path_Tracing) ·
