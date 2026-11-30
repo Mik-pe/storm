@@ -192,12 +192,12 @@ fn record_overwrite<B: gfx.Device>(device: &mut B, work: &Workload) -> Result<()
     device.end_target()
 }
 
-fn attachment_draw<B: gfx.Device>(device: &B, work: &Workload) -> Result<gfx.RasterDraw, string> {
-    display := device.color_texture(work.target, 0)?
-    linear := device.color_texture(work.target, 1)?
-    require(device.color_texture(work.target, 2).is_err(), "an out-of-range color attachment was available")?
+fn attachment_draw<B: gfx.Device>(device: &B, target: gfx.RenderTarget, pipeline: gfx.RasterPipeline) -> Result<gfx.RasterDraw, string> {
+    display := device.color_texture(target, 0)?
+    linear := device.color_texture(target, 1)?
+    require(device.color_texture(target, 2).is_err(), "an out-of-range color attachment was available")?
     bindings := [gfx.bind_texture(1, display), gfx.bind_texture(8, linear)]
-    .Ok(gfx.RasterDraw { pipeline: work.copy, vertices: gfx.Buffer { id: 0 }, indices: .None,
+    .Ok(gfx.RasterDraw { pipeline: pipeline, vertices: gfx.Buffer { id: 0 }, indices: .None,
         first: 0, count: 3, bindings: move bindings })
 }
 
@@ -225,17 +225,58 @@ fn verify_storage<B: gfx.Device>(device: &mut B, storage: gfx.Buffer, dispatches
     .Ok
 }
 
+fn capture_targets<B: gfx.Device>(device: &mut B, draw: &gfx.RasterDraw) -> Result<i64, string> {
+    start(&mut device)?
+    device.begin_scene(false)?
+    device.draw_raster(draw)?
+    frame := device.end()?
+    pixels := device.read_capture()?
+    require(pixels.valid() && pixels.width == EDGE && pixels.height == EDGE, "target-only readback had the wrong extent")?
+    red: [i32; 3] = [255, 0, 0]
+    blue: [i32; 3] = [0, 0, 255]
+    expected_pixel(&pixels, 12, 32, &red, "the committed red attachment")?
+    expected_pixel(&pixels, 52, 32, &blue, "the committed blue attachment")?
+    .Ok(frame)
+}
+
+fn check_target_only<B: gfx.Device>(device: &mut B, copy: gfx.RasterPipeline) -> Result<(), string> {
+    desc := gfx.ColorTargetDesc { width: 16, height: 12, colors: encode_mixed() }
+    target := device.create_color_target(&desc)?
+    require(device.color_texture(target, 0).is_err(), "a new target was sampleable before recording")?
+    device.capture_next()?
+    start(&mut device)?
+    colors: [][f32; 4] = [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]
+    device.begin_color_target(target, &colors)?
+    device.end_target()?
+    committed := device.end()?
+    require(device.read_capture().is_err(), "target-only submission consumed screen capture")?
+    draw := attachment_draw(&device, target, copy)?
+    captured := capture_targets(&mut device, &draw)?
+    require(captured == committed + 1, "the next screen capture did not follow the offscreen submission")?
+
+    start(&mut device)?
+    green: [][f32; 4] = [[0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]
+    device.begin_color_target(target, &green)?
+    device.end_target()?
+    device.cancel_frame()?
+    device.capture_next()?
+    preserved := capture_targets(&mut device, &draw)?
+    require(preserved == captured + 1, "cancelled offscreen work advanced the frame count")?
+    device.release_target(target)
+}
+
 pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
     work := workload(&mut device)?
+    check_target_only(&mut device, work.copy)?
     record(&mut device, &work, true)?
-    _ := attachment_draw(&device, &work)?
+    _ := attachment_draw(&device, work.target, work.copy)?
     device.cancel_frame()?
     require(device.color_texture(work.target, 0).is_err() && device.color_texture(work.target, 1).is_err(),
         "cancelled render target writes were published")?
     verify_storage(&mut device, work.storage, 0)?
 
     record(&mut device, &work, false)?
-    same_frame := attachment_draw(&device, &work)?
+    same_frame := attachment_draw(&device, work.target, work.copy)?
     device.begin_scene(false)?
     device.draw_raster(&same_frame)?
     _ := device.end()?
@@ -254,6 +295,12 @@ pub fn check<B: gfx.Device>(device: &mut B) -> Result<(), string> {
 
     start(&mut device)?
     require(device.end().is_err(), "an empty frame was submitted")?
+    if device.features().shadows {
+        start(&mut device)?
+        device.shadow_begin()?
+        device.shadow_end()?
+        require(device.end().is_err(), "a shadow-only frame was submitted")?
+    }
 
     device.capture_next()?
     start(&mut device)?
