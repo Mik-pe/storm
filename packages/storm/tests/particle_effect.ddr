@@ -1,5 +1,6 @@
 capability filesystem
 
+import ..src.math
 import ..src.particles as sim
 import ..src.particles.effect
 import ..src.particles.effect.file
@@ -52,6 +53,13 @@ const FAN_OUT: string = ",{\"source\":\"flash\",\"event\":\"death\",\"target\":\
     assert(appearance.style.opacity.sample(0.5) == 0.5)
     color := appearance.style.color.sample(0.5)
     assert(color[0] == 3.0 && color[1] == 6.0 && color[2] == 12.0 && color[3] == 0.5)
+    particle := sim.Particle {
+        emitter: active.emitter("ion").unwrap(), position: math.vec3(2.0, 4.0, 6.0), previous_position: math.vec3(0.0, 2.0, 4.0),
+        velocity: math.vec3(1.0, 0.0, 0.0), age: 0.5 + f32(sim.TICK_SECONDS) * 0.5, lifetime: 1.0, variation: 0.5, birth_tick: 0,
+    }
+    sample := appearance.sample(&particle, 0.5)
+    assert(sample.position.x == 1.0 && sample.position.y == 3.0 && sample.position.z == 5.0)
+    assert((sample.age - 0.5).abs() < 0.0001 && sample.size == 0.25 && sample.tint[0] == 2.0)
     assert(asset.appearance("ion").unwrap().style.opacity.sample(0.5) == 0.5)
     assert(active.appearance(sim.EmitterId { index: -1 }).is_none())
     assert(active.appearance(sim.EmitterId { index: 1 }).is_none())
@@ -117,8 +125,108 @@ const FAN_OUT: string = ",{\"source\":\"flash\",\"event\":\"death\",\"target\":\
     defer { _ := fs.remove_all(directory.value) }
     filename := path.join(directory.value, "authored.storm.particles.json")
     assert(fs.write_private_text_atomic(filename, HEADER + "[" + PARENT + "]}").is_ok())
+    assert(file.read_source(filename).unwrap() == HEADER + "[" + PARENT + "]}")
     assert(file.load(filename).unwrap().name() == "Blixt")
     assert(fs.write_private_text_atomic(filename, HEADER + "[]}").is_ok())
     detail := file.load(filename).unwrap_err()
     assert(text.contains(detail, filename) && text.contains(detail, "emitters"))
+}
+
+@test fn particle_asset_timeline_repeats_authored_bursts_and_replays_with_the_same_seed() {
+    source := HEADER + "[{\"name\":\"dagg\"}],\"timeline\":{\"loop_ticks\":4,\"tracks\":[{\"emitter\":\"dagg\"," +
+    "\"position\":[[0,[0,0,0]],[2,[4,0,0]]]}],\"bursts\":[{\"tick\":3,\"emitter\":\"dagg\",\"count\":1}," +
+    "{\"tick\":1,\"emitter\":\"dagg\",\"count\":1}]}}"
+    asset := effect.decode(source).unwrap()
+    assert(asset.timeline().unwrap().loop_ticks().unwrap() == 4)
+    mut live := asset.instantiate(17).unwrap()
+    mut replay := asset.instantiate(17).unwrap()
+    for expected in [0, 1, 1, 2, 2, 3] {
+        assert(live.step())
+        assert(live.system().particles().len == expected)
+    }
+    assert(live.tick() == 6)
+    assert(replay.seek(17, 6))
+    samples := live.system().particles()
+    restored := replay.system().particles()
+    assert(restored.len == samples.len)
+    for i in 0..samples.len {
+        assert(samples[i].position.x == 2.0 && restored[i].position.x == 2.0)
+        assert(samples[i].variation == restored[i].variation)
+        assert(samples[i].birth_tick == restored[i].birth_tick)
+    }
+    live.reset(17)
+    assert(live.tick() == 0 && live.system().particles().len == 0)
+    assert(replay.tick() == 6 && replay.system().particles().len == 3)
+}
+
+@test fn particle_asset_timeline_interpolates_rates_and_supports_legacy_assets() {
+    emitters := HEADER + "[{\"name\":\"dimma\",\"spawn\":{\"rate\":60}}]"
+    source := emitters + ",\"timeline\":{\"tracks\":[{\"emitter\":\"dimma\",\"rate\":[[0,0],[2,2]]}]}}"
+    effect_asset := effect.decode(source).unwrap()
+    legacy_asset := effect.decode(emitters + "}").unwrap()
+    assert(legacy_asset.timeline().is_none())
+    mut timed := effect_asset.instantiate(43).unwrap()
+    mut legacy := legacy_asset.instantiate(43).unwrap()
+    for expected in [0, 1, 3, 5] {
+        assert(timed.step())
+        assert(timed.system().particles().len == expected)
+    }
+    assert(legacy.trigger_name(0).is_none())
+    assert(legacy.step())
+    assert(legacy.tick() == 1 && legacy.system().particles().len == 1)
+}
+
+@test fn particle_asset_timeline_binds_named_triggers_and_cursor_origin() {
+    source := HEADER + "[{\"name\":\"gron\"},{\"name\":\"gul\"}],\"timeline\":{\"triggers\":[" +
+    "{\"name\":\"tand\",\"emitter\":\"gul\",\"count\":1},{\"name\":\"tand\",\"emitter\":\"gron\",\"count\":2}," +
+    "{\"name\":\"sparka\",\"emitter\":\"gul\",\"count\":1}]}}"
+    asset := effect.decode(source).unwrap()
+    mut instance := asset.instantiate(13).unwrap()
+    assert(instance.trigger_name(0).unwrap() == "tand")
+    assert(instance.trigger_name(1).unwrap() == "sparka")
+    assert(instance.trigger_name(2).is_none())
+    assert(instance.trigger("saknas") == 0)
+    assert(instance.trigger_at("tand", math.vec3(1.0, 2.0, 3.0)) == 3)
+    assert(instance.trigger("sparka") == 1)
+    assert(instance.step())
+    particles := instance.system().particles()
+    assert(particles.len == 4)
+    mut targeted := 0
+    for particle in particles {
+        if particle.position.x == 1.0 {
+            assert(particle.position.y == 2.0 && particle.position.z == 3.0)
+            targeted += 1
+        } else {
+            assert(particle.emitter == instance.emitter("gul").unwrap() && particle.position.x == 0.0)
+        }
+    }
+    assert(targeted == 3)
+}
+
+@test fn particle_asset_rejects_invalid_timeline_entries_during_loading() {
+    emitters := HEADER + "[{\"name\":\"r\",\"spawn\":{\"rate\":60}}],\"timeline\":"
+    for value in [
+        "null",
+        "{\"loop_ticks\":0}",
+        "{\"loop_ticks\":1.0}",
+        "{\"loop_ticks\":2147483648}",
+        "{\"tracks\":{}}",
+        "{\"tracks\":[{\"emitter\":\"r\"}]}",
+        "{\"tracks\":[{\"emitter\":\"r\",\"position\":[[0,[0,1]]]}]}",
+        "{\"tracks\":[{\"emitter\":\"r\",\"rate\":[[0,1],[0,2]]}]}",
+        "{\"tracks\":[{\"emitter\":\"r\",\"rate\":[[2,1],[1,2]]}]}",
+        "{\"tracks\":[{\"emitter\":\"r\",\"rate\":[[0,-1]]}]}",
+        "{\"tracks\":[{\"emitter\":\"r\",\"rate\":[[0,1]]},{\"emitter\":\"r\",\"rate\":[[0,2]]}]}",
+        "{\"loop_ticks\":4,\"tracks\":[{\"emitter\":\"r\",\"rate\":[[4,1]]}]}",
+        "{\"loop_ticks\":4,\"bursts\":[{\"emitter\":\"r\",\"tick\":4,\"count\":1}]}",
+        "{\"bursts\":[{\"emitter\":\"r\",\"count\":1}]}",
+        "{\"bursts\":[{\"emitter\":\"r\",\"tick\":-1,\"count\":1}]}",
+        "{\"triggers\":[{\"name\":\"ping\",\"emitter\":\"r\",\"count\":0}]}",
+        "{\"triggers\":[{\"name\":\"ping\",\"emitter\":\"r\",\"count\":1},{\"name\":\"ping\",\"emitter\":\"r\",\"count\":2}]}",
+    ] {
+        detail := effect.decode(emitters + value + "}").unwrap_err()
+        assert(text.contains(detail, "timeline:"))
+    }
+    detail := effect.decode(emitters + "{\"tracks\":[{\"emitter\":\"s\",\"rate\":[[0,1]]}]}}").unwrap_err()
+    assert(text.contains(detail, "tracks[0]") && text.contains(detail, "unknown emitter 's'"))
 }

@@ -1,5 +1,6 @@
 import ..math
 import ..particles as sim
+import .effect.timeline
 import .render
 import std.json as json
 
@@ -19,6 +20,15 @@ pub struct Appearance {
 impl Appearance {
     pub fn radius(&self, variation: f32) -> f32 {
         self.radius_min + (self.radius_max - self.radius_min) * variation
+    }
+
+    pub fn sample(&self, particle: &sim.Particle, alpha: f32) -> render.Sample {
+        position := math.add(particle.previous_position, math.scale(math.sub(particle.position, particle.previous_position), alpha))
+        age := (particle.age - (1.0 - alpha) * f32(sim.TICK_SECONDS)) / particle.lifetime
+        render.Sample {
+            position: position, velocity: particle.velocity, age: age,
+            size: self.radius(particle.variation), tint: self.tint.clone(), spin: particle.variation * 6.2831853,
+        }
     }
 }
 
@@ -40,6 +50,7 @@ pub opaque struct Asset {
     limits: sim.Limits,
     emitters: []Emitter,
     links: []Link,
+    timeline: Option<timeline.Program>,
 }
 
 struct Binding {
@@ -51,11 +62,25 @@ struct Binding {
 pub opaque struct Instance {
     system: sim.System,
     bindings: []Binding,
+    program: timeline.Program,
+    player: timeline.Player,
 }
 
 impl Instance {
     pub fn system(&self) -> &sim.System from self { &self.system }
     pub fn system_mut(&mut self) -> &mut sim.System from self { &mut self.system }
+
+    pub fn step(&mut self) -> bool { self.player.step(&self.program, &mut self.system) }
+    pub fn advance(&mut self, elapsed: f64) -> i32 { self.player.advance(&self.program, &mut self.system, elapsed) }
+    pub fn tick(&self) -> i64 { self.player.tick() }
+    pub fn alpha(&self) -> f32 { self.player.alpha() }
+    pub fn reset(&mut self, seed: u32) { self.player.reset(&mut self.system, seed) }
+    pub fn seek(&mut self, seed: u32, tick: i32) -> bool { self.player.seek(&self.program, &mut self.system, seed, tick) }
+    pub fn trigger_name(&self, index: i32) -> Option<string> { self.program.trigger_name(index) }
+    pub fn trigger(&mut self, name: string) -> i32 { self.player.trigger(&self.program, &mut self.system, name) }
+    pub fn trigger_at(&mut self, name: string, position: math.Vec3) -> i32 {
+        self.player.trigger_at(&self.program, &mut self.system, name, position)
+    }
 
     pub fn emitter(&self, name: string) -> Option<sim.EmitterId> {
         for binding in &self.bindings {
@@ -72,6 +97,13 @@ impl Instance {
 
 impl Asset {
     pub fn name(&self) -> string { self.name.clone() }
+
+    pub fn timeline(&self) -> Option < &timeline.Program > from self {
+        match &self.timeline {
+            .Some(program) => .Some(program),
+            .None => .None,
+        }
+    }
 
     pub fn appearance(&self, name: string) -> Option<Appearance> {
         match index_of(&self.emitters, name) {
@@ -95,7 +127,11 @@ impl Asset {
                 return .Err("could not install event link from '" + from.name + "' to '" + to.name + "'")
             }
         }
-        .Ok(Instance { system: move system, bindings: move bindings })
+        program := match self.timeline() {
+            .Some(value) => value.clone(),
+            .None => timeline.Program::empty(),
+        }
+        .Ok(Instance { system: move system, bindings: move bindings, program: move program, player: timeline.Player::new() })
     }
 }
 
@@ -126,12 +162,16 @@ fn name_at(doc: &json.Doc, node: i32, key: string) -> Result<string, string> {
     .Ok(name)
 }
 
+fn integer_at(doc: &json.Doc, node: i32, label: string) -> Result<i32, string> {
+    value := doc.as_i64(node).unwrap_or(-1)
+    if value < 0 || value > 2147483647 { return .Err(label + " requires a nonnegative integer") }
+    .Ok(i32(value))
+}
+
 fn integer(doc: &json.Doc, node: i32, key: string, fallback: i32) -> Result<i32, string> {
     entry := doc.field(node, key)
     if entry < 0 { return .Ok(fallback) }
-    value := doc.as_i64(entry).unwrap_or(-1)
-    if value < 0 || value > 2147483647 { return .Err(key + " requires a nonnegative integer") }
-    .Ok(i32(value))
+    integer_at(doc, entry, key)
 }
 
 fn scalar(doc: &json.Doc, node: i32, label: string) -> Result<f32, string> {
@@ -153,11 +193,15 @@ fn array_size(doc: &json.Doc, node: i32, size: i32, label: string) -> Result<(),
     .Ok
 }
 
+fn vector_at(doc: &json.Doc, node: i32, label: string) -> Result<math.Vec3, string> {
+    array_size(doc, node, 3, label)?
+    .Ok(math.vec3(scalar(doc, doc.at(node, 0), label)?, scalar(doc, doc.at(node, 1), label)?, scalar(doc, doc.at(node, 2), label)?))
+}
+
 fn vector(doc: &json.Doc, node: i32, key: string, fallback: math.Vec3) -> Result<math.Vec3, string> {
     entry := doc.field(node, key)
     if entry < 0 { return .Ok(fallback) }
-    array_size(doc, entry, 3, key)?
-    .Ok(math.vec3(scalar(doc, doc.at(entry, 0), key)?, scalar(doc, doc.at(entry, 1), key)?, scalar(doc, doc.at(entry, 2), key)?))
+    vector_at(doc, entry, key)
 }
 
 fn color_at(doc: &json.Doc, node: i32, key: string) -> Result < [f32; 4], string > {
@@ -368,6 +412,104 @@ fn read_link(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<Link, st
     })
 }
 
+fn optional_array(doc: &json.Doc, node: i32, key: string) -> Result<i32, string> {
+    entry := doc.field(node, key)
+    if entry >= 0 && doc.kind(entry) != .Array { return .Err(key + " requires an array") }
+    .Ok(entry)
+}
+
+fn position_keys(doc: &json.Doc, node: i32) -> Result<[]timeline.PositionKey, string> {
+    mut keys: []timeline.PositionKey = []
+    mut children := doc.children(node)
+    while true {
+        entry := match children.next() { .Some(value) => value, .None => { break } }
+        label := "position[" + keys.len.str() + "]"
+        array_size(doc, entry, 2, label)?
+        keys.push(timeline.PositionKey {
+            tick: integer_at(doc, doc.at(entry, 0), label + " tick")?,
+            value: vector_at(doc, doc.at(entry, 1), label + " vector")?,
+        })
+    }
+    .Ok(keys)
+}
+
+fn rate_keys(doc: &json.Doc, node: i32) -> Result<[]timeline.RateKey, string> {
+    mut keys: []timeline.RateKey = []
+    mut children := doc.children(node)
+    while true {
+        entry := match children.next() { .Some(value) => value, .None => { break } }
+        label := "rate[" + keys.len.str() + "]"
+        array_size(doc, entry, 2, label)?
+        keys.push(timeline.RateKey {
+            tick: integer_at(doc, doc.at(entry, 0), label + " tick")?,
+            value: scalar(doc, doc.at(entry, 1), label + " multiplier")?,
+        })
+    }
+    .Ok(keys)
+}
+
+fn read_track(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<timeline.Track, string> {
+    fields(doc, node, ["emitter", "position", "rate"])?
+    .Ok(timeline.Track {
+        emitter: sim.EmitterId { index: endpoint(doc, node, "emitter", emitters)? },
+        position: position_keys(doc, optional_array(doc, node, "position")?)?,
+        rate: rate_keys(doc, optional_array(doc, node, "rate")?)?,
+    })
+}
+
+fn read_burst(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<timeline.Burst, string> {
+    fields(doc, node, ["emitter", "tick", "count"])?
+    .Ok(timeline.Burst {
+        emitter: sim.EmitterId { index: endpoint(doc, node, "emitter", emitters)? },
+        tick: integer_at(doc, doc.field(node, "tick"), "tick")?,
+        count: integer_at(doc, doc.field(node, "count"), "count")?,
+    })
+}
+
+fn read_trigger(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<timeline.Trigger, string> {
+    fields(doc, node, ["name", "emitter", "count"])?
+    .Ok(timeline.Trigger {
+        name: name_at(doc, node, "name")?,
+        emitter: sim.EmitterId { index: endpoint(doc, node, "emitter", emitters)? },
+        count: integer_at(doc, doc.field(node, "count"), "count")?,
+    })
+}
+
+fn read_timeline(doc: &json.Doc, node: i32, emitters: &[]Emitter) -> Result<timeline.Program, string> {
+    fields(doc, node, ["loop_ticks", "tracks", "bursts", "triggers"])?
+    loop_field := doc.field(node, "loop_ticks")
+    loop_ticks := if loop_field < 0 { .None } else { .Some(integer_at(doc, loop_field, "loop_ticks")?) }
+
+    mut tracks: []timeline.Track = []
+    mut track_nodes := doc.children(optional_array(doc, node, "tracks")?)
+    while true {
+        entry := match track_nodes.next() { .Some(value) => value, .None => { break } }
+        match read_track(doc, entry, emitters) {
+            .Ok(value) => { tracks.push(move value) },
+            .Err(error) => { return .Err("tracks[" + tracks.len.str() + "]: " + error) },
+        }
+    }
+    mut bursts: []timeline.Burst = []
+    mut burst_nodes := doc.children(optional_array(doc, node, "bursts")?)
+    while true {
+        entry := match burst_nodes.next() { .Some(value) => value, .None => { break } }
+        match read_burst(doc, entry, emitters) {
+            .Ok(value) => { bursts.push(value) },
+            .Err(error) => { return .Err("bursts[" + bursts.len.str() + "]: " + error) },
+        }
+    }
+    mut triggers: []timeline.Trigger = []
+    mut trigger_nodes := doc.children(optional_array(doc, node, "triggers")?)
+    while true {
+        entry := match trigger_nodes.next() { .Some(value) => value, .None => { break } }
+        match read_trigger(doc, entry, emitters) {
+            .Ok(value) => { triggers.push(move value) },
+            .Err(error) => { return .Err("triggers[" + triggers.len.str() + "]: " + error) },
+        }
+    }
+    timeline.Program::new(emitters.len, loop_ticks, move tracks, move bursts, move triggers)
+}
+
 pub fn decode(source: string) -> Result<Asset, string> {
     if source.len > MAX_BYTES { return .Err("particle effect exceeds 1 MiB") }
     doc := match json.Doc::parse(source) {
@@ -375,7 +517,7 @@ pub fn decode(source: string) -> Result<Asset, string> {
         .Err(error) => { return .Err(error.str()) },
     }
     root := doc.root
-    fields(&doc, root, ["format", "version", "name", "limits", "emitters", "links"])?
+    fields(&doc, root, ["format", "version", "name", "limits", "emitters", "links", "timeline"])?
     if doc.get_str(root, "format").unwrap_or_default() != FORMAT { return .Err("expected format '" + FORMAT + "'") }
     if doc.get_i64(root, "version").unwrap_or(0) != VERSION { return .Err("unsupported Storm particle effect version") }
     name := name_at(&doc, root, "name")?
@@ -417,5 +559,12 @@ pub fn decode(source: string) -> Result<Asset, string> {
         }
         links.push(link)
     }
-    .Ok(Asset { name: move name, limits: limits, emitters: move emitters, links: move links })
+    timeline_node := doc.field(root, "timeline")
+    program: Option<timeline.Program> = if timeline_node < 0 { .None } else {
+        match read_timeline(&doc, timeline_node, &emitters) {
+            .Ok(value) => .Some(move value),
+            .Err(error) => { return .Err("timeline: " + error) },
+        }
+    }
+    .Ok(Asset { name: move name, limits: limits, emitters: move emitters, links: move links, timeline: move program })
 }
