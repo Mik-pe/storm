@@ -39,6 +39,18 @@ raden direkt. Rad 0 används för fel som gäller hela filen.
 {"ok":false,"source":"min-lat.stormscore","line":9,"message":"section 'vers', bass has 7 steps; expected 8"}
 ```
 
+### Spela en färdig loop för en dungeon
+
+*Mimikpanik* går i 168 BPM. En pulsvåg spelar motivet, basen svarar och
+ett kort halvtaktsparti leder tillbaka till jakten. Spelet kan slå upp
+`bank.music("mimikpanik")` och starta låten med `bank.background`.
+Följande kommando från reporoten exporterar ett helt varv.
+[Partituret till Mimikpanik](examples/mimikpanik.stormscore)
+
+```sh
+dunder run packages/storm-audio/tools/score.ddr -- packages/storm-audio/examples/mimikpanik.stormscore mimikpanik mimikpanik.wav
+```
+
 ### Bygg ett arrangemang
 
 ```text
@@ -115,8 +127,9 @@ fjärdedelar per minut. Vid 120 BPM och fyra steg per slag varar ett steg 125 ms
 | `\|` | Visuell taktindelning mellan celler. |
 | `# kommentar` | Kommentar från tecknet till radslutet, när det börjar ett eget ord. |
 
-De sex instrumenten är `pluck` (knäppt sträng), `bell` (klocka), `bass`,
-`pad` (mjuk ackordklang), `drum` (dämpat slag med fallande tonhöjd) och
+Instrumenten är `pluck` (knäppt sträng), `bell` (klocka), `bass`,
+`pad` (mjuk ackordklang), `pulse` (chipklang med 25 procents pulsbredd),
+`drum` (dämpat slag med fallande tonhöjd) och
 `brush` (kort, brusigt anslag). Kombinera gärna ett lågt `drum` med ett svagt
 `brush` för en fotisättning. Variera not, volym och stereobalans mellan stegen.
 En kort stigande fras passar en belöning. Lägg till bas och ackord om en större
