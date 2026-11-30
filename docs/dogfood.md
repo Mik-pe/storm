@@ -1605,6 +1605,11 @@ fn main() -> i32 {
 
 `dunder check minimal.ddr` går grönt. `dunder run minimal.ddr` avslutas med 139. `for mesh in &rows(&meshes)` kraschar också. `borrowed := rows(&meshes)` före `for mesh in borrowed` går grönt, liksom indexerad läsning från det namngivna lånet. Dunder bör bevara det returnerade lånets livstid och undvika att flytta eller frigöra element som ägs av den lånade arrayen när källan till loopen är ett anrop.
 
+Samma fel återkom i Jonstorm med två nivåer av arrayer. Första bilden med
+`for coil in show.ribbons()` ritades. Vid nästa simuleringstick läste
+`wind_coil` den frigjorda inre arrayens längd och processen avslutades med
+139. Provet som nu växlar mellan ritning och simulering täcker båda stegen.
+
 **141. Literalargument typas fel i ett generiskt trait-anrop.** Dunder 1.0.0 på arm64-macOS ger `error[E9001]: mir_verify(generic<30=24>): Call arg 1 type mismatch (instantiated at call site)` och samma diagnostik för argument 3.
 
 ```dunder

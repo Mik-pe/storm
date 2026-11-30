@@ -1,0 +1,249 @@
+import gfx
+import std.math as _
+import storm.app
+import storm.input
+import storm.math as m
+import storm.particles.field
+import storm.particles.render as particles
+import storm.scene
+import storm.text
+import storm.time
+import storm.ui
+import .options
+import .show
+
+const TITLE: string = "JONSTORM"
+const MOUSE: string = "Styr med pekaren"
+const PULSE: string = "Klick eller mellanslag ger en puls"
+const PAUSE: string = "T pausa   ·   R börja om"
+const RESUME: string = "T fortsätt   ·   R börja om"
+const ZERO: m.Vec3 = m.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub struct Project {
+    world: scene.Graph, show: show.Show, batch: particles.Renderer, halo: particles.Style,
+    dust: Option<field.Field>, last_dust_time: f32, reset_dust: bool, dust_pulse: u64,
+    visual_time: f32, focus: m.Vec3, target: Option<m.Vec3>, pointer_awake: bool,
+    seed: u32, start_tick: i32, start_burst: bool, clean: bool,
+}
+
+pub fn new(cfg: &options.Options) -> Result<Project, string> {
+    mut active := show.new(cfg.seed, cfg.effect.clone())?
+    active.reset(cfg.seed, cfg.tick, cfg.burst)
+    .Ok(Project {
+        world: scene.Graph::new(), show: move active, batch: particles.Renderer::new(),
+        halo: particles.Style::glow(), dust: .None, last_dust_time: 0.0, reset_dust: true, dust_pulse: 0,
+        visual_time: 0.0, focus: ZERO, target: .None, pointer_awake: false, seed: cfg.seed,
+        start_tick: cfg.tick, start_burst: cfg.burst, clean: cfg.clean
+    })
+}
+
+fn camera_at(seconds: f32) -> input.Camera {
+    eye := m.vec3(0.40 * (seconds * 0.26).sin(), 0.43 + 0.34 * (seconds * 0.23).sin(), 10.9)
+    mut camera := input.Camera::new(eye)
+    camera.yaw = (0.22 - eye.x) / eye.z
+    camera.pitch = (0.42 - eye.y) / eye.z
+    camera.fov = 0.74
+    camera
+}
+
+fn fit(aspect: f32) -> f32 { if aspect < 1.36 { aspect / 1.36 } else { 1.0 } }
+
+fn pointer_at(camera: &input.Camera, width: f32, height: f32, mouse: &gfx.Mouse) -> m.Vec3 {
+    // Intersect the pointer ray with the middle plane of the storm.
+    aspect := width / height
+    lens := (camera.fov * 0.5).tan() / fit(aspect)
+    sx := (2.0 * mouse.x / width - 1.0) * aspect * lens
+    sy := (1.0 - 2.0 * mouse.y / height) * lens
+    forward := camera.forward()
+    right := camera.right()
+    up := m.cross(right, forward)
+    ray := m.add(forward, m.add(m.scale(right, sx), m.scale(up, sy)))
+    at := m.add(camera.position, m.scale(ray, -camera.position.z / ray.z))
+    m.vec3(at.x, at.y, 0.0)
+}
+
+fn sky() -> gfx.Sky {
+    mut sky := gfx.no_sky()
+    sky.zenith = [0.006, 0.003, 0.022, 1.0]
+    sky.horizon = [0.004, 0.006, 0.019, 0.52]
+    sky
+}
+
+impl app.Project for Project {
+    fn graph(&self) -> &scene.Graph from self { &self.world }
+
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        if keys.hit(.Escape) { return app.Commands::from_action(.Quit) }
+        if keys.hit(.R) { return app.Commands::from_action(.Restart) }
+        if keys.hit(.T) { return app.Commands::from_action(.TogglePause) }
+        app.Commands::from_action(move action)
+    }
+
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        mouse := &frame.input.mouse
+        self.pointer_awake = self.pointer_awake || mouse.dx != 0.0 || mouse.dy != 0.0 || frame.input.button_hit(.Left)
+        width := f32(frame.width)
+        height := f32(frame.height)
+        inside := mouse.x >= 0.0 && mouse.x < width && mouse.y >= 0.0 && mouse.y < height
+        self.target = if self.pointer_awake && inside {
+            .Some(pointer_at(&camera_at(self.visual_time), width, height, mouse))
+        } else { .None }
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        self.show.step(self.target, keys.hit(.Space) || keys.button_hit(.Left))
+    }
+
+    fn restart(&mut self) {
+        self.show.reset(self.seed, self.start_tick, self.start_burst)
+        self.pointer_awake = false
+        self.target = .None
+        self.reset_dust = true
+        self.dust_pulse = 0
+    }
+
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        seconds := self.show.time(alpha)
+        self.visual_time = seconds
+        self.focus = self.show.focus(alpha)
+        camera := camera_at(seconds)
+        view := particles.Camera::from_view(&camera)
+        aspect := f32(frame.width) / f32(frame.height)
+        zoom := fit(aspect)
+        projection := camera.framed_projection(aspect, [zoom, zoom], [0.0, 0.0])
+        self.batch.clear()
+        coils := self.show.ribbons()
+        for i in 0..coils.len {
+            for j in 0..coils[i].len {
+                ribbon := &coils[i][j]
+                self.batch.push_trail(&view, &ribbon.history, &ribbon.look)
+            }
+        }
+        for p in self.show.samples() {
+            look := match self.show.appearance(p.emitter) {
+                .Some(appearance) => appearance,
+                .None => { continue },
+            }
+            position := m.add(p.previous_position, m.scale(m.sub(p.position, p.previous_position), alpha))
+            age := (p.age - (1.0 - alpha) * f32(time.TICK_SECONDS)) / p.lifetime
+            sample := particles.Sample {
+                position: position, velocity: p.velocity, age: age,
+                size: look.radius(p.variation), tint: look.tint.clone(), spin: p.variation * 6.2831853
+            }
+            _ := self.batch.push(&view, &sample, &look.style)
+            if self.show.has_halo(p.emitter, p.variation) {
+                halo := particles.Sample {
+                    position: position, velocity: ZERO, age: age, size: sample.size * 5.2,
+                    tint: [1.15, 0.82, 0.96, 0.24], spin: 0.0
+                }
+                _ := self.batch.push(&view, &halo, &self.halo)
+            }
+        }
+
+        mut output := app.Output::new(&camera, aspect, sky())
+        output.view.projection = projection.forward
+        output.view.inverse_projection = projection.inverse
+        output.finish = gfx.PostProcess { antialias: true, strength: 0.23 }
+        move output
+    }
+
+    fn hud(&self) -> app.Hud { if self.clean { .Hidden } else { .Text } }
+
+    fn labels(&self) -> []string { [TITLE, MOUSE, PULSE, PAUSE, RESUME] }
+
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        white := ui.Color { r: 0.82, g: 0.91, b: 0.99, a: 0.94 }
+        pale := ui.Color { r: 0.58, g: 0.68, b: 0.81, a: 0.90 }
+        edge: f32 = if frame.width >= 620.0 { 30.0 } else { 16.0 }
+        canvas.text(atlas, TITLE, edge, edge - 5.0, 0.90, &white)
+        hint := if frame.paused { RESUME } else { PAUSE }
+        base := frame.height - edge - 12.0
+        if frame.width >= 620.0 {
+            canvas.text(atlas, MOUSE + "   ·   " + PULSE, edge, base, 0.63, &pale)
+            right := frame.width - edge - ui.Canvas::text_width(atlas, hint, 0.63)
+            canvas.text(atlas, hint, right, base, 0.63, &pale)
+        } else {
+            canvas.text(atlas, MOUSE, edge, base - 28.0, 0.63, &pale)
+            canvas.text(atlas, PULSE, edge, base - 14.0, 0.63, &pale)
+            canvas.text(atlas, hint, edge, base, 0.63, &pale)
+        }
+        .Idle
+    }
+}
+
+fn setup<B: gfx.Device>(project: &mut Project, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    project.batch.prepare(&mut device)?
+    if device.supports_pipelines() {
+        project.reset_dust = true
+        project.dust = .Some(field.create(&mut device, &field.Desc {
+            count: 32768,
+            seed: project.seed, center: m.vec3(0.0, 0.0, -0.85), extent: m.vec3(8.2, 5.0, 6.5)
+        })?)
+    }
+    .Ok
+}
+
+fn release<B: gfx.Device>(project: &mut Project, device: &mut B) {
+    project.batch.release(&mut device)
+    match replace(&mut project.dust, .None) {
+        .Some(dust) => { _ := dust.release(&mut device) },
+        .None => {},
+    }
+}
+
+fn bytes(project: &Project, size: &gfx.FrameSize, output: &app.Output) -> u64 { project.batch.mesh_bytes() }
+
+fn prepare<B: gfx.Device>(project: &mut Project, device: &mut B, size: &gfx.FrameSize, output: &app.Output) -> Result<(), string> {
+    match &mut project.dust {
+        .Some(dust) => {
+            pulse: f32 = if project.reset_dust { project.show.recent_pulse() }
+            else if project.show.pulse.number != project.dust_pulse { project.show.pulse.strength }
+            else { 0.0 }
+            elapsed: f32 = if project.reset_dust || project.visual_time <= project.last_dust_time { 0.0 }
+            else { project.visual_time - project.last_dust_time }
+            step := field.Step {
+                dt: elapsed, time: project.visual_time,
+                attractor: if pulse > 0.0 { project.show.pulse.position } else { project.focus },
+                axis: show.AXIS, attraction: 1.15, swirl: 1.40, burst: pulse, reset: project.reset_dust
+            }
+            view := field.View {
+                projection: output.view.projection, aspect: f32(size.width) / f32(size.height),
+                radius: 0.012, color: [0.17, 0.35, 0.88, 0.095]
+            }
+            dust.prepare(&mut device, &step, &view)?
+        },
+        .None => {},
+    }
+    .Ok
+}
+
+fn simulate<B: gfx.Device>(project: &mut Project, device: &mut B, size: &gfx.FrameSize, output: &app.Output) -> Result<(), string> {
+    match &project.dust {
+        .Some(dust) => {
+            dust.simulate(&mut device)?
+            project.last_dust_time = project.visual_time
+            project.reset_dust = false
+            project.dust_pulse = project.show.pulse.number
+        },
+        .None => {},
+    }
+    .Ok
+}
+
+fn record<B: gfx.Device>(project: &mut Project, device: &mut B, size: &gfx.FrameSize, output: &app.Output) -> Result<(), string> {
+    match &project.dust {
+        .Some(dust) => { dust.draw(&mut device)? },
+        .None => {},
+    }
+    project.batch.draw(&mut device, &output.view.projection)
+}
+
+pub fn lifecycle<B: gfx.Device>() -> app.ProjectLifecycle<B, Project> {
+    app.ProjectLifecycle<B, Project> {
+        setup: .Some(setup < B >), switch_scene: .None, release: .Some(release < B >),
+        render: .Some(app.ProjectRender<B, Project> {
+            mesh_bytes: .Some(bytes), prepare: .Some(prepare < B >),
+            auxiliary: .Some(simulate < B >), primary: .Some(record < B >)
+        }),
+    }
+}

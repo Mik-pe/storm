@@ -1,0 +1,213 @@
+import std.math as _
+import storm.math as m
+import storm.particles
+import storm.particles.effect
+import storm.particles.effect.file as effect_file
+import storm.particles.render
+import storm.particles.trail
+import storm.time
+
+const ASSET: string = @embed_file("effects/jonstorm.storm.particles.json")
+const ZERO: m.Vec3 = m.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+const DISK_X: m.Vec3 = m.Vec3 { x: 0.912, y: 0.409, z: 0.0 }
+const DISK_Y: m.Vec3 = m.Vec3 { x: -0.254, y: 0.566, z: 0.784 }
+pub const AXIS: m.Vec3 = m.Vec3 { x: 0.321, y: -0.715, z: 0.62 }
+
+struct Emitters {
+    ion: particles.EmitterId, arc: particles.EmitterId, filament: particles.EmitterId,
+    haze: particles.EmitterId, veil: particles.EmitterId, flares: particles.EmitterId, embers: particles.EmitterId,
+    shock: particles.EmitterId,
+}
+
+impl Emitters {
+    fn from_instance(instance: &effect.Instance) -> Result<Self, string> {
+        .Ok(Self {
+            ion: find(instance, "ion")?, arc: find(instance, "arc")?, filament: find(instance, "filament")?,
+            haze: find(instance, "haze")?, veil: find(instance, "veil")?, flares: find(instance, "flares")?,
+            embers: find(instance, "embers")?, shock: find(instance, "shock")?,
+        })
+    }
+}
+
+fn find(instance: &effect.Instance, name: string) -> Result<particles.EmitterId, string> {
+    match instance.emitter(name) {
+        .Some(id) => .Ok(id),
+        .None => .Err("Jonstorm saknar sändaren " + name),
+    }
+}
+
+pub struct Ribbon { history: trail.Trail, look: render.TrailStyle, phase: f32, separation: f32 }
+
+fn strand(radius: f32, phase: f32, separation: f32, lifetime: f32,
+    head: [f32; 4], body: [f32; 4], tail: [f32; 4]) -> Result<Ribbon, string> {
+    mut look := render.TrailStyle::glow(radius, head.clone())
+    look.color = render.Gradient::new([
+        render.ColorKey { time: 0.0, color: head },
+        render.ColorKey { time: 0.28, color: body },
+        render.ColorKey { time: 1.0, color: tail },
+        ])?
+    look.size = render.Curve::new([
+        render.Key { time: 0.0, value: 0.37 }, render.Key { time: 0.14, value: 1.0 },
+        render.Key { time: 0.58, value: 0.82 }, render.Key { time: 1.0, value: 0.21 },
+        ])?
+    look.opacity = render.Curve::new([
+        render.Key { time: 0.0, value: 0.74 }, render.Key { time: 0.28, value: 0.70 },
+        render.Key { time: 0.72, value: 0.31 }, render.Key { time: 1.0, value: 0.0 },
+        ])?
+    .Ok(Ribbon {
+        history: trail.Trail::new(trail.Settings { capacity: 228, spacing: 0.057, lifetime: lifetime })?,
+        look: move look, phase: phase, separation: separation
+    })
+}
+
+fn coils() -> Result < [[Ribbon; 3]; 2], string > {
+    .Ok([
+        [
+            strand(0.082, 0.1, 0.095, 1.52, [0.70, 2.5, 3.3, 0.9], [0.041, 0.82, 1.82, 0.77], [0.11, 0.10, 1.18, 0.35])?,
+            strand(0.048, 2.2, 0.205, 1.96, [0.23, 2.05, 1.72, 0.83], [0.022, 0.91, 1.25, 0.66], [0.034, 0.41, 0.98, 0.24])?,
+            strand(0.052, 4.3, 0.162, 1.74, [0.24, 1.42, 2.42, 0.84], [0.13, 0.35, 1.60, 0.72], [0.24, 0.046, 0.83, 0.35])?,
+        ],
+        [
+            strand(0.077, 0.4, 0.084, 1.45, [2.24, 0.68, 2.72, 0.87], [0.71, 0.063, 1.69, 0.74], [0.57, 0.044, 0.82, 0.27])?,
+            strand(0.052, 2.3, 0.149, 1.68, [2.44, 0.58, 2.18, 0.70], [1.08, 0.069, 1.20, 0.60], [0.62, 0.037, 0.53, 0.28])?,
+            strand(0.047, 4.6, 0.214, 2.07, [0.68, 0.46, 2.18, 0.86], [0.34, 0.16, 1.55, 0.62], [0.17, 0.077, 0.73, 0.26])?,
+        ],
+        ])
+}
+
+fn wind_coil(coil: &mut [Ribbon; 3], center: m.Vec3, position: m.Vec3, seconds: f32) {
+    radial := m.normalize(m.sub(position, center))
+    for i in 0..coil.len {
+        twist := seconds * 7.8 + coil[i].phase + (seconds * 3.8).sin() * 0.48
+        drift := m.scale(m.add(m.scale(AXIS, twist.sin()), m.scale(radial, twist.cos())), coil[i].separation)
+        coil[i].history.advance(m.add(position, drift), f32(time.TICK_SECONDS))
+    }
+}
+
+pub struct Pulse { number: u64, strength: f32, tick: i32, position: m.Vec3 }
+
+pub struct Show {
+    instance: effect.Instance, emitters: Emitters,
+    tick: i32, center: m.Vec3, previous_center: m.Vec3, pulse: Pulse, coils: [[Ribbon; 3]; 2],
+}
+
+pub fn new(seed: u32, path: string) -> Result<Show, string> {
+    asset := if path.len == 0 { effect.decode(ASSET)? } else { effect_file.load(path)? }
+    instance := asset.instantiate(seed)?
+    emitters := Emitters::from_instance(&instance)?
+    .Ok(Show {
+        instance: move instance, emitters: emitters,
+        tick: 0, center: ZERO, previous_center: ZERO, pulse: Pulse { number: 0, strength: 0.0, tick: 0, position: ZERO },
+        coils: coils()?
+    })
+}
+
+fn rim(angle: f32, radius: f32, pitch: f32) -> m.Vec3 {
+    u := m.scale(DISK_X, radius * angle.cos())
+    v := m.scale(DISK_Y, radius * angle.sin())
+    m.add(m.add(u, v), m.scale(AXIS, pitch * (angle * 2.0 + 0.4).sin()))
+}
+
+fn jet(center: m.Vec3, radius: f32, angle: f32, phase: f32, speed: f32, wake: f32) -> particles.Source {
+    offset := rim(angle, radius, 0.20)
+    tangent := m.sub(rim(angle + 0.035, radius, 0.20), rim(angle - 0.035, radius, 0.20))
+    velocity := m.add(m.scale(tangent, speed / 0.07), m.scale(offset, wake))
+    particles.Source { position: m.add(center, offset), velocity: velocity, rate_scale: 0.90 + 0.20 * phase.sin() }
+}
+
+fn automatic_center(seconds: f32) -> m.Vec3 {
+    m.vec3(0.30 * (seconds * 0.83).sin(), 0.20 * (seconds * 0.69).sin(), 0.0)
+}
+
+impl Show {
+    pub fn reset(&mut self, seed: u32, tick: i32, burst: bool) {
+        self.instance.system_mut().reset(seed)
+        self.tick = 0
+        self.center = ZERO
+        self.previous_center = ZERO
+        self.pulse = Pulse { number: 0, strength: 0.0, tick: 0, position: ZERO }
+        for i in 0..self.coils.len {
+            for j in 0..self.coils[i].len { self.coils[i][j].history.clear() }
+        }
+        for _ in 0..tick { self.step(.None, false) }
+        if burst {
+            self.step(.None, true)
+            for _ in 0..13 { self.step(.None, false) }
+        }
+    }
+
+    pub fn step(&mut self, pointer: Option<m.Vec3>, discharge: bool) {
+        self.tick += 1
+        seconds := f32(self.tick) / f32(time.TICK_RATE)
+        self.previous_center = self.center
+        goal := match pointer {
+            .Some(point) => m.add(m.scale(point, 0.73), m.scale(automatic_center(seconds), 0.27)),
+            .None => automatic_center(seconds),
+        }
+        self.center = m.add(self.center, m.scale(m.sub(goal, self.center), 0.057))
+
+        angle := seconds * 1.79 + 0.8 + 0.28 * (seconds * 1.9).sin()
+        ion := jet(self.center, 3.32 + 0.20 * (seconds * 2.2).sin(), angle, seconds * 5.2, 0.79, 0.09)
+        arc := jet(m.add(self.center, m.vec3(0.0, 0.0, -0.34)), 2.71 + 0.26 * (seconds * 1.65).sin(),
+            angle + 2.50 + 0.19 * (seconds * 2.8).sin(), seconds * 4.7 + 1.6, 0.81, 0.08)
+        strands := jet(self.center, 3.61 + 0.25 * (seconds * 3.0).sin(), angle - 0.53, seconds * 3.3, 0.47, 0.26)
+        veil := jet(m.add(self.center, m.vec3(0.21, -0.24, -2.48)), 3.08, angle + 2.21, seconds * 2.7, 0.24, 0.08)
+        haze := jet(m.add(self.center, m.vec3(0.0, 0.0, -1.05)), 3.20, angle + 0.49, seconds * 2.2, 0.30, 0.15)
+        wind_coil(&mut self.coils[0], self.center, ion.position, seconds)
+        wind_coil(&mut self.coils[1], self.center, arc.position, seconds)
+        field := particles.Field { center: self.center, axis: AXIS, wind: m.vec3(-0.08, 0.18, -0.05), strength: 1.0 }
+        sim := self.instance.system_mut()
+        _ := sim.set_source(self.emitters.ion, ion)
+        _ := sim.set_source(self.emitters.arc, arc)
+        _ := sim.set_source(self.emitters.filament, strands)
+        _ := sim.set_source(self.emitters.haze, haze)
+        _ := sim.set_source(self.emitters.veil, veil)
+        for emitter in [self.emitters.ion, self.emitters.arc, self.emitters.filament, self.emitters.haze,
+            self.emitters.veil, self.emitters.flares, self.emitters.embers] { _ := sim.set_field(emitter, field) }
+
+        if discharge {
+            location := pointer.unwrap_or(self.center)
+            _ := sim.set_source(self.emitters.flares, particles.Source {
+                position: location, velocity: m.vec3(0.0, 1.0, 0.8), rate_scale: 1.0
+            })
+            _ := sim.set_source(self.emitters.shock, particles.Source {
+                position: location, velocity: ZERO, rate_scale: 1.0
+            })
+            _ := sim.burst(self.emitters.flares, 172)
+            _ := sim.burst(self.emitters.shock, 98)
+            self.pulse = Pulse { number: self.pulse.number + 1, strength: 5.2, tick: self.tick, position: location }
+        } else if self.tick % 147 == 59 {
+            _ := sim.set_source(self.emitters.flares, particles.Source {
+                position: ion.position, velocity: m.add(ion.velocity, m.vec3(0.0, 0.4, 1.1)), rate_scale: 1.0
+            })
+            _ := sim.burst(self.emitters.flares, 60)
+            self.pulse = Pulse { number: self.pulse.number + 1, strength: 0.70, tick: self.tick, position: ion.position }
+        }
+        sim.step()
+    }
+
+    pub fn ribbons(&self) -> &[[Ribbon; 3]; 2] from self { &self.coils }
+
+    pub fn recent_pulse(&self) -> f32 {
+        if self.tick - self.pulse.tick <= 16 { self.pulse.strength } else { 0.0 }
+    }
+
+    pub fn samples(&self) -> &[]particles.Particle from self { self.instance.system().particles() }
+
+    pub fn appearance(&self, id: particles.EmitterId) -> Option < &effect.Appearance > from self {
+        self.instance.appearance(id)
+    }
+
+    pub fn has_halo(&self, id: particles.EmitterId, variation: f32) -> bool {
+        (id.index == self.emitters.ion.index || id.index == self.emitters.flares.index) && variation > 0.95
+    }
+
+    pub fn time(&self, alpha: f32) -> f32 {
+        if self.tick <= 0 { return 0.0 }
+        (f32(self.tick - 1) + alpha) / f32(time.TICK_RATE)
+    }
+
+    pub fn focus(&self, alpha: f32) -> m.Vec3 {
+        m.add(self.previous_center, m.scale(m.sub(self.center, self.previous_center), alpha))
+    }
+}

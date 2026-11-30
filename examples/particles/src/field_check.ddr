@@ -1,0 +1,137 @@
+import gfx
+import std.array
+import std.bytes
+import std.time
+import storm.math
+import storm.particles.field
+
+const EDGE: i32 = 512
+const FRAMES: i32 = 120
+
+fn require(ok: bool, reason: string) -> Result<(), string> {
+    if ok { .Ok } else { .Err(reason.clone()) }
+}
+
+fn record<B: gfx.Device>(device: &mut B, dust: &field.Field, enabled: bool, filtered: bool) -> Result<(), string> {
+    device.begin()?
+    if enabled { dust.simulate(&mut device)? }
+    device.begin_scene(filtered)?
+    if enabled { dust.draw(&mut device)? }
+    if filtered { device.post_process(&gfx.PostProcess { antialias: true, strength: 0.3 })? }
+    _ := device.end()?
+    .Ok
+}
+
+fn capture<B: gfx.Device>(device: &mut B, dust: &field.Field, enabled: bool, filtered: bool) -> Result<gfx.Readback, string> {
+    device.capture_next()?
+    record(&mut device, dust, enabled, filtered)?
+    device.read_capture()
+}
+
+fn prepared_capture<B: gfx.Device>(device: &mut B, dust: &mut field.Field, step: &field.Step,
+    view: &field.View) -> Result<gfx.Readback, string> {
+    dust.prepare(&mut device, step, view)?
+    capture(&mut device, &dust, true, false)
+}
+
+fn blue_energy(image: &gfx.Readback) -> i64 {
+    mut sum: i64 = 0
+    for i in 0..(image.width * image.height) { sum += i64(image.rgba[i * 4 + 2]) }
+    sum
+}
+
+fn verify<B: gfx.Device>(device: &mut B, dust: &mut field.Field, step: &mut field.Step, view: &field.View) -> Result<(), string> {
+    baseline := capture(&mut device, &dust, false, false)?
+    dust.prepare(&mut device, &step, view)?
+    device.begin()?
+    dust.simulate(&mut device)?
+    device.cancel_frame()?
+    started := capture(&mut device, &dust, true, false)?
+    require(started.valid() && blue_energy(&started) > blue_energy(&baseline) + 1000,
+        "Partikelfältet uteblev efter en avbruten första bildruta")?
+
+    step.reset = true
+    same := prepared_capture(&mut device, &mut dust, &step, view)?
+    require(bytes.equal(&started.rgba, &same.rgba), "Återställningen gav olika pixlar med samma frö och fas")?
+    for i in 0..(same.width * same.height) {
+        require(same.rgba[i * 4 + 3] == 255, "Partikelfältet ändrade målets opacitet")?
+    }
+
+    step.time += 8.0
+    later := prepared_capture(&mut device, &mut dust, &step, view)?
+    require(!bytes.equal(&same.rgba, &later.rgba), "En ny tidsfas ändrade inte partikelfältet")?
+
+    step.dt = 0.08
+    centered := prepared_capture(&mut device, &mut dust, &step, view)?
+    step.attractor = math.vec3(0.55, 0.28, 0.55)
+    offset := prepared_capture(&mut device, &mut dust, &step, view)?
+    require(!bytes.equal(&centered.rgba, &offset.rgba), "En flyttad attraktionspunkt ändrade inte partikelfältet")?
+
+    step.burst = 4.0
+    excited := prepared_capture(&mut device, &mut dust, &step, view)?
+    require(blue_energy(&excited) > blue_energy(&offset) + 1000, "Pulsen ökade inte ljuset i partikelfältet")?
+    step.reset = false
+    step.burst = 0.0
+    persisted := prepared_capture(&mut device, &mut dust, &step, view)?
+    require(blue_energy(&persisted) > blue_energy(&offset) + 1000 && !bytes.equal(&excited.rgba, &persisted.rgba),
+        "Pulsens rörelse och ljus levde inte kvar i nästa bildruta")?
+
+    filtered := capture(&mut device, &dust, true, true)?
+    unloaded := capture(&mut device, &dust, false, true)?
+    require(blue_energy(&filtered) > blue_energy(&unloaded) + 1000, "Partikelfältet saknades efter scenens efterbehandling")
+}
+
+fn sample<B: gfx.Device>(device: &mut B, dust: &mut field.Field, step: &mut field.Step, view: &field.View,
+    frames: i32, enabled: bool) -> Result<i64, string> {
+    start := time.monotonic_ns()
+    for frame in 0..frames {
+        if frame == frames - 1 { device.capture_next()? }
+        step.time += step.dt
+        if enabled { dust.prepare(&mut device, step, view)? }
+        record(&mut device, &dust, enabled, false)?
+    }
+    // The final capture waits for the recorded work to finish on the GPU.
+    _ := device.read_capture()?
+    end := time.monotonic_ns()
+    if start < 0 || end < start { return .Err("Kunde inte mäta tiden med den monotona klockan") }
+    .Ok((end - start) / 1000000)
+}
+
+fn workload<B: gfx.Device>(device: &mut B, count: i32) -> Result<(), string> {
+    desc := field.Desc { count: count, seed: 4074007031, center: math.vec3(0.0, 0.0, 0.55), extent: math.vec3(0.78, 0.56, 0.37) }
+    view := field.View { projection: math.identity(), aspect: 1.0, radius: 0.005, color: [0.1, 0.4, 0.95, 0.45] }
+    mut step := field.Step {
+        dt: 0.0, time: 12.3, reset: false, attractor: desc.center, axis: math.vec3(0.0, 0.0, 1.0),
+        attraction: 2.5, swirl: 2.0, burst: 0.0
+    }
+    mut dust := field.create(&mut device, &desc)?
+    defer { _ := dust.release(&mut device) }
+    verify(&mut device, &mut dust, &mut step, &view)?
+
+    step.dt = 1.0 / 60.0
+    _ := sample(&mut device, &mut dust, &mut step, &view, 24, true)?
+    mut blank: []i64 = []
+    mut field: []i64 = []
+    for run in 0..3 {
+        if run % 2 == 0 {
+            blank.push(sample(&mut device, &mut dust, &mut step, &view, FRAMES, false)?)
+            field.push(sample(&mut device, &mut dust, &mut step, &view, FRAMES, true)?)
+        } else {
+            field.push(sample(&mut device, &mut dust, &mut step, &view, FRAMES, true)?)
+            blank.push(sample(&mut device, &mut dust, &mut step, &view, FRAMES, false)?)
+        }
+    }
+    array.sort(&mut blank)
+    array.sort(&mut field)
+    print(count.str() + " partiklar, pixelkontroll OK. Median för " + FRAMES.str() + " bildrutor: " +
+        blank[1].str() + " ms utan fält, " + field[1].str() + " ms med fält.")
+    .Ok
+}
+
+pub fn run<B: gfx.Backend>(open: fn(string, i32, i32) -> Result<B, string>) -> Result<(), string> {
+    mut device := open("Storm GPU particle field", EDGE, EDGE)?
+    defer { device.close() }
+    print(device.device_name() + ", " + EDGE.str() + " × " + EDGE.str() + " px")
+    workload(&mut device, 32769)?
+    workload(&mut device, 65536)
+}

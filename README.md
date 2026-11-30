@@ -138,6 +138,23 @@ dunder run --locked tools/mobile.ddr -- android --project "$SPEL"
 dunder run --locked tools/mobile.ddr -- ios-simulator --project "$SPEL"
 ```
 
+## Styr en jonstorm
+
+Jonstorm är ett interaktivt partikelexempel. Flytta pekaren för att dra med
+dig virveln. Klicka eller tryck mellanslag för att skicka en puls genom
+fältet. T pausar och R spelar om förloppet från samma slumpfrö.
+
+![Jonstorms ljusband och gnistor i rörelse](docs/jonstorm.jpg)
+
+```sh
+cd examples/particles
+dunder run --locked
+dunder run --locked -- --seed 42 --tick 228 --burst --capture /tmp/jonstorm.ppm
+```
+
+Ändra sändare, händelselänkar och färgkurvor i effektfilen och öppna den
+med `--effect FIL`. [Effektformat och exempel](docs/partikeleffekter.md) · [Se Jonstorm i rörelse](docs/jonstorm.mp4)
+
 ## Spela Storm Arcade
 
 Öppna biblioteket, välj ett kort med musen eller piltangenterna och
