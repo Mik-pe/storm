@@ -1,0 +1,295 @@
+// Measure temporal response on the offscreen device selected for the target.
+capability filesystem, stdio
+
+import gfx
+import gfx.readback
+import metal
+import std.fs
+import storm.app
+import storm.ecs
+import storm.input
+import storm.math
+import storm.render.frame as render
+import storm.scene
+import storm.scene.codec
+import sys
+import vulkan
+
+const USAGE: string = "usage: dunder run tools/indirect-response/src/main.ddr -- [OUTPUT-DIR]"
+const SCENE: string = @embed_file("examples/lighting/ljusschakt.storm.json")
+const WIDTH: i32 = 640
+const HEIGHT: i32 = 420
+// The pinned baseline can need 450 frames to refresh all 810 Two probes
+// with its fixed first/second-leg ray budget.
+const SETTLE_FRAMES: i32 = 510
+const SETTLED_FRAMES: i32 = 8
+const MOVING_FRAMES: i32 = 14
+
+struct Region { x: i32, y: i32, w: i32, h: i32 }
+
+const RECEIVER: Region = Region { x: 216, y: 156, w: 55, h: 56 }
+const FAR_RECEIVER: Region = Region { x: 389, y: 282, w: 40, h: 40 }
+const VISIBLE: Region = Region { x: 62, y: 135, w: 516, h: 235 }
+
+struct Pose { x: f32, yaw: f32 }
+
+struct Rig {
+    world: scene.Graph,
+    shutter: ecs.Entity,
+    output: app.Output,
+}
+
+fn opaque_box(graph: &mut scene.Graph, position: math.Vec3, scale: math.Vec3) -> ecs.Entity {
+    id := graph.create_root(position)
+    assert(graph.set_shape(id, .Cube))
+    assert(graph.set_material(id, scene.material(0.0, 0.0, 0.0, 1.0, 0.0, 1.0)))
+    graph.set_scale(id, scale)
+    id
+}
+
+fn new_rig() -> Result<Rig, string> {
+    mut document := codec.decode(SCENE)?
+    graph := &mut document.graph
+    // The thin divider closes against the floor, back and reflector. A
+    // second chamber with its own blue light is the unaffected control.
+    _ := opaque_box(&mut graph, math.vec3(0.0, 1.31, -0.05), math.vec3(0.02, 2.85, 3.80))
+    // The shutter is above the upward amber emitter and below its reflector.
+    shutter := opaque_box(&mut graph, math.vec3(-3.35, 2.46, -0.08), math.vec3(1.50, 0.058, 2.40))
+    graph.propagate()
+    camera := document.camera.unwrap()
+    lens := graph.camera(camera).unwrap()
+    view := input.Camera::from_transform(&graph.world(camera).matrix, lens.fov, lens.near_clip, lens.far_clip)
+    light := document.sky.unwrap()
+    mut sky := gfx.no_sky()
+    sky.sun = light.sun
+    sky.sun_color = light.sun_color
+    sky.zenith = light.zenith
+    sky.horizon = light.horizon
+    sky.diffuse_fill = light.diffuse_fill
+    mut output := app.Output::new(&view, f32(WIDTH) / f32(HEIGHT), move sky)
+    output.finish = gfx.PostProcess { antialias: false, strength: 0.0 }
+    .Ok(Rig { world: move document.graph, shutter: shutter, output: move output })
+}
+
+fn pose(rig: &mut Rig, state: Pose) {
+    rig.world.set_position(rig.shutter, math.vec3(state.x, 2.46, -0.08))
+    rig.world.set_angles(rig.shutter, 0.0, state.yaw, 0.0)
+    rig.world.propagate()
+}
+
+fn frame<B: gfx.Device>(device: &mut B, renderer: &mut render.Renderer, rig: &Rig) -> Result<gfx.Readback, string> {
+    // Readback only. Unlike the app's capture command, this never requests
+    // a completed indirect field on the renderer.
+    device.capture_next()?
+    size := gfx.FrameSize { width: WIDTH, height: HEIGHT, scale: 1.0 }
+    match renderer.draw_view(&mut device, &rig.world, &size, &rig.output.view, false, &rig.output.finish)? {
+        .Ready(_) => {},
+        .Skipped => { return .Err("the offscreen device skipped a frame") },
+    }
+    _ := device.end()?
+    image := device.read_capture()?
+    if image.width != WIDTH || image.height != HEIGHT || image.rgba.len != WIDTH * HEIGHT * 4 {
+        return .Err("unexpected readback extent")
+    }
+    .Ok(move image)
+}
+
+fn cold_frame<B: gfx.Device>(device: &mut B, rig: &mut Rig, state: Pose) -> Result<gfx.Readback, string> {
+    pose(&mut rig, state)
+    mut cold := render.Renderer::new()
+    defer { cold.release_geometry(&mut device) }
+    // A reference uses its own atlas and may finish it before its only frame.
+    cold.complete_indirect_for_next_frame()
+    frame(&mut device, &mut cold, &rig)
+}
+
+fn write(image: &gfx.Readback, prefix: string, label: string) -> Result<(), string> {
+    filename := prefix + "-" + label + ".ppm"
+    bytes := readback.ppm(image)
+    match sys.write_bytes(filename, &bytes) {
+        .Ok(_) => .Ok,
+        .Err(reason) => .Err("cannot write " + filename + ": " + reason.message()),
+    }
+}
+
+fn abs(value: i32) -> i32 { if value < 0 { -value } else { value } }
+
+fn sum_difference(a: &gfx.Readback, b: &gfx.Readback, region: Region) -> i64 {
+    mut total: i64 = 0
+    for y in region.y..region.y + region.h {
+        for x in region.x..region.x + region.w {
+            offset := (y * WIDTH + x) * 4
+            for channel in 0..3 {
+                total += i64(abs(i32(a.rgba[offset + channel]) - i32(b.rgba[offset + channel])))
+            }
+        }
+    }
+    total
+}
+
+fn mean_difference(a: &gfx.Readback, b: &gfx.Readback, region: Region) -> f64 {
+    f64(sum_difference(a, b, region)) / f64(region.w * region.h * 3)
+}
+
+fn csv(values: &[]f64) -> string {
+    mut line := ""
+    for value in values {
+        if line.len > 0 { line += "," }
+        line += value.str()
+    }
+    line
+}
+
+fn mean(values: &[]f64) -> f64 {
+    mut total: f64 = 0.0
+    for value in values { total += value }
+    total / f64(values.len)
+}
+
+fn main_result(prefix: string, from: &gfx.Readback, to: &gfx.Readback, samples: &[]f64,
+    scene_errors: &[]f64, far_errors: &[]f64, settled: i32) -> Result<(), string> {
+    delta := mean_difference(from, to, RECEIVER)
+    far_delta := mean_difference(from, to, FAR_RECEIVER)
+    if delta < 3.0 { return .Err(prefix + " did not move enough light on the receiver (MAE " + delta.str() + ")") }
+    if far_delta > 1.0 { return .Err(prefix + " changed the distant reference control (MAE " + far_delta.str() + ")") }
+
+    // Keep the crossing after the last miss, so a transient peak cannot pass.
+    mut first_change := 0
+    mut f50 := 0
+    mut f90 := 0
+    for i in 0..samples.len {
+        if first_change == 0 && (samples[i] - delta > 0.001 || delta - samples[i] > 0.001) { first_change = i + 1 }
+        if samples[i] > delta * 0.50 { f50 = i + 2 }
+        if samples[i] > delta * 0.10 { f90 = i + 2 }
+    }
+    f50 = if f50 > samples.len { -1 } else if f50 > 0 { f50 } else { 1 }
+    f90 = if f90 > samples.len { -1 } else if f90 > 0 { f90 } else { 1 }
+    response_f1 := 1.0 - samples[0] / delta
+    response_f2 := 1.0 - samples[1] / delta
+    print(prefix + " local_reference_mae=" + delta.str() + " far_reference_mae=" + far_delta.str() +
+        " f1_response=" + response_f1.str() + " f2_response=" + response_f2.str() +
+        " f1_response_pct=" + (100.0 * response_f1).str() + " f2_response_pct=" + (100.0 * response_f2).str() +
+        " first_change=" + first_change.str() + " f50=" + f50.str() + " f90=" + f90.str() +
+        " scene_f1_mae=" + scene_errors[0].str() + " scene_f2_mae=" + scene_errors[1].str() + " settled_exact=" + settled.str())
+    print(prefix + " local_mae=" + csv(samples))
+    print(prefix + " scene_mae=" + csv(scene_errors))
+    print(prefix + " far_mae=" + csv(far_errors))
+    if settled == 0 { return .Err(prefix + " did not converge to its cold image") }
+    for error in far_errors {
+        if error > 1.0 { return .Err(prefix + " changed the distant live control (MAE " + error.str() + ")") }
+    }
+    .Ok
+}
+
+fn step<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string, from: Pose, to: Pose) -> Result<(), string> {
+    before := cold_frame(&mut device, &mut rig, from)?
+    after := cold_frame(&mut device, &mut rig, to)?
+    write(&before, prefix, "before")?
+    write(&after, prefix, "cold-after")?
+    pose(&mut rig, from)
+    mut live := render.Renderer::new()
+    defer { live.release_geometry(&mut device) }
+    start := frame(&mut device, &mut live, &rig)?
+    if start.rgba != before.rgba { return .Err(prefix + " initial live image differs from the cold pose") }
+
+    mut samples: []f64 = []
+    mut scene_errors: []f64 = []
+    mut far_errors: []f64 = []
+    mut settled := 0
+    mut exact_frames := 0
+    pose(&mut rig, to)
+    for n in 1..SETTLE_FRAMES + 1 {
+        image := frame(&mut device, &mut live, &rig)?
+        samples.push(mean_difference(&image, &after, RECEIVER))
+        scene_errors.push(mean_difference(&image, &after, VISIBLE))
+        far_errors.push(mean_difference(&image, &before, FAR_RECEIVER))
+        if n <= 2 || n == 4 || n == 8 || n == 12 { write(&image, prefix, "f" + n.str())? }
+        exact_frames = if image.rgba == after.rgba { exact_frames + 1 } else { 0 }
+        if exact_frames == SETTLED_FRAMES {
+            settled = n + 1 - SETTLED_FRAMES
+            write(&image, prefix, "settled")?
+            break
+        }
+    }
+    main_result(prefix, &before, &after, &samples, &scene_errors, &far_errors, settled)
+}
+
+fn moving_pose(n: i32) -> Pose {
+    Pose { x: -3.35 + 1.42 * f32(n) / f32(MOVING_FRAMES), yaw: 0.0 }
+}
+
+fn moving<B: gfx.Device>(device: &mut B, rig: &mut Rig, prefix: string) -> Result<(), string> {
+    mut references: []gfx.Readback = []
+    for n in 0..MOVING_FRAMES + 1 { references.push(cold_frame(&mut device, &mut rig, moving_pose(n))?) }
+    pose(&mut rig, moving_pose(0))
+    mut live := render.Renderer::new()
+    defer { live.release_geometry(&mut device) }
+    start := frame(&mut device, &mut live, &rig)?
+    if start.rgba != references[0].rgba { return .Err("moving: initial image differs from cold reference") }
+    mut local: []f64 = []
+    mut spatial: []f64 = []
+    mut far: []f64 = []
+    for n in 1..MOVING_FRAMES + 1 {
+        pose(&mut rig, moving_pose(n))
+        image := frame(&mut device, &mut live, &rig)?
+        local.push(mean_difference(&image, &references[n], RECEIVER))
+        spatial.push(mean_difference(&image, &references[n], VISIBLE))
+        far.push(mean_difference(&image, &references[0], FAR_RECEIVER))
+        if far[n - 1] > 1.0 || mean_difference(&references[n], &references[0], FAR_RECEIVER) > 1.0 {
+            return .Err("moving: distant control changed")
+        }
+        if n == 1 || n == MOVING_FRAMES / 2 || n == MOVING_FRAMES {
+            write(&image, prefix, "f" + n.str())?
+            write(&references[n], prefix, "cold-f" + n.str())?
+        }
+    }
+    print(prefix + " local_mae=" + csv(&local))
+    print(prefix + " scene_mae=" + csv(&spatial))
+    print(prefix + " far_mae=" + csv(&far))
+    print(prefix + " local_mean_mae=" + mean(&local).str() + " scene_mean_mae=" + mean(&spatial).str())
+    mut exact_frames := 0
+    for n in 1..SETTLE_FRAMES + 1 {
+        image := frame(&mut device, &mut live, &rig)?
+        exact_frames = if image.rgba == references[MOVING_FRAMES].rgba { exact_frames + 1 } else { 0 }
+        if exact_frames == SETTLED_FRAMES {
+            print(prefix + " settled_exact=" + (n + 1 - SETTLED_FRAMES).str())
+            write(&image, prefix, "settled")?
+            return .Ok
+        }
+    }
+    .Err("moving: the final image did not converge")
+}
+
+fn evaluate<B: gfx.Device>(move device: B, directory: string) -> Result<(), string> {
+    mut window := move device
+    defer { window.close() }
+    if !window.features().irradiance { return .Err("the native device does not advertise irradiance") }
+    if !fs.mkdir_all(directory).ok { return .Err("cannot create " + directory) }
+    mut rig := new_rig()?
+    print("device=" + window.device_name())
+    start := Pose { x: -3.35, yaw: 0.0 }
+    step(&mut window, &mut rig, directory + "/local", start, Pose { x: -2.45, yaw: 0.0 })?
+    step(&mut window, &mut rig, directory + "/hard", start, Pose { x: -1.93, yaw: 0.26 })?
+    moving(&mut window, &mut rig, directory + "/moving")
+}
+
+fn run<B: gfx.Device>(open: fn(string, i32, i32) -> Result<B, string>, directory: string) -> Result<(), string> {
+    device := open("Indirect response QA", WIDTH, HEIGHT)?
+    evaluate(move device, directory)
+}
+
+fn main() -> i32 {
+    if sys.arg_count() > 2 {
+        _ := sys.eprint(USAGE)
+        return 2
+    }
+    directory := if sys.arg_count() > 1 { sys.arg(1) } else { "build/qa/indirect-response" }
+    if directory == "--help" || directory == "-h" { print(USAGE); return 0 }
+    result := if target_is("macos") { run<metal.Renderer>(metal.open_preview, directory) }
+    else if target_is("linux") { run<vulkan.Window>(vulkan.open_preview, directory) }
+    else { Result < (), string > .Err("Plattformen saknar grafikstöd") }
+    match result {
+        .Ok => 0,
+        .Err(reason) => { _ := sys.eprint(reason); 1 },
+    }
+}
