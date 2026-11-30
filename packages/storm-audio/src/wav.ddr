@@ -1,0 +1,79 @@
+import .audio
+import std.bytes
+
+struct Format { encoding: i32, channels: i32, rate: i32, bits: i32, align: i32 }
+
+fn format(data: &[]u8, at: i32, size: i32) -> Result<Format, string> {
+    if size < 16 { return .Err("short WAV format chunk") }
+    f := Format {
+        encoding: bytes.u16_le(data, at), channels: bytes.u16_le(data, at + 2),
+        rate: bytes.i32_le(data, at + 4), align: bytes.u16_le(data, at + 12), bits: bytes.u16_le(data, at + 14)
+    }
+    if f.channels != 1 && f.channels != 2 { return .Err("WAV needs one or two channels") }
+    pcm := f.encoding == 1 && (f.bits == 8 || f.bits == 16 || f.bits == 24 || f.bits == 32)
+    if !pcm && !(f.encoding == 3 && f.bits == 32) { return .Err("unsupported WAV sample encoding") }
+    if f.rate < 1 || f.rate > 384000 || f.align != f.channels * (f.bits / 8) ||
+    bytes.u32_le(data, at + 8) != i64(f.align) * i64(f.rate) { return .Err("invalid WAV sample rate or frame alignment") }
+    .Ok(f)
+}
+
+fn signed_byte(byte: u8) -> i32 {
+    if byte < 128 { i32(byte) } else { i32(byte) - 256 }
+}
+
+fn sample(data: &[]u8, at: i32, f: &Format) -> f32 {
+    if f.encoding == 3 { return f32.from_bits(bytes.i32_le(data, at)) }
+    if f.bits == 8 { return f32(i32(data[at]) - 128) / 128.0 }
+    if f.bits == 16 { return f32(i32(data[at]) + signed_byte(data[at + 1]) * 256) / 32768.0 }
+    if f.bits == 24 {
+        signed := bytes.u16_le(data, at) + signed_byte(data[at + 2]) * 65536
+        return f32(signed) / 8388608.0
+    }
+    f32(bytes.i32_le(data, at)) / 2147483648.0
+}
+
+pub fn decode(data: &[]u8) -> Result<audio.Clip, string> {
+    decode_limit(data, 16777216)
+}
+
+pub fn decode_limit(data: &[]u8, max_frames: i32) -> Result<audio.Clip, string> {
+    if data.len < 12 || bytes.u32_le(data, 0) != 0x46464952 || bytes.u32_le(data, 8) != 0x45564157 {
+        return .Err("expected a RIFF/WAVE file")
+    }
+    end := bytes.u32_le(data, 4) + 8
+    if end < 12 || end > i64(data.len) { return .Err("invalid WAV container length") }
+    mut at := 12
+    mut fmt: Option<Format> = .None
+    mut start := -1
+    mut length := 0
+    while i64(at) < end {
+        if end - i64(at) < 8 { return .Err("incomplete WAV chunk header") }
+        tag := bytes.u32_le(data, at)
+        size := bytes.u32_le(data, at + 4)
+        at += 8
+        next := i64(at) + size + size % 2
+        if next > end { return .Err("WAV chunk exceeds its container") }
+        if tag == 0x20746d66 {
+            if fmt.is_some() { return .Err("duplicate WAV format chunk") }
+            fmt = .Some(format(data, at, i32(size))?)
+        } else if tag == 0x61746164 {
+            if start >= 0 { return .Err("duplicate WAV data chunk") }
+            start = at
+            length = i32(size)
+        }
+        at = i32(next)
+    }
+    f := match fmt { .Some(value) => value, .None => { return .Err("missing WAV format chunk") } }
+    if start < 0 || length == 0 || length % f.align != 0 { return .Err("expected complete WAV sample frames") }
+    count := length / f.align
+    if count > max_frames { return .Err("WAV exceeds the decoded frame limit") }
+    mut samples: []audio.Sample = []
+    samples.reserve(count)
+    for i in 0..count {
+        pos := start + i * f.align
+        left := sample(data, pos, &f)
+        right := if f.channels == 2 { sample(data, pos + f.bits / 8, &f) } else { left }
+        samples.push(audio.Sample { left: left, right: right })
+    }
+    audio.Clip::new(f.rate, move samples)
+}

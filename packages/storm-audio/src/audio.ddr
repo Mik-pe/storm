@@ -1,0 +1,209 @@
+// The mixer timeline counts stereo frames, including silence. Every block
+// starts at cursor(), so scheduling and interpolation survive block splits.
+import .resample
+
+pub const RATE: i32 = 48000
+pub const MAX_VOICES: i32 = 256
+
+pub struct Sample { left: f32, right: f32 }
+pub const SILENCE: Sample = Sample { left: 0.0, right: 0.0 }
+pub fn mono(value: f32) -> Sample { Sample { left: value, right: value } }
+
+pub opaque struct Clip { hz: i32, samples: []Sample }
+
+impl Clip {
+    pub fn new(hz: i32, move samples: []Sample) -> Result<Self, string> {
+        if hz < 1 || hz > 384000 || samples.len == 0 { return .Err("audio clip needs samples and a rate in 1..384000 Hz") }
+        for s in &samples {
+            if !s.left.is_finite() || !s.right.is_finite() || s.left.abs() > 1.0 || s.right.abs() > 1.0 {
+                return .Err("audio samples must be finite and normalized to [-1,1]")
+            }
+        }
+        .Ok(Self { hz: hz, samples: move samples })
+    }
+
+    pub fn rate(&self) -> i32 { self.hz }
+    pub fn frames(&self) -> i32 { self.samples.len }
+    pub fn samples(&self) -> &[]Sample from self { &self.samples }
+}
+
+pub opaque struct ClipId { index: i32 }
+pub opaque struct VoiceId { slot: i32, serial: i64 }
+
+pub struct Playback { gain: f32, pan: f32, speed: f32, looping: bool }
+pub fn once() -> Playback { Playback { gain: 1.0, pan: 0.0, speed: 1.0, looping: false } }
+
+fn valid_gain(gain: f32) -> bool { gain.is_finite() && gain >= 0.0 && gain <= 16.0 }
+fn valid_pan(pan: f32) -> bool { pan.is_finite() && pan.abs() <= 1.0 }
+fn clamp(value: f32) -> f32 { if value < -1.0 { return -1.0 }; if value > 1.0 { return 1.0 }; value }
+
+fn filtered(clip: &Clip, phase: f64, filter: &resample.Filter, looping: bool) -> Sample {
+    center := i64(phase)
+    first := center - i64(filter.width / 2) + 1
+    row := filter.row(phase - f64(center))
+    count := i64(clip.frames())
+    mut sum := SILENCE
+    if first >= 0 && first + i64(filter.width) <= count {
+        for tap in 0..filter.width {
+            weight := filter.coefficients[row + tap]
+            source := clip.samples[i32(first) + tap]
+            sum.left += weight * source.left
+            sum.right += weight * source.right
+        }
+    } else {
+        for tap in 0..filter.width {
+            j := first + i64(tap)
+            index := if looping { (j % count + count) % count } else { j.max(0).min(count - 1) }
+            weight := filter.coefficients[row + tap]
+            source := clip.samples[i32(index)]
+            sum.left += weight * source.left
+            sum.right += weight * source.right
+        }
+    }
+    sum
+}
+
+struct Voice { serial: i64, clip: i32, start: i64, phase: f64, step: f64, filter: i32, level: f32, target: f32, fade_frames: i32, release: bool, left: f32, right: f32, looping: bool }
+
+impl Voice {
+    fn balance(&mut self, gain: f32, pan: f32) {
+        self.left = gain * (if pan > 0.0 { 1.0 - pan } else { 1.0 })
+        self.right = gain * (if pan < 0.0 { 1.0 + pan } else { 1.0 })
+    }
+
+    fn mix(&mut self, clip: &Clip, cursor: i64, filters: &[]resample.Filter, output: &mut []Sample) {
+        if self.start >= cursor + i64(output.len) { return }
+        first := if self.start > cursor { i32(self.start - cursor) } else { 0 }
+        count := clip.samples.len
+        for i in first..output.len {
+            sample := if self.filter < 0 { clip.samples[i32(self.phase)] } else {
+                filtered(clip, self.phase, &filters[self.filter], self.looping)
+            }
+            output[i].left += sample.left * self.left * self.level
+            output[i].right += sample.right * self.right * self.level
+            if self.fade_frames > 0 {
+                self.level += (self.target - self.level) / f32(self.fade_frames)
+                self.fade_frames -= 1
+                if self.fade_frames == 0 && self.release { self.serial = 0; return }
+            }
+            self.phase += self.step
+            if self.phase >= f64(count) {
+                if !self.looping { self.serial = 0; return }
+                self.phase -= (self.phase / f64(count)).floor() * f64(count)
+            }
+        }
+    }
+}
+
+pub opaque struct Mixer { kernel: []f32, filters: []resample.Filter, clips: []Clip, voices: []Voice, next: i64, frame: i64, gain: f32 }
+
+impl Mixer {
+    pub fn new() -> Self { Self { kernel: resample.kernel(), filters: [], clips: [], voices: [], next: 1, frame: 0, gain: 1.0 } }
+
+    pub fn add(&mut self, move clip: Clip) -> ClipId {
+        id := ClipId { index: self.clips.len }
+        self.clips.push(move clip)
+        id
+    }
+
+    pub fn cursor(&self) -> i64 { self.frame }
+
+    fn filter_for(&mut self, step: f64) -> i32 {
+        if step == 1.0 { return -1 }
+        for i in 0..self.filters.len { if self.filters[i].step == step { return i } }
+        fresh := resample.filter(&self.kernel, step)
+        for i in 0..self.filters.len {
+            mut used := false
+            for voice in &self.voices { if voice.serial != 0 && voice.filter == i { used = true; break } }
+            if !used { self.filters[i] = move fresh; return i }
+        }
+        index := self.filters.len
+        self.filters.push(move fresh)
+        index
+    }
+
+    pub fn schedule(&mut self, clip: ClipId, at: i64, settings: Playback) -> Result<VoiceId, string> {
+        if clip.index < 0 || clip.index >= self.clips.len { return .Err("unknown audio clip") }
+        if at < self.frame { return .Err("audio start is before the mix cursor") }
+        if !valid_gain(settings.gain) || !valid_pan(settings.pan) || !settings.speed.is_finite() ||
+        settings.speed <= 0.0 || settings.speed > 16.0 { return .Err("invalid audio playback settings") }
+        mut slot := 0
+        while slot < self.voices.len && self.voices[slot].serial != 0 { slot += 1 }
+        if slot == MAX_VOICES { return .Err("audio voice limit reached") }
+        id := VoiceId { slot: slot, serial: self.next }
+        self.next += 1
+        step := f64(self.clips[clip.index].hz) * f64(settings.speed) / f64(RATE)
+        mut voice := Voice {
+            serial: id.serial, clip: clip.index, start: at, phase: 0.0,
+            step: step, filter: self.filter_for(step),
+            level: 1.0, target: 1.0, fade_frames: 0, release: false,
+            left: 0.0, right: 0.0, looping: settings.looping
+        }
+        voice.balance(settings.gain, settings.pan)
+        if slot == self.voices.len { self.voices.push(voice) } else { self.voices[slot] = voice }
+        .Ok(id)
+    }
+
+    pub fn play(&mut self, clip: ClipId, settings: Playback) -> Result<VoiceId, string> {
+        self.schedule(clip, self.frame, settings)
+    }
+
+    pub fn active(&self, id: VoiceId) -> bool {
+        id.slot >= 0 && id.slot < self.voices.len && self.voices[id.slot].serial == id.serial
+    }
+
+    pub fn stop(&mut self, id: VoiceId) -> bool {
+        if !self.active(id) { return false }
+        self.voices[id.slot].serial = 0
+        true
+    }
+
+    // The first frame has the current level. After duration output frames
+    // the new level is reached, independently of the render block size.
+    pub fn fade(&mut self, id: VoiceId, level: f32, duration: i32) -> bool {
+        if !self.active(id) || !valid_gain(level) || duration < 0 { return false }
+        voice := &mut self.voices[id.slot]
+        voice.target = level
+        voice.fade_frames = duration
+        voice.release = false
+        if duration == 0 { voice.level = level }
+        true
+    }
+
+    pub fn release(&mut self, id: VoiceId, duration: i32) -> bool {
+        if duration == 0 { return self.stop(id) }
+        if !self.fade(id, 0.0, duration) { return false }
+        self.voices[id.slot].release = true
+        true
+    }
+
+    pub fn set_balance(&mut self, id: VoiceId, gain: f32, pan: f32) -> bool {
+        if !self.active(id) || !valid_gain(gain) || !valid_pan(pan) { return false }
+        self.voices[id.slot].balance(gain, pan)
+        true
+    }
+
+    pub fn set_gain(&mut self, gain: f32) -> bool {
+        if !valid_gain(gain) { return false }
+        self.gain = gain
+        true
+    }
+
+    pub fn reset(&mut self) { self.voices.clear(); self.frame = 0 }
+
+    pub fn render(&mut self, output: &mut []Sample) {
+        for s in &mut output { s = SILENCE }
+        for voice in &mut self.voices {
+            if voice.serial != 0 { voice.mix(&self.clips[voice.clip], self.frame, &self.filters, &mut output) }
+        }
+        for s in &mut output { s.left = clamp(s.left * self.gain); s.right = clamp(s.right * self.gain) }
+        self.frame += i64(output.len)
+    }
+}
+
+// service keeps a bounded queue fed and reports the device's consumed frame.
+// reset discards queued sound and establishes frame zero for a fresh mixer timeline.
+pub trait Output {
+    fn service(&mut self, mixer: &mut Mixer, paused: bool) -> Result<i64, string>
+    fn reset(&mut self, mixer: &mut Mixer) -> Result<(), string>
+}
