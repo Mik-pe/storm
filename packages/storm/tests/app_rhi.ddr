@@ -376,11 +376,11 @@ fn callback_frame(width: i32, time: f64, closed: bool) -> gfx.Frame {
     }
 }
 
-enum RenderFailure { None, Auxiliary, Primary }
+enum RenderFailure { None, Prepare, Auxiliary, Primary }
 enum RenderPhase { Idle, Acquired, Lit, Target, TargetDone, Scene, Sky, Extra, Post, Hud }
 
 struct RenderDevice {
-    phase: RenderPhase, failure: RenderFailure, attempts: i32, cancelled: i32, released: bool,
+    phase: RenderPhase, failure: RenderFailure, attempts: i32, prepared: i32, cancelled: i32, released: bool,
 }
 
 impl RenderDevice {
@@ -396,6 +396,7 @@ impl gfx.Device for RenderDevice {
     fn start_frame(&mut self, request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
         assert(self.phase == .Idle && request.mesh_bytes == 2 * u64(gfx.VERTEX_BYTES) * 3)
         self.attempts += 1
+        assert(self.prepared == self.attempts)
         if self.attempts == 1 { return .Ok(.Unavailable) }
         self.phase = .Acquired
         .Ok(.Ready)
@@ -469,8 +470,9 @@ impl gfx.Device for RenderDevice {
         .Ok
     }
     fn close(move self) {
-        assert(self.phase == .Idle && self.released && self.attempts == 2)
-        assert(self.cancelled == if self.failure == .None { 0 } else { 1 })
+        assert(self.phase == .Idle && self.released)
+        assert(self.attempts == if self.failure == .Prepare { 0 } else { 2 })
+        assert(self.cancelled == if self.failure == .Auxiliary || self.failure == .Primary { 1 } else { 0 })
     }
 }
 
@@ -522,6 +524,13 @@ fn auxiliary(project: &mut RenderProject, device: &mut RenderDevice, size: &gfx.
     .Ok
 }
 
+fn prepare_render(project: &mut RenderProject, device: &mut RenderDevice, size: &gfx.FrameSize, output: &runtime.Output) -> Result<(), string> {
+    assert(device.phase == .Idle && project.target.id == 7 && size.width > 0 && output.finish.antialias)
+    device.prepared += 1
+    if device.failure == .Prepare { return .Err("prepare refused") }
+    .Ok
+}
+
 fn primary(project: &mut RenderProject, device: &mut RenderDevice, size: &gfx.FrameSize, output: &runtime.Output) -> Result<(), string> {
     assert(project.image.id == 7 && output.finish.antialias)
     draw_extra(&mut device)?
@@ -539,14 +548,15 @@ fn stream_bytes(project: &RenderProject, size: &gfx.FrameSize, output: &runtime.
     hooks.setup = .Some(setup_render)
     hooks.release = .Some(release_render)
     hooks.render = .Some(runtime.ProjectRender<RenderDevice, RenderProject> {
-        mesh_bytes: .Some(stream_bytes), auxiliary: .Some(auxiliary), primary: .Some(primary),
+        prepare: .Some(prepare_render), mesh_bytes: .Some(stream_bytes), auxiliary: .Some(auxiliary), primary: .Some(primary),
     })
-    for failure in [RenderFailure.None, .Auxiliary, .Primary] {
-        gpu := RenderDevice { phase: .Idle, failure: failure, attempts: 0, cancelled: 0, released: false }
+    for failure in [RenderFailure.None, .Prepare, .Auxiliary, .Primary] {
+        gpu := RenderDevice { phase: .Idle, failure: failure, attempts: 0, prepared: 0, cancelled: 0, released: false }
         project := RenderProject { world: scene.Graph::new(), target: gfx.RenderTarget { id: 0 }, image: gfx.no_texture() }
         result := runtime.run_on(move gpu, Host { samples: 0, lifecycle: false }, &[], move project, hooks.clone(), .Game, "")
         match failure {
             .None => assert(result.is_ok()),
+            .Prepare => assert(result.is_err() && result.unwrap_err() == "prepare refused"),
             .Auxiliary => assert(result.is_err() && result.unwrap_err() == "auxiliary refused"),
             .Primary => assert(result.is_err() && result.unwrap_err() == "primary refused"),
         }

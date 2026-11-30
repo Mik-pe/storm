@@ -74,8 +74,11 @@ frigör resurser innan enheten stängs. Initiering och scenbyte returnerar
 misslyckas. `ProjectLifecycle::new()` skapar en tom uppsättning
 som skickas till `run` eller `run_on` när spelet saknar egna krokar.
 
-Med `ProjectLifecycle.render` kan spelet lägga till två ritsteg i den
-vanliga bildloopen. `ProjectRender.auxiliary` körs efter att en bildruta
+Med `ProjectLifecycle.render` kan spelet förbereda resurser och lägga till
+två ritsteg i den vanliga bildloopen. `ProjectRender.prepare` får kameran
+och ytans storlek före varje försök att öppna bildrutan. Där kan spelet
+uppdatera uniformer som både simuleringen och ritningen ska läsa.
+`ProjectRender.auxiliary` körs efter att en bildruta
 har kunnat öppnas och fått sin belysning, före motorns skugg- och scenpass.
 En andra kamera kan rita mellan `begin_target` och `end_target` och sedan
 spara `target_texture` i projektets tillstånd för `draw_hud`.
