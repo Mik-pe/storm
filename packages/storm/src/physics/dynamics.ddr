@@ -229,8 +229,13 @@ fn below_scaled(value: f32, threshold: f32, length_squared: f32) -> bool {
     if value < 0.0 { left > right } else { left < right }
 }
 
-fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
+fn choose_axis(a: &Box, b: &Box, gap: f32, prefer_faces: bool) -> Option<SeparatingAxis> {
     offset := core.sub(b.center, a.center)
+    feature := min(min(a.half.x, min(a.half.y, a.half.z)), min(b.half.x, min(b.half.y, b.half.z)))
+    // A face preference can stabilize genuine contact, but it cannot hide a
+    // separating axis or exceed the scale of the smallest feature.
+    preference_cap := if prefer_faces { feature * 0.1 } else { 0.0 }
+    face_bias := min(0.00005, preference_cap)
     mut t: [f32; 3] = [0.0; 3]
     mut rotation: [f32; 9] = [0.0; 9]
     mut absolute: [f32; 9] = [0.0; 9]
@@ -259,7 +264,8 @@ fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
         distance := core.dot(offset, axis)
         depth := radius_a + projection(b.half, &b.basis, axis) - distance.abs()
         if depth < -gap { return .None }
-        if depth < best.depth - 0.00005 {
+        cutoff := if best.depth > 0.0 { max(0.0, best.depth - face_bias) } else { best.depth }
+        if depth < cutoff {
             best = SeparatingAxis {
                 normal: core.scale(axis, sign(distance)), depth: depth,
                 kind: .FaceB, axis_a: 0, axis_b: j
@@ -275,6 +281,11 @@ fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
     // The guard covers rounding in the quaternion basis, the relative
     // projections and the conversion between the two axis lengths.
     roundoff := scale * 0.000008
+    mut edge_cutoff := if best.depth > 0.0 {
+        bias := min(PENETRATION_SLOP + best.depth * 0.015, preference_cap)
+        max(0.0, best.depth - bias)
+    } else { best.depth }
+    mut screen_cutoff := max(edge_cutoff, -gap)
     for i in 0..3 {
         first := (i + 1) % 3
         second := (i + 2) % 3
@@ -291,19 +302,20 @@ fn choose_axis(a: &Box, b: &Box, gap: f32) -> Option<SeparatingAxis> {
             radius_b := b.extent[column_first] * absolute[i * 3 + column_second] + b.extent[column_second] * absolute[i * 3 + column_first]
             estimated_distance := t[second] * u - t[first] * v
             estimate := radius_a + radius_b - estimated_distance.abs()
-            bias: f32 = if best.kind == .Edge { 0.0 } else { 0.00005 + best.depth.abs() * 0.015 }
-            if !below_scaled(estimate - roundoff, max(best.depth - bias, -gap), estimated_length) { continue }
+            if !below_scaled(estimate - roundoff, screen_cutoff, estimated_length) { continue }
             cross := core.cross(a.basis[i], b.basis[j])
             length_squared := square(cross)
             if length_squared <= 0.0000000001 { continue }
             axis := core.scale(cross, 1.0 / length_squared.sqrt())
             depth := penetration(a, b, offset, axis)
             if depth < -gap { return .None }
-            if depth + bias < best.depth {
+            if depth < edge_cutoff {
                 best = SeparatingAxis {
                     normal: core.scale(axis, sign(core.dot(offset, axis))), depth: depth,
                     kind: .Edge, axis_a: i, axis_b: j
                 }
+                edge_cutoff = depth
+                screen_cutoff = depth
             }
         }
     }
@@ -426,7 +438,7 @@ fn reduce_contacts(points: &[ContactPoint; 8], count: i32, normal: core.Vec3) ->
     manifold
 }
 
-fn face_contacts(reference: &Box, incident: &Box, face: i32, normal: core.Vec3, output: core.Vec3, gap: f32, depth: f32) -> Manifold {
+fn face_contacts(reference: &Box, incident: &Box, face: i32, normal: core.Vec3, output: core.Vec3, gap: f32, depth: f32) -> Option<Manifold> {
     u := (face + 1) % 3
     v := (face + 2) % 3
     origin := core.add(reference.center, core.scale(normal, reference.extent[face]))
@@ -470,15 +482,12 @@ fn face_contacts(reference: &Box, incident: &Box, face: i32, normal: core.Vec3, 
             if dx * dx + dy * dy + dz * dz <= 0.0000000001 { distinct = false; break }
         }
         if distinct {
-            points[count] = ContactPoint { position: position, depth: distance }
+            points[count] = ContactPoint { position: position, depth: if depth < 0.0 { min(depth, distance) } else { distance } }
             count += 1
         }
     }
-    if count == 0 {
-        position := midpoint(support(reference, normal), support(incident, core.scale(normal, -1.0)))
-        return one(output, position, depth)
-    }
-    reduce_contacts(&points, count, output)
+    if count == 0 { return .None }
+    .Some(reduce_contacts(&points, count, output))
 }
 
 pub fn contact_with_margin(a: &Body, b: &Body, margin: f32) -> Option<Manifold> {
@@ -494,15 +503,27 @@ pub fn contact_with_margin(a: &Body, b: &Body, margin: f32) -> Option<Manifold> 
     if !rotates(a) && !rotates(b) && aligned(a.orientation) && aligned(b.orientation) { return locked_boxes(a, b, gap) }
     oa := oriented(a)
     ob := oriented(b)
-    hit := match choose_axis(&oa, &ob, gap) {
-        .Some(value) => value,
-        .None => { return .None },
+    mut prefer_faces := true
+    while true {
+        hit := match choose_axis(&oa, &ob, gap, prefer_faces) {
+            .Some(value) => value,
+            .None => { return .None },
+        }
+        patch := match hit.kind {
+            .FaceA => face_contacts(&oa, &ob, hit.axis_a, hit.normal, hit.normal, gap, hit.depth),
+            .FaceB => face_contacts(&ob, &oa, hit.axis_b, core.scale(hit.normal, -1.0), hit.normal, gap, hit.depth),
+            .Edge => { return .Some(edge_contact(&oa, &ob, &hit)) },
+        }
+        if patch.is_some() { return patch }
+        // Favor a face only when clipping produces an actual patch. An edge
+        // can be the true feature when the preferred face has no points.
+        if !prefer_faces {
+            position := midpoint(support(&oa, hit.normal), support(&ob, core.scale(hit.normal, -1.0)))
+            return .Some(one(hit.normal, position, hit.depth))
+        }
+        prefer_faces = false
     }
-    .Some(match hit.kind {
-        .FaceA => face_contacts(&oa, &ob, hit.axis_a, hit.normal, hit.normal, gap, hit.depth),
-        .FaceB => face_contacts(&ob, &oa, hit.axis_b, core.scale(hit.normal, -1.0), hit.normal, gap, hit.depth),
-        .Edge => edge_contact(&oa, &ob, &hit),
-    })
+    .None
 }
 
 pub fn contact(a: &Body, b: &Body) -> Option<Manifold> { contact_with_margin(a, b, 0.0) }
