@@ -1,0 +1,194 @@
+import ..src.math
+import ..src.particles as sim
+import ..src.particles.effect.timeline
+import ..src.time
+
+fn point(value: f32) -> math.Vec3 { math.vec3(value, 0.0, 0.0) }
+fn position(tick: i32, x: f32) -> timeline.PositionKey { timeline.PositionKey { tick: tick, value: point(x) } }
+fn rate(tick: i32, value: f32) -> timeline.RateKey { timeline.RateKey { tick: tick, value: value } }
+fn burst(tick: i32, emitter: sim.EmitterId, count: i32) -> timeline.Burst {
+    timeline.Burst { tick: tick, emitter: emitter, count: count }
+}
+fn trigger(move name: string, emitter: sim.EmitterId, count: i32) -> timeline.Trigger {
+    timeline.Trigger { name: move name, emitter: emitter, count: count }
+}
+
+fn inherited() -> sim.Emitter {
+    mut definition := sim.emitter()
+    definition.spawn.inherit = 1.0
+    definition
+}
+
+@test fn once_through_interpolates_channels_and_inherits_velocity_in_world_units_per_second() {
+    mut system := sim.System::new(sim.limits(20), 7).unwrap()
+    mut definition := inherited()
+    definition.spawn.rate = 60.0
+    id := system.add_emitter(definition).unwrap()
+    program := timeline.Program::new(1, .None, [timeline.Track {
+        emitter: id,
+        position: [position(2, 4.0), position(4, 8.0), position(6, 6.0)],
+        rate: [rate(2, 0.0), rate(4, 2.0)]
+    }], [burst(3, id, 1)], []).unwrap()
+    mut player := timeline.Player::new()
+    for tick in 0..7 {
+        assert(player.tick() == i64(tick))
+        assert(player.step(&program, &mut system))
+        source := system.source_for(id).unwrap()
+        assert(source.position.x == [4.0, 4.0, 4.0, 6.0, 8.0, 7.0, 6.0][tick])
+        assert(source.velocity.x == [0.0, 0.0, 120.0, 120.0, -60.0, -60.0, 0.0][tick])
+        assert(source.rate_scale == [0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0][tick])
+        assert(system.stats().spawned == [0, 0, 0, 2, 2, 2, 2][tick])
+        if tick == 3 {
+            for particle in system.particles() {
+                assert(particle.position.x == 6.0 && particle.velocity.x == 120.0 && particle.age == 0.0)
+            }
+        }
+    }
+}
+
+@test fn loop_interpolates_wrap_segment_and_repeats_boundaries_without_resetting_particles() {
+    mut system := sim.System::new(sim.limits(20), 13).unwrap()
+    id := system.add_emitter(inherited()).unwrap()
+    program := timeline.Program::new(1, .Some(4), [timeline.Track {
+        emitter: id,
+        position: [position(1, 0.0), position(3, 4.0)], rate: [rate(1, 1.0), rate(3, 3.0)]
+    }], [burst(3, id, 2), burst(0, id, 1)], []).unwrap()
+    mut player := timeline.Player::new()
+    mut first_variation: f32 = -1.0
+    for tick in 0..9 {
+        assert(player.step(&program, &mut system))
+        phase := tick % 4
+        source := system.source_for(id).unwrap()
+        assert(source.position.x == [2.0, 0.0, 2.0, 4.0][phase])
+        assert(source.velocity.x == [-120.0, 120.0, 120.0, -120.0][phase])
+        assert(source.rate_scale == [2.0, 1.0, 2.0, 3.0][phase])
+        assert(system.stats().spawned == [1, 0, 0, 2][phase])
+        if tick == 0 { first_variation = system.particles()[0].variation }
+        assert(system.particles()[0].variation == first_variation)
+    }
+    assert(system.particles().len == 7)
+    assert(system.particles()[0].age > 0.13)
+    assert(system.particles()[6].variation != first_variation)
+}
+
+@test fn untracked_channels_keep_runtime_source_controls() {
+    mut system := sim.System::new(sim.limits(4), 1).unwrap()
+    id := system.add_emitter(inherited()).unwrap()
+    program := timeline.Program::new(1, .Some(1), [timeline.Track {
+        emitter: id,
+        position: [], rate: [rate(0, 2.0)]
+    }], [burst(0, id, 1)], []).unwrap()
+    mut player := timeline.Player::new()
+    assert(system.set_source(id, sim.Source { position: point(3.0), velocity: point(-5.0), rate_scale: 0.0 }))
+    assert(player.step(&program, &mut system))
+    assert(system.source_for(id).unwrap().rate_scale == 2.0)
+    assert(system.particles()[0].position.x == 3.0 && system.particles()[0].velocity.x == -5.0)
+    assert(system.set_source(id, sim.Source { position: point(4.0), velocity: point(8.0), rate_scale: 0.0 }))
+    assert(player.step(&timeline.Program::empty(), &mut system))
+    source := system.source_for(id).unwrap()
+    assert(source.position.x == 4.0 && source.velocity.x == 8.0 && source.rate_scale == 0.0)
+}
+
+@test fn scheduled_bursts_at_same_tick_keep_authored_admission_order() {
+    mut system := sim.System::new(sim.Limits { capacity: 8, spawn_budget: 1, event_budget: 0 }, 9).unwrap()
+    first := system.add_emitter(inherited()).unwrap()
+    second := system.add_emitter(inherited()).unwrap()
+    program := timeline.Program::new(2, .None, [], [burst(7, first, 2), burst(1, second, 1), burst(1, first, 1)], []).unwrap()
+    mut player := timeline.Player::new()
+    assert(player.step(&program, &mut system) && system.particles().len == 0)
+    assert(player.step(&program, &mut system) && system.particles().len == 1)
+    assert(system.particles()[0].emitter == second && system.stats().dropped_spawns == 1)
+    assert(player.step(&program, &mut system) && system.stats().spawned == 0)
+}
+
+@test fn named_triggers_have_separate_anchor_and_share_spawn_budget() {
+    mut system := sim.System::new(sim.Limits { capacity: 12, spawn_budget: 3, event_budget: 0 }, 30).unwrap()
+    mut definition := inherited()
+    definition.spawn.rate = 60.0
+    first := system.add_emitter(definition).unwrap()
+    second := system.add_emitter(inherited()).unwrap()
+    program := timeline.Program::new(2, .None, [timeline.Track {
+        emitter: first,
+        position: [position(0, 2.0), position(4, 4.0)], rate: []
+    }], [], [trigger("spark", first, 1), trigger("smoke", second, 1), trigger("spark", second, 1)]).unwrap()
+    mut player := timeline.Player::new()
+    assert(program.trigger_count() == 2 && program.trigger_name(0).unwrap() == "spark")
+    assert(program.trigger_name(1).unwrap() == "smoke" && program.trigger_name(2).is_none())
+    assert(player.trigger_at(&program, &mut system, "unknown", point(80.0)) == 0)
+    assert(player.trigger_at(&program, &mut system, "spark", point(f32.from_bits(0x7f800000))) == 0)
+    assert(player.trigger_at(&program, &mut system, "spark", point(80.0)) == 2)
+    assert(system.particles().len == 0)
+    assert(player.step(&program, &mut system))
+    assert(system.stats().spawned == 3 && system.stats().dropped_spawns == 0)
+    row := system.particles()
+    assert(row[0].emitter == first && row[0].position.x == 80.0 && row[0].velocity.x == 30.0)
+    assert(row[1].emitter == second && row[1].position.x == 80.0 && row[1].velocity.x == 0.0)
+    assert(row[2].emitter == first && row[2].position.x == 2.0 && row[2].velocity.x == 30.0)
+    assert(player.trigger(&program, &mut system, "spark") == 2)
+    assert(player.trigger(&program, &mut system, "smoke") == 1)
+    assert(player.step(&program, &mut system))
+    assert(system.stats().spawned == 3 && system.stats().dropped_spawns == 1)
+    assert(system.particles()[3].emitter == first && system.particles()[3].position.x == 2.5)
+}
+
+fn same_particles(a: &sim.System, b: &sim.System) {
+    left := a.particles()
+    right := b.particles()
+    assert(left.len == right.len)
+    for i in 0..left.len {
+        p := &left[i]
+        q := &right[i]
+        assert(p.emitter == q.emitter && p.position.x == q.position.x && p.velocity.x == q.velocity.x)
+        assert(p.variation == q.variation && p.age == q.age && p.birth_tick == q.birth_tick)
+    }
+}
+
+@test fn frame_partition_seek_and_reset_replay_the_fixed_history() {
+    mut stepped := sim.System::new(sim.limits(32), 91).unwrap()
+    mut sought := sim.System::new(sim.limits(32), 12).unwrap()
+    id := stepped.add_emitter(inherited()).unwrap()
+    _ := sought.add_emitter(inherited()).unwrap()
+    program := timeline.Program::new(1, .Some(4), [timeline.Track {
+        emitter: id,
+        position: [position(0, 2.0), position(2, 6.0)], rate: []
+    }], [burst(0, id, 1), burst(1, id, 2)], [trigger("manual", id, 1)]).unwrap()
+    mut a := timeline.Player::new()
+    mut b := timeline.Player::new()
+    assert(a.advance(&program, &mut stepped, time.TICK_SECONDS * 1.5) == 1)
+    assert(a.alpha() == 0.5)
+    assert(a.advance(&program, &mut stepped, time.TICK_SECONDS * 2.5) == 3)
+    assert(a.advance(&program, &mut stepped, time.TICK_SECONDS * 3.0) == 3)
+    assert(b.trigger_at(&program, &mut sought, "manual", point(90.0)) == 1)
+    assert(b.seek(&program, &mut sought, 91, 7))
+    assert(a.tick() == 7 && b.tick() == 7 && b.alpha() == 0.0)
+    same_particles(&stepped, &sought)
+    assert(!b.seek(&program, &mut sought, 91, -1))
+    assert(!b.seek(&program, &mut sought, 91, timeline.MAX_SEEK_TICKS + 1))
+    assert(b.tick() == 7)
+    same_particles(&stepped, &sought)
+    assert(b.advance(&program, &mut sought, 3600.0) == time.MAX_CATCHUP)
+    b.reset(&mut sought, 91)
+    assert(b.tick() == 0 && sought.particles().len == 0)
+    assert(b.step(&program, &mut sought) && sought.particles().len == 1)
+}
+
+@test fn rejects_invalid_typed_timelines_before_changing_simulation() {
+    id := sim.EmitterId { index: 0 }
+    key := position(0, 1.0)
+    assert(timeline.Program::new(1, .Some(0), [], [], []).is_err())
+    assert(timeline.Program::new(1, .Some(2), [], [burst(2, id, 1)], []).is_err())
+    assert(timeline.Program::new(0, .None, [], [burst(0, id, 1)], []).is_err())
+    assert(timeline.Program::new(1, .None, [], [], [trigger("", id, 1)]).is_err())
+    assert(timeline.Program::new(1, .None, [], [], [trigger("spark", id, 1), trigger("spark", id, 2)]).is_err())
+    assert(timeline.Program::new(1, .None, [timeline.Track { emitter: id, position: [], rate: [] }], [], []).is_err())
+    assert(timeline.Program::new(1, .None, [timeline.Track { emitter: id, position: [key, key], rate: [] }], [], []).is_err())
+    assert(timeline.Program::new(1, .None, [timeline.Track { emitter: id, position: [], rate: [rate(1, -1.0)] }], [], []).is_err())
+    assert(timeline.Program::new(1, .None, [timeline.Track {
+        emitter: id,
+        position: [position(0, 0.0), position(1, 3.0e38)], rate: []
+    }], [], []).is_err())
+    good := timeline.Program::new(1, .None, [], [burst(0, id, 1)], []).unwrap()
+    mut player := timeline.Player::new()
+    mut empty := sim.System::new(sim.limits(1), 1).unwrap()
+    assert(!player.step(&good, &mut empty) && player.tick() == 0)
+}

@@ -52,6 +52,7 @@ pub struct Stats { alive: i32, spawned: i32, dropped_spawns: i64, events: i32, d
 
 struct Route { target: EmitterId, count: i32 }
 struct Routes { entries: []Route, total: i64 }
+struct AnchoredBurst { emitter: EmitterId, count: i32, position: math.Vec3, velocity: math.Vec3 }
 struct Random { state: u32 }
 struct EmitterState {
     definition: Emitter,
@@ -71,6 +72,7 @@ pub opaque struct System {
     emitters: []EmitterState,
     particles: []Particle,
     events: []Event,
+    anchored_bursts: []AnchoredBurst,
     pending: i32,
     rejected: i64,
     stats: Stats,
@@ -412,7 +414,7 @@ impl System {
         validate_limits(bounds)?
         mut system := Self {
             limits: bounds, clock: time.FixedClock::new(), tick: 0, random: rng_seed(seed),
-            emitters: [], particles: [], events: [], pending: 0, rejected: 0, stats: empty_stats()
+            emitters: [], particles: [], events: [], anchored_bursts: [], pending: 0, rejected: 0, stats: empty_stats()
         }
         system.particles.reserve(min(bounds.capacity, INITIAL_RESERVE))
         system.events.reserve(min(min(bounds.capacity * 2, bounds.event_budget), INITIAL_RESERVE))
@@ -430,6 +432,13 @@ impl System {
     }
 
     fn contains(&self, id: EmitterId) -> bool { id.index >= 0 && id.index < self.emitters.len }
+
+    pub fn emitter_count(&self) -> i32 { self.emitters.len }
+
+    pub fn source_for(&self, id: EmitterId) -> Option<Source> {
+        if !self.contains(id) { return .None }
+        .Some(self.emitters[id.index].source)
+    }
 
     pub fn set_source(&mut self, id: EmitterId, value: Source) -> bool {
         if !self.contains(id) || !validate_source(value) { return false }
@@ -458,13 +467,28 @@ impl System {
         true
     }
 
+    fn admit_burst(&mut self, count: i32) -> i32 {
+        accepted := min(count, self.limits.spawn_budget - self.pending)
+        self.pending += accepted
+        self.rejected = positive_sum(self.rejected, i64(count - accepted))
+        accepted
+    }
+
     // Return the count queued for the next tick. Its actual spawn count still depends on capacity.
     pub fn burst(&mut self, id: EmitterId, count: i32) -> i32 {
         if count <= 0 || !self.contains(id) { return 0 }
-        accepted := min(count, self.limits.spawn_budget - self.pending)
+        accepted := self.admit_burst(count)
         self.emitters[id.index].pending += accepted
-        self.pending += accepted
-        self.rejected = positive_sum(self.rejected, i64(count - accepted))
+        accepted
+    }
+
+    // An anchored burst has its own origin and inherits the supplied source velocity.
+    pub fn burst_at(&mut self, id: EmitterId, count: i32, position: math.Vec3, velocity: math.Vec3) -> i32 {
+        if count <= 0 || !self.contains(id) || !finite(position) || !finite(velocity) { return 0 }
+        accepted := self.admit_burst(count)
+        if accepted > 0 {
+            self.anchored_bursts.push(AnchoredBurst { emitter: id, count: accepted, position: position, velocity: velocity })
+        }
         accepted
     }
 
@@ -474,6 +498,7 @@ impl System {
         self.random = rng_seed(seed)
         self.particles.clear()
         self.events.clear()
+        self.anchored_bursts.clear()
         self.pending = 0
         self.rejected = 0
         self.stats = empty_stats()
@@ -504,6 +529,11 @@ impl System {
         self.particles.truncate(kept)
         mut remaining := self.limits.spawn_budget
         if self.pending > 0 {
+            for i in 0..self.anchored_bursts.len {
+                burst := self.anchored_bursts[i]
+                spawn_many(&mut self, burst.emitter, i64(burst.count), burst.position, burst.velocity, &mut remaining)
+            }
+            self.anchored_bursts.clear()
             for i in 0..self.emitters.len {
                 count := self.emitters[i].pending
                 if count == 0 { continue }

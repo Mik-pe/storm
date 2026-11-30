@@ -1,0 +1,328 @@
+import ...math
+import ...particles as sim
+import ...time
+import std.array
+import std.map
+
+pub const MAX_SEEK_TICKS: i32 = 36000
+
+pub struct PositionKey { tick: i32, value: math.Vec3 }
+pub struct RateKey { tick: i32, value: f32 }
+pub struct Track { emitter: sim.EmitterId, position: []PositionKey, rate: []RateKey }
+pub struct Burst { tick: i32, emitter: sim.EmitterId, count: i32 }
+pub struct Trigger { name: string, emitter: sim.EmitterId, count: i32 }
+
+struct Positions { ticks: []i32, values: []math.Vec3, velocities: []math.Vec3 }
+struct Rates { ticks: []i32, values: []f32 }
+struct CompiledTrack { emitter: sim.EmitterId, position: Positions, rate: Rates }
+struct Scheduled { burst: Burst, order: i32 }
+struct Request { emitter: sim.EmitterId, count: i32 }
+struct TriggerGroup { name: string, requests: []Request }
+struct Segment { left: i32, right: i32, fraction: f64 }
+
+pub opaque struct Program {
+    emitter_count: i32,
+    loop_ticks: Option<i32>,
+    tracks: []CompiledTrack,
+    bursts: []Scheduled,
+    triggers: []TriggerGroup,
+}
+
+pub opaque struct Player { tick: i64, clock: time.FixedClock }
+
+fn zero() -> math.Vec3 { math.vec3(0.0, 0.0, 0.0) }
+fn finite(v: math.Vec3) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn valid_tick(tick: i32, period: Option<i32>) -> bool {
+    if tick < 0 { return false }
+    match period { .None => true, .Some(length) => tick < length }
+}
+
+fn valid_id(emitter: sim.EmitterId, count: i32) -> bool { emitter.index >= 0 && emitter.index < count }
+
+fn velocity(start: math.Vec3, end: math.Vec3, ticks: i64) -> math.Vec3 {
+    scale := f64(time.TICK_RATE) / f64(ticks)
+    math.vec3(f32((f64(end.x) - f64(start.x)) * scale),
+        f32((f64(end.y) - f64(start.y)) * scale), f32((f64(end.z) - f64(start.z)) * scale))
+}
+
+fn compile_positions(keys: &[]PositionKey, period: Option<i32>) -> Result<Positions, string> {
+    mut result := Positions { ticks: [], values: [], velocities: [] }
+    mut previous := -1
+    for key in keys {
+        if !valid_tick(key.tick, period) || key.tick <= previous || !finite(key.value) {
+            return .Err("position keys require finite values and increasing ticks within the timeline")
+        }
+        previous = key.tick
+        result.ticks.push(key.tick)
+        result.values.push(key.value)
+    }
+    for i in 0..keys.len {
+        current := keys[i]
+        v := if i + 1 < keys.len {
+            next := keys[i + 1]
+            velocity(current.value, next.value, i64(next.tick) - i64(current.tick))
+        } else {
+            match period {
+                .Some(length) => velocity(current.value, keys[0].value, i64(length) + i64(keys[0].tick) - i64(current.tick)),
+                .None => zero(),
+            }
+        }
+        if !finite(v) { return .Err("position key segment has an unrepresentable source velocity") }
+        result.velocities.push(v)
+    }
+    .Ok(move result)
+}
+
+fn compile_rates(keys: &[]RateKey, period: Option<i32>) -> Result<Rates, string> {
+    mut result := Rates { ticks: [], values: [] }
+    mut previous := -1
+    for key in keys {
+        if !valid_tick(key.tick, period) || key.tick <= previous || !key.value.is_finite() || key.value < 0.0 {
+            return .Err("rate keys require finite nonnegative values and increasing ticks within the timeline")
+        }
+        previous = key.tick
+        result.ticks.push(key.tick)
+        result.values.push(key.value)
+    }
+    .Ok(move result)
+}
+
+fn by_emitter(a: &CompiledTrack, b: &CompiledTrack) -> Ordering { a.emitter.index.cmp(b.emitter.index) }
+
+fn by_tick(a: &Scheduled, b: &Scheduled) -> Ordering {
+    if a.burst.tick != b.burst.tick { return a.burst.tick.cmp(b.burst.tick) }
+    a.order.cmp(b.order)
+}
+
+fn valid_name(name: string) -> bool {
+    if name.len == 0 { return false }
+    for byte in name.bytes() { if byte < 32 || byte == 127 { return false } }
+    true
+}
+
+fn compile_track(track: &Track, period: Option<i32>, emitter_count: i32) -> Result<CompiledTrack, string> {
+    if !valid_id(track.emitter, emitter_count) { return .Err("unknown emitter") }
+    if track.position.len == 0 && track.rate.len == 0 { return .Err("expected a position or rate channel") }
+    .Ok(CompiledTrack {
+        emitter: track.emitter, position: compile_positions(&track.position, period)?,
+        rate: compile_rates(&track.rate, period)?
+    })
+}
+
+fn compile_triggers(triggers: &[]Trigger, emitter_count: i32) -> Result<[]TriggerGroup, string> {
+    mut groups: []TriggerGroup = []
+    mut names := map.Map<string, i32>::new()
+    for i in 0..triggers.len {
+        trigger := &triggers[i]
+        if !valid_name(trigger.name) || !valid_id(trigger.emitter, emitter_count) || trigger.count <= 0 {
+            return .Err("triggers[" + i.str() + "] requires a name, an existing emitter and a positive count")
+        }
+        index := match names.get(trigger.name) {
+            .Some(existing) => existing,
+            .None => {
+                fresh := groups.len
+                names.put(trigger.name.clone(), fresh)
+                groups.push(TriggerGroup { name: trigger.name.clone(), requests: [] })
+                fresh
+            },
+        }
+        for request in &groups[index].requests {
+            if request.emitter == trigger.emitter {
+                return .Err("triggers[" + i.str() + "]: duplicate emitter in trigger '" + trigger.name + "'")
+            }
+        }
+        groups[index].requests.push(Request { emitter: trigger.emitter, count: trigger.count })
+    }
+    .Ok(move groups)
+}
+
+impl Program {
+    pub fn empty() -> Self { Self { emitter_count: 0, loop_ticks: .None, tracks: [], bursts: [], triggers: [] } }
+
+    pub fn new(emitter_count: i32, loop_ticks: Option<i32>, move tracks: []Track, move bursts: []Burst,
+        move triggers: []Trigger) -> Result<Self, string> {
+        if emitter_count < 0 { return .Err("timeline emitter count must be nonnegative") }
+        if loop_ticks.unwrap_or(1) <= 0 { return .Err("timeline loop length must be positive") }
+        mut channels: []CompiledTrack = []
+        for i in 0..tracks.len {
+            match compile_track(&tracks[i], loop_ticks, emitter_count) {
+                .Ok(track) => { channels.push(move track) },
+                .Err(message) => { return .Err("tracks[" + i.str() + "]: " + message) },
+            }
+        }
+        array.sort_by(&mut channels, &by_emitter)
+        for i in 1..channels.len {
+            if channels[i - 1].emitter == channels[i].emitter { return .Err("duplicate track for emitter " + channels[i].emitter.index.str()) }
+        }
+        mut schedule: []Scheduled = []
+        for i in 0..bursts.len {
+            burst := bursts[i]
+            if !valid_tick(burst.tick, loop_ticks) || !valid_id(burst.emitter, emitter_count) || burst.count <= 0 {
+                return .Err("bursts[" + i.str() + "] requires a valid tick, an existing emitter and a positive count")
+            }
+            schedule.push(Scheduled { burst: burst, order: i })
+        }
+        array.sort_by(&mut schedule, &by_tick)
+        .Ok(Self {
+            emitter_count: emitter_count, loop_ticks: loop_ticks, tracks: move channels, bursts: move schedule,
+            triggers: compile_triggers(&triggers, emitter_count)?
+        })
+    }
+
+    pub fn loop_ticks(&self) -> Option<i32> { self.loop_ticks }
+    pub fn trigger_count(&self) -> i32 { self.triggers.len }
+
+    pub fn trigger_name(&self, index: i32) -> Option<string> {
+        if index < 0 || index >= self.triggers.len { return .None }
+        .Some(self.triggers[index].name.clone())
+    }
+}
+
+fn local_tick(program: &Program, tick: i64) -> i64 {
+    match program.loop_ticks { .None => tick, .Some(length) => tick % i64(length) }
+}
+
+fn segment(ticks: &[]i32, tick: i64, period: Option<i32>) -> Segment {
+    last := ticks.len - 1
+    if last == 0 { return Segment { left: 0, right: 0, fraction: 0.0 } }
+    mut low := 0
+    mut high := ticks.len
+    while low < high {
+        middle := low + (high - low) / 2
+        if i64(ticks[middle]) <= tick { low = middle + 1 } else { high = middle }
+    }
+    if low > 0 && low <= last {
+        start := i64(ticks[low - 1])
+        end := i64(ticks[low])
+        return Segment { left: low - 1, right: low, fraction: f64(tick - start) / f64(end - start) }
+    }
+    match period {
+        .None => {
+            hold := if low == 0 { 0 } else { last }
+            Segment { left: hold, right: hold, fraction: 0.0 }
+        },
+        .Some(length) => {
+            start := i64(ticks[last])
+            end := i64(length) + i64(ticks[0])
+            at := if low == 0 { tick + i64(length) } else { tick }
+            Segment { left: last, right: 0, fraction: f64(at - start) / f64(end - start) }
+        },
+    }
+}
+
+fn lerp(start: f32, end: f32, fraction: f64) -> f32 {
+    f32(f64(start) + (f64(end) - f64(start)) * fraction)
+}
+
+fn sample(track: &CompiledTrack, tick: i64, period: Option<i32>, mut source: sim.Source) -> sim.Source {
+    positions := &track.position
+    if positions.ticks.len > 0 {
+        at := segment(&positions.ticks, tick, period)
+        a := positions.values[at.left]
+        b := positions.values[at.right]
+        source.position = math.vec3(lerp(a.x, b.x, at.fraction), lerp(a.y, b.y, at.fraction), lerp(a.z, b.z, at.fraction))
+        source.velocity = if at.left == at.right { zero() } else { positions.velocities[at.left] }
+    }
+    rates := &track.rate
+    if rates.ticks.len > 0 {
+        at := segment(&rates.ticks, tick, period)
+        source.rate_scale = lerp(rates.values[at.left], rates.values[at.right], at.fraction)
+    }
+    source
+}
+
+fn apply_bursts(system: &mut sim.System, bursts: &[]Scheduled, tick: i64) {
+    mut low := 0
+    mut high := bursts.len
+    while low < high {
+        middle := low + (high - low) / 2
+        if i64(bursts[middle].burst.tick) < tick { low = middle + 1 } else { high = middle }
+    }
+    while low < bursts.len && i64(bursts[low].burst.tick) == tick {
+        burst := bursts[low].burst
+        _ := system.burst(burst.emitter, burst.count)
+        low += 1
+    }
+}
+
+fn source_at(program: &Program, system: &sim.System, id: sim.EmitterId, tick: i64) -> sim.Source {
+    source := system.source_for(id).unwrap_or(sim.source())
+    mut low := 0
+    mut high := program.tracks.len
+    while low < high {
+        middle := low + (high - low) / 2
+        if program.tracks[middle].emitter.index < id.index { low = middle + 1 } else { high = middle }
+    }
+    if low == program.tracks.len || program.tracks[low].emitter != id { return source }
+    sample(&program.tracks[low], tick, program.loop_ticks, source)
+}
+
+fn queue_trigger(program: &Program, system: &mut sim.System, name: string, tick: i64, origin: Option<math.Vec3>) -> i32 {
+    if system.emitter_count() < program.emitter_count { return 0 }
+    for group in &program.triggers {
+        if group.name != name { continue }
+        mut accepted := 0
+        for request in &group.requests {
+            accepted += match origin {
+                .None => system.burst(request.emitter, request.count),
+                .Some(position) => {
+                    source := source_at(program, system, request.emitter, tick)
+                    system.burst_at(request.emitter, request.count, position, source.velocity)
+                },
+            }
+        }
+        return accepted
+    }
+    0
+}
+
+impl Player {
+    pub fn new() -> Self { Self { tick: 0, clock: time.FixedClock::new() } }
+
+    // The cursor names the next tick to simulate. Apply its inputs before stepping the system.
+    pub fn tick(&self) -> i64 { self.tick }
+    pub fn alpha(&self) -> f32 { self.clock.alpha() }
+
+    pub fn step(&mut self, program: &Program, system: &mut sim.System) -> bool {
+        if system.emitter_count() < program.emitter_count || self.tick == 9223372036854775807 { return false }
+        tick := local_tick(program, self.tick)
+        for track in &program.tracks {
+            source := system.source_for(track.emitter).unwrap_or(sim.source())
+            _ := system.set_source(track.emitter, sample(track, tick, program.loop_ticks, source))
+        }
+        apply_bursts(&mut system, &program.bursts, tick)
+        system.step()
+        self.tick += 1
+        true
+    }
+
+    pub fn advance(&mut self, program: &Program, system: &mut sim.System, elapsed: f64) -> i32 {
+        if system.emitter_count() < program.emitter_count { return 0 }
+        steps := self.clock.advance(elapsed)
+        for i in 0..steps { if !self.step(program, &mut system) { return i } }
+        steps
+    }
+
+    pub fn reset(&mut self, system: &mut sim.System, seed: u32) {
+        self.tick = 0
+        self.clock = time.FixedClock::new()
+        system.reset(seed)
+    }
+
+    // Rebuild state through all ticks before the requested cursor, including earlier loop cycles.
+    pub fn seek(&mut self, program: &Program, system: &mut sim.System, seed: u32, tick: i32) -> bool {
+        if tick < 0 || tick > MAX_SEEK_TICKS || system.emitter_count() < program.emitter_count { return false }
+        self.reset(&mut system, seed)
+        for _ in 0..tick { _ := self.step(program, &mut system) }
+        true
+    }
+
+    pub fn trigger(&self, program: &Program, system: &mut sim.System, name: string) -> i32 {
+        queue_trigger(program, &mut system, name, local_tick(program, self.tick), .None)
+    }
+
+    pub fn trigger_at(&self, program: &Program, system: &mut sim.System, name: string, position: math.Vec3) -> i32 {
+        queue_trigger(program, &mut system, name, local_tick(program, self.tick), .Some(position))
+    }
+}
