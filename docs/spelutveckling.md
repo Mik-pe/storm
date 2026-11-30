@@ -26,13 +26,13 @@ att placera modellen och ladda upp dess geometri och texturer genom en
 `gfx.Device`. [Scenformat och tillgångar](design.md) ·
 [Fönsterlöst glTF-exempel](../examples/scene.ddr)
 
-Sätt spelbetydelsen när banan läses. Beacon hittar en `Spawn`-kamera,
-synliga sfärer med namn som börjar med `Relay ` och synliga barriärkuber.
-Samma världstransformer används för synlig placering och träffprov. Ett
-felaktigt författat objekt ger ett namngivet laddningsfel. Placera
-spelregler, kollisionsdata och poäng i spelet, tillsammans med handtagen
-till de noder som ska följa simuleringen.
-[Beacons scenladdare](../examples/arcade/src/beacon_scene.ddr)
+Låt spelet tolka nodernas roller. Beacon läser den aktiva kameran och
+skiljer reläer från sköldar med `beacon.relay` och `beacon.barrier`.
+Marble läser sin start, sina kontrollpunkter och sitt mål från samma
+scenformat. Båda spelen bygger fysikkroppar från nodernas lokala
+kollisionsformer och världstransformer. En namnändring i Studio är
+därmed oberoende av spelreglerna.
+[Beacons scenladdare](../examples/arcade/src/beacon_scene.ddr) · [Marbles banladdare](../examples/arcade/src/marble_course.ddr)
 
 ### Förgrena en berättelse över flera banor
 
@@ -287,8 +287,8 @@ slutliga ZIP-filen. Om Apple avslår ansökan finns det tidigare arkivet kvar.
 
 Storms publika spelinmatning täcker tangentbord och pekare. Handkontroll
 och ljud ligger utanför de inbyggda spelgränssnitten. Pulse Relay visar
-rytmen visuellt. Arcade levererar egna filbanor för fem spel och använder
-spelspecifika ruttecken eller namngivna scennoder. Spelspecifika regler
+rytmen visuellt. Arcade levererar filbanor för sex spel och använder
+spelspecifika ruttecken eller scennoder med spelroller. Spelspecifika regler
 som vågor, poäng och kontrollpunkter behöver uttryckas i spelets kod.
 [Indatatyperna](../packages/storm-gfx/src/gfx.ddr) ·
 [Motorns roadmap](next-steps.md)

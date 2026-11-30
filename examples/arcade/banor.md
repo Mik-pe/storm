@@ -36,11 +36,21 @@ dunder run --locked -- --game sokoban --level /tmp/parcel-egen.txt
 
 ## Flytta ett relä i Beacon
 
-Beacon läser Storm-dokument. Namnet ger vissa objekt en spelroll.
-`Spawn` är startkameran. Synliga sfärer med namn som börjar med `Relay `
-är reläer och måste ha samma världsskala längs alla axlar. Ett direkt barn
-som heter `Sweep` anger reläets rörelse från startläget. Synliga kuber med
-namn som börjar med `Barrier ` blockerar pulsen.
+Beacon startar vid dokumentets aktiva kamera. En synlig nod med rollen
+`beacon.relay` är ett mål och `beacon.barrier` blockerar pulsen. Båda
+behöver en kollisionsform. Ett direkt barn med rollen `beacon.sweep`
+anger hur långt reläet rör sig och `beacon.halo` markerar ljuskransen.
+Du kan byta namn på alla dessa objekt. I Studio kan du välja deras roll
+och ändra radien eller lådans halvaxlar under **Gameplay** i Inspector.
+
+Äldre Beacon-banor i scenformat 1 går fortfarande att spela. För att
+redigera deras spelroller i Studio, konvertera banan från `examples/arcade`.
+Verktyget överför namnbaserade roller, kollisionsformer och startkamera
+till kopian i samma steg.
+
+```sh
+dunder run tools/upgrade-beacon.ddr -- gammal.storm.json redigerbar.storm.json
+```
 
 Öppna den medföljande banan i en Studio-session från reporoten.
 
@@ -74,6 +84,20 @@ dunder run --locked -- --game beacon --level /tmp/beacon-egen.storm.json \
 Samma inmatning har körts i båda bilderna. Till vänster visar HUD:en
 **1/5**. Till höger har reläet flyttats åt vänster, pulsen fortsätter rakt
 fram till skölden och räknaren står kvar på **0/5**.
+
+## Ändra en ramp i Marble
+
+Öppna `examples/arcade/levels/marble.storm.json` i Studio. Rampens
+rotation och lådans halvaxlar bestämmer hur kulan rullar över den.
+Spara en kopia och starta från `examples/arcade`.
+
+```sh
+dunder run --locked -- --game marble --level /tmp/marble-egen.storm.json
+```
+
+`marble.start` anger startplatsen med nodens position.
+`marble.checkpoint.1`, `marble.checkpoint.2` och `marble.goal` använder
+sfärer för att ange kontrollpunkternas och målets utbredning.
 
 Rally- och glidflygbanorna byggs från koordinaterna i
 [`src/rally/course.ddr`](src/rally/course.ddr) respektive

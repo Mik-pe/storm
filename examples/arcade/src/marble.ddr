@@ -7,6 +7,8 @@ import storm.math.quat
 import storm.physics
 import storm.physics.world
 import storm.scene
+import storm.scene.codec
+import storm.scene.file as scene_file
 import storm.text
 import storm.time
 import storm.ui
@@ -16,8 +18,10 @@ import .controls
 import .course3d as course
 import .marble_course as track
 
+const DEFAULT_LEVEL_PATH: string = "levels/marble.storm.json"
+
 pub struct Game {
-    graph_data: scene.Graph, stage: world.World, marks: track.Marks,
+    graph_data: scene.Graph, stage: world.World, marks: track.Marks, light: gfx.Sky,
     marble: ecs.Entity, stripe: ecs.Entity, body: world.BodyId,
     previous: m.Vec3, tilt: m.Vec3, checkpoint: i32, falls: i32, elapsed: i32,
     recovery: i32, finished: bool,
@@ -31,21 +35,40 @@ impl Game {
     pub fn won(&self) -> bool { self.finished }
 }
 
-pub fn new() -> Game {
-    mut graph := scene.Graph::new()
-    mut stage := world.World::new(m.vec3(0.0, -12.0, 0.0))
-    marks := track.build(&mut graph, &mut stage)
-    start := track.reset_point(0)
-    marble := course.ball(&mut graph, start, track.RADIUS, scene.material(0.058, 0.18, 0.74, 1.0, 0.32, 0.19))
-    stripe := course.ring(&mut graph, start, 0.508, 0.031, track.signal(0.92, 0.71, 0.23))
+fn spawn_marble(stage: &mut world.World, start: m.Vec3) -> world.BodyId {
     mut sphere := physics.sphere(start, track.RADIUS, 1.0)
     sphere.friction = 0.52
     sphere.restitution = 0.14
     id := stage.spawn_rigid(sphere, quat.identity())
     _ := stage.set_continuous(id, true)
-    Game {
-        graph_data: move graph, stage: move stage, marks: marks, marble: marble, stripe: stripe, body: id,
+    id
+}
+
+fn assemble(move document: codec.Document) -> Result<Game, string> {
+    mut graph := move document.graph
+    mut stage := world.World::new(m.vec3(0.0, -12.0, 0.0))
+    marks := track.bind(&graph, &mut stage)?
+    start := track.spawn_point(marks.start)
+    marble := course.ball(&mut graph, start, track.RADIUS, scene.material(0.058, 0.18, 0.74, 1.0, 0.32, 0.19))
+    stripe := course.ring(&mut graph, start, 0.508, 0.031, scene.emissive_material(0.92, 0.71, 0.23, 1.0, 0.08, 0.30, 0.46))
+    body := spawn_marble(&mut stage, start)
+    if !stage.contains(body) { return .Err("marble.start is outside the physics range") }
+    graph.propagate()
+    .Ok(Game {
+        graph_data: move graph, stage: move stage, marks: marks, light: sky(document.sky), marble: marble, stripe: stripe, body: body,
         previous: start, tilt: m.vec3(0.0, 0.0, 0.0), checkpoint: 0, falls: 0, elapsed: 0, recovery: 0, finished: false
+    })
+}
+
+pub fn load(path: string) -> Result<Game, string> {
+    source := if path.len == 0 { DEFAULT_LEVEL_PATH } else { path.clone() }
+    document := if path.len == 0 { codec.decode(track.DEFAULT_LEVEL) } else { scene_file.load(path) }
+    match document {
+        .Ok(value) => match assemble(move value) {
+            .Ok(game) => .Ok(move game),
+            .Err(error) => .Err(source + ": " + error),
+        },
+        .Err(error) => .Err(source + ": " + error),
     }
 }
 
@@ -57,7 +80,8 @@ fn steering(keys: &gfx.Input) -> m.Vec3 {
 }
 
 fn recover(game: &mut Game) {
-    spot := track.reset_point(game.checkpoint)
+    center := if game.checkpoint == 0 { game.marks.start } else { game.marks.checkpoints[game.checkpoint - 1].center }
+    spot := track.spawn_point(center)
     still := m.vec3(0.0, 0.0, 0.0)
     _ := game.stage.set_position(game.body, spot)
     _ := game.stage.set_velocity(game.body, still)
@@ -69,24 +93,24 @@ fn recover(game: &mut Game) {
     game.falls += 1
 }
 
-fn near(body: &physics.Body, x: f32, z: f32, extent: f32) -> bool {
-    dx := body.position.x - x
-    dz := body.position.z - z
-    body.grounded && dx * dx + dz * dz <= extent * extent
+fn near(body: &physics.Body, marker: &track.Trigger) -> bool {
+    foot := m.sub(body.position, m.vec3(0.0, track.RADIUS, 0.0))
+    offset := m.sub(foot, marker.center)
+    body.grounded && m.dot(offset, offset) <= marker.radius * marker.radius
 }
 
 fn progress(game: &mut Game, body: &physics.Body) {
-    if body.position.y < -5.0 { recover(&mut game); return }
-    if game.checkpoint == 0 && near(body, 0.0, -8.35, 1.14) {
-        game.checkpoint = 1
-        _ := game.graph_data.set_material(game.marks.checkpoints[0], track.signal(0.66, 0.94, 0.31))
-    } else if game.checkpoint == 1 && near(body, 8.0, -19.05, 1.18) {
-        game.checkpoint = 2
-        _ := game.graph_data.set_material(game.marks.checkpoints[1], track.signal(0.66, 0.94, 0.31))
+    if body.position.y < game.marks.fall_below { recover(&mut game); return }
+    if game.checkpoint < game.marks.checkpoints.len {
+        marker := &game.marks.checkpoints[game.checkpoint]
+        if near(body, marker) {
+            game.checkpoint += 1
+            track.color(&mut game.graph_data, marker.entity, m.vec3(0.66, 0.94, 0.31))
+        }
     }
-    if game.checkpoint == 2 && near(body, 8.0, -29.1, 1.22) {
+    if game.checkpoint == game.marks.checkpoints.len && near(body, &game.marks.goal) {
         game.finished = true
-        _ := game.graph_data.set_material(game.marks.goal, track.signal(0.92, 0.80, 0.23))
+        track.color(&mut game.graph_data, game.marks.goal.entity, m.vec3(0.92, 0.80, 0.23))
     }
 }
 
@@ -111,14 +135,26 @@ fn drive(game: &mut Game, keys: &gfx.Input) {
     progress(&mut game, &settled)
 }
 
-fn sky() -> gfx.Sky {
-    sun := m.normalize(m.vec3(-0.54, 0.72, 0.43))
-    gfx.sky_params([sun.x, sun.y, sun.z, 2.7], [1.0, 0.88, 0.70, 1.0],
-        [0.16, 0.31, 0.39, 1.0], [0.64, 0.41, 0.34, 1.0], m.identity().m, [sun.x, sun.y, sun.z, 0.0])
+fn sky(authored: Option<scene.Lighting>) -> gfx.Sky {
+    lamp := match authored {
+        .Some(value) => value,
+        .None => {
+            sun := m.normalize(m.vec3(-0.54, 0.72, 0.43))
+            scene.Lighting {
+                sun: [sun.x, sun.y, sun.z, 2.7], sun_color: [1.0, 0.88, 0.70, 1.0], diffuse_fill: 0.0,
+                zenith: [0.16, 0.31, 0.39, 1.0], horizon: [0.64, 0.41, 0.34, 1.0],
+            }
+        },
+    }
+    sun := lamp.sun.clone()
+    mut light := gfx.sky_params(sun.clone(), lamp.sun_color, lamp.zenith, lamp.horizon, m.identity().m,
+        [sun[0], sun[1], sun[2], 0.0])
+    light.diffuse_fill = lamp.diffuse_fill
+    light
 }
 
-fn camera(position: m.Vec3) -> input.Camera {
-    height := course.clamp(position.y, -2.8, 2.0)
+fn camera(position: m.Vec3, start_height: f32) -> input.Camera {
+    height := start_height + course.clamp(position.y - start_height, -3.1, 1.7)
     eye := m.vec3(position.x + 6.7, height + 8.4, position.z + 9.8)
     look := m.vec3(position.x + 0.8, height - 0.50, position.z - 4.2)
     mut view := course.look(eye, look)
@@ -130,7 +166,26 @@ fn camera(position: m.Vec3) -> input.Camera {
 impl app.Project for Game {
     fn graph(&self) -> &scene.Graph from self { &self.graph_data }
     fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands { controls.commands(keys, move action) }
-    fn restart(&mut self) { self = new() }
+    fn restart(&mut self) {
+        start := track.spawn_point(self.marks.start)
+        _ := self.stage.remove(self.body)
+        self.body = spawn_marble(&mut self.stage, start)
+        self.previous = start
+        self.tilt = m.vec3(0.0, 0.0, 0.0)
+        self.checkpoint = 0
+        self.falls = 0
+        self.elapsed = 0
+        self.recovery = 0
+        self.finished = false
+        for marker in &self.marks.checkpoints {
+            track.color(&mut self.graph_data, marker.entity, marker.base)
+        }
+        track.color(&mut self.graph_data, self.marks.goal.entity, self.marks.goal.base)
+        self.graph_data.set_position(self.marble, start)
+        self.graph_data.set_position(self.stripe, start)
+        self.graph_data.set_angles(self.stripe, 0.0, 0.0, 0.0)
+        self.graph_data.propagate()
+    }
     fn fixed_update(&mut self, keys: &gfx.Input) {
         if self.finished { return }
         self.elapsed += 1
@@ -144,8 +199,8 @@ impl app.Project for Game {
         euler := quat.to_euler(self.stage.orientation(self.body).unwrap())
         self.graph_data.set_angles(self.stripe, euler.x, euler.y, euler.z)
         self.graph_data.propagate()
-        view := camera(center)
-        mut light := sky()
+        view := camera(center, self.marks.start.y)
+        mut light := self.light.clone()
         sun := m.vec3(light.sun[0], light.sun[1], light.sun[2])
         focus := m.add(center, m.vec3(1.7, -2.0, -5.0))
         light.light_vp = app.shadow_view(sun, focus, 27.0).m
@@ -171,12 +226,15 @@ fn hud(canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame, game: &
     head_height: f32 = if stacked { 110.0 } else { 88.0 }
     canvas.smooth_rounded_rect(16.0, 16.0, header, head_height, 8.0, &base)
     course.caption(&mut canvas, atlas, "MARBLE", 30.0, 28.0, header - 28.0, 0.96, &ink)
-    line := game.checkpoint.str() + " / 2 checkpoints   |   " + game.falls.str() + " falls"
+    falls := game.falls.str() + (if game.falls == 1 { " fall" } else { " falls" })
+    line := game.checkpoint.str() + " / " + game.marks.checkpoints.len.str() + " checkpoints   |   " + falls
     course.caption(&mut canvas, atlas, line, 30.0, 64.0, header - 28.0, 0.69, &gold)
     mut status := "Follow the lit track"
     if frame.paused { status = "Paused" }
     else if game.finished { status = "Course complete in " + (game.elapsed / time.TICK_RATE).str() + " s" }
-    else if game.recovery > 0 { status = "Back at the last checkpoint" }
+    else if game.recovery > 0 {
+        status = if game.checkpoint == 0 { "Back at the start" } else { "Back at the last checkpoint" }
+    }
     if stacked { course.caption(&mut canvas, atlas, status, 30.0, 91.0, header - 28.0, 0.65, &ink) }
     else {
         canvas.smooth_rounded_rect(frame.width - 267.0, 16.0, 251.0, 43.0, 7.0, &base)
