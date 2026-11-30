@@ -6,6 +6,7 @@
 
 import gfx
 import std.math as math
+import std.array as array
 import .text
 import std.text.grapheme as segmentation
 import .ui.layout
@@ -111,30 +112,35 @@ impl Image {
     }
 }
 
-pub struct Canvas {
-    vertices: []f32,
+pub opaque struct Canvas {
+    // Drawing overwrites the active prefix of initialized backing storage.
+    // Keeping the rest across clear avoids growing the array for every float.
+    stream: []f32,
+    used: i32,
     batches: []gfx.UiBatch,
     clip: Option<layout.Rect>,
 }
 
 impl Canvas {
     pub fn new() -> Self {
-        Self { vertices: [], batches: [], clip: .None }
+        Self { stream: [], used: 0, batches: [], clip: .None }
     }
 
     pub fn clear(&mut self) {
-        self.vertices.clear()
+        self.used = 0
         self.batches.clear()
     }
 
-    pub fn vertices(&self) -> &[]f32 { &self.vertices }
+    pub fn vertices(&self) -> &[]f32 from self { &self.stream[0..self.used] }
 
     pub fn take(&mut self) -> gfx.UiStream {
         if self.batches.len > 0 { self.finish_atlas(self.vertex_count()) }
-        gfx.UiStream { vertices: replace(&mut self.vertices, []), batches: replace(&mut self.batches, []) }
+        self.stream.truncate(self.used)
+        self.used = 0
+        gfx.UiStream { vertices: replace(&mut self.stream, []), batches: replace(&mut self.batches, []) }
     }
-    pub fn vertex_count(&self) -> i32 { self.vertices.len / gfx.UI_FLOATS }
-    pub fn is_empty(&self) -> bool { self.vertices.len == 0 }
+    pub fn vertex_count(&self) -> i32 { self.used / gfx.UI_FLOATS }
+    pub fn is_empty(&self) -> bool { self.used == 0 }
 
     // Untextured UI keeps its single implicit atlas batch. Once an image is
     // drawn, record only changes of source and keep the original paint order.
@@ -159,7 +165,7 @@ impl Canvas {
 
     pub fn draw<B: gfx.Device>(&mut self, device: &mut B, screen: [f32; 2]) -> Result<(), string> {
         if self.batches.len > 0 { self.finish_atlas(self.vertex_count()) }
-        device.draw_ui(&self.vertices, &self.batches, screen)
+        device.draw_ui(self.vertices(), &self.batches, screen)
     }
 
     pub fn draw_image(&mut self, image: &Image, destination: layout.Rect) {
@@ -187,15 +193,30 @@ impl Canvas {
         match self.clip {
             .Some(bounds) => {
                 if !layout.covers(bounds, a.x, a.y) || !layout.covers(bounds, b.x, b.y) || !layout.covers(bounds, c.x, c.y) {
-                    clipping.triangle(&mut self.vertices, a, b, c, bounds)
+                    polygon := clipping.clipped(a, b, c, bounds)
+                    if polygon.len < 3 { return }
+                    for i in 1..polygon.len - 1 {
+                        self.emit(&polygon.vertices[0], &polygon.vertices[i], &polygon.vertices[i + 1])
+                    }
                     return
                 }
             },
             .None => {},
         }
-        gfx.push_ui_vertex(&mut self.vertices, a)
-        gfx.push_ui_vertex(&mut self.vertices, b)
-        gfx.push_ui_vertex(&mut self.vertices, c)
+        self.emit(a, b, c)
+    }
+
+    fn emit(&mut self, a: &gfx.UiVertex, b: &gfx.UiVertex, c: &gfx.UiVertex) {
+        used := self.used
+        end := used + 3 * gfx.UI_FLOATS
+        if end > self.stream.len {
+            grown := self.stream.len + self.stream.len / 2
+            array.resize(&mut self.stream, if end > grown { end } else { grown }, 0.0)
+        }
+        gfx.put_ui_vertex(&mut self.stream, used, a)
+        gfx.put_ui_vertex(&mut self.stream, used + gfx.UI_FLOATS, b)
+        gfx.put_ui_vertex(&mut self.stream, used + 2 * gfx.UI_FLOATS, c)
+        self.used = end
     }
 
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32, color: &Color) {
