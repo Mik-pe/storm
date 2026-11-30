@@ -1687,3 +1687,25 @@ fn main() -> i32 { value() - 7 }
 ```
 
 Ett avslutande `7` efter loopen ger utgång 0. Storms glyfpackning har ett explicit stoppvillkor och returnerar basstorlekens atlas efter loopen. Dunder bör använda det konstanta villkoret och loopens möjliga `break`-vägar när den bedömer om en returtyp kan falla igenom.
+
+**145. En nåbar arm med ett nästlat enummönster underkänns när det första nyttolastfältet är en struct.** Dunder 1.0.0 på arm64-macOS ger `error[E3005]: unreachable match pattern: already covered by earlier patterns` vid `.Slider(_, .Edit)`. Den enda föregående armen matchar `Control.Text`.
+
+```dunder
+struct Value { n: i32 }
+enum Mode { Plain, Edit }
+enum Control { Slider(Value, Mode), Text(string, i32) }
+fn ready(c: Control) -> bool {
+    match c {
+        .Text(_, _) => true,
+        .Slider(_, .Edit) => true,
+        _ => false,
+    }
+}
+fn main() { assert(ready(.Slider(Value { n: 0 }, .Edit))) }
+```
+
+Programmet körs med utgång 0 när de två sista armarna ersätts med
+`.Slider(_, mode) => match mode { .Edit => true, .Plain => false },`.
+Storm prövar på motsvarande sätt reglagets presentationsläge efter den
+yttre matchningen. Kompilatorn bör först kontrollera den yttre varianten
+och därefter beräkna mönstertäckningen för dess egna fält.
