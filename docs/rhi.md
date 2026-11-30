@@ -60,7 +60,7 @@ för nästa pass på samma GPU. Försök att läsa det aktiva målet ger fel.
 Färgvyn lånas från målet. `resize_target` ger ett nytt handtag efter
 lyckad allokering. `release_target` frigör både målet och dess färgvy.
 
-## Egna shaders
+## En enkel materialshader
 
 Kompilera en vertexshader och en fragmentshader till en fil. Verktyget
 använder glslangValidator och SPIRV-Cross och kontrollerar att de två
@@ -93,6 +93,112 @@ set 0, bindning 0. Det skriver linjär RGBA till plats 0. Storm sköter
 överföringen till skärmens färgrymd och bevarar alfa. Klippkoordinaterna
 har y nedåt och z i intervallet 0–1. [Exemplets vertexshader](../packages/storm-gfx/tests/shaders/waves.vert) · [Exemplets fragmentshader](../packages/storm-gfx/tests/shaders/waves.frag) · [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)
 
+## Egna grafik- och computeprogram
+
+Ett program kan ange egna vertexdata, sampla flera texturer, läsa
+uniformbuffertar och dela lagringsbuffertar mellan compute och grafik.
+GLSL-källan bestämmer vilka bindningar som behövs. Verktyget sparar
+bindningarnas nummer, typ, åtkomst och storlek tillsammans med koden.
+Samma fil kan bäddas in på båda plattformarna.
+
+```sh
+dunder run tools/shader.ddr -- --compute packages/storm-gfx/tests/shaders/resources.comp cells.stormshader
+dunder run tools/shader.ddr -- --graphics packages/storm-gfx/tests/shaders/resources.vert packages/storm-gfx/tests/shaders/resources.frag map.stormshader
+```
+
+Läs filerna med `shaders.decode_compute` och `shaders.decode_graphics`.
+Skapa sedan en compute- respektive grafikpipeline med
+`create_compute_pipeline` och `create_raster_pipeline`.
+`RasterDesc.vertices` anger avståndet i byte mellan två vertexar samt plats, byteoffset
+och antal 32-bitars flyttal för varje attribut. En shader som skapar
+sina vertexar med `gl_VertexIndex` kan ha en tom layout.
+
+`BufferDesc` anger storlek i byte och hur bufferten ska användas.
+`gfx.storage_buffer()` ger en lagringsbuffert. Sätt också `usage.vertex`
+eller `usage.index` om ett computeprogram ska skriva geometri till
+samma buffert. `create_buffer` accepterar startdata för hela bufferten
+eller en tom bytevektor för nollställt innehåll. En uniformbuffert kan
+innehålla till exempel matriser, färger och materialvärden i samma
+`std140`-block. Fyll byteoffseten enligt GLSL-layouten.
+
+Följande kod förutsätter en påbörjad bildruta och en lagringsbuffert på
+minst 128 byte för provets computeprogram. Två dispatchar använder
+samma buffert. Den andra ser vad den första skrev och en efterföljande
+ritning kan läsa resultatet på GPU:n.
+
+```dunder
+import gfx
+
+fn update_cells<B: gfx.Device>(device: &mut B, update: gfx.ComputePipeline,
+    cells: gfx.Buffer) -> Result<(), string> {
+    bindings := [gfx.bind_buffer(11, cells)]
+    groups: [i32; 3] = [2, 2, 1]
+    device.dispatch(update, groups.clone(), &bindings)?
+    device.dispatch(update, groups, &bindings)
+}
+```
+
+Ett shaderprogram kan använda set 0 och upp till 16 bindningar för
+`sampler2D`, uniformbuffertar och lagringsbuffertar. Skicka ett
+`gfx.bind_texture` eller `gfx.bind_buffer` per deklarerat
+bindningsnummer. Ordningen i listan är fri. Lagringsbuffertar kan läsas
+i grafikstegen och både läsas och skrivas i compute. Ett skrivbart
+handtag får bara förekomma en gång i en dispatch. Passgränser och
+dispatchar ordnar åtkomsten på enheten. CPU-läsning med `read_buffer`
+mellan bildrutorna väntar in inskickat arbete. En bildruta som enbart
+kör compute eller ritar till appens egna mål kan avslutas med `end`.
+En begärd skärmfångst gäller då nästa bildruta som ritar huvudscenen.
+`cancel_frame` kastar de inspelade skrivningarna.
+
+Uniform- och lagringsbuffertars minsta bindningsstorlek finns i
+`Resource.min_bytes`. Där ingår blockets avslutande utfyllnad och
+ett helt element om sista fältet är en array med längd som bestäms
+vid körning. Använd GLSL-metoden `.length()` för att läsa antalet
+element i den faktiskt bundna lagringsbufferten. Byteoffset och
+elementavstånd ingår när längden beräknas i samtliga shadersteg.
+
+För shaderkällor som använder arrayer av strukturer med packad
+`vec3` kontrollerar verktyget att SPIRV-Cross bevarar avståndet mellan
+elementen. Den provade revisionen kan byggas från källan med följande
+kommandon. Verktyget väljer först `STORM_SPIRV_CROSS` om den är satt,
+sedan den lokalt cachade revisionen och sist `spirv-cross` från `PATH`.
+Färdigbyggda spel använder sitt inbäddade shaderpaket.
+[SPIRV-Cross vid den provade revisionen](https://github.com/KhronosGroup/SPIRV-Cross/tree/78b75e2d99ccf038fd525ba1effad3ebe7b6aeb4)
+
+```sh
+revision=78b75e2d99ccf038fd525ba1effad3ebe7b6aeb4
+work=$(mktemp -d)
+git -C "$work" init -q
+git -C "$work" fetch --depth=1 https://github.com/KhronosGroup/SPIRV-Cross.git "$revision"
+git -C "$work" checkout --detach -q FETCH_HEAD
+cmake -S "$work" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF
+cmake --build "$work/build" --target spirv-cross --parallel 2
+mkdir -p "$HOME/.cache/storm/spirv-cross/$revision"
+install -m 755 "$work/build/spirv-cross" "$HOME/.cache/storm/spirv-cross/$revision/spirv-cross"
+```
+
+## Flera färgbilagor
+
+`create_color_target` tar en ordnad lista med en till fyra
+`gfx.Encoding`. Ange samma lista i grafikpipelinens
+`ColorOutputs.Attachments` och skriv till motsvarande GLSL-platser
+från 0 och uppåt. En `.Srgb`-yta kodar linjär färg vid lagring och
+avkodar den vid sampling. En `.Linear`-yta bevarar normaliserade
+datavärden med åtta bitar per kanal. Båda bevarar alfa linjärt.
+Ett färg- och ett datalager kan dela djupbuffert och ritas samtidigt.
+
+Använd `ColorOutputs.Scene` för en grafikpipeline som ritar till
+huvudscenens färgyta. Då styr ytans format färgöverföringen. Egna
+färgmål ger samma valda överföring även när värdfönstrets format ändras.
+
+Efter `begin_color_target` med ett rensvärde per bilaga skickar
+`draw_raster` en `RasterDraw`. För indexerad geometri anger `first`
+och `count` position och antal i den 32-bitars indexbufferten.
+`end_target` gör bilagorna tillgängliga genom `color_texture(target, index)`.
+Bilderna kan samplas i en ny dispatch, en senare ritning eller HUD
+inom samma bildruta. Storleksbyte återkallar de gamla färgvyerna när
+ersättningen är färdig. [Fullständigt körbart exempel](../packages/storm-gfx/src/conformance/advanced.ddr) · [Shaderkällor](../packages/storm-gfx/tests/shaders/)
+
 ## Resurser och fel
 
 Enheten som skapade ett handtag kontrollerar att det fortfarande
@@ -109,11 +215,11 @@ skrivning till ett rendermål lämnar dess senaste färdiga innehåll kvar.
 Begär bildläsning med `capture_next` före bildstart. En lyckad
 `read_capture` ger tätt packad RGBA8 uppifrån och ned.
 
-WebGPU låter program deklarera egna resursgrupper och pipelinelayouter.
-Storms shaderprofil har en fast layout för en färgyta, en textur och
-ritparametrarna. Det gör bindningarna förutsägbara för båda backendarna.
-Allmänna compute-pass, lagringsbuffertar och flera färgbilagor ligger
-utanför den här profilen. [WebGPU om pipelinelayouter](https://www.w3.org/TR/webgpu/#gpupipelinelayout)
+Storm härleder bindningarnas layout från båda shaderstegen och
+kontrollerar den när pipelinen skapas. Varje ritning eller dispatch
+kopplar sina handtag till den layouten. WebGPU exponerar motsvarande
+resursgrupper och pipelinelayouter för applikationen.
+[WebGPU om pipelinelayouter](https://www.w3.org/TR/webgpu/#gpupipelinelayout)
 
 Metals pipelinebeskrivning kopplar shadersteg till vertexformat och
 färg- och djupformat redan när pipelinen skapas. Storm gör också det
@@ -152,6 +258,15 @@ rendermål. I det efterbehandlade passet gav en terrängpixel RGB
 kamerans två fristående bilder var största skillnaden ett steg per
 kanal av 255. Provet körde även kameran i `app.run_on`.
 
+På `2da2614` provades en fristående taktisk karta med en egen
+vertexlayout på 20 byte, två texturer och 96 byte uniformdata.
+Två beroende compute-anrop uppdaterade fyra spelrutor. Grafiksteget
+läste lagringsbufferten och skrev två bilagor, en för visningsfärg
+och en för linjära datavärden. Det separata livslängdsprovet läste
+en ny mipnivå i compute, genererade vertex- och indexdata och ritade
+dem efter att appen hade släppt handtagen. Den ordinarie GPU-sviten
+provar dessutom buffertarrayers längd i alla tre shadersteg.
+
 ### Uppmätta kostnader
 
 Mätningarna nedan avser CPU-inspelning i ett uppvärmt program, utom
@@ -182,3 +297,12 @@ från 298 till 2 µs på Metal och från 2 630 till 40 µs på Vulkan.
 Nästa bildstart tog 1 respektive 2 µs på Metal och 28 respektive
 716 µs på Vulkan. Där syns en del av väntetiden för tidigare GPU-arbete.
 Varje körning använde 21 uppvärmda bildrutor och nio texturomgångar.
+
+Texturuppladdning mättes även från första anropet till första färdiga
+bildläsningen av alla nya texturer. För 32 bilder på 64 × 64 pixlar med
+mipnivåer gick medianen på M5 från 1,84 till 1,24 ms och på Iris Plus
+från 20,80 till 6,40 ms. För åtta bilder på 512 × 512 pixlar gick
+medianen från 1,60 till 1,64 ms på M5 och från 13,75 till 7,01 ms på
+Iris Plus. Pixelkontrollsummorna var oförändrade i samtliga fall.
+Varje arbetslast kördes i tre processer per version med tio mätningar
+per process efter uppvärmning.

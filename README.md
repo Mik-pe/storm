@@ -71,7 +71,7 @@ Ett spel väljer de moduler det använder ur `storm`. Det behöver också
 `storm-metal` och `storm-vulkan` ansluter de inbyggda fönstren.
 `storm-vk` innehåller Vulkans bindningar. `storm-studio` är arbetsytan
 och `storm-mcp` är MCP-protokollet. Dessa sju paket kan testas var
-för sig. [Paketgränserna](docs/design.md#1-paketgränser) · [Egna shaders, kameror och GPU-resurser](docs/rhi.md)
+för sig. [Paketgränserna](docs/design.md#1-paketgränser) · [Egna shaders, compute och flera färgmål](docs/rhi.md)
 
 Lägg till motorpaketet i spelets `dunder.toml` med en full Git-commit.
 Exemplet använder den verifierade paketversionen. Kör `dunder build`
@@ -79,7 +79,7 @@ och checka in spelets `dunder.lock`.
 
 ```toml
 [dependencies]
-storm = { git = "https://github.com/Mik-pe/storm.git", rev = "aa137ddbb5d477f21cd7bcc2cc344baa74535ea6", subdir = "packages/storm" }
+storm = { git = "https://github.com/Mik-pe/storm.git", rev = "2da2614cbfdf4fe2b0e21009e03edc4547421a92", subdir = "packages/storm" }
 ```
 
 Till exempel kan ett fönsterlöst program använda fysik eller matematik

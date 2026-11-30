@@ -112,8 +112,9 @@ displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.
 - Enhetens funktioner för skuggor, IBL och efterbehandling avgör vilka
   pass renderaren planerar. En enkel implementation kan ge grundritning
   utan dessa funktioner.
-- Efter `Ready` avslutar `end` en färdig färgbild. `cancel_frame` släpper
-  en påbörjad bildruta och låter anroparen börja nästa. Renderaren och
+- Efter `Ready` skickar `end` inspelat arbete till GPU:n. En bildruta kan
+  presentera en bild, rita till egna färgmål eller köra enbart compute.
+  `cancel_frame` släpper en påbörjad bildruta och låter anroparen börja nästa. Renderaren och
   spelloopen gör det även när ett pass eller en HUD-ritning ger fel.
 - Texturer tillhör enheten som skapade dem. `replace_texture` publicerar
   en ny bild efter lyckad uppladdning. Tidigare inspelade ritningar
@@ -122,6 +123,9 @@ displayens pixeltäthet medan layout och träffytor använder fönsterpunkter.
   `upload_geometry` lagrar vertexar och eventuella index på enheten.
   Samma `GeometryHandle` kan användas i färg- och skuggpass över flera
   bildrutor. `draw_mesh` tar en tillfällig vertexström.
+- Egna grafik- och computeprogram delar buffertar och bildvyer genom
+  shaderprogrammets deklarerade bindningar. Ett renderpass kan skriva
+  till flera färgbilagor med varsin färgkodning och gemensamt djup.
 - Bildläsning returnerar tätt packade RGBA8-pixlar med början i övre
   vänstra hörnet. Filformatet bestäms av värden.
 - En nativevärd behåller fönstret och indata. Vulkan ansluts till en
