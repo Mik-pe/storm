@@ -21,12 +21,13 @@ import std.text
 pub enum Command { Open, Close, Library, Files, Pick(i32), Preview, Clear, Undo, Redo, Rename, Section(i32), Instruments, AddLane(i32), AddBar, New, Apply, Back, Part(i32), Page(i32), Cell(i32, i32), Pitch(i32), Rest, Hold, Octave(i32), Tempo(i32) }
 enum Item { Folder(string), File(string), Song(music.Track) }
 struct Row { name: string, item: Item }
+struct EditCursor { pattern: i32, lane: i32, step: i32, page: i32 }
 struct Revision { track: music.Track, modified: bool, pattern: i32, lane: i32, step: i32, page: i32 }
 
 const INSTRUMENTS: []string = ["pulse", "pluck", "bell", "bass", "pad", "drum", "brush"]
 
 pub struct Panel {
-    open: bool, files: bool, directory: string, location: string, rows: []Row, scroll: layout.Scroll,
+    before_listen: Option<EditCursor>, open: bool, files: bool, directory: string, location: string, rows: []Row, scroll: layout.Scroll,
     preview: music_player.Player, notice: string, draft: Option<music.Track>, sheet: Option<composition.Sheet>,
     editing: bool, modified: bool, discard: bool, instruments: bool, audition: music_player.Player, pattern: i32, page: i32, lane: i32, step: i32, octave: i32,
     past: []Revision, future: []Revision, lanes_scroll: layout.Scroll, body_scroll: layout.Scroll, waveform: []f32, duration: i64,
@@ -34,7 +35,7 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Self {
-        Self { open: false, files: false, directory: "", location: "", rows: [], scroll: layout.Scroll::new(),
+        Self { before_listen: .None, open: false, files: false, directory: "", location: "", rows: [], scroll: layout.Scroll::new(),
             preview: music_player.Player::new(), notice: "", draft: .None, sheet: .None, editing: false, modified: false,
             discard: false, instruments: false, audition: music_player.Player::new(), pattern: 0, page: 0, lane: 0, step: 0, octave: 4, past: [], future: [], lanes_scroll: layout.Scroll::new(), body_scroll: layout.Scroll::new(), waveform: [], duration: 0 }
     }
@@ -46,11 +47,21 @@ impl Panel {
         labels
     }
 
-    pub fn close(&mut self) { self.open = false; self.past.clear(); self.future.clear(); self.preview.stop(); self.audition.stop(); self.instruments = false; self.draft = .None; self.sheet = .None; self.modified = false; self.editing = false; self.discard = false }
+    pub fn close(&mut self) { self.open = false; self.before_listen = .None; self.past.clear(); self.future.clear(); self.preview.stop(); self.audition.stop(); self.instruments = false; self.draft = .None; self.sheet = .None; self.modified = false; self.editing = false; self.discard = false }
+
+    fn finish_listen(&mut self) {
+        self.preview.stop()
+        match replace(&mut self.before_listen, .None) {
+            .Some(cursor) => { self.pattern = cursor.pattern; self.lane = cursor.lane; self.page = cursor.page; self.step = cursor.step },
+            .None => {},
+        }
+    }
 
     pub fn service(&mut self) {
+        listening := self.preview.active()
         _ := self.audition.service(false)
         match self.preview.service(false) { .Err(why) => { self.notice = why.clone() }, .Ok => {} }
+        if listening && !self.preview.active() { self.finish_listen() }
     }
 
     fn library(&mut self) {
@@ -148,7 +159,7 @@ impl Panel {
 
     pub fn rename(&mut self, value: string) -> Result<(), string> {
         title := text.replace(text.trim(value), " ", "-")
-        match &self.draft { .Some(t) => { if track_title(t) == value || t.cue == title { return .Ok } }, .None => { return .Ok } }
+        match &self.draft { .Some(t) => { if music_file.title(t) == value || t.cue == title { return .Ok } }, .None => { return .Ok } }
         contents := match &self.sheet { .None => { return .Ok }, .Some(s) => s.rename(title)? }
         self.update_score(contents, title)
     }
@@ -263,8 +274,14 @@ impl Panel {
             .Pick(i) => { self.pick(i)? },
             .Preview => {
                 self.audition.stop()
-                if self.preview.active() { self.preview.stop() }
-                else { match &self.draft { .Some(song) => { music_file.play(song, &mut self.preview)? }, .None => {} } }
+                if self.preview.active() { self.finish_listen() }
+                else { match &self.draft {
+                    .Some(song) => {
+                        music_file.play(song, &mut self.preview)?
+                        self.before_listen = .Some(EditCursor { pattern: self.pattern, lane: self.lane, step: self.step, page: self.page })
+                    },
+                    .None => {},
+                } }
             },
             .Clear => { self.choose(&mut graph, &mut history, .None); self.close() },
         }
@@ -272,21 +289,12 @@ impl Panel {
     }
 }
 
-fn track_title(track: &music.Track) -> string {
-    match &track.source {
-        .Library(id) => { for entry in &music_library.LIBRARY { if entry.name == id { return entry.title.clone() } } },
-        .Score(_) => {},
-        .File(name) => { if track.cue.len == 0 { return path.basename(name) } },
-    }
-    track.cue.clone()
-}
-
 pub fn name_key() -> view.Key { view.key(50, 13) }
 
 pub fn close_key() -> view.Key { view.key(50, 0) }
 
 fn library_view<A: Clone>(body: &mut view.View<A>, panel: &mut Panel, r: &layout.Rect, pointer: &widgets.Pointer,
-    wheel: f32, style: &theme.Theme, action: fn(Command) -> A) {
+    wheel: f32, assigned: &Option<music.Track>, style: &theme.Theme, action: fn(Command) -> A) {
     compact := r.w < 360.0
     first: f32 = if compact { 67.0 } else { 94.0 }
     body.tab(layout.rect(r.x, r.y, first, 32.0), view.key(50, 3), if compact { "Songs" } else { "Included" }, !panel.files, action(.Library))
@@ -304,6 +312,8 @@ fn library_view<A: Clone>(body: &mut view.View<A>, panel: &mut Panel, r: &layout
         rect := layout.rect(area.x, area.y + f32(i) * row_h, area.w, row_h - 3.0)
         list.rounded(rect.clone(), 5.0, style.colors.panel.clone())
         list.button_icon(rect.clone(), view.key(51, i64(i)), row.name, match &row.item { .Folder(_) => .Folder, _ => .Music }, .Row, action(.Pick(i)))
+        selected := match &row.item { .Song(song) => match assigned { .Some(track) => music.same(song, track), .None => false }, _ => false }
+        if selected { list.label(layout.rect(rect.x + rect.w - 120.0, rect.y, 88.0, rect.h), "In this scene", .Quiet, .End) }
         list.icon(layout.rect(rect.x + rect.w - 26.0, rect.y + (rect.h - 16.0)*0.5, 16.0, 16.0), .ChevronRight, style.colors.quiet.clone())
     }
     body.scroll(area, &panel.scroll, move list)
@@ -462,7 +472,7 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
     body.fill(layout.rect(bounds.x + 1.0, y + 45.0, width - 2.0, 1.0), style.colors.border.clone())
     footer := y + height - 46.0
     if panel.editing {
-        title := match &panel.draft { .Some(t) => track_title(t), .None => "" }
+        title := match &panel.draft { .Some(t) => music_file.title(t), .None => "" }
         body.button(layout.rect(x, y + 55.0, 83.0, 31.0), view.key(50, 10), "Library", .Outline, action(.Back))
         if panel.sheet.is_some() {
             body.edit_field(layout.rect(x + 92.0, y + 55.0, inner - 202.0, 31.0), name_key(), title, "Song name", 64, action(.Rename))
@@ -499,20 +509,21 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, panel: &mut Panel, graph: &scene
             },
         }
         panel.sheet = move sheet
-        body.button(layout.rect(x + inner - 133.0, footer + 4.0, 133.0, 32.0), view.key(50, 11), "Use in scene", .Primary, action(.Apply))
+        assigned := match &panel.draft { .Some(song) => match graph.music() { .Some(current) => music.same(song, current), .None => false }, .None => false }
+        body.button(layout.rect(x + inner - 133.0, footer + 4.0, 133.0, 32.0), view.key(50, 11), if assigned { "Done" } else { "Use in scene" }, .Primary, action(.Apply))
         if panel.discard {
             body.button(layout.rect(x, footer + 4.0, 82.0, 32.0), view.key(50, 12), "Discard", .Outline, action(.Back))
-        } else if !panel.modified && graph.music().is_some() {
+        } else if assigned {
             body.button(layout.rect(x, footer + 4.0, 116.0, 32.0), view.key(50, 2), "Remove music", .Row, action(.Clear))
         }
         if panel.sheet.is_some() && inner > 415.0 {
             body.button_icon(layout.rect(x + inner - 213.0, footer + 4.0, 32.0, 32.0), view.key(50, 14), "", .Undo, if panel.past.len > 0 { .Outline } else { .Disabled }, action(.Undo))
             body.button_icon(layout.rect(x + inner - 176.0, footer + 4.0, 32.0, 32.0), view.key(50, 15), "", .Redo, if panel.future.len > 0 { .Outline } else { .Disabled }, action(.Redo))
         }
-        body.label(layout.rect(x + 123.0, footer + 2.0, inner - 346.0, 36.0), if panel.notice.len > 0 { panel.notice.clone() } else if panel.modified { "Edited for this scene" } else if panel.sheet.is_some() && inner > 490.0 { "Pick a step, then a note." } else { "" }, .Quiet, .Start)
+        body.label(layout.rect(x + 123.0, footer + 2.0, inner - 346.0, 36.0), if panel.notice.len > 0 { panel.notice.clone() } else if assigned { "In this scene" } else if panel.modified { "Unapplied edits" } else if panel.sheet.is_some() && inner > 490.0 { "Pick a step, then a note." } else { "" }, .Quiet, .Start)
     } else {
-        library_view<A>(&mut body, &mut panel, &layout.rect(x, y + 54.0, inner, footer - y - 57.0), pointer, wheel, style, action)
-        body.label(layout.rect(x, footer, inner, 39.0), if panel.notice.len > 0 { panel.notice.clone() } else { "The scene soundtrack starts with the level." }, .Quiet, .Start)
+        library_view<A>(&mut body, &mut panel, &layout.rect(x, y + 54.0, inner, footer - y - 57.0), pointer, wheel, graph.music(), style, action)
+        body.label(layout.rect(x, footer, inner, 39.0), if panel.notice.len > 0 { panel.notice.clone() } else { match graph.music() { .Some(song) => "Plays at level start  /  " + music_file.title(song), .None => "No music assigned to this scene" } }, .Quiet, .Start)
     }
     out.modal(bounds, move body)
 }
