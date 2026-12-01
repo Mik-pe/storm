@@ -5,6 +5,7 @@ import audio.music
 import audio.music_player
 import .scene.music_file
 
+import .scene.codec
 import .app.scene_play
 import .app.args
 import .app.font as font_atlas
@@ -88,7 +89,14 @@ pub const CANVAS_BACKGROUND: ui.Color = ui.Color { r: 0.04, g: 0.04, b: 0.04, a:
 // the project keeps the previous scene active.
 pub enum SoundtrackState { Silent, Playing, Unavailable }
 
+pub struct GameRole { id: string, label: string }
+pub struct Playtest { name: string, roles: []GameRole }
+
 pub trait Project {
+    // An editor host identifies the rules it can run from authored scene data.
+    // The returned project owns a snapshot. The open document stays editable.
+    fn playtest_info(&self, graph: &scenegraph.Graph) -> Playtest { Playtest { name: "", roles: [] } }
+    fn playtest(&self, move document: codec.Document) -> Result<Self, string> { .Err("No game rules are registered for this scene") }
     fn soundtrack_state(&mut self, state: SoundtrackState) {}
     fn graph(&self) -> &scenegraph.Graph from self
     fn render_mode(&self) -> RenderMode { .Scene }
@@ -247,6 +255,10 @@ pub trait Workspace {
     fn particle_alpha(&self) -> f32 { 1.0 }
     fn wants_close(&self, keys: &gfx.Input) -> bool { false }
     fn wants_play(&mut self) -> bool
+    fn playtest_document(&self) -> Option<codec.Document> { .None }
+    fn edit_revision(&self) -> i64 { 0 }
+    fn playtest_available(&mut self, move info: Playtest) {}
+    fn playtest_failed(&mut self, message: string) {}
     fn play_scene(&self) -> Option<scene_play.Start> { .None }
     fn document_generation(&self) -> i64 { 0 }
     fn supplies_scene_music(&self) -> bool { false }
@@ -285,6 +297,7 @@ struct ActiveGame<B: gfx.Device, P: Project> {
     hooks: ProjectLifecycle<B, P>,
     workspace: NoWorkspace,
     state: FrameState,
+    playtest: Option<P>,
 }
 
 impl ActiveGame<B, P> where B: gfx.Device, P: Project {
@@ -296,7 +309,7 @@ impl ActiveGame<B, P> where B: gfx.Device, P: Project {
 
     fn frame(&mut self, frame: &gfx.Frame, move mut text: string) -> Result<SessionFrame, string> {
         options := WorkspaceLifecycle<B, NoWorkspace>::new()
-        self.state.frame(&mut self.window, &mut self.project, &mut self.workspace,
+        self.state.frame(&mut self.playtest, &mut self.window, &mut self.project, &mut self.workspace,
             &self.hooks, &options, frame, &mut text, callback_text<B>)
     }
 
@@ -322,7 +335,7 @@ impl DetachedGame<P> where P: Project {
         state.transport = Transport::new(self.mode)
         state.action = move self.action
         mut active := ActiveGame<B, P> {
-            window: move window, project: move self.project, hooks: move hooks, workspace: move workspace, state: move state,
+            window: move window, project: move self.project, hooks: move hooks, workspace: move workspace, state: move state, playtest: .None,
         }
         match active.start(argv, size) {
             .Ok => .Ok(GameSession<B, P> { active: .Some(move active) }),
@@ -488,8 +501,9 @@ fn run_port<B: gfx.Device, H, P: Project, W: Workspace>(window: &mut B, events: 
     mut frame := events.poll(&mut events.source, &mut window)
     size := if frame.width > 0 && frame.height > 0 { frame.size() } else { default_size(launch) }
     state.setup(&mut window, &mut project, &mut workspace, hooks, workspace_hooks, argv, &size)?
+    mut session: Option<P> = .None
     while true {
-        progress := state.frame(&mut window, &mut project, &mut workspace, hooks, workspace_hooks, &frame, &mut events.source, events.text)?
+        progress := state.frame(&mut session, &mut window, &mut project, &mut workspace, hooks, workspace_hooks, &frame, &mut events.source, events.text)?
         match progress {
             .Ended(end) => { return .Ok(end) },
             .Waiting => { if state.has_tools && workspace.renders_on_request() { sys.sleep_ms(12) } },
@@ -560,6 +574,7 @@ fn draw_canvas<B: gfx.Device>(window: &mut B, size: &gfx.FrameSize, background: 
 }
 
 struct FrameState {
+    has_rules: bool, last_document: i64, last_edit: i64,
     preview: Option<scene_play.Player>, preview_generation: i64,
     soundtrack: music_player.Player, music_pending: bool, music_error: bool, use_editor_music: bool, trace_music: bool,
     has_tools: bool,
@@ -588,7 +603,7 @@ impl FrameState {
     fn new<W: Workspace>(workspace: &W, argv: &[]string, launch: Launch, shot: string) -> Self {
         has_tools := workspace.available() && launch != .Preview && (shot.len == 0 || launch == .Workspace)
         Self {
-            preview: .None, preview_generation: 0,
+            has_rules: false, last_document: -1, last_edit: -1, preview: .None, preview_generation: 0,
             soundtrack: music_player.Player::new(), music_pending: true, music_error: false, use_editor_music: false, trace_music: args.flag(argv, "--trace"),
             has_tools: has_tools, exporting: launch == .Preview, limit: args.frame_limit(argv),
             shot: shot.clone(), device: "",
@@ -666,7 +681,7 @@ impl FrameState {
         .Ok(end)
     }
 
-    fn frame<B: gfx.Device, H, P: Project, W: Workspace>(&mut self, window: &mut B, project: &mut P, workspace: &mut W,
+    fn frame<B: gfx.Device, H, P: Project, W: Workspace>(&mut self, game: &mut Option<P>, window: &mut B, project: &mut P, workspace: &mut W,
         hooks: &ProjectLifecycle<B, P>, workspace_hooks: &WorkspaceLifecycle<B, W>, frame: &gfx.Frame,
         source: &mut H, take_text: fn(&mut H, &mut B) -> string) -> Result<SessionFrame, string> {
         match &self.finished {
@@ -681,31 +696,57 @@ impl FrameState {
         labels_changed := if self.has_tools && !frame.closed {
             match &workspace_hooks.poll { .Some(poll) => poll(&mut workspace, &mut window), .None => false }
         } else { false }
-        if self.preview.is_some() && self.preview_generation != workspace.document_generation() {
+        epoch := workspace.document_generation()
+        if self.has_tools && (epoch != self.last_document || workspace.edit_revision() != self.last_edit) {
+            self.last_document = epoch
+            self.last_edit = workspace.edit_revision()
+            info := project.playtest_info(workspace.graph())
+            self.has_rules = info.name.len > 0
+            workspace.playtest_available(move info)
+        }
+        if (self.preview.is_some() || game.is_some()) && self.preview_generation != epoch {
             self.transport = Transport::new(.Workspace)
             self.action = .Idle
             self.soundtrack.stop()
             self.renderer.release_indirect(&mut window)
         }
-        if !self.transport.playing() { self.preview = .None }
+        if !self.transport.playing() { self.preview = .None; game = .None }
         presenting := !workspace.renders_on_request() || workspace.capture_path().len > 0
-        starting := self.has_tools && presenting && !frame.closed && workspace.wants_play()
+        mut starting := self.has_tools && presenting && !frame.closed && workspace.wants_play()
         if starting {
             self.preview_generation = workspace.document_generation()
-            self.preview = match workspace.play_scene() { .Some(start) => .Some(scene_play.player(move start)), .None => .None }
+            if self.has_rules {
+                created := match workspace.playtest_document() {
+                    .Some(doc) => project.playtest(move doc),
+                    .None => Result<P, string>.Err("The editor could not capture the scene"),
+                }
+                match move created {
+                    .Ok(session) => { game = .Some(move session) },
+                    .Err(why) => { workspace.playtest_failed(why); starting = false },
+                }
+            } else {
+                self.preview = match workspace.play_scene() { .Some(start) => .Some(scene_play.player(move start)), .None => .None }
+            }
         }
         mut preview := replace(&mut self.preview, .None)
-        progress := match &mut preview {
-            .Some(player) => {
-                self.hud = player.hud()
-                self.advance(&mut window, &mut player, &mut workspace, &ProjectLifecycle<B, scene_play.Player>::new(),
+        progress := match &mut game {
+            .Some(session) => {
+                self.hud = session.hud()
+                self.advance(&mut window, &mut session, &mut workspace, &ProjectLifecycle<B, P>::new(),
                     labels_changed || starting, starting, frame, &mut source, take_text)
             },
-            .None => {
-                self.hud = project.hud()
-                if starting { project.restart() }
-                self.advance(&mut window, &mut project, &mut workspace, hooks, labels_changed, starting, frame, &mut source, take_text)
-            },
+            .None => match &mut preview {
+                .Some(player) => {
+                    self.hud = player.hud()
+                    self.advance(&mut window, &mut player, &mut workspace, &ProjectLifecycle<B, scene_play.Player>::new(),
+                        labels_changed || starting, starting, frame, &mut source, take_text)
+                },
+                .None => {
+                    self.hud = project.hud()
+                    if starting { project.restart() }
+                    self.advance(&mut window, &mut project, &mut workspace, hooks, labels_changed, starting, frame, &mut source, take_text)
+                },
+            }
         }
         self.preview = move preview
         match progress {
