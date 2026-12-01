@@ -37,7 +37,7 @@ därmed oberoende av spelreglerna.
 ### Musik på banan
 
 Öppna **Scenes** för att skapa en tom scen, prova en exempelscen eller
-öppna en egen fil. **My scenes** visar även dina senast sparade och öppnade
+öppna en egen fil. **Library** visar även dina senast sparade och öppnade
 scener. Exempelscenerna följer med appen och blir egna dokument när du sparar.
 Cmd+N, Cmd+O och Cmd+S skapar, öppnar och sparar. På Linux används Ctrl.
 
@@ -58,8 +58,15 @@ Under **Audio files** kan du också välja en egen WAV eller ett
 som ska spelas. En WAV visas som en vågform. Distribuera externa ljudfiler
 tillsammans med spelet. Studio sparar deras sökvägar relativt scenen.
 
-Klicka på **Play scene** för att prova scenen med sin musik. Studio använder
-scenens egen kamera om den har en, annars redigeringsvyns kamera.
+I **Scenes** kan du börja med **Marble run** eller **Beacon**. Välj
+**Play game** för att provspela den öppna banan med dina osparade ändringar och
+din valda musik. Spelraden visar låten och om den spelar eller är pausad.
+Under **Inspector → Gameplay** kan du välja banans roller för ett objekt,
+till exempel ett mål eller en kontrollpunkt. Spara med ett eget namn för
+att fortsätta från mallen. [Marble run med musik under speltest](studio-marble.png)
+
+För fria scener öppnar **Preview scene** en kameravy med samma musik.
+Studio använder scenens aktiva kamera om den har en, annars redigeringsvyns kamera.
 **Stop** återgår till scenen med ditt urval och din redigeringshistorik.
 När ditt eget spel på macOS eller Linux laddar samma scen med
 `storm.scene.file.load` och använder dess graf som projektets scen, spelar

@@ -133,9 +133,12 @@ kontroller färger, typgrader och mått för deras ritning och träffytor.
 [Typade handlingar i Rune](https://github.com/anomalyco/rune/blob/938ba14f09bb3381946b3486ef8aa36363a3e8b2/examples/hello/src/main.rs) · [Blixts vygränssnitt](https://github.com/Mik-pe/blixt#write-a-native-view)
 
 Studio kopplar en arbetsyta genom `app.Workspace` och skickar egna
-resurskrokar i `app.WorkspaceLifecycle`. Vid **Play scene** lämnar Studio
-en kopia av den öppna grafen, dess musik, kamera och ljus till samma
-spelloop som ett fristående projekt använder. Grafen i editorn äger de
+resurskrokar i `app.WorkspaceLifecycle`. Ett projekt kan beskriva en scens spelregler
+och valbara objektroller med `Project.playtest_info`. Vid **Play game** får
+`Project.playtest` ett eget scendokument med banans redigerade graf, kamera,
+ljus och musik. Den vanliga spelloopen driver testet och ritar grafen med
+Storms scenrenderare. **Preview scene** ger scener utan registrerade regler
+en fri kamera. Grafen i editorn äger de
 gemensamma grafikresurserna. Musik kan vara en biblioteksreferens, en ljudfil
 eller ett inbäddat `.stormscore` i dokumentets fält `music.score`. Ett redigerat
 partitur använder samma syntes och arrangemang vid provlyssning och banstart.

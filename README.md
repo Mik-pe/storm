@@ -27,7 +27,9 @@ dunder run --example scene         # Prova ECS, glTF och text utan fönster
 dunder run -- --help
 ```
 
-Klicka på **Animate light** i startscenens 3D-vy eller tryck **Q** för att
+Studio öppnar scenväljaren. Där finns dina senaste scener, **New scene**,
+**Browse files** och fyra exempel. Välj **Material study** och klicka på
+**Animate light** i 3D-vyn eller tryck **Q** för att
 låta lampan svepa över kalkstenssockeln. När ljusfläcken passerar under
 porslinsklotet får undersidan en turkos ton från stenen. **Pause light**
 stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
@@ -51,8 +53,11 @@ stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
 - **Scenen.** Öppna **Scenes** för att välja bland dina senaste scener och tre
   medföljande exempel, bläddra bland filer eller skapa en tom scen med **New scene**.
   **Save** frågar efter namn och mapp första gången. Därefter sparar den till samma fil.
-  **Play scene** startar den öppna scenen med de senaste ändringarna.
-  I provspelningen styr WASD kameran och högerdrag vrider den.
+  Välj **Marble run → Play game** för att styra kulan med WASD eller
+  piltangenterna. Mellanslag bromsar. I **Beacon** siktar du med pilarna
+  och skjuter med mellanslag. Båda använder dina senaste scenändringar.
+  **Preview scene** öppnar andra scener med en fri kamera. Flytta med WASD
+  och vrid med högerdrag.
   **Stop** eller Esc tar dig tillbaka till redigeringen.
 - **Musik.** Välj **Scene music**, öppna *Mimikpanik* eller välj **New song**.
   **Listen** spelar låten och markerar steget som hörs. Klicka på en ruta och
