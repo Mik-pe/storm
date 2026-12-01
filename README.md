@@ -44,13 +44,14 @@ stannar lampan. Du kan också flytta **Light shuttle** i inspektören.
 - **Urval.** Klicka på ett objekt i 3D-vyn eller välj dess rad i
   **Outliner**. Hörnmarkeringarna i 3D-vyn visar urvalet. Dra i X, Y eller Z för att flytta objektet längs en axel. Sökresultaten visar objektens plats i hierarkin, även i stängda grenar. I smala
   fönster kan du växla mellan vyn, hierarkin och inspektören.
-- **Redigering.** Byt namn i **Inspector**. Dra ett reglage för att prova
+- **Redigering.** Byt namn i **Inspector**. Flytta ett objekt i steg om 0,25 med
+  positionsfältets plus och minus. Dra ett reglage för att prova
   dig fram eller klicka på talet för att skriva ett exakt värde.
   Retur godkänner och Esc avbryter. Ångra med Cmd+Z på macOS eller
   Ctrl+Z på Linux. Lägg till Skift för att göra om. Knapparna finns också
   i verktygsraden. Tabb och Skift+Tabb flyttar fokus och piltangenterna
   ändrar ett fokuserat reglage.
-- **Scenen.** Öppna **Scenes** för att välja bland dina senaste scener och tre
+- **Scenen.** Öppna **Scenes** för att välja bland dina senaste scener och fyra
   medföljande exempel, bläddra bland filer eller skapa en tom scen med **New scene**.
   **Save** frågar efter namn och mapp första gången. Därefter sparar den till samma fil.
   Välj **Marble run → Play game** för att styra kulan med WASD eller
