@@ -1,0 +1,119 @@
+// The desktop distribution registers the game rules included with its scene templates.
+import std.text as strings
+import arcade.beacon
+import arcade.marble
+import gfx
+import storm.app
+import storm.app.scene_play
+import .first_light.app as first_light
+import storm.scene
+import storm.scene.codec
+import storm.text
+import storm.ui
+import storm.ui.view
+
+enum Rules { None, Beacon, Marble, Mixed }
+enum Session { FirstLight(first_light.Game), Beacon(beacon.Game), Marble(marble.Game) }
+pub struct Games { session: Session, controls: view.State, soundtrack: app.SoundtrackState, song: string }
+
+fn rules(graph: &scene.Graph) -> Rules {
+    mut beacon_roles := false
+    mut marble_roles := false
+    for entity in graph.nodes() {
+        role := graph.role(entity).unwrap_or_default()
+        beacon_roles = beacon_roles || strings.starts_with(role, "beacon.")
+        marble_roles = marble_roles || strings.starts_with(role, "marble.")
+        if beacon_roles && marble_roles { return .Mixed }
+    }
+    if beacon_roles { .Beacon } else if marble_roles { .Marble } else { .None }
+}
+
+fn role(id: string, label: string) -> app.GameRole { app.GameRole { id: id.clone(), label: label.clone() } }
+
+fn create(move session: Session, song: string) -> Games {
+    Games { session: move session, controls: view.State::new(), soundtrack: .Silent, song: song.clone() }
+}
+
+pub fn desktop(move project: first_light.Game) -> Games { create(.FirstLight(move project), "") }
+
+fn setup<B: gfx.Device>(host: &mut Games, device: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
+    match &mut host.session { .FirstLight(game) => first_light.setup(&mut game, &mut device, argv, size), _ => .Ok }
+}
+
+fn switch_scene<B: gfx.Device>(host: &mut Games, device: &mut B, id: string) -> Result<(), string> {
+    match &mut host.session { .FirstLight(game) => first_light.switch_scene(&mut game, &mut device, id), _ => .Err("Stop the game test to switch scenes") }
+}
+
+pub fn lifecycle<B: gfx.Device>() -> app.ProjectLifecycle<B, Games> {
+    mut hooks := app.ProjectLifecycle<B, Games>::new()
+    hooks.setup = .Some(setup < B >)
+    hooks.switch_scene = .Some(switch_scene < B >)
+    hooks
+}
+
+impl app.Project for Games {
+    fn playtest_info(&self, graph: &scene.Graph) -> app.Playtest {
+        match rules(graph) {
+            .None => app.Playtest { name: "", roles: [] },
+            .Beacon => app.Playtest {
+                name: "Beacon", roles: [role("beacon.relay", "Relay target"), role("beacon.barrier", "Pulse barrier"),
+                    role("beacon.halo", "Relay halo"), role("beacon.sweep", "Relay movement marker")]
+            },
+            .Marble => app.Playtest {
+                name: "Marble run", roles: [role("marble.start", "Marble spawn"), role("marble.checkpoint.1", "First checkpoint"),
+                    role("marble.checkpoint.2", "Second checkpoint"), role("marble.goal", "Finish line")]
+            },
+            .Mixed => app.Playtest { name: "scene", roles: [] },
+        }
+    }
+    fn playtest(&self, move document: codec.Document) -> Result<Self, string> {
+        song := scene_play.song_name(&document.graph)
+        match rules(&document.graph) {
+            .Beacon => .Ok(create(.Beacon(beacon.from_document(move document)?), song)),
+            .Marble => .Ok(create(.Marble(marble.from_document(move document)?), song)),
+            .Mixed => .Err("The scene contains both Beacon and Marble run roles"),
+            .None => .Err("The scene has no registered game rules"),
+        }
+    }
+    fn graph(&self) -> &scene.Graph from self {
+        match &self.session { .FirstLight(game) => game.graph(), .Beacon(game) => game.graph(), .Marble(game) => game.graph() }
+    }
+    fn soundtrack_state(&mut self, state: app.SoundtrackState) { self.soundtrack = state }
+    fn labels(&self) -> []string { match &self.session { .FirstLight(game) => game.labels(), _ => [self.song.clone()] } }
+    fn reload(&mut self, now: f64) -> Result<bool, string> {
+        match &mut self.session { .FirstLight(game) => game.reload(now), _ => .Ok(false) }
+    }
+    fn suspend(&mut self) { match &mut self.session { .FirstLight(game) => { game.suspend() }, _ => {} } }
+    fn wants_hud(&self) -> bool { true }
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        match &mut self.session { .FirstLight(game) => game.commands(keys, move action), _ => scene_play.commands(keys, move action) }
+    }
+    fn sample(&mut self, frame: &gfx.Frame, dt: f64, paused: bool) {
+        match &mut self.session {
+            .Beacon(game) => { game.capture_pointer(frame.input.mouse.y >= f32(frame.height) - scene_play.bar_height(f32(frame.width))) },
+            .FirstLight(game) => { game.sample(frame, dt, paused) },
+            _ => {},
+        }
+    }
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        match &mut self.session { .Beacon(game) => { game.fixed_update(keys) }, .Marble(game) => { game.fixed_update(keys) }, .FirstLight(game) => { game.fixed_update(keys) } }
+    }
+    fn restart(&mut self) {
+        match &mut self.session { .Beacon(game) => { game.restart() }, .Marble(game) => { game.restart() }, .FirstLight(game) => { game.restart() } }
+    }
+    fn output(&mut self, frame: &gfx.Frame, alpha: f32) -> app.Output {
+        match &mut self.session {
+            .Beacon(game) => game.output(frame, alpha),
+            .Marble(game) => game.output(frame, alpha),
+            .FirstLight(game) => game.output(frame, alpha),
+        }
+    }
+    fn draw_hud(&mut self, canvas: &mut ui.Canvas, atlas: &text.Atlas, frame: &app.HudFrame) -> app.Action {
+        hint := match &mut self.session {
+            .Beacon(game) => { _ := beacon.overlay(&mut canvas, atlas, frame, &game, false); "WASD move  /  Arrows aim  /  Space pulse" },
+            .Marble(game) => { _ := marble.overlay(&mut canvas, atlas, frame, &game, false); "WASD or arrows steer  /  Space brakes" },
+            .FirstLight(game) => { return game.draw_hud(&mut canvas, atlas, frame) },
+        }
+        scene_play.transport(&mut canvas, atlas, frame, &mut self.controls, "Game test", self.song, self.soundtrack, hint, true)
+    }
+}

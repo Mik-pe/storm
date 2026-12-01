@@ -13,25 +13,29 @@ import storm.ui.widgets
 
 pub struct Example { name: string, detail: string, source: string }
 pub const BLANK: string = "{\"format\":\"storm.scene\",\"version\":2,\"nodes\":[]}"
-pub enum Operation { Save, Open, Example }
-pub enum Command { Show(Operation), Close, Pick(i32), Name, Submit, Library, Browse, Place(i32), Recent(i32), Example(i32), New, SaveAs, Save }
+@derive(Eq)
+pub enum Operation { Save, Open, Create(Template) }
+@derive(Eq)
+pub enum Template { Empty, Example(i32), MaterialStudy }
+pub enum Command { Show(Operation), Close, Pick(i32), Name, Submit, Library, Browse, Place(i32), Recent(i32), Example(i32), MaterialStudy, New, SaveAs, Save, SaveAndOpen }
 pub struct Request { operation: Operation, path: string }
 pub struct Dialog {
     mode: Option<Operation>, current: string, saved_revision: i64,
     directory: string, name: string, rows: []files.Entry, scroll: layout.Scroll,
-    notice: string, confirm: string, request: Option<Request>, library: bool, examples: []Example, recent: recent.List, example: i32, suggested: string,
+    notice: string, confirm: string, request: Option<Request>, library: bool, examples: []Example, recent: recent.List, template: Option<Template>, after_save: Option<Request>, suggested: string,
 }
 
 impl Dialog {
     pub fn new() -> Self {
         Self { mode: .None, current: "", saved_revision: 0, directory: "", name: "", rows: [],
-            scroll: layout.Scroll::new(), notice: "", confirm: "", request: .None, library: true, examples: [], recent: recent.List::new(), example: -2, suggested: "Untitled" }
+            scroll: layout.Scroll::new(), notice: "", confirm: "", request: .None, library: true, examples: [], recent: recent.List::new(), template: .None, after_save: .None, suggested: "Untitled" }
     }
     pub fn opened(&self) -> bool { self.mode.is_some() }
     pub fn saved(&mut self, filename: string, revision: i64) {
         full := fs.realpath(filename)
         self.current = if full.ok { full.value.clone() } else { filename.clone() }
         self.recent.remember(self.current)
+        self.request = replace(&mut self.after_save, .None)
         self.saved_revision = revision
         self.mode = .None
         self.confirm = ""
@@ -53,7 +57,7 @@ impl Dialog {
     }
     pub fn command(&mut self, command: Command, dirty: bool) -> Result<(), string> {
         self.notice = ""
-        match command { .Submit => {}, _ => { self.confirm = "" } }
+        match command { .Submit => {}, .SaveAndOpen => {}, _ => { self.confirm = "" } }
         match command {
             .Save => {
                 if self.current.len > 0 { self.request = .Some(Request { operation: .Save, path: self.current.clone() }) }
@@ -63,16 +67,16 @@ impl Dialog {
             .Show(mode) => {
                 self.mode = .Some(mode)
                 self.name = if mode == .Open { "" } else if self.current.len > 0 { path.basename(self.current) } else { self.suggested + ".storm.json" }
-                self.example = -2
+                self.template = .None
                 self.library = mode == .Open
                 self.scroll.reset()
                 if !self.library { self.command(.Browse, dirty)? }
             },
-            .Library => { self.library = true; self.example = -2; self.name = ""; self.scroll.reset() },
+            .Library => { self.library = true; self.template = .None; self.name = ""; self.scroll.reset() },
             .Browse => {
                 dir := if self.current.len > 0 { path.dirname(self.current) } else if self.directory.len > 0 { self.directory.clone() } else { files.home() }
                 self.browse(dir)?
-                self.example = -2
+                self.template = .None
                 if self.mode == .Some(.Open) { self.name = "" }
             },
             .Place(i) => {
@@ -81,12 +85,19 @@ impl Dialog {
                 if self.mode == .Some(.Open) { self.name = "" }
             },
             .Recent(i) => {
-                self.example = -2; self.name = self.recent.paths[i].clone()
+                self.template = .None; self.name = self.recent.paths[i].clone()
                 self.command(.Submit, dirty)?
             },
-            .New => { self.example = -1; self.name = "Untitled"; self.command(.Submit, dirty)? },
-            .Example(i) => { self.example = i; self.name = self.examples[i].name.clone(); self.command(.Submit, dirty)? },
-            .Close => { self.mode = .None },
+            .New => { self.template = .Some(.Empty); self.name = "Untitled"; self.command(.Submit, dirty)? },
+            .Example(i) => { self.template = .Some(.Example(i)); self.name = self.examples[i].name.clone(); self.command(.Submit, dirty)? },
+            .MaterialStudy => { self.template = .Some(.MaterialStudy); self.name = "Material study"; self.command(.Submit, dirty)? },
+            .SaveAndOpen => {
+                if self.mode != .Some(.Open) || self.confirm.len == 0 { return .Ok }
+                self.command(.Submit, false)?
+                self.after_save = replace(&mut self.request, .None)
+                self.command(.Save, false)?
+            },
+            .Close => { self.mode = .None; self.after_save = .None },
             .Pick(i) => {
                 if i < 0 || i >= self.rows.len { return .Ok }
                 row := self.rows[i].clone()
@@ -97,13 +108,13 @@ impl Dialog {
             },
             .Submit => {
                 mode := match self.mode { .Some(op) => op, .None => { return .Ok } }
-                if mode == .Open && self.example >= -1 {
+                if mode == .Open && self.template.is_some() {
                     if dirty && self.confirm != self.name {
                         self.confirm = self.name.clone()
                         self.notice = "Current scene has unsaved changes."
                         return .Ok
                     }
-                    self.request = .Some(Request { operation: .Example, path: self.name.clone() })
+                    self.request = .Some(Request { operation: .Create(self.template.clone().unwrap()), path: self.name.clone() })
                     return .Ok
                 }
                 mut name := text.trim(self.name)
@@ -156,12 +167,15 @@ fn catalog<A: Clone>(body: &mut view.View<A>, model: &mut Dialog, area: &layout.
             y += 50.0
         }
     }
-    if model.examples.len > 0 { list.label(layout.rect(area.x, y, area.w, 26.0), "Start from an example", .Quiet, .Start); y += 28.0 }
+    list.label(layout.rect(area.x, y, area.w, 26.0), "Start from an example", .Quiet, .Start)
+    y += 28.0
     for i in 0..model.examples.len {
         sample := &model.examples[i]
         card<A>(&mut list, layout.rect(area.x, y, area.w - 4.0, 46.0), view.key(56, i64(i)), sample.name, sample.detail, false, action(.Example(i)), style)
         y += 50.0
     }
+    card<A>(&mut list, layout.rect(area.x, y, area.w - 4.0, 46.0), view.key(56, -1), "Material study", "Explore surfaces and animate the light", false, action(.MaterialStudy), style)
+    y += 50.0
     model.scroll.wheel(area, pointer.x, pointer.y, wheel, 31.0)
     model.scroll.limit(area, y - area.y)
     body.scroll(area.clone(), &model.scroll, move list)
@@ -190,13 +204,13 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, model: &mut Dialog, w: f32, h: f
     if !save {
         compact := inner < 360.0
         first: f32 = if compact { 77.0 } else { 95.0 }
-        body.tab(layout.rect(x, top, first, 32.0), view.key(52, 3), if compact { "Library" } else { "My scenes" }, model.library, action(.Library))
+        body.tab(layout.rect(x, top, first, 32.0), view.key(52, 3), "Library", model.library, action(.Library))
         body.tab(layout.rect(x + first + 2.0, top, if compact { 61.0 } else { 107.0 }, 32.0), view.key(52, 5), if compact { "Files" } else { "Browse files" }, !model.library, action(.Browse))
         body.button_icon(layout.rect(x + inner - 120.0, top, 120.0, 32.0), view.key(52, 4), "New scene", .Add, .Primary, action(.New))
         top += 41.0
     }
     if model.library {
-        catalog<A>(&mut body, &mut model, &layout.rect(x, top, inner, foot - top - 4.0), pointer, wheel, style, action)
+        catalog<A>(&mut body, &mut model, &layout.rect(x, top, inner, foot - top - (if model.confirm.len > 0 { 30.0 } else { 4.0 })), pointer, wheel, style, action)
         if model.current.len > 0 && model.confirm.len == 0 {
             body.button(layout.rect(x, foot + 4.0, 113.0, 32.0), view.key(52, 12), "Save as…", .Outline, action(.SaveAs))
         }
@@ -232,8 +246,11 @@ pub fn dialog<A: Clone>(out: &mut view.View<A>, model: &mut Dialog, w: f32, h: f
     if !model.library || model.confirm.len > 0 {
         label := if model.confirm.len > 0 { if save { "Replace scene" } else { "Discard and open" } } else if save { "Save scene" } else { "Open scene" }
         body.button(layout.rect(x + inner - 147.0, foot + 4.0, 147.0, 32.0), view.key(52, 2), label,
-            if model.name.len > 0 { .Primary } else { .Disabled }, action(.Submit))
+            if model.name.len == 0 { .Disabled } else if !save && model.confirm.len > 0 { .Outline } else { .Primary }, action(.Submit))
     }
-    body.label(layout.rect(x, foot + 1.0, inner - 154.0, 39.0), model.notice, .Quiet, .Start)
+    if !save && model.confirm.len > 0 {
+        body.button(layout.rect(x, foot + 4.0, arrange.min(inner - 153.0, 150.0), 32.0), view.key(52, 13), "Save and open", .Primary, action(.SaveAndOpen))
+        body.label(layout.rect(x, foot - 25.0, inner, 24.0), model.notice, .Quiet, .Start)
+    } else { body.label(layout.rect(x, foot + 1.0, inner - 154.0, 39.0), model.notice, .Quiet, .Start) }
     out.modal(rect, move body)
 }

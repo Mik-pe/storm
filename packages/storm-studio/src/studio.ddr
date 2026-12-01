@@ -275,6 +275,23 @@ impl Workspace {
         .Ok
     }
 
+    fn install_template<B: gfx.Device>(&mut self, window: &mut B, template: documents.Template, title: string) -> Result<(), string> {
+        document := match template {
+            .Example(i) => codec.decode(self.editor.document.examples[i].source)?,
+            _ => codec.Document { graph: scenegraph.Graph::new(), camera: .None, sky: .None },
+        }
+        self.install(&mut window, move document, "", title)?
+        if template == .MaterialStudy {
+            self.baseline = study_camera()
+            self.reference = core.vec3(0.0, 0.9, 0.0)
+            self.orbit = orbit.Orbit::new(self.baseline.clone(), self.reference)
+            build_gallery(&mut self)
+            lamp := light_gallery(&mut self)
+            select_gallery(&mut self, lamp)
+        }
+        .Ok
+    }
+
     fn save_document(&mut self, path: string) -> Result<(), string> {
         camera := match self.authored_camera {
             .Some(entity) => if self.graph.is_alive(entity) { .Some(entity) } else { .None },
@@ -320,11 +337,13 @@ fn aimed_camera(start: &args.Aim) -> input.Camera {
     camera
 }
 
+fn study_camera() -> input.Camera { aimed_camera(&args.Aim { position: core.vec3(0.0, 3.75, 9.65), yaw: 0.0, pitch: -0.23 }) }
+
 fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]string, size: &gfx.FrameSize) -> Result<(), string> {
     document := args.value(argv, "--document")
     glb := args.value(argv, "--glb")
     workspace.baseline = if document.len == 0 && glb.len == 0 && !args.flag(argv, "--eye") {
-        aimed_camera(&args.Aim { position: core.vec3(0.0, 3.75, 9.65), yaw: 0.0, pitch: -0.23 })
+        study_camera()
     } else { camera(argv) }
     if args.triple(argv, "--eye").is_some() { workspace.reference = args.triple(argv, "--at").unwrap_or(workspace.reference) }
     workspace.orbit = orbit.Orbit::new(workspace.baseline.clone(), workspace.reference)
@@ -333,9 +352,7 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
     workspace.editor.effects = args.flag(argv, "--effects") && !args.flag(argv, "--no-post")
     workspace.editor.antialias = !args.flag(argv, "--no-aa")
     if document.len > 0 { return workspace.open_document(&mut window, document) }
-    workspace.study = gallery.build(&mut workspace.graph)
-    reset_collectibles(&mut workspace)
-    workspace.graph.propagate()
+    build_gallery(&mut workspace)
     texture_path := args.value(argv, "--texture")
     if texture_path.len > 0 { load_ground(&mut window, &mut workspace, texture_path)? }
     mut selected := workspace.study.ring
@@ -352,15 +369,34 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
         gallery.clear_pieces(&mut workspace.graph, &workspace.study)
         workspace.geometry = assets.retain_scene_geometry(&mut window, &mut workspace.graph)?
     } else {
-        lamp := gallery.light_study(&mut workspace.graph, &workspace.study)
-        workspace.editor.study_motion = .Some(editor.StudyMotion { node: lamp, running: false })
-        workspace.lighting = .Some(gallery.studio_light())
-        selected = lamp
+        selected = light_gallery(&mut workspace)
     }
+    select_gallery(&mut workspace, selected)
+    .Ok
+}
+
+fn build_gallery(workspace: &mut Workspace) {
+    workspace.gallery_active = true
+    workspace.study_seconds = 0.0
+    workspace.glass_visible = true
+    workspace.collectibles = ecs.Entity { index: -1, generation: 0 }
+    workspace.editor.document.suggested = "Material study"
+    workspace.study = gallery.build(&mut workspace.graph)
+    reset_collectibles(&mut workspace)
+    workspace.graph.propagate()
+}
+
+fn light_gallery(workspace: &mut Workspace) -> ecs.Entity {
+    lamp := gallery.light_study(&mut workspace.graph, &workspace.study)
+    workspace.editor.study_motion = .Some(editor.StudyMotion { node: lamp, running: false })
+    workspace.lighting = .Some(gallery.studio_light())
+    lamp
+}
+
+fn select_gallery(workspace: &mut Workspace, selected: ecs.Entity) {
     workspace.graph.propagate()
     workspace.editor.selected = selected
     editor.collapse(&mut workspace.editor, workspace.collectibles)
-    .Ok
 }
 
 fn release<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) {
@@ -395,16 +431,9 @@ fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool 
             result := match request.operation {
                 .Save => workspace.save_document(filename),
                 .Open => workspace.open_document(&mut window, filename),
-                .Example => {
-                    i := workspace.editor.document.example
-                    source := if i < 0 { documents.BLANK.clone() } else { workspace.editor.document.examples[i].source.clone() }
-                    match codec.decode(source) {
-                        .Ok(doc) => workspace.install(&mut window, move doc, "", filename),
-                        .Err(why) => Result<(), string>.Err(why.clone()),
-                    }
-                },
+                .Create(template) => workspace.install_template(&mut window, template, filename),
             }
-            if !result.is_ok() && workspace.editor.document.mode.is_none() { _ := workspace.editor.document.command(.Show(.Save), false) }
+            if !result.is_ok() && request.operation == .Save && workspace.editor.document.mode != .Some(.Save) { _ := workspace.editor.document.command(.Show(.Save), false) }
             workspace.editor.document.notice = match result {
                 .Ok => (if request.operation == .Save { "Saved " } else { "Opened " }) + filepath.basename(filename),
                 .Err(why) => why.clone(),
@@ -520,6 +549,13 @@ impl runtime.Workspace for Workspace {
         result.finish = gfx.PostProcess { antialias: self.editor.antialias, strength: if self.editor.effects { 1.0 } else { 0.0 } }
         result
     }
+    fn playtest_document(&self) -> Option<codec.Document> {
+        camera := match self.authored_camera { .Some(id) => if self.graph.camera(id).is_some() { .Some(id) } else { .None }, .None => Option<ecs.Entity>.None }
+        .Some(codec.Document { graph: self.graph.clone(), camera: camera, sky: self.lighting.clone() })
+    }
+    fn edit_revision(&self) -> i64 { self.editor.history.version() }
+    fn playtest_available(&mut self, move info: runtime.Playtest) { self.editor.playtest = move info; self.editor.play_error = "" }
+    fn playtest_failed(&mut self, message: string) { self.editor.play_error = "Cannot play " + self.editor.playtest.name + ": " + message }
     fn document_generation(&self) -> i64 { i64(self.agent.epoch) }
     fn play_scene(&self) -> Option<scene_play.Start> {
         camera := if self.authored_camera.is_some() { self.initial_camera() } else { self.orbit.camera.clone() }
@@ -615,6 +651,11 @@ pub fn run_with_examples<B: gfx.Backend, P: runtime.Project>(open: fn(string, i3
     mut session := open_session(argv, launch, shot)?
     defer { close_session(&mut session) }
     mut workspace := workspace_for(&session, argv, launch, shot)?
+    opening_file := args.flag(argv, "--document") || args.flag(argv, "--glb") || args.flag(argv, "--texture")
+    interactive := shot.len == 0 && !args.flag(argv, "--editor-session") && !args.flag(argv, "--frames")
+    if examples.len > 0 && launch == .Workspace && interactive && !opening_file {
+        workspace.editor.document.command(.Show(.Open), false)?
+    }
     workspace.editor.document.examples = move examples
     workspace_hooks := runtime.WorkspaceLifecycle<B, Workspace> { setup: .Some(setup<B>), poll: .Some(poll_tools<B>), release: .Some(release_workspace<B>) }
     runtime.drive<B, P, Workspace>(open, title, argv, move initial, move workspace, move hooks, move workspace_hooks, launch, shot)

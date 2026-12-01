@@ -6,6 +6,7 @@ import .editor.document
 import .editor.music_panel
 import .editor.commands
 import .editor.preferences
+import storm.app
 import storm.ecs
 import storm.input
 import storm.scene
@@ -32,8 +33,8 @@ enum Action {
     Document(document.Command), Center, Orbit(i32), Color(bool), Tint(ecs.Entity, i32),
     Music(music_panel.Command),
     Select(ecs.Entity), Fold(ecs.Entity), AddCube, Delete(ecs.Entity), Visibility(ecs.Entity), Rename(ecs.Entity),
-    Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField),
-    Role(ecs.Entity), ClearRole(ecs.Entity), Collider(ecs.Entity, ColliderShape), Dimension(ecs.Entity, ColliderDimension),
+    Surface(ecs.Entity, scene.MaterialField), Transform(ecs.Entity, scene.TransformField), Nudge(ecs.Entity, scene.TransformField, f32),
+    Role(ecs.Entity), ShowRoles, PickRole(ecs.Entity, string), ClearRole(ecs.Entity), Collider(ecs.Entity, ColliderShape), Dimension(ecs.Entity, ColliderDimension),
     Setting(Setting), Panel(arrange.Panel), Section(Section), Focus, Motion, Play, Search, ClearSearch, Undo, Redo,
     Workspace(bool), Theme(preferences.Theme), Density(preferences.Density),
     PaneVisibility(PaneWidth), Width(PaneWidth), ResetWorkspace,
@@ -42,7 +43,7 @@ enum Action {
 pub struct StudyMotion { node: ecs.Entity, running: bool }
 
 pub struct State {
-    document: document.Dialog, center_requested: bool, orbit_step: i32, selection_bounds: Option<layout.Rect>,
+    playtest: app.Playtest, roles_open: bool, play_error: string, document: document.Dialog, center_requested: bool, orbit_step: i32, selection_bounds: Option<layout.Rect>,
     music: music_panel.Panel, color_open: bool,
     controls: view.State,
     selected: ecs.Entity,
@@ -70,7 +71,7 @@ pub struct State {
 }
 
 pub fn new(selected: ecs.Entity, glass: bool, shadows: bool, effects: bool) -> State {
-    State { document: document.Dialog::new(), center_requested: false, orbit_step: 0, selection_bounds: .None, music: music_panel.Panel::new(), color_open: false, controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
+    State { playtest: app.Playtest { name: "", roles: [] }, roles_open: false, play_error: "", document: document.Dialog::new(), center_requested: false, orbit_step: 0, selection_bounds: .None, music: music_panel.Panel::new(), color_open: false, controls: view.State::new(), selected: selected, focus: false, play_requested: false, compact_panel: .Closed,
         study_motion: .None,
         inspector_sections: [true, false, false, false], workspace: preferences.defaults(), settings_open: false,
         settings_scroll: layout.Scroll::new(), settings_notice: "",
@@ -213,7 +214,7 @@ fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, fra
     bar := &boxes.toolbar
     out.fill(bar.clone(), style.colors.chrome.clone())
     out.fill(layout.rect(0.0, bar.h - 1.0, bar.w, 1.0), style.colors.border.clone())
-    tiny := bar.w < 560.0
+    tiny := bar.w < 600.0
     gap: f32 = if tiny { 3.0 } else { 6.0 }
     inset: f32 = if tiny { 4.0 } else { 10.0 }
     bounds := layout.rect(inset, 7.0, bar.w - 2.0 * inset, bar.h - 14.0)
@@ -226,8 +227,8 @@ fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, fra
     out.button(left.next(if tiny { 59.0 } else { 77.0 }), view.key(54, 0), "Scenes", .Outline, .Document(.Show(.Open)))
     out.button(left.next(if tiny { 48.0 } else { 64.0 }), view.key(54, 1), "Save", .Outline, .Document(.Save))
     out.button(left.next(if tiny { 55.0 } else { 109.0 }), view.key(50, 7), if tiny { "Music" } else { "Scene music" }, .Outline, .Music(.Open))
-    play_w: f32 = if !frame.can_play { 0.0 } else if tiny { 54.0 } else { 105.0 }
-    layout_w: f32 = if tiny { 60.0 } else { 95.0 }
+    play_w: f32 = if !frame.can_play { 0.0 } else if tiny { 68.0 } else { 128.0 }
+    layout_w: f32 = if tiny { 60.0 } else { 72.0 }
     history_w: f32 = if tiny { 0.0 } else { 84.0 }
     right := bar.w - inset - play_w - layout_w - gap - history_w
     mut buttons := layout.Stack::new(layout.rect(right, bounds.y, bar.w - right, bounds.h), .Row, gap)
@@ -239,7 +240,7 @@ fn toolbar(out: &mut view.View<Action>, state: &State, boxes: &arrange.Dock, fra
     }
     out.button(buttons.next(layout_w), workspace_key(), "Layout", .Outline, .Workspace(true))
     if frame.can_play {
-        out.button(buttons.next(play_w), view.key(1, 2), if tiny { "Play" } else { "Play scene" }, .Primary, .Play)
+        out.button(buttons.next(play_w), view.key(1, 2), if state.playtest.name.len == 0 { if tiny { "Preview" } else { "Preview scene" } } else if tiny { "Play" } else { "Play game" }, .Primary, .Play)
     }
 }
 
@@ -466,8 +467,22 @@ fn transform(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scen
     labels := ["Position X", "Position Y", "Position Z", "Pitch (rad)", "Yaw (rad)", "Roll (rad)", "Scale X", "Scale Y", "Scale Z"]
     largest := f32.from_bits(0x7f7fffff)
     for i in 0..axes.len {
-        low: f32 = if i < 3 { -50.0 } else if i < 6 { -3.1415927 } else { 0.05 }
-        high: f32 = if i < 3 { 50.0 } else if i < 6 { 3.1415927 } else { 8.0 }
+        if i < 3 {
+            rect := stack.next(row)
+            field := axes[i]
+            value := graph.transform_value(node, field)
+            label_w := rect.w * 0.35
+            button := arrange.min(29.0, rect.w * 0.14)
+            start := rect.x + label_w
+            out.label(layout.rect(rect.x, rect.y, label_w, rect.h), labels[i], .Quiet, .Start)
+            out.button_icon(layout.rect(start, rect.y, button, rect.h), view.key(i64(244 + i), entity_id(node)), "", .Minus, .Row, .Nudge(node, field, -0.25))
+            out.input_field(layout.rect(start + button, rect.y, rect.w - label_w - 2.0*button, rect.h),
+                view.key(i64(20 + i), entity_id(node)), value.str(), labels[i], .Number(-largest, largest), .Transform(node, field))
+            out.button_icon(layout.rect(rect.x + rect.w - button, rect.y, button, rect.h), view.key(i64(247 + i), entity_id(node)), "", .Add, .Row, .Nudge(node, field, 0.25))
+            continue
+        }
+        low: f32 = if i < 6 { -3.1415927 } else { 0.05 }
+        high: f32 = if i < 6 { 3.1415927 } else { 8.0 }
         model := view.Slider { value: graph.transform_value(node, axes[i]), lo: low, hi: high }
         out.exact_slider_range(stack.next(row), view.key(i64(20 + i), entity_id(node)), labels[i], model,
             -largest, largest, .Transform(node, axes[i]))
@@ -489,7 +504,7 @@ fn dimension_field(out: &mut view.View<Action>, row: layout.Rect, node: ecs.Enti
         .Number(f32.from_bits(1), f32.from_bits(0x7f7fffff)), .Dimension(node, dimension))
 }
 
-fn gameplay(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scene.Graph, node: ecs.Entity, style: &theme.Theme) {
+fn gameplay(out: &mut view.View<Action>, stack: &mut layout.Stack, state: &State, graph: &scene.Graph, node: ecs.Entity, style: &theme.Theme) {
     id := entity_id(node)
     field_h := style.metrics.field_height
     role := graph.role(node)
@@ -499,12 +514,23 @@ fn gameplay(out: &mut view.View<Action>, stack: &mut layout.Stack, graph: &scene
     clear_space := if role.is_some() { clear_width + 5.0 } else { 0.0 }
     out.label(layout.rect(row.x, row.y, label_w, row.h), "Game role", .Quiet, .Start)
     out.input_field(layout.rect(row.x + label_w, row.y, row.w - label_w - clear_space, row.h),
-        view.key(32, id), role.clone().unwrap_or_default(), "e.g. actor.player", .ValidatedText(scene.ROLE_MAX_BYTES, role_input), .Role(node))
+        view.key(32, id), role.clone().unwrap_or_default(), "Custom role ID", .ValidatedText(scene.ROLE_MAX_BYTES, role_input), .Role(node))
     if role.is_some() {
         out.button(layout.rect(row.x + row.w - clear_width, row.y, clear_width, row.h),
             view.key(33, id), "Clear", .Outline, .ClearRole(node))
     }
-    out.label(stack.next(style.metrics.row_height - 4.0), "Game code reads this ID, e.g. actor.player", .Quiet, .Start)
+    if state.playtest.roles.len > 0 {
+        mut label := "Choose a " + state.playtest.name + " role"
+        current := role.unwrap_or_default()
+        for item in &state.playtest.roles { if current == item.id { label = item.label.clone(); break } }
+        out.button_icon(stack.next(field_h), view.key(34, id), label, .ChevronDown, .Outline, .ShowRoles)
+        if state.roles_open {
+            for i in 0..state.playtest.roles.len {
+                item := &state.playtest.roles[i]
+                out.button(stack.next(field_h), view.key(240, i64(i)), item.label, .Row, .PickRole(node, item.id.clone()))
+            }
+        }
+    } else { out.label(stack.next(style.metrics.row_height), "Playable templates are in Scenes.", .Quiet, .Start) }
     out.label(stack.next(style.metrics.row_height - 4.0), "Local collider", .Quiet, .Start)
     choices := [ColliderShape.None, .Sphere, .Box]
     labels := ["None", "Sphere", "Box"]
@@ -603,7 +629,7 @@ fn inspector(out: &mut view.View<Action>, state: &mut State, graph: &scene.Graph
         }
         _ := stack.next(3.0)
         if disclose(&mut controls, stack.next(row_height + 2.0), .Gameplay, "Gameplay", state, style) {
-            gameplay(&mut controls, &mut stack, graph, node, style)
+            gameplay(&mut controls, &mut stack, &state, graph, node, style)
         }
     } else {
         controls.label(stack.next(34.0), "Select an object", .Quiet, .Center)
@@ -632,12 +658,12 @@ fn footer(out: &mut view.View<Action>, state: &State, r: &layout.Rect, frame: &F
     if r.empty() { return }
     out.fill(r.clone(), style.colors.chrome.clone())
     out.fill(layout.rect(r.x, r.y, r.w, 1.0), style.colors.border.clone())
-    start_text := if state.settings_notice.len > 0 { state.settings_notice.clone() }
+    start_text := if state.play_error.len > 0 { state.play_error.clone() } else if state.settings_notice.len > 0 { state.settings_notice.clone() }
         else if state.history.version() != state.document.saved_revision { "Unsaved changes" }
         else if state.document.notice.len > 0 && !state.document.opened() { state.document.notice.clone() }
         else if state.document.current.len == 0 { "Unsaved scene" } else { "Saved scene" }
     out.label(layout.rect(r.x + 13.0, r.y, r.w - 110.0, r.h), start_text, .Quiet, .Start)
-    if r.w >= 940.0 && state.settings_notice.len == 0 {
+    if r.w >= 940.0 && state.settings_notice.len == 0 && state.play_error.len == 0 {
         out.label(layout.rect(r.x + r.w * 0.35, r.y, r.w * 0.65 - 105.0, r.h),
             "Left-drag to orbit   /   Right-drag to pan   /   Scroll to zoom   /   C to center", .Quiet, .End)
     }
@@ -863,6 +889,17 @@ fn press(state: &mut State, graph: &mut scene.Graph, action: Action) {
                 patch.visible = .Some(!graph.local(entity).visible)
                 _ := edit(&mut state, &mut graph, entity, &patch)
             }
+        },
+        .Nudge(entity, field, delta) => {
+            next := graph.transform_value(entity, field) + delta
+            if state.history.slide(&mut graph, entity, .Transform(field), next, false) { pause_if_edited(&mut state, entity) }
+        },
+        .ShowRoles => { state.roles_open = !state.roles_open },
+        .PickRole(entity, value) => {
+            mut patch := commands.Patch::new()
+            patch.role = .Some(.Some(value.clone()))
+            _ := edit(&mut state, &mut graph, entity, &patch)
+            state.roles_open = false
         },
         .ClearRole(entity) => {
             mut patch := commands.Patch::new()
