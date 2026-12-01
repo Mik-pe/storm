@@ -1,5 +1,5 @@
-// Project the parent's local translation axes at the selection center. Freeze the
-// projection on press so moving the handle cannot change the units of the drag.
+// Project local/world axes and collider wireframes at the selection center.
+// Freeze drag projection on press so moving the handle keeps steady drag units.
 import ..editor
 import gfx
 import storm.ecs
@@ -10,73 +10,359 @@ import storm.text
 import storm.ui
 import storm.ui.layout
 
-struct Axis { field: scene.TransformField, dx: f32, dy: f32, scale: f32, depth: f32, label: string, color: ui.Color }
-struct Drag { node: ecs.Entity, axis: Axis, x: f32, y: f32, value: f32, moved: bool }
-pub struct Handles { center: math.Vec2, axes: []Axis, area: layout.Rect, drag: Option<Drag> }
+const HANDLE_LEN: f32 = 56.0
+const RING_RADIUS: f32 = 50.0
+const RING_STEPS: i32 = 36
+
+struct Axis {
+    field: scene.TransformField,
+    mode: editor.GizmoMode,
+    dx: f32,
+    dy: f32,
+    scale: f32,
+    depth: f32,
+    label: string,
+    color: ui.Color,
+    ring: [][f32; 2],
+    tangents: [][f32; 2],
+}
+
+struct Hit {
+    index: i32,
+    tx: f32,
+    ty: f32,
+}
+
+struct Drag {
+    node: ecs.Entity,
+    axis: Axis,
+    tx: f32,
+    ty: f32,
+    x: f32,
+    y: f32,
+    value: f32,
+    moved: bool,
+}
+
+pub struct Handles {
+    center: math.Vec2,
+    axes: []Axis,
+    collider_lines: [][][f32; 2],
+    area: layout.Rect,
+    hovered: i32,
+    drag: Option<Drag>,
+}
+
+fn project_point(vp: &math.Mat4, camera: &input.Camera, p: math.Vec3, w: f32, h: f32) -> Option < [f32; 2] > {
+    z := math.dot(math.sub(p, camera.position), camera.forward())
+    if z <= camera.near_clip || z >= camera.far_clip { return .None }
+    clip := math.transform_point(vp, p)
+    sx := (1.0 + clip.x / z) * w * 0.5
+    sy := (1.0 + clip.y / z) * h * 0.5
+    if !sx.is_finite() || !sy.is_finite() { return .None }
+    .Some([sx, sy])
+}
+
+fn segment_dist2(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    vx := bx - ax
+    vy := by - ay
+    len2 := vx * vx + vy * vy
+    if len2 <= 0.0001 {
+        dx := px - ax
+        dy := py - ay
+        return dx * dx + dy * dy
+    }
+    raw := ((px - ax) * vx + (py - ay) * vy) / len2
+    t := if raw < 0.0 { f32(0.0) } else if raw > 1.0 { f32(1.0) } else { raw }
+    dx := px - (ax + vx * t)
+    dy := py - (ay + vy * t)
+    dx * dx + dy * dy
+}
+
+fn bright_color(c: &ui.Color) -> ui.Color {
+    ui.rgb(c.r + (1.0 - c.r) * 0.42, c.g + (1.0 - c.g) * 0.42, c.b + (1.0 - c.b) * 0.42)
+}
+
+fn push_segment(lines: &mut [][][f32; 2], vp: &math.Mat4, camera: &input.Camera, a: math.Vec3, b: math.Vec3, w: f32, h: f32) {
+    match (project_point(vp, camera, a, w, h), project_point(vp, camera, b, w, h)) {
+        (.Some(pa), .Some(pb)) => lines.push([pa, pb]),
+        _ => {},
+    }
+}
+
+fn build_collider_lines(graph: &scene.Graph, node: ecs.Entity, camera: &input.Camera, vp: &math.Mat4, w: f32, h: f32) -> [][][f32; 2] {
+    mut lines: [][][f32; 2] = []
+    collider := match graph.collider(node) { .Some(c) => c, .None => { return lines } }
+    world := graph.world(node).matrix.clone()
+    match collider {
+        .Box(half) => {
+            mut pts: [math.Vec3; 8] = [math.vec3(0.0, 0.0, 0.0); 8]
+            for i in 0..8 {
+                lx := if i.bit_and(1) == 0 { -half.x } else { half.x }
+                ly := if i.bit_and(2) == 0 { -half.y } else { half.y }
+                lz := if i.bit_and(4) == 0 { -half.z } else { half.z }
+                pts[i] = math.transform_point(&world, math.vec3(lx, ly, lz))
+            }
+            edges := [
+                [0, 1], [1, 3], [3, 2], [2, 0],
+                [4, 5], [5, 7], [7, 6], [6, 4],
+                [0, 4], [1, 5], [2, 6], [3, 7],
+            ]
+            for e in edges {
+                push_segment(&mut lines, vp, camera, pts[e[0]], pts[e[1]], w, h)
+            }
+        },
+        .Sphere(radius) => {
+            steps := 28
+            step_angle := 6.2831853 / f32(steps)
+            for plane in 0..3 {
+                mut prev: Option<math.Vec3> = .None
+                for s in 0..steps + 1 {
+                    a := f32(s) * step_angle
+                    ca := a.cos() * radius
+                    sa := a.sin() * radius
+                    local := if plane == 0 { math.vec3(ca, sa, 0.0) }
+                    else if plane == 1 { math.vec3(ca, 0.0, sa) }
+                    else { math.vec3(0.0, ca, sa) }
+                    pt := math.transform_point(&world, local)
+                    match prev {
+                        .Some(last) => push_segment(&mut lines, vp, camera, last, pt, w, h),
+                        .None => {},
+                    }
+                    prev = .Some(pt)
+                }
+            }
+        },
+    }
+    lines
+}
 
 impl Handles {
-    pub fn new() -> Self { Self { center: math.vec2(0.0, 0.0), axes: [], area: layout.rect(0.0, 0.0, 0.0, 0.0), drag: .None } }
+    pub fn new() -> Self {
+        Self {
+            center: math.vec2(0.0, 0.0),
+            axes: [],
+            collider_lines: [],
+            area: layout.rect(0.0, 0.0, 0.0, 0.0),
+            hovered: -1,
+            drag: .None,
+        }
+    }
 
-    pub fn place(&mut self, graph: &scene.Graph, node: ecs.Entity, center: math.Vec3, camera: &input.Camera,
-        vp: &math.Mat4, area: &layout.Rect, w: f32, h: f32) {
+    pub fn place(&mut self, graph: &scene.Graph, node: ecs.Entity, mode: editor.GizmoMode, center: math.Vec3,
+        camera: &input.Camera, vp: &math.Mat4, area: &layout.Rect, w: f32, h: f32) {
         self.axes.clear()
-        self.area = layout.rect(area.x + 5.0, area.y + 43.0, area.w - 10.0, area.h - 86.0)
+        self.collider_lines.clear()
+        self.area = layout.rect(area.x + 4.0, area.y + 4.0, area.w - 8.0, area.h - 8.0)
         if !graph.is_alive(node) || self.area.empty() { return }
+        self.collider_lines = build_collider_lines(graph, node, camera, vp, w, h)
+
         forward := camera.forward()
         z := math.dot(math.sub(center, camera.position), forward)
         if z <= camera.near_clip || z >= camera.far_clip { return }
         p := math.transform_point(vp, center)
-        self.center = math.vec2((1.0 + p.x / z)*w*0.5, (1.0 + p.y / z)*h*0.5)
+        self.center = math.vec2((1.0 + p.x / z) * w * 0.5, (1.0 + p.y / z) * h * 0.5)
         if !self.area.contains(self.center.x, self.center.y) { return }
-        parent := match graph.parent_of(node) { .Some(id) => graph.world(id).matrix.clone(), .None => math.identity() }
-        fields := [scene.TransformField.X, .Y, .Z]
+
+        basis := if mode == .Translate {
+            match graph.parent_of(node) { .Some(id) => graph.world(id).matrix.clone(), .None => math.identity() }
+        } else {
+            graph.world(node).matrix.clone()
+        }
+        fields := match mode {
+            .Translate => [scene.TransformField.X, .Y, .Z],
+            .Rotate => [scene.TransformField.RotationX, .Rotation, .RotationZ],
+            .Scale => [scene.TransformField.ScaleX, .ScaleY, .ScaleZ],
+        }
         labels := ["X", "Y", "Z"]
-        colors := [ui.rgb(1.0, 0.45, 0.40), ui.rgb(0.48, 0.90, 0.60), ui.rgb(0.45, 0.74, 1.0)]
+        colors := [ui.rgb(0.94, 0.42, 0.39), ui.rgb(0.36, 0.84, 0.52), ui.rgb(0.36, 0.66, 1.0)]
+        half_tan := (camera.fov * 0.5).tan()
+        px_per_unit := if z * half_tan > 0.0001 { h * 0.5 / (z * half_tan) } else { 50.0 }
+        world_r := RING_RADIUS / (if px_per_unit > 0.001 { px_per_unit } else { 1.0 })
+
         for i in 0..3 {
-            dir := math.vec3(parent.m[4*i], parent.m[4*i + 1], parent.m[4*i + 2])
-            dz := math.dot(dir, forward) / z
-            v := math.sub(math.transform_point(vp, math.add(center, dir)), p)
-            dx := (v.x - p.x*dz)*w / (2.0*z)
-            dy := (v.y - p.y*dz)*h / (2.0*z)
-            length := (dx*dx + dy*dy).sqrt()
-            if !length.is_finite() || length < 0.01 { continue }
-            axis := Axis { field: fields[i], dx: dx/length, dy: dy/length, scale: length, depth: dz, label: labels[i].clone(), color: colors[i] }
-            tip := self.tip(&axis)
-            if self.area.contains(tip.x, tip.y) { self.axes.push(move axis) }
+            raw_dir := math.vec3(basis.m[4 * i], basis.m[4 * i + 1], basis.m[4 * i + 2])
+            dir := if mode == .Translate { raw_dir } else { math.normalize(raw_dir) }
+            if math.length(dir) < 0.0001 { continue }
+
+            if mode == .Rotate {
+                up := if dir.y.abs() < 0.9 { math.vec3(0.0, 1.0, 0.0) } else { math.vec3(1.0, 0.0, 0.0) }
+                u := math.normalize(math.cross(up, dir))
+                v := math.cross(dir, u)
+                mut ring: [][f32; 2] = []
+                mut tangents: [][f32; 2] = []
+                step_angle := 6.2831853 / f32(RING_STEPS)
+                mut ok := true
+                for s in 0..RING_STEPS {
+                    a := f32(s) * step_angle
+                    ca := a.cos()
+                    sa := a.sin()
+                    pt := math.add(center, math.scale(math.add(math.scale(u, ca), math.scale(v, sa)), world_r))
+                    projected := match project_point(vp, camera, pt, w, h) {
+                        .Some(xy) => xy,
+                        .None => { ok = false; break },
+                    }
+                    tan3 := math.add(math.scale(u, -sa), math.scale(v, ca))
+                    pt2 := math.add(pt, math.scale(tan3, world_r * 0.05))
+                    tangent := match project_point(vp, camera, pt2, w, h) {
+                        .Some(q) => {
+                            tx := q[0] - projected[0]
+                            ty := q[1] - projected[1]
+                            tlen := (tx * tx + ty * ty).sqrt()
+                            if tlen > 0.0001 { [tx / tlen, ty / tlen] } else { [1.0, 0.0] }
+                        },
+                        .None => [1.0, 0.0],
+                    }
+                    ring.push(projected)
+                    tangents.push(tangent)
+                }
+                if ok && ring.len == RING_STEPS {
+                    self.axes.push(Axis {
+                        field: fields[i], mode: mode, dx: 0.0, dy: 0.0, scale: 1.0, depth: 0.0,
+                        label: labels[i].clone(), color: colors[i], ring: move ring, tangents: move tangents,
+                    })
+                }
+            } else {
+                dz := math.dot(dir, forward) / z
+                v := math.sub(math.transform_point(vp, math.add(center, dir)), p)
+                dx := (v.x - p.x * dz) * w / (2.0 * z)
+                dy := (v.y - p.y * dz) * h / (2.0 * z)
+                length := (dx * dx + dy * dy).sqrt()
+                if !length.is_finite() || length < 0.01 { continue }
+                axis := Axis {
+                    field: fields[i], mode: mode, dx: dx / length, dy: dy / length, scale: length, depth: dz,
+                    label: labels[i].clone(), color: colors[i], ring: [], tangents: [],
+                }
+                tip := self.tip(&axis)
+                if self.area.contains(tip.x, tip.y) { self.axes.push(move axis) }
+            }
         }
     }
 
-    fn tip(&self, axis: &Axis) -> math.Vec2 { math.vec2(self.center.x + axis.dx*44.0, self.center.y + axis.dy*44.0) }
+    fn tip(&self, axis: &Axis) -> math.Vec2 {
+        math.vec2(self.center.x + axis.dx * HANDLE_LEN, self.center.y + axis.dy * HANDLE_LEN)
+    }
 
-    pub fn update(&mut self, state: &mut editor.State, graph: &mut scene.Graph, keys: &gfx.Input, enabled: bool) -> bool {
-        if !enabled || !graph.is_alive(state.selected) { self.drag = .None; return false }
-        if keys.button_hit(.Left) && self.drag.is_none() {
-            mut best: f32 = 144.0
-            for axis in &self.axes {
-                from_x := keys.mouse.x - self.center.x
-                from_y := keys.mouse.y - self.center.y
-                along := from_x*axis.dx + from_y*axis.dy
-                if along < 12.0 || along > 56.0 { continue }
-                handle := if along > 44.0 { f32(44.0) } else { along }
-                dx := from_x - axis.dx*handle
-                dy := from_y - axis.dy*handle
-                d := dx*dx + dy*dy
-                if d < best {
-                    best = d
-                    self.drag = .Some(Drag { node: state.selected, axis: axis.clone(), x: keys.mouse.x, y: keys.mouse.y,
-                        value: graph.transform_value(state.selected, axis.field), moved: false })
+    fn hit_test(&self, mx: f32, my: f32) -> Hit {
+        mut found := -1
+        mut best_d2: f32 = 1000000.0
+        mut best_tx: f32 = 1.0
+        mut best_ty: f32 = 0.0
+        badge_threshold: f32 = 256.0
+        for i in 0..self.axes.len {
+            axis := &self.axes[i]
+            if axis.mode == .Rotate { continue }
+            bx := self.center.x + axis.dx * (HANDLE_LEN + 14.0)
+            by := self.center.y + axis.dy * (HANDLE_LEN + 14.0)
+            bdx := mx - bx
+            bdy := my - by
+            badge_d2 := bdx * bdx + bdy * bdy
+            if badge_d2 <= badge_threshold && badge_d2 < best_d2 {
+                best_d2 = badge_d2
+                found = i
+                best_tx = axis.dx
+                best_ty = axis.dy
+            }
+        }
+        if found >= 0 {
+            return Hit { index: found, tx: best_tx, ty: best_ty }
+        }
+        for i in 0..self.axes.len {
+            axis := &self.axes[i]
+            if axis.mode == .Rotate {
+                threshold: f32 = 196.0
+                for s in 0..axis.ring.len {
+                    next := (s + 1) % axis.ring.len
+                    a := axis.ring[s]
+                    b := axis.ring[next]
+                    d2 := segment_dist2(mx, my, a[0], a[1], b[0], b[1])
+                    if d2 < threshold && d2 < best_d2 {
+                        best_d2 = d2
+                        found = i
+                        best_tx = axis.tangents[s][0]
+                        best_ty = axis.tangents[s][1]
+                    }
+                }
+            } else {
+                threshold: f32 = 144.0
+                sx := self.center.x + axis.dx * 8.0
+                sy := self.center.y + axis.dy * 8.0
+                ex := self.center.x + axis.dx * (HANDLE_LEN + 16.0)
+                ey := self.center.y + axis.dy * (HANDLE_LEN + 16.0)
+                d2 := segment_dist2(mx, my, sx, sy, ex, ey)
+                if d2 < threshold && d2 < best_d2 {
+                    best_d2 = d2
+                    found = i
+                    best_tx = axis.dx
+                    best_ty = axis.dy
                 }
             }
         }
+        Hit { index: found, tx: best_tx, ty: best_ty }
+    }
+
+    pub fn update(&mut self, state: &mut editor.State, graph: &mut scene.Graph, keys: &gfx.Input, enabled: bool) -> bool {
+        if !enabled || !graph.is_alive(state.selected) {
+            self.drag = .None
+            self.hovered = -1
+            return false
+        }
+        if self.drag.is_none() {
+            hit := self.hit_test(keys.mouse.x, keys.mouse.y)
+            self.hovered = hit.index
+            if keys.button_hit(.Left) && hit.index >= 0 {
+                axis := &self.axes[hit.index]
+                mut tx := hit.tx
+                mut ty := hit.ty
+                if axis.mode == .Rotate {
+                    len := (tx * tx + ty * ty).sqrt()
+                    if !len.is_finite() || len < 0.0001 {
+                        tx = 1.0
+                        ty = 0.0
+                    } else {
+                        tx /= len
+                        ty /= len
+                    }
+                }
+                self.drag = .Some(Drag {
+                    node: state.selected,
+                    axis: axis.clone(),
+                    tx: tx,
+                    ty: ty,
+                    x: keys.mouse.x,
+                    y: keys.mouse.y,
+                    value: graph.transform_value(state.selected, axis.field),
+                    moved: false,
+                })
+            }
+        }
         mut drag := match replace(&mut self.drag, .None) { .Some(d) => move d, .None => { return false } }
-        if drag.node.index != state.selected.index || drag.node.generation != state.selected.generation { return false }
-        along := (keys.mouse.x - drag.x)*drag.axis.dx + (keys.mouse.y - drag.y)*drag.axis.dy
-        denom := drag.axis.scale - along*drag.axis.depth
-        if denom > 0.001 && (drag.moved || along.abs() >= 2.0) {
-            value := drag.value + along / denom
-            if state.history.slide(&mut graph, drag.node, .Transform(drag.axis.field), value, drag.moved) {
-                editor.pause_if_edited(&mut state, drag.node)
-                drag.moved = true
+        if drag.node.index != state.selected.index || drag.node.generation != state.selected.generation {
+            self.hovered = -1
+            return false
+        }
+        for i in 0..self.axes.len {
+            if self.axes[i].field == drag.axis.field { self.hovered = i; break }
+        }
+        if drag.axis.mode == .Rotate {
+            along := (keys.mouse.x - drag.x) * drag.tx + (keys.mouse.y - drag.y) * drag.ty
+            if drag.moved || along.abs() >= 2.0 {
+                value := drag.value + along / RING_RADIUS
+                if state.history.slide(&mut graph, drag.node, .Transform(drag.axis.field), value, drag.moved) {
+                    editor.pause_if_edited(&mut state, drag.node)
+                    drag.moved = true
+                }
+            }
+        } else {
+            along := (keys.mouse.x - drag.x) * drag.axis.dx + (keys.mouse.y - drag.y) * drag.axis.dy
+            denom := drag.axis.scale - along * drag.axis.depth
+            if denom > 0.001 && (drag.moved || along.abs() >= 2.0) {
+                raw := drag.value + along / denom
+                value := if drag.axis.mode == .Scale && raw < 0.05 { f32(0.05) } else { raw }
+                if state.history.slide(&mut graph, drag.node, .Transform(drag.axis.field), value, drag.moved) {
+                    editor.pause_if_edited(&mut state, drag.node)
+                    drag.moved = true
+                }
             }
         }
         if keys.button_down(.Left) { self.drag = .Some(move drag) }
@@ -84,13 +370,56 @@ impl Handles {
     }
 
     pub fn draw(&self, canvas: &mut ui.Canvas, atlas: &text.Atlas) {
-        if self.axes.len == 0 { return }
+        if self.axes.len == 0 && self.collider_lines.len == 0 { return }
         old := canvas.set_clip(.Some(self.area.clone()))
-        for axis in &self.axes {
-            tip := self.tip(axis)
-            canvas.stroke(&[[self.center.x, self.center.y], [tip.x, tip.y]], 2.0, false, &axis.color)
-            canvas.smooth_rounded_rect(tip.x - 8.0, tip.y - 8.0, 16.0, 16.0, 5.0, &ui.rgb(0.09, 0.10, 0.12))
-            canvas.text_in(atlas, axis.label, tip.x - 4.0, tip.y - 7.0, 13.0/ui.RASTER_SIZE, &axis.color, &self.area)
+        if self.collider_lines.len > 0 {
+            wire := ui.rgba(0.32, 0.86, 0.64, 0.65)
+            for seg in &self.collider_lines {
+                canvas.stroke(seg, 1.25, false, &wire)
+            }
+        }
+        if self.axes.len > 0 {
+            halo := ui.rgba(0.05, 0.06, 0.08, 0.60)
+            badge_bg := ui.rgba(0.08, 0.10, 0.14, 0.90)
+            for i in 0..self.axes.len {
+                axis := &self.axes[i]
+                active := i == self.hovered
+                col := if active { bright_color(&axis.color) } else { axis.color.clone() }
+                w: f32 = if active { 3.2 } else { 2.2 }
+                if axis.mode == .Rotate {
+                    if axis.ring.len >= 3 {
+                        canvas.stroke(&axis.ring, w + 1.8, true, &halo)
+                        canvas.stroke(&axis.ring, w, true, &col)
+                    }
+                } else {
+                    tip := self.tip(axis)
+                    canvas.stroke(&[[self.center.x, self.center.y], [tip.x, tip.y]], w + 1.8, false, &halo)
+                    canvas.stroke(&[[self.center.x, self.center.y], [tip.x, tip.y]], w, false, &col)
+                    if axis.mode == .Translate {
+                        px := -axis.dy
+                        py := axis.dx
+                        head := if active { f32(7.0) } else { f32(5.5) }
+                        back := if active { f32(9.0) } else { f32(7.5) }
+                        canvas.triangle(tip.x + axis.dx * head, tip.y + axis.dy * head,
+                            tip.x - axis.dx * back + px * head * 0.75, tip.y - axis.dy * back + py * head * 0.75,
+                            tip.x - axis.dx * back - px * head * 0.75, tip.y - axis.dy * back - py * head * 0.75, &col)
+                        bx := tip.x + axis.dx * 14.0
+                        by := tip.y + axis.dy * 14.0
+                        canvas.smooth_rounded_rect(bx - 7.5, by - 7.5, 15.0, 15.0, 4.0, &badge_bg)
+                        canvas.text_in(atlas, axis.label, bx - 4.0, by - 6.5, 12.0 / ui.RASTER_SIZE, &col, &self.area)
+                    } else {
+                        cap := if active { f32(11.0) } else { f32(9.0) }
+                        half := cap * 0.5
+                        canvas.smooth_rounded_rect(tip.x - half - 1.0, tip.y - half - 1.0, cap + 2.0, cap + 2.0, 2.5, &halo)
+                        canvas.smooth_rounded_rect(tip.x - half, tip.y - half, cap, cap, 2.0, &col)
+                        bx := tip.x + axis.dx * 14.0
+                        by := tip.y + axis.dy * 14.0
+                        canvas.smooth_rounded_rect(bx - 7.5, by - 7.5, 15.0, 15.0, 4.0, &badge_bg)
+                        canvas.text_in(atlas, axis.label, bx - 4.0, by - 6.5, 12.0 / ui.RASTER_SIZE, &col, &self.area)
+                    }
+                }
+            }
+            canvas.smooth_rounded_rect(self.center.x - 3.5, self.center.y - 3.5, 7.0, 7.0, 3.5, &ui.rgba(0.94, 0.96, 0.98, 0.90))
         }
         _ := canvas.set_clip(move old)
     }

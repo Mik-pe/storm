@@ -17,8 +17,10 @@ pub struct Patch {
 
 impl Patch {
     pub fn new() -> Self {
-        Self { name: .None, position: .None, rotation: .None, scale: .None,
-            visible: .None, material: .None, role: .None, collider: .None }
+        Self {
+            name: .None, position: .None, rotation: .None, scale: .None,
+            visible: .None, material: .None, role: .None, collider: .None
+        }
     }
 }
 
@@ -132,7 +134,7 @@ fn inverse_patch(graph: &scene.Graph, entity: ecs.Entity, requested: &Patch) -> 
                 emission: prior(channels.emission, graph.material_value(entity, .Emissive)),
             })
         },
-        .None => Option<MaterialPatch>.None,
+        .None => Option < MaterialPatch > .None,
     }
     Patch {
         name: if requested.name.is_some() { .Some(graph.name(entity)) } else { .None },
@@ -177,9 +179,10 @@ struct SliderChange { node: ecs.Entity, field: Field, value: f32, inverse: f32 }
 enum Change { Music(Option<music.Track>), Remove(ecs.Entity), Restore(scene.DetachedNode), Edit(ecs.Entity, Patch, Patch), Slide(SliderChange) }
 
 struct Entry { change: Change, revision: i64 }
-pub opaque struct History { past: []Entry, future: []Entry, revision: i64, serial: i64 }
+pub opaque struct History { past: []Entry, future: []Entry, revision: i64, serial: i64, restored: Option<ecs.Entity> }
 
-fn reverse(from: &mut []Entry, to: &mut []Entry, revision: &mut i64, graph: &mut scene.Graph) -> bool {
+fn reverse(from: &mut []Entry, to: &mut []Entry, revision: &mut i64, restored: &mut Option<ecs.Entity>, graph: &mut scene.Graph) -> bool {
+    restored = .None
     while from.len > 0 {
         entry := from.pop()
         inverse := match move entry.change {
@@ -191,6 +194,7 @@ fn reverse(from: &mut []Entry, to: &mut []Entry, revision: &mut i64, graph: &mut
             },
             .Restore(node) => {
                 entity := graph.restore_node(move node)
+                restored = .Some(entity)
                 graph.propagate()
                 Change.Remove(entity)
             },
@@ -213,10 +217,11 @@ fn reverse(from: &mut []Entry, to: &mut []Entry, revision: &mut i64, graph: &mut
 }
 
 impl History {
-    pub fn new() -> Self { Self { past: [], future: [], revision: 0, serial: 0 } }
+    pub fn new() -> Self { Self { past: [], future: [], revision: 0, serial: 0, restored: .None } }
     pub fn version(&self) -> i64 { self.revision }
     pub fn can_undo(&self) -> bool { self.past.len > 0 }
     pub fn can_redo(&self) -> bool { self.future.len > 0 }
+    pub fn take_restored(&mut self) -> Option<ecs.Entity> { replace(&mut self.restored, .None) }
 
     fn record(&mut self, graph: &mut scene.Graph, move inverse: Change) {
         while self.future.len > 0 {
@@ -239,6 +244,37 @@ impl History {
         .Ok(entity)
     }
 
+    pub fn duplicate(&mut self, graph: &mut scene.Graph, entity: ecs.Entity) -> Result<ecs.Entity, string> {
+        alive(graph, entity)?
+        local := graph.local(entity).clone()
+        parent := graph.parent_of(entity)
+        mut pos := local.position
+        pos.x += 0.35
+        base_name := graph.name(entity)
+        raw_name := if base_name.len > 0 { base_name + " copy" } else { "Object copy" }
+        dup_name := if raw_name.len <= 128 { raw_name } else { "Object copy" }
+        dup := match parent {
+            .Some(p) => graph.create_child(p, pos),
+            .None => graph.create_root(pos),
+        }
+        _ := graph.set_name(dup, dup_name)
+        graph.set_angles(dup, local.rotation_x, local.rotation_y, local.rotation_z)
+        graph.set_scale(dup, local.scale)
+        graph.set_visible(dup, local.visible)
+        match graph.shape(entity) {
+            .Some(.Mesh) => { _ := graph.share_mesh(dup, entity) },
+            .Some(kind) => { _ := graph.set_shape(dup, kind) },
+            .None => {},
+        }
+        if graph.has_material(entity) { _ := graph.set_material(dup, graph.material_at(entity).clone()) }
+        match graph.role(entity) { .Some(role) => { _ := graph.set_role(dup, .Some(role)) }, .None => {} }
+        match graph.collider(entity) { .Some(col) => { _ := graph.set_collider(dup, .Some(col)) }, .None => {} }
+        match graph.camera(entity) { .Some(cam) => { _ := graph.set_camera(dup, cam) }, .None => {} }
+        graph.propagate()
+        self.record(&mut graph, .Remove(dup))
+        .Ok(dup)
+    }
+
     pub fn remove(&mut self, graph: &mut scene.Graph, entity: ecs.Entity) -> Result<(), string> {
         alive(graph, entity)?
         node := graph.take_node(entity).unwrap()
@@ -250,10 +286,10 @@ impl History {
     pub fn edit(&mut self, graph: &mut scene.Graph, entity: ecs.Entity, patch: &Patch) -> Result<(), string> {
         validate(graph, entity, patch)?
         if !patch.name.is_some() && !patch.position.is_some() && !patch.rotation.is_some() && !patch.scale.is_some() &&
-            !patch.visible.is_some() && !patch.role.is_some() && !patch.collider.is_some() {
+        !patch.visible.is_some() && !patch.role.is_some() && !patch.collider.is_some() {
             channels := match patch.material { .Some(channels) => channels, .None => { return .Ok } }
             if !channels.red.is_some() && !channels.green.is_some() && !channels.blue.is_some() && !channels.opacity.is_some() &&
-                !channels.metallic.is_some() && !channels.roughness.is_some() && !channels.emission.is_some() { return .Ok }
+            !channels.metallic.is_some() && !channels.roughness.is_some() && !channels.emission.is_some() { return .Ok }
         }
         before := inverse_patch(graph, entity, patch)
         apply(&mut graph, entity, patch)
@@ -289,6 +325,6 @@ impl History {
         true
     }
 
-    pub fn undo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.past, &mut self.future, &mut self.revision, &mut graph) }
-    pub fn redo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.future, &mut self.past, &mut self.revision, &mut graph) }
+    pub fn undo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.past, &mut self.future, &mut self.revision, &mut self.restored, &mut graph) }
+    pub fn redo(&mut self, graph: &mut scene.Graph) -> bool { reverse(&mut self.future, &mut self.past, &mut self.revision, &mut self.restored, &mut graph) }
 }
