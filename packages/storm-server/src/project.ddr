@@ -1,0 +1,245 @@
+// TOML project manifest (storm.toml) parser and project-root discovery.
+capability filesystem
+
+import .contract as contract
+import std.json as json
+import std.path as filepath
+import std.toml as toml
+import storm.scene as scene
+import sys
+
+pub struct SceneSpec {
+    doc_id: string,
+    path: string,
+}
+
+pub struct ModelSpec {
+    model_id: string,
+    path: string,
+}
+
+pub struct ProjectConfig {
+    name: string,
+    root_dir: string,
+    default_doc: string,
+    scenes: []SceneSpec,
+    models: []ModelSpec,
+    contract: Option<contract.SceneContract>,
+}
+
+fn is_file(p: string) -> bool {
+    info := sys.metadata(p)
+    info.ok && info.is_file
+}
+
+// Walk upward from `start_dir` to find the nearest Storm project root.
+// Prefers a directory containing `storm.toml` or `.storm/server.json`,
+// falling back to the nearest directory containing `dunder.toml`.
+pub fn find_project_root(start_dir: string) -> Option<string> {
+    if start_dir.len == 0 { return .None }
+    mut cur := filepath.normalize(start_dir)
+    mut dunder_fallback: Option<string> = .None
+    for _ in 0..64 {
+        if is_file(filepath.join(cur.clone(), "storm.toml")) ||
+        is_file(filepath.join(filepath.join(cur.clone(), ".storm"), "server.json")) {
+            return .Some(cur)
+        }
+        if dunder_fallback.is_none() && is_file(filepath.join(cur.clone(), "dunder.toml")) {
+            dunder_fallback = .Some(cur.clone())
+        }
+        parent := filepath.dirname(cur.clone())
+        if parent.len == 0 || parent == cur { break }
+        cur = parent
+    }
+    dunder_fallback
+}
+
+fn resolve_path(base_dir: string, raw: string) -> string {
+    if filepath.is_absolute(raw.clone()) || base_dir.len == 0 {
+        return filepath.normalize(raw)
+    }
+    filepath.normalize(filepath.join(base_dir, raw))
+}
+
+fn read_str_array(doc: &json.Doc, arr: i32, field_label: string) -> Result<[]string, string> {
+    if arr < 0 { return .Ok([]) }
+    if doc.kind(arr) != .Array { return .Err(field_label + " must be an array") }
+    mut out: []string = []
+    for child in doc.children(arr) {
+        s := match doc.as_str(child) {
+            .Some(v) => v,
+            .None => { return .Err(field_label + " entries must be strings") },
+        }
+        out.push(move s)
+    }
+    .Ok(out)
+}
+
+fn parse_role_rule(role: string, doc: &json.Doc, node: i32) -> Result<contract.RoleRule, string> {
+    if !scene.valid_role(role.clone()) {
+        return .Err("invalid role name '" + role + "' in [roles]")
+    }
+    if node < 0 || doc.kind(node) != .Object {
+        return .Err("[roles." + role + "] must be a table")
+    }
+    desc := doc.get_str(node, "description").unwrap_or_default()
+    min_c := i32(doc.get_i64(node, "min_count").unwrap_or(doc.get_i64(node, "minCount").unwrap_or(0)))
+    if min_c < 0 {
+        return .Err("min_count must be >= 0 for role '" + role + "'")
+    }
+    max_val := match doc.get_i64(node, "max_count") {
+        .Some(v) => Option < i64 > .Some(v),
+        .None => doc.get_i64(node, "maxCount"),
+    }
+    max_c: Option<i32> = match max_val {
+        .Some(v) => {
+            if v < i64(min_c) {
+                return .Err("max_count must be >= min_count for role '" + role + "'")
+            }
+            .Some(i32(v))
+        },
+        .None => .None,
+    }
+    req_c := doc.get_bool(node, "require_collider").unwrap_or(doc.get_bool(node, "requireCollider").unwrap_or(false))
+    shapes_node := if doc.field(node, "allowed_shapes") >= 0 {
+        doc.field(node, "allowed_shapes")
+    } else {
+        doc.field(node, "allowedShapes")
+    }
+    shapes := read_str_array(doc, shapes_node, "allowed_shapes")?
+    for s in &shapes {
+        if s != "sphere" && s != "box" {
+            return .Err("allowed_shapes entries must be 'sphere' or 'box' for role '" + role + "'")
+        }
+    }
+    .Ok(contract.RoleRule {
+        role: role.clone(),
+        description: desc,
+        min_count: min_c,
+        max_count: max_c,
+        require_collider: req_c,
+        allowed_shapes: move shapes,
+    })
+}
+
+pub fn parse_text(source: string, base_dir: string) -> Result<ProjectConfig, string> {
+    parsed := toml.parse(source)
+    if !parsed.ok {
+        return .Err(parsed.error)
+    }
+    doc := json.Doc::parse_text(parsed.json)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err("storm.toml did not produce a valid root table")
+    }
+
+    name := doc.get_str(doc.root, "name").unwrap_or("storm-project")
+    mut default_doc := doc.get_str(doc.root, "default_doc").unwrap_or_default()
+
+    mut scenes: []SceneSpec = []
+    scenes_node := doc.field(doc.root, "scenes")
+    if scenes_node >= 0 {
+        if doc.kind(scenes_node) != .Object {
+            return .Err("[scenes] must be a table of doc_id = \"path\"")
+        }
+        for i in 0..doc.count(scenes_node) {
+            key := doc.key_at(scenes_node, i).unwrap_or_default()
+            val := doc.val_at(scenes_node, i)
+            rel := match doc.as_str(val) {
+                .Some(s) => s,
+                .None => { return .Err("scenes." + key + " must be a string path") },
+            }
+            if key.len == 0 || rel.len == 0 {
+                return .Err("scenes entries must have non-empty key and path")
+            }
+            if default_doc.len == 0 { default_doc = key.clone() }
+            scenes.push(SceneSpec { doc_id: key, path: resolve_path(base_dir.clone(), rel) })
+        }
+    }
+    if default_doc.len == 0 { default_doc = "default" }
+
+    mut models: []ModelSpec = []
+    models_node := doc.field(doc.root, "models")
+    if models_node >= 0 {
+        if doc.kind(models_node) != .Object {
+            return .Err("[models] must be a table of model_id = \"path\"")
+        }
+        for i in 0..doc.count(models_node) {
+            key := doc.key_at(models_node, i).unwrap_or_default()
+            val := doc.val_at(models_node, i)
+            rel := match doc.as_str(val) {
+                .Some(s) => s,
+                .None => { return .Err("models." + key + " must be a string path") },
+            }
+            if key.len == 0 || rel.len == 0 {
+                return .Err("models entries must have non-empty key and path")
+            }
+            models.push(ModelSpec { model_id: key, path: resolve_path(base_dir.clone(), rel) })
+        }
+    }
+
+    contract_node := doc.field(doc.root, "contract")
+    roles_node := doc.field(doc.root, "roles")
+    mut parsed_contract: Option<contract.SceneContract> = .None
+    if contract_node >= 0 || roles_node >= 0 {
+        mut cname := name.clone()
+        mut req_col := true
+        mut allow_unk := true
+        mut allowed_roles: []string = []
+        if contract_node >= 0 {
+            if doc.kind(contract_node) != .Object {
+                return .Err("[contract] must be a table")
+            }
+            cname = doc.get_str(contract_node, "name").unwrap_or(name.clone())
+            req_col = doc.get_bool(contract_node, "require_valid_colliders").unwrap_or(
+                doc.get_bool(contract_node, "requireValidColliders").unwrap_or(true))
+            allow_unk = doc.get_bool(contract_node, "allow_unknown_roles").unwrap_or(
+                doc.get_bool(contract_node, "allowUnknownRoles").unwrap_or(true))
+            allowed_node := if doc.field(contract_node, "allowed_roles") >= 0 {
+                doc.field(contract_node, "allowed_roles")
+            } else {
+                doc.field(contract_node, "allowedRoles")
+            }
+            allowed_roles = read_str_array(&doc, allowed_node, "contract.allowed_roles")?
+            for r in &allowed_roles {
+                if !scene.valid_role(r.clone()) {
+                    return .Err("invalid role '" + r + "' in contract.allowed_roles")
+                }
+            }
+        }
+        mut rules: []contract.RoleRule = []
+        if roles_node >= 0 {
+            if doc.kind(roles_node) != .Object {
+                return .Err("[roles] must be a table")
+            }
+            for i in 0..doc.count(roles_node) {
+                rname := doc.key_at(roles_node, i).unwrap_or_default()
+                rnode := doc.val_at(roles_node, i)
+                rules.push(parse_role_rule(rname, &doc, rnode)?)
+            }
+        }
+        parsed_contract = .Some(contract.SceneContract {
+            name: cname,
+            require_valid_colliders: req_col,
+            allow_unknown_roles: allow_unk,
+            rules: move rules,
+            allowed_roles: move allowed_roles,
+        })
+    }
+
+    .Ok(ProjectConfig {
+        name: name,
+        root_dir: filepath.normalize(base_dir),
+        default_doc: default_doc,
+        scenes: move scenes,
+        models: move models,
+        contract: move parsed_contract,
+    })
+}
+
+pub fn load(toml_path: string) -> Result<ProjectConfig, string> {
+    read := sys.read_text_limit(toml_path.clone(), 4194304)
+    if !read.ok {
+        return .Err("could not read project manifest '" + toml_path + "'")
+    }
+    parse_text(read.value, filepath.dirname(toml_path))
+}

@@ -6,6 +6,7 @@ import ..src.cli as cli
 import ..src.events as events
 import ..src.leases as leases
 import ..src.mcp_bridge as mcp_bridge
+import ..src.project as project
 import ..src.scene_doc as scene_doc
 import ..src.workspace as workspace
 import gfx
@@ -15,6 +16,7 @@ import model.preview as model_preview
 import std.fs as fs
 import std.json as json
 import std.path as path
+import std.text as text
 
 struct MockBackend {
     width: i32,
@@ -428,7 +430,7 @@ fn call_ws(ws: &mut workspace.Workspace<MockBackend>, id: i64, method: string, p
     imp_res := imp_ok.field(imp_ok.root, "result")
     assert(imp_ok.get_i64(imp_res, "revision").unwrap() == exp_rev + 1)
     assert(imp_ok.get_i64(imp_res, "headSeq").unwrap() > 0)
-    assert(cli.flags().len == 10)
+    assert(cli.flags().len == 11)
 
     // Verify MCP catalog & describe JSON pass storm-mcp schema validation.
     cat_doc := json.Doc::parse_text(mcp_bridge.catalog())
@@ -437,4 +439,43 @@ fn call_ws(ws: &mut workspace.Workspace<MockBackend>, id: i64, method: string, p
     desc_doc := json.Doc::parse_text(mcp_bridge.describe_json())
     assert(desc_doc.ok)
     assert(desc_doc.get_str(desc_doc.root, "format").unwrap() == "storm-server-describe-1")
+}
+
+@test fn workspace_applies_project_serves_brief_and_emits_actionable_hints() {
+    mut ws := workspace.Workspace<MockBackend>::new(open_mock, mock_model_render)
+    defer { ws.dispose() }
+
+    cfg := project.parse_text(
+        "name = \"arena\"\n" +
+        "[contract]\nallow_unknown_roles = false\n" +
+        "[roles.goal]\ndescription = \"Finish target\"\nmin_count = 1\nrequire_collider = true\n",
+        "/tmp/arena"
+    ).unwrap()
+    assert(ws.apply_project(&cfg).is_ok())
+
+    brief := call_ws(&mut ws, 1, "server.brief", "{}")
+    assert(brief.get_bool(brief.root, "ok") == .Some(true))
+    bres := brief.field(brief.root, "result")
+    assert(brief.get_str(bres, "project") == .Some("arena"))
+    formatted := cli.format_brief_text(brief.raw_json(bres), "/tmp/arena/.storm/server.json")
+    assert(text.contains(formatted, "project: arena") && text.contains(formatted, "role goal"))
+
+    bad_batch := call_ws(&mut ws, 2, "scene.batch", "{\"actor\":\"level-agent\",\"operations\":[{\"op\":\"create\",\"tempId\":\"a\",\"name\":\"A\",\"shape\":\"cube\",\"role\":\"typo_role\"}]}")
+    assert(bad_batch.get_bool(bad_batch.root, "ok") == .Some(true))
+    nid := bad_batch.as_str(bad_batch.at(bad_batch.field(bad_batch.field(bad_batch.root, "result"), "createdIds"), 0)).unwrap()
+    val_raw := ws.handle_line("{\"id\":30,\"method\":\"contract.validate\",\"params\":{}}")
+    assert(text.contains(val_raw, "(allowed: goal)"))
+
+    lresp := call_ws(&mut ws, 4, "lease.acquire", "{\"scope\":\"domain:geometry\",\"actor\":\"level-agent\",\"ttlMs\":10000}")
+    assert(lresp.get_bool(lresp.root, "ok") == .Some(true))
+    lid := lresp.get_str(lresp.field(lresp.root, "result"), "leaseId").unwrap()
+    blocked_raw := ws.handle_line("{\"id\":5,\"method\":\"scene.batch\",\"params\":{\"actor\":\"other\",\"operations\":[{\"op\":\"create\",\"name\":\"B\",\"shape\":\"cube\"}]}}")
+    assert(text.contains(blocked_raw, "\"code\":\"lease_held\"") && text.contains(blocked_raw, "\"hint\""))
+
+    rel := call_ws(&mut ws, 6, "lease.release", "{\"leaseId\":" + json.quote(lid) + ",\"actor\":\"level-agent\",\"force\":true}")
+    assert(rel.get_bool(rel.root, "ok") == .Some(true))
+    move1 := call_ws(&mut ws, 7, "scene.batch", "{\"actor\":\"level-agent\",\"ifRevision\":1,\"operations\":[{\"op\":\"patch\",\"id\":" + json.quote(nid.clone()) + ",\"position\":[1,0,0]}]}")
+    assert(move1.get_bool(move1.root, "ok") == .Some(true))
+    conflict_raw := ws.handle_line("{\"id\":8,\"method\":\"scene.batch\",\"params\":{\"actor\":\"other\",\"ifRevision\":1,\"operations\":[{\"op\":\"patch\",\"id\":" + json.quote(nid) + ",\"position\":[2,0,0]}]}}")
+    assert(text.contains(conflict_raw, "\"code\":\"conflict\"") && text.contains(conflict_raw, "\"hint\""))
 }

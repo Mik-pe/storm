@@ -1,0 +1,104 @@
+// Unit tests for TOML project manifest, project-local endpoint discovery, and key=value CLI parsing.
+capability filesystem
+
+import ..src.cli as cli
+import ..src.project as project
+import std.fs as fs
+import std.json as json
+import std.text as text
+
+@test fn parse_storm_toml_with_scenes_models_and_quoted_roles() {
+    toml_text := r#"""name = "meadow-demo"
+default_doc = "glade"
+
+[scenes]
+glade = "scenes/glade.storm.json"
+cave = "scenes/cave.storm.json"
+
+[models]
+hero = "assets/hero.glb"
+
+[contract]
+name = "meadow-rules"
+allow_unknown_roles = false
+require_valid_colliders = true
+
+[roles."beacon.relay"]
+description = "Relay target"
+min_count = 1
+max_count = 4
+require_collider = true
+allowed_shapes = ["sphere", "box"]
+
+[roles.spawn]
+min_count = 1
+"""#
+
+    cfg := project.parse_text(toml_text, "/tmp/demo-proj").unwrap()
+    assert(cfg.name == "meadow-demo")
+    assert(cfg.default_doc == "glade")
+    assert(cfg.scenes.len == 2)
+    assert(cfg.scenes[0].doc_id == "glade" && cfg.scenes[0].path == "/tmp/demo-proj/scenes/glade.storm.json")
+    assert(cfg.models.len == 1 && cfg.models[0].model_id == "hero" && cfg.models[0].path == "/tmp/demo-proj/assets/hero.glb")
+    c := cfg.contract.unwrap()
+    assert(c.name == "meadow-rules" && !c.allow_unknown_roles && c.require_valid_colliders)
+    assert(c.rules.len == 2)
+    assert(c.rules[0].role == "beacon.relay" && c.rules[0].description == "Relay target")
+    assert(c.rules[0].min_count == 1 && c.rules[0].max_count == .Some(4))
+    assert(c.rules[0].require_collider && c.rules[0].allowed_shapes.len == 2)
+    assert(c.rules[1].role == "spawn" && c.rules[1].min_count == 1 && !c.rules[1].require_collider)
+
+    bad := project.parse_text("[roles.spawn]\nmin_count = -1\n", "/tmp")
+    assert(bad.is_err())
+}
+
+@test fn project_root_and_endpoint_discovery() {
+    root := fs.temp_dir("storm-proj-disc-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    sub := root.value + "/src/levels"
+    assert(fs.mkdir_all(sub.clone()).ok)
+    assert(fs.write_private_text_atomic(root.value + "/storm.toml", "name = \"disc\"\n").is_ok())
+
+    found := project.find_project_root(sub.clone())
+    assert(found == .Some(root.value.clone()))
+
+    empty_argv: []string = []
+    ep := cli.resolve_endpoint_from(&empty_argv, sub.clone(), "", "/xdg", "/tmp")
+    assert(ep == root.value + "/.storm/server.json")
+
+    ep_env := cli.resolve_endpoint_from(&empty_argv, sub.clone(), "/custom/ep.json", "/xdg", "/tmp")
+    assert(ep_env == "/custom/ep.json")
+
+    flag_argv: []string = ["--endpoint", "/flag/ep.json"]
+    ep_flag := cli.resolve_endpoint_from(&flag_argv, sub, "/custom/ep.json", "/xdg", "/tmp")
+    assert(ep_flag == "/flag/ep.json")
+}
+
+@test fn kv_params_parser_handles_scalars_arrays_and_raw_json() {
+    tokens: []string = [
+        "scope=domain:geometry",
+        "ttlMs=30000",
+        "ratio=0.75",
+        "debugColliders=true",
+        "parent=null",
+        "origin=[1,2.5,-3]",
+    ]
+    encoded := cli.parse_kv_params(&tokens).unwrap()
+    d := json.Doc::parse_text(encoded)
+    assert(d.ok && d.kind(d.root) == .Object)
+    assert(d.get_str(d.root, "scope") == .Some("domain:geometry"))
+    assert(d.get_i64(d.root, "ttlMs") == .Some(30000))
+    assert((d.get_f64(d.root, "ratio").unwrap() - 0.75).abs() < 1.0e-6)
+    assert(d.get_bool(d.root, "debugColliders") == .Some(true))
+    assert(d.kind(d.field(d.root, "parent")) == .Null)
+    orig := d.field(d.root, "origin")
+    assert(d.kind(orig) == .Array && d.count(orig) == 3)
+
+    raw_tokens: []string = ["{\"operations\":[{\"op\":\"create\",\"name\":\"Box\"}]}"]
+    raw_enc := cli.parse_kv_params(&raw_tokens).unwrap()
+    assert(text.contains(raw_enc, "\"operations\""))
+
+    bad_tokens: []string = ["not_a_kv"]
+    assert(cli.parse_kv_params(&bad_tokens).is_err())
+}

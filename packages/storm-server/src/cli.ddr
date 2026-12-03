@@ -1,12 +1,14 @@
-// Command-line entrypoints for storm-server: --serve, --ctl, --ctl-json, --ctl describe, --server-mcp.
+// Command-line entrypoints for storm-server: --serve, --ctl, --ctl-json, --ctl brief, --ctl describe, --server-mcp.
 capability network, filesystem, process, stdio, unsafe
 
 import .mcp_bridge as mcp_bridge
+import .project as project
 import .transport as transport
 import .workspace as workspace
 import gfx
 import model.model as model_data
 import model.preview as model_preview
+import std.fs as fs
 import std.io as io
 import std.json as json
 import std.parse as parse
@@ -21,29 +23,23 @@ pub fn flags() -> []args.Flag {
     [
         args.Flag { name: "--serve", args: "", text: "start the multi-agent storm-server TCP daemon" },
         args.Flag { name: "--server-mcp", args: "", text: "serve storm-server tools via MCP stdio" },
-        args.Flag { name: "--ctl", args: "CMD [JSON]", text: "invoke a storm-server command (or 'describe')" },
+        args.Flag { name: "--ctl", args: "CMD [KV...]", text: "invoke a storm-server command (brief, describe, or key=value args)" },
         args.Flag { name: "--ctl-json", args: "JSON", text: "invoke a storm-server command from a JSON payload" },
         args.Flag { name: "--endpoint", args: "FILE", text: "storm-server endpoint file path" },
+        args.Flag { name: "--project", args: "DIR", text: "project root directory containing storm.toml" },
         args.Flag { name: "--port", args: "N", text: "TCP loopback port for --serve (default: ephemeral)" },
         args.Flag { name: "--quiet", args: "", text: "suppress startup banner on --serve" },
         args.Flag { name: "--doc", args: "ID", text: "target scene document ID for --ctl" },
-        args.Flag { name: "--actor", args: "NAME", text: "actor name for --ctl mutations" },
+        args.Flag { name: "--actor", args: "NAME", text: "actor name for --ctl mutations (or STORM_ACTOR)" },
         args.Flag { name: "--params", args: "JSON", text: "JSON parameters object for --ctl" },
     ]
 }
 
-pub fn resolve_endpoint(argv: &[]string) -> string {
+fn find_flag_index(argv: &[]string, flag: string) -> i32 {
     for i in 0..argv.len {
-        if argv[i] == "--endpoint" && i + 1 < argv.len {
-            return argv[i + 1].clone()
-        }
+        if argv[i] == flag { return i }
     }
-    runtime := process.env("XDG_RUNTIME_DIR").unwrap_or_default()
-    if runtime.len > 0 {
-        return path.join(runtime, "storm-server.json")
-    }
-    tmp := process.env("TMPDIR").unwrap_or("/tmp")
-    path.join(tmp, "storm-server.json")
+    -1
 }
 
 fn arg_value(argv: &[]string, name: string) -> string {
@@ -62,6 +58,34 @@ fn has_flag(argv: &[]string, name: string) -> bool {
     false
 }
 
+pub fn resolve_endpoint_from(argv: &[]string, cwd: string, env_server: string, xdg_runtime: string, tmp_dir: string) -> string {
+    explicit := arg_value(argv, "--endpoint")
+    if explicit.len > 0 { return explicit }
+    if env_server.len > 0 { return env_server.clone() }
+
+    proj_arg := arg_value(argv, "--project")
+    start_dir := if proj_arg.len > 0 { proj_arg } else { cwd.clone() }
+    match project.find_project_root(start_dir) {
+        .Some(root) => { return path.join(path.join(root, ".storm"), "server.json") },
+        .None => {},
+    }
+
+    if xdg_runtime.len > 0 {
+        return path.join(xdg_runtime.clone(), "storm-server.json")
+    }
+    tmp := if tmp_dir.len > 0 { tmp_dir.clone() } else { "/tmp" }
+    path.join(tmp, "storm-server.json")
+}
+
+pub fn resolve_endpoint(argv: &[]string) -> string {
+    cwd_res := fs.cwd()
+    cwd := if cwd_res.ok { cwd_res.value } else { "" }
+    env_server := process.env("STORM_SERVER").unwrap_or_default()
+    xdg := process.env("XDG_RUNTIME_DIR").unwrap_or_default()
+    tmp := process.env("TMPDIR").unwrap_or("/tmp")
+    resolve_endpoint_from(argv, cwd, env_server, xdg, tmp)
+}
+
 fn handle_ws<B: gfx.Backend>(ws: &mut workspace.Workspace<B>, line: string) -> string {
     ws.handle_line(line)
 }
@@ -73,6 +97,15 @@ pub fn run_serve<B: gfx.Backend>(
 ) -> i32 {
     _ := signal.ignore_sigpipe()
     endpoint := resolve_endpoint(argv)
+    ep_dir := path.dirname(endpoint.clone())
+    if ep_dir.len > 0 {
+        dir_status := fs.mkdir_all(ep_dir.clone())
+        if !dir_status.ok {
+            _ := sys.eprint("storm-server: could not create directory " + ep_dir + "\n")
+            return 1
+        }
+    }
+
     port_raw := arg_value(argv, "--port")
     mut port: u16 = 0
     if port_raw.len > 0 {
@@ -93,6 +126,44 @@ pub fn run_serve<B: gfx.Backend>(
     }
 
     mut ws := workspace.Workspace<B>::new(open_preview, render_model)
+
+    proj_arg := arg_value(argv, "--project")
+    cwd_res := fs.cwd()
+    cwd := if cwd_res.ok { cwd_res.value } else { "." }
+    mut toml_path := ""
+    if proj_arg.len > 0 {
+        candidate := path.join(proj_arg.clone(), "storm.toml")
+        if sys.metadata(candidate.clone()).is_file { toml_path = candidate }
+    } else {
+        match project.find_project_root(cwd) {
+            .Some(root) => {
+                candidate := path.join(root, "storm.toml")
+                if sys.metadata(candidate.clone()).is_file { toml_path = candidate }
+            },
+            .None => {},
+        }
+    }
+    if toml_path.len > 0 {
+        cfg := match project.load(toml_path.clone()) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                _ := sys.eprint("storm-server: " + toml_path + ": " + msg + "\n")
+                ws.dispose()
+                srv.close()
+                return 1
+            },
+        }
+        match ws.apply_project(&cfg) {
+            .Ok => {},
+            .Err(msg) => {
+                _ := sys.eprint("storm-server: failed to apply " + toml_path + ": " + msg + "\n")
+                ws.dispose()
+                srv.close()
+                return 1
+            },
+        }
+    }
+
     initial_scene := arg_value(argv, "--scene")
     if initial_scene.len > 0 {
         req := "{\"id\":0,\"method\":\"doc.open\",\"params\":{\"docId\":\"default\",\"path\":" +
@@ -148,19 +219,12 @@ pub fn run_serve<B: gfx.Backend>(
     exit_code
 }
 
-fn find_flag_index(argv: &[]string, flag: string) -> i32 {
-    for i in 0..argv.len {
-        if argv[i] == flag { return i }
-    }
-    -1
-}
-
 fn next_positional_after(argv: &[]string, start: i32) -> []string {
     mut out: []string = []
     mut i := start
     while i < argv.len {
         a := argv[i].clone()
-        if a == "--endpoint" || a == "--doc" || a == "--actor" || a == "--params" {
+        if a == "--endpoint" || a == "--project" || a == "--doc" || a == "--actor" || a == "--params" || a == "--port" {
             i += 2
             continue
         }
@@ -172,6 +236,85 @@ fn next_positional_after(argv: &[]string, start: i32) -> []string {
         i += 1
     }
     out
+}
+
+fn is_plain_json_number(s: string) -> bool {
+    if s.len == 0 { return false }
+    mut i := 0
+    if s[0] == 45 {
+        if s.len == 1 { return false }
+        i = 1
+    }
+    if i < s.len && s[i] == 48 {
+        i += 1
+        if i < s.len && s[i] >= 48 && s[i] <= 57 { return false }
+    } else if i < s.len && s[i] >= 49 && s[i] <= 57 {
+        while i < s.len && s[i] >= 48 && s[i] <= 57 { i += 1 }
+    } else {
+        return false
+    }
+    if i < s.len && s[i] == 46 {
+        i += 1
+        if i >= s.len || s[i] < 48 || s[i] > 57 { return false }
+        while i < s.len && s[i] >= 48 && s[i] <= 57 { i += 1 }
+    }
+    if i < s.len && (s[i] == 101 || s[i] == 69) {
+        i += 1
+        if i < s.len && (s[i] == 43 || s[i] == 45) { i += 1 }
+        if i >= s.len || s[i] < 48 || s[i] > 57 { return false }
+        while i < s.len && s[i] >= 48 && s[i] <= 57 { i += 1 }
+    }
+    i == s.len
+}
+
+fn encode_kv_value(raw: string) -> Result<string, string> {
+    if raw == "true" || raw == "false" || raw == "null" { return .Ok(raw.clone()) }
+    if text.starts_with(raw, "[") || text.starts_with(raw, "{") {
+        d := json.Doc::parse_text(raw.clone())
+        if !d.ok { return .Err("invalid JSON value: " + raw) }
+        return .Ok(raw.clone())
+    }
+    if is_plain_json_number(raw.clone()) {
+        if !text.contains(raw, ".") && !text.contains(raw, "e") && !text.contains(raw, "E") {
+            pi := parse.integer(raw.clone())
+            if pi.ok { return .Ok(raw.clone()) }
+        }
+        pf := parse.Float64::parse(raw.clone())
+        if pf.ok && pf.value.is_finite() { return .Ok(raw.clone()) }
+    }
+    .Ok(json.quote(raw))
+}
+
+// Parse positional arguments after `--ctl <cmd>` into a JSON object string.
+// Accepts either a single JSON object token or one or more `key=value` pairs.
+pub fn parse_kv_params(tokens: &[]string) -> Result<string, string> {
+    if tokens.len == 0 { return .Ok("{}") }
+    first := text.trim(tokens[0].clone())
+    if tokens.len == 1 && text.starts_with(first, "{") {
+        d := json.Doc::parse_text(first.clone())
+        if !d.ok || d.kind(d.root) != .Object {
+            return .Err("expected a valid JSON object parameter")
+        }
+        return .Ok(first)
+    }
+    mut out := "{"
+    for i in 0..tokens.len {
+        tok := &tokens[i]
+        cut := match text.find(tok.clone(), "=") {
+            .Some(pos) => pos,
+            .None => { return .Err("expected key=value parameter, got '" + tok.clone() + "'") },
+        }
+        if cut <= 0 {
+            return .Err("empty parameter key in '" + tok.clone() + "'")
+        }
+        key := tok[0..cut]
+        val := tok[cut + 1..tok.len]
+        encoded := encode_kv_value(val)?
+        if i > 0 { out = out + "," }
+        out = out + json.quote(key) + ":" + encoded
+    }
+    out = out + "}"
+    .Ok(out)
 }
 
 fn merge_doc_actor(params_json: string, doc_id: string, actor: string) -> string {
@@ -206,10 +349,147 @@ fn write_stdout(s: string) {
     _ := out.write_str(s)
 }
 
+pub fn format_brief_text(result_json: string, endpoint: string) -> string {
+    d := json.Doc::parse_text(result_json)
+    if !d.ok || d.kind(d.root) != .Object { return result_json.clone() }
+    proj := d.get_str(d.root, "project").unwrap_or_default()
+    active_doc := d.get_str(d.root, "activeDoc").unwrap_or_default()
+    active_model := d.get_str(d.root, "activeModel").unwrap_or_default()
+    head_seq := d.get_i64(d.root, "headSeq").unwrap_or(0)
+
+    mut out := ""
+    if proj.len > 0 { out = out + "project: " + proj + "  " }
+    out = out + "endpoint: " + endpoint + "  headSeq: " + head_seq.str() + "\n"
+    out = out + "active: doc=" + active_doc + "  model=" + active_model + "\n"
+
+    docs_node := d.field(d.root, "docs")
+    out = out + "docs:\n"
+    for dn in d.children(docs_node) {
+        did := d.get_str(dn, "docId").unwrap_or_default()
+        rev := d.get_i64(dn, "revision").unwrap_or(0)
+        nodes := d.get_i64(dn, "nodeCount").unwrap_or(0)
+        dirty := d.get_bool(dn, "dirty").unwrap_or(false)
+        p := d.get_str(dn, "path").unwrap_or_default()
+        marker := if did == active_doc { "*" } else { "-" }
+        out = out + "  " + marker + " " + did + " (rev " + rev.str() + ", " + nodes.str() + " nodes"
+        if dirty { out = out + ", dirty" }
+        out = out + ")"
+        if p.len > 0 { out = out + "  " + p }
+        out = out + "\n"
+        cnode := d.field(dn, "contract")
+        if cnode >= 0 {
+            cname := d.get_str(cnode, "name").unwrap_or_default()
+            unk := d.get_bool(cnode, "allowUnknownRoles").unwrap_or(true)
+            roles_node := d.field(cnode, "roles")
+            allowed_node := d.field(cnode, "allowedRoles")
+            if d.count(roles_node) > 0 || d.count(allowed_node) > 0 || !unk {
+                out = out + "    contract: " + cname + " (allowUnknownRoles=" + unk.str() + ")\n"
+                for rn in d.children(roles_node) {
+                    rname := d.get_str(rn, "role").unwrap_or_default()
+                    rdesc := d.get_str(rn, "description").unwrap_or_default()
+                    rmin := d.get_i64(rn, "minCount").unwrap_or(0)
+                    rmax := d.get_i64(rn, "maxCount")
+                    rcol := d.get_bool(rn, "requireCollider").unwrap_or(false)
+                    out = out + "      role " + rname + " [min=" + rmin.str()
+                    match rmax { .Some(mx) => { out = out + " max=" + mx.str() }, .None => {} }
+                    if rcol { out = out + " collider=required" }
+                    out = out + "]"
+                    if rdesc.len > 0 { out = out + " - " + rdesc }
+                    out = out + "\n"
+                }
+            }
+        }
+    }
+
+    models_node := d.field(d.root, "models")
+    out = out + "models:\n"
+    for mn in d.children(models_node) {
+        mid := d.get_str(mn, "modelId").unwrap_or_default()
+        mrev := d.get_i64(mn, "revision").unwrap_or(0)
+        mparts := d.get_i64(mn, "parts").unwrap_or(0)
+        marker := if mid == active_model { "*" } else { "-" }
+        out = out + "  " + marker + " " + mid + " (rev " + mrev.str() + ", " + mparts.str() + " parts)\n"
+    }
+
+    leases_node := d.field(d.root, "leases")
+    if d.count(leases_node) == 0 {
+        out = out + "leases: none\n"
+    } else {
+        out = out + "leases:\n"
+        for ln in d.children(leases_node) {
+            lid := d.get_str(ln, "leaseId").unwrap_or_default()
+            scope := d.get_str(ln, "scope").unwrap_or_default()
+            holder := d.get_str(ln, "actor").unwrap_or_default()
+            ttl := d.get_i64(ln, "expiresInMs").unwrap_or(0)
+            out = out + "  - " + lid + " scope=" + scope + " actor=" + holder + " expiresInMs=" + ttl.str() + "\n"
+        }
+    }
+
+    ev_node := d.field(d.root, "recentEvents")
+    if d.count(ev_node) == 0 {
+        out = out + "recentEvents: none\n"
+    } else {
+        out = out + "recentEvents:\n"
+        for en in d.children(ev_node) {
+            seq := d.get_i64(en, "seq").unwrap_or(0)
+            kind := d.get_str(en, "kind").unwrap_or_default()
+            ed := d.get_str(en, "doc").unwrap_or_default()
+            ea := d.get_str(en, "actor").unwrap_or_default()
+            er := d.get_i64(en, "revision").unwrap_or(0)
+            out = out + "  #" + seq.str() + " " + kind + " doc=" + ed + " actor=" + ea + " rev=" + er.str() + "\n"
+        }
+    }
+    out
+}
+
+pub fn describe_text() -> string {
+    "storm --ctl commands (use key=value args, STORM_ACTOR=<name>, or --ctl-json for full JSON):\n" +
+    "\n" +
+    "Orientation & status:\n" +
+    "  brief | doctor                Compact project, docs, contract roles, leases, and recent events\n" +
+    "  server.ping                   Server liveness, activeDoc, activeModel, headSeq\n" +
+    "  events.poll since=0 limit=20  Poll monotonic workspace events\n" +
+    "  server.shutdown               Stop the running daemon cleanly\n" +
+    "\n" +
+    "Documents & snapshots:\n" +
+    "  doc.list | doc.open docId=... path=... | doc.use docId=... | doc.save [path=...] | doc.close docId=...\n" +
+    "  snapshot.create name=... | snapshot.list | snapshot.restore name=...\n" +
+    "\n" +
+    "Scenes & optimistic edits:\n" +
+    "  scene.inspect                 Dump hierarchy, stable node IDs, transforms, materials, roles, colliders\n" +
+    "  scene.batch '{...}'           Atomic create/patch/delete/import_glb/set_sky with optional ifRevision\n" +
+    "  scene.undo [force=true]       Undo latest commit by this actor\n" +
+    "  scene.redo [force=true]       Redo last undone commit by this actor\n" +
+    "  scene.render view=overview_2x2 debugColliders=true savePath=/tmp/out.png\n" +
+    "  scene.export_json | scene.import_json\n" +
+    "\n" +
+    "Leases & contracts:\n" +
+    "  lease.acquire scope=domain:geometry ttlMs=60000   (*, node:<id>, subtree:<id>, domain:geometry|material|roles|colliders)\n" +
+    "  lease.renew leaseId=... ttlMs=60000 | lease.release leaseId=... | lease.list\n" +
+    "  contract.get | contract.set | contract.validate\n" +
+    "\n" +
+    "Spatial queries (headless):\n" +
+    "  spatial.bounds [id=...] | spatial.query role=... hasCollider=true near={\"point\":[0,0,0],\"radius\":5}\n" +
+    "  spatial.raycast origin=[0,5,0] direction=[0,-1,0] mode=both\n" +
+    "  spatial.sightline from=[0,1,0] to=[5,1,0] | spatial.overlaps allPairs=true\n" +
+    "\n" +
+    "Physics sandboxes (60 Hz):\n" +
+    "  sandbox.create name=... actors=[...] | sandbox.step name=... steps=60\n" +
+    "  sandbox.assert name=... checks=[...] | sandbox.inspect name=... | sandbox.render name=... savePath=...\n" +
+    "  sandbox.list | sandbox.reset name=... | sandbox.destroy name=...\n" +
+    "\n" +
+    "3D models (warm storm-model):\n" +
+    "  model.list | model.open modelId=... path=... | model.use modelId=... | model.close modelId=...\n" +
+    "  model.call tool=model_inspect | model.call tool=model_preview arguments={\"savePath\":\"/tmp/m.png\"}\n" +
+    "\n" +
+    "Machine catalog: --ctl-json '{\"method\":\"describe\"}'\n"
+}
+
 pub fn run_ctl(argv: &[]string) -> i32 {
     endpoint := resolve_endpoint(argv)
     doc_opt := arg_value(argv, "--doc")
-    actor_opt := arg_value(argv, "--actor")
+    actor_flag := arg_value(argv, "--actor")
+    actor_opt := if actor_flag.len > 0 { actor_flag } else { process.env("STORM_ACTOR").unwrap_or_default() }
     params_flag := arg_value(argv, "--params")
 
     ctl_json_idx := find_flag_index(argv, "--ctl-json")
@@ -236,10 +516,12 @@ pub fn run_ctl(argv: &[]string) -> i32 {
         pnode := if d.field(d.root, "params") >= 0 { d.field(d.root, "params") } else { d.field(d.root, "arguments") }
         pjson := if pnode >= 0 { d.raw_json(pnode) } else { "{}" }
         full_params := merge_doc_actor(pjson, doc_opt, actor_opt)
-        resp := match transport.call(endpoint, method, full_params) {
+        resp := match transport.call(endpoint.clone(), method, full_params) {
             .Ok(r) => r,
             .Err(msg) => {
-                write_stdout("{\"ok\":false,\"error\":{\"code\":\"transport_error\",\"message\":" + json.quote(msg) + "}}\n")
+                write_stdout("{\"ok\":false,\"error\":{\"code\":\"transport_error\",\"message\":" + json.quote(msg) +
+                    ",\"details\":{\"endpoint\":" + json.quote(endpoint) +
+                    ",\"hint\":\"Start the server in the project root with: storm --serve\"}}}\n")
                 return 1
             },
         }
@@ -255,22 +537,50 @@ pub fn run_ctl(argv: &[]string) -> i32 {
     }
     pos := next_positional_after(argv, ctl_idx + 1)
     if pos.len == 0 {
-        _ := sys.eprint("storm --ctl requires a command (or 'describe')\n")
+        _ := sys.eprint("storm --ctl requires a command (brief, describe, or method name)\n")
         return 2
     }
     cmd := pos[0].clone()
-    if cmd == "describe" {
-        write_stdout(mcp_bridge.describe_json() + "\n")
+    if cmd == "describe" || cmd == "tools" {
+        write_stdout(describe_text())
         return 0
     }
-    raw_params := if params_flag.len > 0 { params_flag }
-    else if pos.len > 1 { pos[1].clone() }
-    else { "{}" }
+    if cmd == "brief" || cmd == "doctor" {
+        resp := match transport.call(endpoint.clone(), "server.brief", "{}") {
+            .Ok(r) => r,
+            .Err(msg) => {
+                _ := sys.eprint("storm --ctl brief: " + msg + " (endpoint: " + endpoint + "). Start with: storm --serve\n")
+                return 1
+            },
+        }
+        rd := json.Doc::parse_text(resp)
+        if rd.get_bool(rd.root, "ok").unwrap_or(false) {
+            res_node := rd.field(rd.root, "result")
+            write_stdout(format_brief_text(rd.raw_json(res_node), endpoint))
+            return 0
+        }
+        _ := sys.eprint(resp + "\n")
+        return 1
+    }
+
+    raw_params := if params_flag.len > 0 {
+        params_flag
+    } else {
+        mut tail: []string = []
+        for i in 1..pos.len { tail.push(pos[i].clone()) }
+        match parse_kv_params(&tail) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                _ := sys.eprint("storm --ctl " + cmd + ": " + msg + "\n")
+                return 2
+            },
+        }
+    }
     full_params := merge_doc_actor(raw_params, doc_opt, actor_opt)
-    resp := match transport.call(endpoint, cmd, full_params) {
+    resp := match transport.call(endpoint.clone(), cmd, full_params) {
         .Ok(r) => r,
         .Err(msg) => {
-            _ := sys.eprint("storm --ctl error: " + msg + "\n")
+            _ := sys.eprint("storm --ctl error: " + msg + " (endpoint: " + endpoint + "). Start with: storm --serve\n")
             return 1
         },
     }
