@@ -1,0 +1,604 @@
+// Scaffold a new agent-ready Storm game project with storm.toml, storm-server, Studio, and starter scene.
+capability filesystem, process, stdio
+
+import std.fs as fs
+import std.path as filepath
+import std.process as process
+import std.text as text
+import storm.math as core
+import storm.scene as scene
+import storm.scene.codec as codec
+import sys
+
+fn valid_game_name(name: string) -> bool {
+    if name.len == 0 || name.len > 48 { return false }
+    first := name[0]
+    if !(first >= 97 && first <= 122) { return false }
+    for b in name.bytes() {
+        ok := (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+fn target_is_empty(dir: string) -> Result<bool, string> {
+    info := sys.metadata(dir.clone())
+    if !info.ok { return .Ok(true) }
+    if !info.is_dir { return .Err("target path exists and is not a directory: " + dir) }
+    entries := match fs.list_dir(dir.clone()) {
+        .Ok(items) => items,
+        .Err(e) => { return .Err("could not list " + dir + ": errno " + e.code().str()) },
+    }
+    .Ok(entries.len == 0)
+}
+
+fn abs_path(raw: string) -> Result<string, string> {
+    if filepath.is_absolute(raw.clone()) { return .Ok(filepath.normalize(raw)) }
+    cwd := fs.cwd()
+    if !cwd.ok { return .Err("could not read working directory") }
+    .Ok(filepath.normalize(filepath.join(cwd.value, raw)))
+}
+
+fn current_git_rev() -> Result<string, string> {
+    out := process.run("git", ["rev-parse", "HEAD"])
+    if !out.succeeded() {
+        return .Err("could not resolve Storm git revision (pass --storm-path DIR for local path dependencies)")
+    }
+    rev := text.trim(out.stdout_text())
+    if rev.len < 40 {
+        return .Err("unexpected git revision '" + rev + "'")
+    }
+    .Ok(rev)
+}
+
+fn dep_line(alias: string, subdir: string, caps: string, native: string, storm_path: string, rev: string) -> string {
+    source := if storm_path.len > 0 {
+        "path = \"" + filepath.join(storm_path, subdir) + "\""
+    } else {
+        "git = \"https://github.com/Mik-pe/storm.git\", rev = \"" + rev + "\", subdir = \"" + subdir + "\""
+    }
+    mut line := alias + " = { " + source
+    if caps.len > 0 { line = line + ", capabilities = [" + caps + "]" }
+    if native.len > 0 { line = line + ", native_libs = [" + native + "]" }
+    line + " }\n"
+}
+
+fn build_dunder_toml(name: string, storm_path: string, rev: string) -> string {
+    bundle := text.replace(name.clone(), "-", ".")
+    "name = \"" + name + "\"\n" +
+    "version = \"0.1.0\"\n" +
+    "root = \"src/main.ddr\"\n" +
+    "test_root = \"tests/suite.ddr\"\n" +
+    "\n" +
+    "[app]\n" +
+    "bundle_id = \"se.storm." + bundle + "\"\n" +
+    "\n" +
+    "[dependencies]\n" +
+    dep_line("storm", "packages/storm", "\"filesystem\", \"stdio\", \"unsafe\"", "", storm_path.clone(), rev.clone()) +
+    dep_line("gfx", "packages/storm-gfx", "", "", storm_path.clone(), rev.clone()) +
+    dep_line("server", "packages/storm-server", "\"network\", \"filesystem\", \"process\", \"stdio\", \"unsafe\"", "\"c\"", storm_path.clone(), rev.clone()) +
+    dep_line("studio", "packages/storm-studio", "\"network\", \"filesystem\", \"process\", \"stdio\", \"unsafe\"", "\"c\"", storm_path.clone(), rev.clone()) +
+    dep_line("model", "packages/storm-model", "\"filesystem\", \"stdio\", \"unsafe\"", "", storm_path.clone(), rev.clone()) +
+    dep_line("audio", "packages/storm-audio", "\"unsafe\"", "\"c\"", storm_path.clone(), rev.clone()) +
+    dep_line("metal", "packages/storm-metal", "\"unsafe\", \"stdio\", \"filesystem\"", "\"c\"", storm_path.clone(), rev.clone()) +
+    dep_line("vulkan", "packages/storm-vulkan", "\"unsafe\", \"stdio\", \"filesystem\"", "\"c\"", storm_path, rev)
+}
+
+fn build_storm_toml(name: string) -> string {
+    "name = \"" + name + "\"\n" +
+    "default_doc = \"main\"\n" +
+    "\n" +
+    "[scenes]\n" +
+    "main = \"scenes/main.storm.json\"\n" +
+    "\n" +
+    "[contract]\n" +
+    "name = \"" + name + "\"\n" +
+    "allow_unknown_roles = false\n" +
+    "require_valid_colliders = true\n" +
+    "\n" +
+    "[roles.spawn]\n" +
+    "description = \"Player start marker and initial camera\"\n" +
+    "min_count = 1\n" +
+    "max_count = 1\n" +
+    "\n" +
+    "[roles.platform]\n" +
+    "description = \"Walkable ground or platform\"\n" +
+    "min_count = 1\n" +
+    "require_collider = true\n" +
+    "allowed_shapes = [\"box\"]\n" +
+    "\n" +
+    "[roles.goal]\n" +
+    "description = \"Reachable win target\"\n" +
+    "min_count = 1\n" +
+    "require_collider = true\n" +
+    "allowed_shapes = [\"box\", \"sphere\"]\n"
+}
+
+fn build_starter_scene() -> Result<string, string> {
+    mut g := scene.Graph::new()
+
+    floor := g.create_root(core.vec3(0.0, -0.5, 0.0))
+    _ := g.set_name(floor, "Floor")
+    _ := g.set_shape(floor, .Cube)
+    _ := g.set_scale(floor, core.vec3(12.0, 1.0, 12.0))
+    _ := g.set_material(floor, scene.material(0.24, 0.27, 0.31, 1.0, 0.05, 0.78))
+    _ := g.set_role(floor, .Some("platform"))
+    _ := g.set_collider(floor, .Some(.Box(core.vec3(0.5, 0.5, 0.5))))
+
+    spawn := g.create_root(core.vec3(0.0, 2.2, 6.0))
+    _ := g.set_name(spawn, "Spawn")
+    _ := g.set_angles(spawn, -0.22, 0.0, 0.0)
+    _ := g.set_role(spawn, .Some("spawn"))
+    _ := g.set_camera(spawn, scene.Camera { fov: 0.85, near_clip: 0.1, far_clip: 80.0 })
+
+    goal := g.create_root(core.vec3(0.0, 0.6, -3.5))
+    _ := g.set_name(goal, "Goal")
+    _ := g.set_shape(goal, .Cube)
+    _ := g.set_material(goal, scene.emissive_material(0.95, 0.72, 0.18, 1.0, 0.2, 0.3, 0.45))
+    _ := g.set_role(goal, .Some("goal"))
+    _ := g.set_collider(goal, .Some(.Box(core.vec3(0.5, 0.5, 0.5))))
+
+    g.propagate()
+    sky := scene.Lighting {
+        sun: [-0.45, 0.85, 0.38, 1.5],
+        sun_color: [1.0, 0.96, 0.90, 1.0],
+        diffuse_fill: 0.35,
+        zenith: [0.14, 0.24, 0.42, 1.0],
+        horizon: [0.58, 0.68, 0.82, 1.0],
+    }
+    codec.encode(&codec.Document { graph: move g, sky: .Some(sky), camera: .Some(spawn) })
+}
+
+fn build_game_ddr() -> string {
+    r#"""// Starter playable 3D game consuming roles and colliders from storm.toml / scenes/main.storm.json.
+capability filesystem
+
+import gfx
+import storm.app
+import storm.app.args as args
+import storm.ecs
+import storm.input
+import storm.math as core
+import storm.math.quat
+import storm.physics
+import storm.physics.world
+import storm.scene
+import storm.scene.codec
+import storm.scene.collision as collision
+import storm.scene.file as scene_file
+import storm.time
+
+const DEFAULT_SCENE: string = "scenes/main.storm.json"
+
+pub struct Game {
+    graph: scene.Graph,
+    stage: world.World,
+    player: ecs.Entity,
+    body: world.BodyId,
+    spawn_pos: core.Vec3,
+    goal_pos: core.Vec3,
+    goal_radius: f32,
+    light: gfx.Sky,
+    won: bool,
+}
+
+fn game_sky(source: &Option<scene.Lighting>) -> gfx.Sky {
+    match source {
+        .Some(s) => {
+            mut sun := core.normalize(core.vec3(s.sun[0], s.sun[1], s.sun[2]))
+            if core.length(sun) == 0.0 { sun = core.normalize(core.vec3(-0.45, 0.85, 0.38)) }
+            eye := core.scale(sun, 16.0)
+            mut out := gfx.sky_params([sun.x, sun.y, sun.z, s.sun[3]], s.sun_color.clone(), s.zenith.clone(),
+                s.horizon.clone(), app.shadow_view(sun, core.vec3(0.0, 0.0, 0.0), 12.0).m,
+                [sun.x, sun.y, sun.z, core.dot(eye, sun)])
+            out.diffuse_fill = s.diffuse_fill
+            out
+        },
+        .None => {
+            sun := core.normalize(core.vec3(-0.45, 0.85, 0.38))
+            eye := core.scale(sun, 16.0)
+            mut out := gfx.sky_params([sun.x, sun.y, sun.z, 1.5], [1.0, 0.96, 0.90, 1.0],
+                [0.14, 0.24, 0.42, 1.0], [0.58, 0.68, 0.82, 1.0],
+                app.shadow_view(sun, core.vec3(0.0, 0.0, 0.0), 12.0).m,
+                [sun.x, sun.y, sun.z, core.dot(eye, sun)])
+            out.diffuse_fill = 0.35
+            out
+        },
+    }
+}
+
+pub fn from_document(move document: codec.Document) -> Result<Game, string> {
+    mut graph := move document.graph
+    graph.propagate()
+    mut stage := world.World::new(core.vec3(0.0, -14.0, 0.0))
+
+    mut spawn_pos := core.vec3(0.0, 0.6, 3.0)
+    mut has_spawn := false
+    mut goal_pos := core.vec3(0.0, 0.6, -3.5)
+    mut has_goal := false
+    mut has_platform := false
+
+    for entity in graph.nodes() {
+        role := graph.role(entity).unwrap_or_default()
+        wp := core.vec3(graph.world(entity).matrix.m[12], graph.world(entity).matrix.m[13], graph.world(entity).matrix.m[14])
+        if role == "spawn" {
+            spawn_pos = core.vec3(wp.x, 0.6, wp.z - 2.5)
+            has_spawn = true
+        } else if role == "goal" {
+            goal_pos = wp
+            has_goal = true
+        } else if role == "platform" {
+            has_platform = true
+        }
+        match graph.collider(entity) {
+            .Some(col) => {
+                sb := collision.static_body(col, &graph.world(entity).matrix)?
+                _ := stage.spawn_rigid(sb.body, sb.orientation)
+            },
+            .None => {},
+        }
+    }
+    if !has_spawn { return .Err("scene requires a node with role 'spawn'") }
+    if !has_platform { return .Err("scene requires at least one node with role 'platform'") }
+    if !has_goal { return .Err("scene requires at least one node with role 'goal'") }
+
+    mut orb := physics.sphere(spawn_pos, 0.45, 1.0)
+    orb.friction = 0.6
+    orb.restitution = 0.1
+    body := stage.spawn_rigid(orb, quat.identity())
+    _ := stage.set_continuous(body, true)
+
+    player := graph.create_root(spawn_pos)
+    _ := graph.set_name(player, "Player")
+    _ := graph.set_shape(player, .Sphere)
+    _ := graph.set_scale(player, core.vec3(0.9, 0.9, 0.9))
+    _ := graph.set_material(player, scene.material(0.14, 0.48, 0.88, 1.0, 0.25, 0.28))
+    graph.propagate()
+
+    .Ok(Game {
+        graph: move graph,
+        stage: move stage,
+        player: player,
+        body: body,
+        spawn_pos: spawn_pos,
+        goal_pos: goal_pos,
+        goal_radius: 1.1,
+        light: game_sky(&document.sky),
+        won: false,
+    })
+}
+
+pub fn load(path: string) -> Result<Game, string> {
+    doc := scene_file.load(path)?
+    from_document(move doc)
+}
+
+pub fn load_default(argv: &[]string) -> Result<Game, string> {
+    custom := args.value(argv, "--scene")
+    path := if custom.len > 0 { custom } else { DEFAULT_SCENE }
+    load(path)
+}
+
+impl Game {
+    pub fn won(&self) -> bool { self.won }
+    pub fn player_position(&self) -> core.Vec3 {
+        self.stage.body(self.body).unwrap().position
+    }
+}
+
+impl app.Project for Game {
+    fn playtest_info(&self, _graph: &scene.Graph) -> app.Playtest {
+        app.Playtest {
+            name: "Game",
+            roles: [
+                app.GameRole { id: "spawn", label: "Player start" },
+                app.GameRole { id: "platform", label: "Walkable platform" },
+                app.GameRole { id: "goal", label: "Win target" },
+            ],
+        }
+    }
+
+    fn playtest(&self, move document: codec.Document) -> Result<Self, string> {
+        from_document(move document)
+    }
+
+    fn graph(&self) -> &scene.Graph from self { &self.graph }
+
+    fn commands(&mut self, keys: &gfx.Input, move action: app.Action) -> app.Commands {
+        mut cmd := app.Commands::from_action(move action)
+        cmd.restart = cmd.restart || keys.hit(.R)
+        cmd.toggle_pause = cmd.toggle_pause || keys.hit(.Q)
+        cmd.quit = cmd.quit || keys.hit(.Escape)
+        cmd
+    }
+
+    fn restart(&mut self) {
+        _ := self.stage.set_position(self.body, self.spawn_pos)
+        _ := self.stage.set_velocity(self.body, core.vec3(0.0, 0.0, 0.0))
+        _ := self.stage.set_angular_velocity(self.body, core.vec3(0.0, 0.0, 0.0))
+        self.graph.set_position(self.player, self.spawn_pos)
+        self.graph.propagate()
+        self.won = false
+    }
+
+    fn fixed_update(&mut self, keys: &gfx.Input) {
+        mut mx: f32 = 0.0
+        mut mz: f32 = 0.0
+        if keys.down(.A) || keys.down(.Left) { mx -= 1.0 }
+        if keys.down(.D) || keys.down(.Right) { mx += 1.0 }
+        if keys.down(.W) || keys.down(.Up) { mz -= 1.0 }
+        if keys.down(.S) || keys.down(.Down) { mz += 1.0 }
+        if mx != 0.0 || mz != 0.0 {
+            dir := core.normalize(core.vec3(mx, 0.0, mz))
+            _ := self.stage.impulse(self.body, core.scale(dir, 0.28))
+        }
+        if keys.hit(.Space) {
+            _ := self.stage.impulse(self.body, core.vec3(0.0, 5.5, 0.0))
+        }
+        _ := self.stage.step(f32(time.TICK_SECONDS))
+        pos := self.player_position()
+        self.graph.set_position(self.player, pos)
+        self.graph.propagate()
+        if core.length(core.sub(pos, self.goal_pos)) <= self.goal_radius {
+            self.won = true
+        }
+    }
+
+    fn output(&mut self, frame: &gfx.Frame, _alpha: f32) -> app.Output {
+        pos := self.player_position()
+        mut cam := input.Camera::new(core.add(pos, core.vec3(0.0, 4.2, 6.8)))
+        cam.pitch = -0.45
+        mut out := app.Output::new(&cam, f32(frame.width) / f32(frame.height), self.light.clone())
+        out.shadows = true
+        out
+    }
+}
+"""#
+}
+
+fn build_main_ddr(name: string) -> string {
+    "// Composition root: plays " + name + ", opens Studio, or runs the project's storm-server.\n" +
+    "capability stdio, unsafe\n" +
+    "\n" +
+    "import .game\n" +
+    "import gfx\n" +
+    "import metal\n" +
+    "import model.model as model_data\n" +
+    "import model.preview as model_preview\n" +
+    "import server\n" +
+    "import storm.app as runtime\n" +
+    "import storm.app.args as args\n" +
+    "import studio\n" +
+    "import sys\n" +
+    "import vulkan\n" +
+    "\n" +
+    "fn all_flags() -> []args.Flag {\n" +
+    "    mut out := studio.flags()\n" +
+    "    for f in server.flags() {\n" +
+    "        mut seen := false\n" +
+    "        for existing in &out {\n" +
+    "            if existing.name == f.name { seen = true; break }\n" +
+    "        }\n" +
+    "        if !seen { out.push(f.clone()) }\n" +
+    "    }\n" +
+    "    out\n" +
+    "}\n" +
+    "\n" +
+    "fn preview_model(m: &model_data.Model, req: &model_preview.PreviewRequest) -> Result<model_preview.PreviewOutput, string> {\n" +
+    "    if target_is(\"macos\") { return model_preview.render_output<metal.Renderer>(metal.open_preview, m, req) }\n" +
+    "    if target_is(\"linux\") { return model_preview.render_output<vulkan.Window>(vulkan.open_preview, m, req) }\n" +
+    "    .Err(\"this target has no configured Storm graphics backend\")\n" +
+    "}\n" +
+    "\n" +
+    "fn desktop<B: gfx.Backend>(open_window: fn(string, i32, i32) -> Result<B, string>,\n" +
+    "    open_preview: fn(string, i32, i32) -> Result<B, string>) -> i32 {\n" +
+    "    argv := args.from_process()\n" +
+    "    flags := all_flags()\n" +
+    "    if args.flag(&argv, \"--help\") || args.flag(&argv, \"-h\") {\n" +
+    "        print(args.usage(\"" + name + "\", \"Play " + name + ", edit in Studio, or run storm-server.\", &flags))\n" +
+    "        return 0\n" +
+    "    }\n" +
+    "    bad := args.unknown(&argv, &flags)\n" +
+    "    if bad.len > 0 {\n" +
+    "        _ := sys.eprint(\"" + name + ": unknown option \" + bad)\n" +
+    "        print(args.usage(\"" + name + "\", \"Play " + name + ", edit in Studio, or run storm-server.\", &flags))\n" +
+    "        return 2\n" +
+    "    }\n" +
+    "    if args.flag(&argv, \"--serve\") { return server.serve<B>(&argv, open_preview, preview_model) }\n" +
+    "    if args.flag(&argv, \"--ctl\") || args.flag(&argv, \"--ctl-json\") { return server.ctl(&argv) }\n" +
+    "    if args.flag(&argv, \"--server-mcp\") { return server.server_mcp(&argv) }\n" +
+    "\n" +
+    "    proj := match game.load_default(&argv) {\n" +
+    "        .Ok(g) => move g,\n" +
+    "        .Err(msg) => { _ := sys.eprint(\"" + name + ": \" + msg); return 1 },\n" +
+    "    }\n" +
+    "    if args.flag(&argv, \"--studio\") || args.flag(&argv, \"--server\") || args.flag(&argv, \"--document\") || args.flag(&argv, \"--editor-session\") {\n" +
+    "        shot := args.value(&argv, \"--capture\")\n" +
+    "        open := if shot.len > 0 || args.flag(&argv, \"--editor-headless\") { open_preview } else { open_window }\n" +
+    "        match studio.run<B, game.Game>(open, \"" + name + "\", &argv, move proj, runtime.ProjectLifecycle<B, game.Game>::new(), .Workspace, shot) {\n" +
+    "            .Ok => { return 0 },\n" +
+    "            .Err(msg) => { _ := sys.eprint(\"" + name + ": \" + msg); return 1 },\n" +
+    "        }\n" +
+    "    }\n" +
+    "    shot := args.value(&argv, \"--capture\")\n" +
+    "    open := if shot.len > 0 { open_preview } else { open_window }\n" +
+    "    match runtime.run<B, game.Game>(open, \"" + name + "\", &argv, move proj, runtime.ProjectLifecycle<B, game.Game>::new(), .Game, shot) {\n" +
+    "        .Ok => 0,\n" +
+    "        .Err(msg) => { _ := sys.eprint(\"" + name + ": \" + msg); 1 },\n" +
+    "    }\n" +
+    "}\n" +
+    "\n" +
+    "fn main() -> i32 {\n" +
+    "    if target_is(\"macos\") { return desktop<metal.Renderer>(metal.open, metal.open_preview) }\n" +
+    "    if target_is(\"linux\") { return desktop<vulkan.Window>(vulkan.open, vulkan.open_preview) }\n" +
+    "    1\n" +
+    "}\n"
+}
+
+fn build_tests_ddr() -> string {
+    r#"""capability filesystem
+
+import ..src.game as game
+import server.contract as contract
+import server.project as project
+import server.scene_doc as scene_doc
+
+@test fn starter_scene_satisfies_storm_toml_contract_and_loads_game() {
+    cfg := project.load("storm.toml").unwrap()
+    assert(cfg.scenes.len == 1)
+    sd := scene_doc.SceneDoc::from_file("main", cfg.scenes[0].path.clone()).unwrap()
+    mut graph := sd.state.graph.clone()
+    pairs := sd.contract_id_pairs()
+    rep := contract.validate(&cfg.contract.unwrap(), &mut graph, scene_doc.pair_lookup_id, &pairs)
+    assert(rep.valid)
+
+    mut g := game.load(cfg.scenes[0].path).unwrap()
+    assert(!g.won())
+}
+"""#
+}
+
+fn build_mcp_json(name: string) -> string {
+    "{\n" +
+    "  \"mcpServers\": {\n" +
+    "    \"storm-server\": {\n" +
+    "      \"command\": \"./build/" + name + "\",\n" +
+    "      \"args\": [\"--server-mcp\"]\n" +
+    "    }\n" +
+    "  }\n" +
+    "}\n"
+}
+
+fn build_agents_md(name: string) -> string {
+    "# Regler för " + name + "\n" +
+    "\n" +
+    "Projektet använder Dunder och Storm med `storm-server` som gemensam arbetsyta.\n" +
+    "\n" +
+    "## Arbetsflöde för agenter\n" +
+    "\n" +
+    "1. Redigera aldrig `scenes/*.storm.json` eller `.glb` direkt som råtext.\n" +
+    "2. Bygg och starta projektets server i roten:\n" +
+    "   ```sh\n" +
+    "   dunder build -o build/" + name + "\n" +
+    "   ./build/" + name + " --serve\n" +
+    "   ```\n" +
+    "   Servern läser `storm.toml` automatiskt och publicerar `.storm/server.json`.\n" +
+    "3. Sätt `STORM_ACTOR=<roll>` (t.ex. `level-agent`, `logic-agent`, `model-agent`, `qa-agent`)\n" +
+    "   och börja med `./build/" + name + " --ctl brief`.\n" +
+    "4. Använd `nyckel=värde`-argument för vanliga kommandon (`lease.acquire`, `spatial.query`,\n" +
+    "   `contract.validate`, `scene.render`, `doc.save`) och `scene.batch` för atomära ändringar.\n" +
+    "5. Öppna Studio livesynkroniserat mot samma server med `./build/" + name + " --server .storm/server.json`.\n" +
+    "6. Före commit/push ska `dunder check --unused-functions`, `dunder check --target x86_64-linux --unused-functions` och `dunder test` passera utan varningar.\n"
+}
+
+fn usage() {
+    _ := sys.eprint("usage: dunder run tools/new-game.ddr -- <game-name> <target-dir> [--storm-path DIR]\n")
+}
+
+fn write_file(path: string, content: string) -> Result<(), string> {
+    if fs.write_private_text_atomic(path.clone(), content).is_err() {
+        return .Err("could not write " + path)
+    }
+    .Ok
+}
+
+fn main() -> i32 {
+    mut positional: []string = []
+    mut storm_path := ""
+    mut i := 1
+    while i < sys.arg_count() {
+        a := sys.arg(i)
+        if a == "--help" || a == "-h" {
+            usage()
+            return 0
+        }
+        if a == "--storm-path" {
+            if i + 1 >= sys.arg_count() {
+                usage()
+                return 2
+            }
+            storm_path = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        positional.push(move a)
+        i += 1
+    }
+
+    if positional.len != 2 {
+        usage()
+        return 2
+    }
+    name := positional[0].clone()
+    if !valid_game_name(name.clone()) {
+        _ := sys.eprint("new-game: name must match [a-z][a-z0-9_-]* (max 48 chars)\n")
+        return 2
+    }
+    target := match abs_path(positional[1].clone()) {
+        .Ok(p) => p,
+        .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+    }
+    match target_is_empty(target.clone()) {
+        .Ok(empty) => {
+            if !empty {
+                _ := sys.eprint("new-game: target directory is not empty: " + target + "\n")
+                return 1
+            }
+        },
+        .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+    }
+
+    mut resolved_storm := ""
+    mut rev := ""
+    if storm_path.len > 0 {
+        resolved_storm = match abs_path(storm_path) {
+            .Ok(p) => p,
+            .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+        }
+    } else {
+        rev = match current_git_rev() {
+            .Ok(r) => r,
+            .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+        }
+    }
+
+    scene_json := match build_starter_scene() {
+        .Ok(s) => s,
+        .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+    }
+
+    for sub in ["src", "scenes", "tests"] {
+        dir := filepath.join(target.clone(), sub)
+        if !fs.mkdir_all(dir.clone()).ok {
+            _ := sys.eprint("new-game: could not create " + dir + "\n")
+            return 1
+        }
+    }
+
+    files := [
+        ("dunder.toml", build_dunder_toml(name.clone(), resolved_storm, rev)),
+        ("storm.toml", build_storm_toml(name.clone())),
+        ("scenes/main.storm.json", scene_json),
+        ("src/game.ddr", build_game_ddr()),
+        ("src/main.ddr", build_main_ddr(name.clone())),
+        ("tests/suite.ddr", build_tests_ddr()),
+        (".mcp.json", build_mcp_json(name.clone())),
+        (".gitignore", "build/\n.storm/\n"),
+        ("AGENTS.md", build_agents_md(name.clone())),
+    ]
+    for entry in &files {
+        dest := filepath.join(target.clone(), entry.0.clone())
+        match write_file(dest, entry.1.clone()) {
+            .Ok => {},
+            .Err(msg) => { _ := sys.eprint("new-game: " + msg + "\n"); return 1 },
+        }
+    }
+
+    print("Created Storm game '" + name + "' in " + target)
+    print("Next steps:")
+    print("  cd " + target)
+    print("  dunder build -o build/" + name)
+    print("  ./build/" + name + " --serve")
+    print("  ./build/" + name + " --ctl brief")
+    0
+}
