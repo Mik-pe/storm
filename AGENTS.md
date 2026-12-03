@@ -67,6 +67,14 @@ Skapa en redigerbar låt från reporoten med
 Samma verktyg ger radfel och tidslinje i JSON med `--check min-lat.stormscore`.
 Form, instrument, delprov och spelhändelser finns i [musikguiden](packages/storm-audio/score.md).
 
+## Agenter som bygger scener och spel
+
+Agenter som skapar eller ändrar banor, spelkontrakt och 3D-modeller ska läsa
+[`.agents/skills/storm-game-dev/SKILL.md`](.agents/skills/storm-game-dev/SKILL.md)
+och arbeta via `storm-server` (`--serve` / `--ctl brief` med `storm.toml`) i
+stället för att handredigera `.storm.json` eller `.glb`. Nya spelprojekt skapas
+med `dunder run tools/new-game.ddr -- <namn> <katalog>`.
+
 ## Dokumentation
 
 - `docs/dogfood.md` bokför varje Dunder-brist med nummer: symptom (exakt

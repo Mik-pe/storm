@@ -22,36 +22,81 @@ livesynkroniserad Studio (`--server`).
 3. Accepterar NDJSON-anrop per rad där varje begäran kontrolleras mot token med
    konstanttidsjämförelse innan arbetsytan anropas.
 
-Standardplats för slutpunkten är `$XDG_RUNTIME_DIR/storm-server.json` (eller
-`$TMPDIR/storm-server.json`), eller valfri fil med `--endpoint FIL`.
+Standardplats för slutpunkten är `<projektrot>/.storm/server.json` (hittas
+automatiskt uppåt från arbetskatalogen via `storm.toml`, `.storm/server.json`
+eller `dunder.toml`), alternativt `STORM_SERVER`, `$XDG_RUNTIME_DIR/storm-server.json`,
+`$TMPDIR/storm-server.json` eller valfri fil med `--endpoint FIL`.
+
+## Projektmanifest (`storm.toml`)
+
+Lägg ett `storm.toml` i projektroten så laddar `--serve` automatiskt scener,
+modeller och spelkontrakt vid start (utan extra JSON):
+
+```toml
+name = "mitt-spel"
+default_doc = "main"
+
+[scenes]
+main = "scenes/main.storm.json"
+
+[models]
+hero = "assets/hero.glb"
+
+[contract]
+name = "mitt-spel"
+allow_unknown_roles = false
+require_valid_colliders = true
+
+[roles.spawn]
+description = "Spelarens startpunkt"
+min_count = 1
+max_count = 1
+
+[roles.goal]
+description = "Målzon med kollisionsform"
+min_count = 1
+require_collider = true
+allowed_shapes = ["box", "sphere"]
+```
 
 ## Snabbstart: CLI och MCP
 
-Bygg programmet och starta servern:
+Bygg programmet och starta servern i projektroten:
 
 ```sh
 dunder build -o build/storm
-./build/storm --serve --endpoint /tmp/storm.json --scene examples/arcade/levels/beacon.storm.json
+./build/storm --serve
 ```
 
 ### Direkt styrning via CLI (`--ctl` och `--ctl-json`)
 
-I en annan terminal kan agenter och skript anropa valfritt serverkommando:
+I en annan terminal kan agenter och skript sätta `STORM_ACTOR` och köra rena
+`nyckel=värde`-argument utan onödig JSON:
 
 ```sh
-# Lista hela protokollet (metoder, MCP-verktygsnamn och JSON-scheman)
+export STORM_ACTOR=level-agent
+
+# Kompakt lägesöversikt i klartext (projekt, scener, kontrakt, lås, senaste händelser)
+./build/storm --ctl brief
+
+# Lista kommandon och exempel i klartext (eller JSON-katalog med --ctl-json '{"method":"describe"}')
 ./build/storm --ctl describe
 
-# Inspektera scenen och hämta stabila nod-ID:n
-./build/storm --ctl --endpoint /tmp/storm.json scene.inspect
+# Ta lås, fråga scenen och rendera översiktsbild med nyckel=värde
+./build/storm --ctl lease.acquire scope=domain:geometry ttlMs=60000
+./build/storm --ctl spatial.query role=goal hasCollider=true
+./build/storm --ctl scene.render view=overview_2x2 debugColliders=true savePath=/tmp/vy.png
 
-# Skicka ett atomärt batch-kommando som en namngiven aktör
-./build/storm --ctl --endpoint /tmp/storm.json --doc default --actor level-agent \
-  scene.batch '{"operations":[{"op":"create","name":"Ny kub","shape":"cube","position":[0,1,0]}]}'
+# Atomära flerstegsbatchar (JSON när nästlade listor behövs)
+./build/storm --ctl scene.batch '{"operations":[{"op":"create","name":"Ny kub","shape":"cube","position":[0,1,0]}]}'
 
 # Fullständig kuvert-JSON in och ut (för skript)
-./build/storm --ctl-json '{"method":"events.poll","params":{"since":0}}' --endpoint /tmp/storm.json
+./build/storm --ctl-json '{"method":"events.poll","params":{"since":0}}'
 ```
+
+Alla krock- och låsfel returnerar även en handlingsbar `hint` i `details` (samt
+tillåtna roller vid okända roller i `contract.validate`). Skapa ett nytt
+agentredo spelprojekt direkt med `dunder run tools/new-game.ddr -- <namn> <katalog>`.
 
 ### Som MCP-server (`storm-server`)
 

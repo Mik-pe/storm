@@ -348,3 +348,20 @@ spelspecifika ruttecken eller scennoder med spelroller. Spelspecifika regler
 som vågor, poäng och kontrollpunkter behöver uttryckas i spelets kod.
 [Indatatyperna](../packages/storm-gfx/src/gfx.ddr) ·
 [Motorns roadmap](next-steps.md)
+
+## Bygg med agenter och `storm-server`
+
+Skapa ett nytt spelprojekt med serverstöd och spelkontrakt från start:
+
+```sh
+dunder run tools/new-game.ddr -- mitt-spel ../mitt-spel
+```
+
+Spelets `storm.toml` beskriver scener, `.glb`-modeller och tillåtna
+spelroller/kollisionsformer. Starta spelets lokala server med `--serve` (som
+automatiskt skapar `.storm/server.json` och läser in `storm.toml`), sätt
+`STORM_ACTOR=<roll>` och arbeta mot samma scen från både agenter (`--ctl brief`,
+`--ctl spatial.query ...`, `--ctl sandbox.*`, `--server-mcp`) och människan i
+Storm Studio (`--server .storm/server.json`).
+[Guiden för `storm-server`](../packages/storm-server/README.md) ·
+[Agent-skillen `storm-game-dev`](../.agents/skills/storm-game-dev/SKILL.md)
