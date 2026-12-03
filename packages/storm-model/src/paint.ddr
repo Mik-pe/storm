@@ -1,0 +1,749 @@
+// Automatic non-overlapping UV atlas unwrapping and 3D-space texture/normal/AO baking.
+import .mesh as mesh
+import .model as model
+import std.array as array
+import std.math as math
+import storm.assets.image as image
+import storm.math as core
+
+pub struct PaintLayer {
+    kind: string,
+    hex: string,
+    top_hex: string,
+    bottom_hex: string,
+    axis: string,
+    center: core.Vec3,
+    radii: core.Vec3,
+    softness: f32,
+    symmetry: string,
+    noise: f32,
+    points: []core.Vec3,
+    radius: f32,
+    groove: f32,
+    pattern: string,
+    scale: f32,
+    bump: f32,
+}
+
+impl PaintLayer {
+    pub fn fill(hex: string) -> Self {
+        Self {
+            kind: "fill",
+            hex: hex.clone(),
+            top_hex: "",
+            bottom_hex: "",
+            axis: "y",
+            center: core.vec3(0.0, 0.0, 0.0),
+            radii: core.vec3(0.2, 0.2, 0.2),
+            softness: 0.25,
+            symmetry: "",
+            noise: 0.0,
+            points: [],
+            radius: 0.02,
+            groove: 0.0,
+            pattern: "fur",
+            scale: 16.0,
+            bump: 0.0,
+        }
+    }
+}
+
+pub struct PaintSpec {
+    size: i32,
+    unwrap: bool,
+    bake_ao: bool,
+    ao_strength: f32,
+    ao_radius: f32,
+    ao_warmth: f32,
+    layers: []PaintLayer,
+}
+
+fn hex_nibble(b: u8) -> Result<i32, string> {
+    if b >= 48 && b <= 57 { return .Ok(i32(b) - 48) }
+    if b >= 65 && b <= 70 { return .Ok(i32(b) - 55) }
+    if b >= 97 && b <= 102 { return .Ok(i32(b) - 87) }
+    .Err("hex color must use digits 0-9 or A-F")
+}
+
+fn hex_byte(bytes: &[]u8, at: i32) -> Result<i32, string> {
+    hi := hex_nibble(bytes[at])?
+    lo := hex_nibble(bytes[at + 1])?
+    .Ok(hi * 16 + lo)
+}
+
+pub fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { return c / 12.92 }
+    f32(math.pow((f64(c) + 0.055) / 1.055, 2.4))
+}
+
+pub fn linear_to_srgb(c: f32) -> f32 {
+    x: f32 = if c <= 0.0 { f32(0.0) } else if c >= 1.0 { f32(1.0) } else { c }
+    if x <= 0.0031308 { return x * 12.92 }
+    f32(1.055 * math.pow(f64(x), 1.0 / 2.4) - 0.055)
+}
+
+pub fn parse_hex_srgb(h: string) -> Result < [f32; 3], string > {
+    bs := h.bytes()
+    if bs.len != 7 || bs[0] != 35 {
+        return .Err("material hex must have format #RRGGBB")
+    }
+    r := f32(hex_byte(&bs, 1)?) / 255.0
+    g := f32(hex_byte(&bs, 3)?) / 255.0
+    b := f32(hex_byte(&bs, 5)?) / 255.0
+    .Ok([r, g, b])
+}
+
+pub fn parse_hex_linear(h: string) -> Result < [f32; 3], string > {
+    s := parse_hex_srgb(h)?
+    .Ok([srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2])])
+}
+
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() <= 1.0e-7 { return if x >= edge1 { f32(1.0) } else { f32(0.0) } }
+    t := fclamp((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (f32(3.0) - f32(2.0) * t)
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 { return 0 }
+    if v >= 255.0 { return 255 }
+    u8(i32(v + 0.5))
+}
+
+fn dir_of_normal(n: core.Vec3) -> i32 {
+    ax := n.x.abs(); ay := n.y.abs(); az := n.z.abs()
+    if ax >= ay && ax >= az { return if n.x >= 0.0 { 0 } else { 1 } }
+    if ay >= ax && ay >= az { return if n.y >= 0.0 { 2 } else { 3 } }
+    if n.z >= 0.0 { 4 } else { 5 }
+}
+
+fn project_dir(p: core.Vec3, dir: i32) -> core.Vec2 {
+    if dir == 0 { return core.vec2(-p.z, p.y) }
+    if dir == 1 { return core.vec2(p.z, p.y) }
+    if dir == 2 { return core.vec2(p.x, -p.z) }
+    if dir == 3 { return core.vec2(p.x, p.z) }
+    if dir == 4 { return core.vec2(p.x, p.y) }
+    core.vec2(-p.x, p.y)
+}
+
+struct AdjEdge {
+    a: i32,
+    b: i32,
+    face: i32,
+}
+
+fn by_adj_edge(x: &AdjEdge, y: &AdjEdge) -> Ordering {
+    if x.a < y.a { return .Less }
+    if x.a > y.a { return .Greater }
+    if x.b < y.b { return .Less }
+    if x.b > y.b { return .Greater }
+    if x.face < y.face { return .Less }
+    if x.face > y.face { return .Greater }
+    .Equal
+}
+
+struct ChartInfo {
+    id: i32,
+    dir: i32,
+    faces: []i32,
+    umin: f32,
+    vmin: f32,
+    w: f32,
+    h: f32,
+    ox: f32,
+    oy: f32,
+}
+
+fn by_chart_height_desc(a: &ChartInfo, b: &ChartInfo) -> Ordering {
+    if a.h > b.h { return .Less }
+    if a.h < b.h { return .Greater }
+    if a.w > b.w { return .Less }
+    if a.w < b.w { return .Greater }
+    .Equal
+}
+
+// Build connected directional charts and shelf-pack them into non-overlapping [0, 1]^2 UVs.
+pub fn unwrap_atlas(m: &mut mesh.PolyMesh, atlas_size: i32) -> Result<(), string> {
+    if m.faces.len == 0 || m.positions.len == 0 {
+        return .Err("cannot unwrap empty mesh")
+    }
+    fcnt := m.faces.len
+    mut face_dir: []i32 = []
+    face_dir.reserve(fcnt)
+    mut edges: []AdjEdge = []
+    for f in 0..fcnt {
+        face_dir.push(dir_of_normal(mesh.face_normal(m, f)))
+        verts := &m.faces[f].verts
+        for k in 0..verts.len {
+            u := verts[k]; v := verts[(k + 1) % verts.len]
+            edges.push(AdjEdge { a: if u < v { u } else { v }, b: if u < v { v } else { u }, face: f })
+        }
+    }
+    array.sort_by(&mut edges, by_adj_edge)
+
+    mut adj: [][]i32 = []
+    for _ in 0..fcnt { adj.push([]) }
+    mut ei := 0
+    while ei < edges.len {
+        mut ej := ei + 1
+        while ej < edges.len && edges[ej].a == edges[ei].a && edges[ej].b == edges[ei].b { ej += 1 }
+        if ej - ei == 2 {
+            f0 := edges[ei].face
+            f1 := edges[ei + 1].face
+            if f0 != f1 {
+                adj[f0].push(f1)
+                adj[f1].push(f0)
+            }
+        }
+        ei = ej
+    }
+
+    mut visited: []bool = []
+    for _ in 0..fcnt { visited.push(false) }
+    mut charts: []ChartInfo = []
+    for seed in 0..fcnt {
+        if visited[seed] { continue }
+        d := face_dir[seed]
+        mut queue: []i32 = [seed]
+        visited[seed] = true
+        mut cfaces: []i32 = []
+        mut qi := 0
+        while qi < queue.len {
+            cf := queue[qi]
+            qi += 1
+            cfaces.push(cf)
+            for nb in &adj[cf] {
+                if !visited[nb] && face_dir[nb] == d {
+                    visited[nb] = true
+                    queue.push(nb)
+                }
+            }
+        }
+        mut umin: f32 = 1.0e9
+        mut umax: f32 = -1.0e9
+        mut vmin: f32 = 1.0e9
+        mut vmax: f32 = -1.0e9
+        for cf in &cfaces {
+            for v in &m.faces[cf].verts {
+                uv := project_dir(m.positions[v], d)
+                if uv.x < umin { umin = uv.x }
+                if uv.x > umax { umax = uv.x }
+                if uv.y < vmin { vmin = uv.y }
+                if uv.y > vmax { vmax = uv.y }
+            }
+        }
+        w := fmax(umax - umin, 1.0e-4)
+        h := fmax(vmax - vmin, 1.0e-4)
+        charts.push(ChartInfo {
+            id: charts.len, dir: d, faces: move cfaces,
+            umin: umin, vmin: vmin, w: w, h: h, ox: 0.0, oy: 0.0,
+        })
+    }
+
+    array.sort_by(&mut charts, by_chart_height_desc)
+    pad := f32(3.0) / f32(if atlas_size < 64 { 64 } else { atlas_size })
+    mut total_area: f32 = 0.0
+    for ch in &charts { total_area += ch.w * ch.h }
+    mut scale := f32((0.62 / f64(fmax(total_area, 1.0e-6))).sqrt())
+    mut packed := false
+    for _ in 0..16 {
+        mut sx := pad
+        mut sy := pad
+        mut row_h: f32 = 0.0
+        mut fits := true
+        for ci in 0..charts.len {
+            sw := charts[ci].w * scale
+            sh := charts[ci].h * scale
+            if sw + pad * 2.0 > 1.0 || sh + pad * 2.0 > 1.0 {
+                fits = false; break
+            }
+            if sx + sw + pad > 1.0 {
+                sx = pad
+                sy += row_h + pad
+                row_h = 0.0
+            }
+            if sy + sh + pad > 1.0 {
+                fits = false; break
+            }
+            charts[ci].ox = sx
+            charts[ci].oy = sy
+            sx += sw + pad
+            if sh > row_h { row_h = sh }
+        }
+        if fits { packed = true; break }
+        scale *= 0.85
+    }
+    if !packed { return .Err("UV charts failed to pack within unit square") }
+
+    // Split vertices cleanly along chart borders while preserving all faces & positions.
+    mut new_pos: []core.Vec3 = []
+    mut new_uvs: []core.Vec2 = []
+    mut new_faces: []mesh.Face = []
+    new_faces.reserve(fcnt)
+    for _ in 0..fcnt { new_faces.push(mesh.Face { verts: [], tag: "" }) }
+
+    mut chart_vmap: []i32 = []
+    for _ in 0..m.positions.len { chart_vmap.push(-1) }
+
+    for ci in 0..charts.len {
+        d := charts[ci].dir
+        umin := charts[ci].umin
+        vmin := charts[ci].vmin
+        ox := charts[ci].ox
+        oy := charts[ci].oy
+        mut touched: []i32 = []
+        for f in &charts[ci].faces {
+            mut fverts: []i32 = []
+            for ov in &m.faces[f].verts {
+                if chart_vmap[ov] < 0 {
+                    uv_raw := project_dir(m.positions[ov], d)
+                    u := fclamp(ox + (uv_raw.x - umin) * scale, 0.001, 0.999)
+                    v := fclamp(oy + (uv_raw.y - vmin) * scale, 0.001, 0.999)
+                    chart_vmap[ov] = new_pos.len
+                    new_pos.push(m.positions[ov])
+                    new_uvs.push(core.vec2(u, v))
+                    touched.push(ov)
+                }
+                fverts.push(chart_vmap[ov])
+            }
+            new_faces[f] = mesh.Face { verts: move fverts, tag: m.faces[f].tag.clone() }
+        }
+        for ov in touched { chart_vmap[ov] = -1 }
+    }
+
+    m.positions = move new_pos
+    m.uvs = move new_uvs
+    m.faces = move new_faces
+    mesh.validate(m)
+}
+
+fn hash3(ix: i32, iy: i32, iz: i32) -> f32 {
+    n0 := i64(ix.bit_and(4095)) * i64(73856093)
+    n1 := i64(iy.bit_and(4095)) * i64(19349663)
+    n2 := i64(iz.bit_and(4095)) * i64(83492791)
+    h := n0.bit_xor(n1).bit_xor(n2).bit_and(i64(16777215))
+    h2 := h.bit_xor(h.shr(11)) * i64(2654435761)
+    h3 := h2.bit_xor(h2.shr(16))
+    f32(i32(h3.bit_and(i64(1023)))) / 511.5 - 1.0
+}
+
+fn noise3(p: core.Vec3) -> f32 {
+    ix := i32(f64(p.x).floor())
+    iy := i32(f64(p.y).floor())
+    iz := i32(f64(p.z).floor())
+    fx := p.x - f32(ix); fy := p.y - f32(iy); fz := p.z - f32(iz)
+    ux := fx * fx * (3.0 - 2.0 * fx)
+    uy := fy * fy * (3.0 - 2.0 * fy)
+    uz := fz * fz * (3.0 - 2.0 * fz)
+    c000 := hash3(ix, iy, iz); c100 := hash3(ix + 1, iy, iz)
+    c010 := hash3(ix, iy + 1, iz); c110 := hash3(ix + 1, iy + 1, iz)
+    c001 := hash3(ix, iy, iz + 1); c101 := hash3(ix + 1, iy, iz + 1)
+    c011 := hash3(ix, iy + 1, iz + 1); c111 := hash3(ix + 1, iy + 1, iz + 1)
+    x00 := c000 + (c100 - c000) * ux; x10 := c010 + (c110 - c010) * ux
+    x01 := c001 + (c101 - c001) * ux; x11 := c011 + (c111 - c011) * ux
+    y0 := x00 + (x10 - x00) * uy
+    y1 := x01 + (x11 - x01) * uy
+    y0 + (y1 - y0) * uz
+}
+
+fn mirror_p(p: core.Vec3, sym: string) -> core.Vec3 {
+    if sym == "x" { return core.vec3(-p.x, p.y, p.z) }
+    if sym == "y" { return core.vec3(p.x, -p.y, p.z) }
+    core.vec3(p.x, p.y, -p.z)
+}
+
+fn dist_segment(p: core.Vec3, a: core.Vec3, b: core.Vec3) -> f32 {
+    ba := core.sub(b, a)
+    l2 := core.dot(ba, ba)
+    if l2 <= 1.0e-9 { return core.length(core.sub(p, a)) }
+    t := fclamp(core.dot(core.sub(p, a), ba) / l2, 0.0, 1.0)
+    core.length(core.sub(p, core.add(a, core.scale(ba, t))))
+}
+
+fn dist_polyline(p: core.Vec3, pts: &[]core.Vec3) -> f32 {
+    if pts.len == 0 { return 1.0e6 }
+    if pts.len == 1 { return core.length(core.sub(p, pts[0])) }
+    mut best: f32 = 1.0e6
+    for i in 0..(pts.len - 1) {
+        d := dist_segment(p, pts[i], pts[i + 1])
+        if d < best { best = d }
+    }
+    best
+}
+
+struct ParsedLayer {
+    spec: PaintLayer,
+    c_main: [f32; 3],
+    c_top: [f32; 3],
+    c_bot: [f32; 3],
+    has_grad: bool,
+}
+
+fn parse_layers(layers: &[]PaintLayer) -> Result<([]ParsedLayer, bool), string> {
+    mut out: []ParsedLayer = []
+    mut has_height := false
+    for l in layers {
+        if l.kind != "fill" && l.kind != "ellipsoid" && l.kind != "curve" && l.kind != "pattern" {
+            return .Err("unknown paint layer kind '" + l.kind + "'")
+        }
+        has_grad := l.kind == "fill" && l.top_hex.len > 0 && l.bottom_hex.len > 0
+        c_main := if l.hex.len > 0 { parse_hex_linear(l.hex.clone())? } else { [f32(1.0), f32(1.0), f32(1.0)] }
+        c_top := if has_grad { parse_hex_linear(l.top_hex.clone())? } else { c_main }
+        c_bot := if has_grad { parse_hex_linear(l.bottom_hex.clone())? } else { c_main }
+        if l.kind == "curve" && l.groove.abs() > 1.0e-5 { has_height = true }
+        if l.kind == "pattern" && l.bump.abs() > 1.0e-5 { has_height = true }
+        out.push(ParsedLayer { spec: l.clone(), c_main: c_main, c_top: c_top, c_bot: c_bot, has_grad: has_grad })
+    }
+    .Ok((move out, has_height))
+}
+
+fn coord_axis(p: core.Vec3, axis: string) -> f32 {
+    if axis == "x" { return p.x }
+    if axis == "z" { return p.z }
+    p.y
+}
+
+struct AoSample {
+    pos: core.Vec3,
+    weight: f32,
+}
+
+fn gather_ao_samples(m: &model.Model, target_idx: i32) -> []AoSample {
+    mut out: []AoSample = []
+    for pi in 0..m.parts.len {
+        if !m.parts[pi].visible || m.parts[pi].mesh.faces.len == 0 { continue }
+        part := &m.parts[pi]
+        wmat := m.world_matrix(pi)
+        fc := part.mesh.faces.len
+        step := if fc > 90 { fc / 90 } else { 1 }
+        scale_avg := (part.transform.scale.x + part.transform.scale.y + part.transform.scale.z) / 3.0
+        mut f := 0
+        while f < fc {
+            c := core.transform_point(&wmat, mesh.face_centroid(&part.mesh, f))
+            area := mesh.face_area(&part.mesh, f) * scale_avg * scale_avg
+            w := if pi == target_idx { area * 12.0 } else { area * 22.0 }
+            out.push(AoSample { pos: c, weight: fclamp(w, 0.08, 1.0) })
+            f += step
+        }
+    }
+    out
+}
+
+fn encode_ppm_png(w: i32, h: i32, rgb: &[]u8) -> Result<[]u8, string> {
+    mut ppm: []u8 = []
+    hdr := ("P6\n" + w.str() + " " + h.str() + "\n255\n").bytes()
+    ppm.reserve(hdr.len + w * h * 3)
+    for b in hdr { ppm.push(b) }
+    for b in rgb { ppm.push(b) }
+    image.png_with_limit(&ppm, if w > h { w } else { h })
+}
+
+// Bake 3D-space albedo layers, procedural patterns/grooves into a normal map, and world-space AO onto part.
+pub fn paint_part(m: &mut model.Model, part_name: string, spec: &PaintSpec) -> Result<(), string> {
+    if spec.size != 128 && spec.size != 256 && spec.size != 512 {
+        return .Err("paint texture size must be 128, 256, or 512")
+    }
+    if spec.layers.len == 0 { return .Err("paint requires at least one layer") }
+    part_idx := match m.find_part(part_name.clone()) {
+        .Some(i) => i,
+        .None => { return .Err("part '" + part_name + "' not found") },
+    }
+    if m.parts[part_idx].mesh.faces.len == 0 || m.parts[part_idx].mesh.positions.len == 0 {
+        return .Err("cannot paint empty mesh")
+    }
+
+    (layers, has_bump) := parse_layers(&spec.layers)?
+
+    if spec.unwrap || m.parts[part_idx].mesh.uvs.len != m.parts[part_idx].mesh.positions.len {
+        unwrap_atlas(&mut m.parts[part_idx].mesh, spec.size)?
+    }
+
+    size := spec.size
+    px_count := size * size
+    local_bounds := mesh.bounds(&m.parts[part_idx].mesh)
+    wmat := m.world_matrix(part_idx)
+    ao_samples := if spec.bake_ao { gather_ao_samples(m, part_idx) } else { [] }
+    ao_rad := if spec.ao_radius > 1.0e-3 { spec.ao_radius } else { f32(0.18) }
+
+    // Precompute smooth vertex normals in local space by coincident position.
+    pm := &m.parts[part_idx].mesh
+    mut vnorm: []core.Vec3 = []
+    for _ in 0..pm.positions.len { vnorm.push(core.vec3(0.0, 0.0, 0.0)) }
+    for f in 0..pm.faces.len {
+        fn_v := mesh.face_normal(pm, f)
+        for v in &pm.faces[f].verts { vnorm[v] = core.add(vnorm[v], fn_v) }
+    }
+    for v in 0..vnorm.len {
+        vnorm[v] = if core.length(vnorm[v]) > 1.0e-8 { core.normalize(vnorm[v]) } else { core.vec3(0.0, 1.0, 0.0) }
+    }
+
+    mut tex_r: []f32 = []
+    mut tex_g: []f32 = []
+    mut tex_b: []f32 = []
+    mut tex_h: []f32 = []
+    mut tex_ao: []f32 = []
+    mut cov: []bool = []
+    for _ in 0..px_count {
+        tex_r.push(0.8); tex_g.push(0.8); tex_b.push(0.8)
+        tex_h.push(0.0); tex_ao.push(1.0); cov.push(false)
+    }
+
+    b_lo := local_bounds.min
+    b_hi := local_bounds.max
+    fsize := f32(size)
+
+    for f in 0..pm.faces.len {
+        fn_f := mesh.face_normal(pm, f)
+        tris := mesh.triangulate_face(pm, &pm.faces[f], fn_f)
+        for tri in tris {
+            ia := tri[0]; ib := tri[1]; ic := tri[2]
+            ua := pm.uvs[ia].x * fsize; va := pm.uvs[ia].y * fsize
+            ub := pm.uvs[ib].x * fsize; vb := pm.uvs[ib].y * fsize
+            uc := pm.uvs[ic].x * fsize; vc := pm.uvs[ic].y * fsize
+            area := (ub - ua) * (vc - va) - (vb - va) * (uc - ua)
+            if area.abs() <= 1.0e-6 { continue }
+            inv_area := f32(1.0) / area
+
+            mut minx := i32(f64(fmin(ua, fmin(ub, uc))).floor()) - 1
+            mut maxx := i32(f64(fmax(ua, fmax(ub, uc))).ceil()) + 1
+            mut miny := i32(f64(fmin(va, fmin(vb, vc))).floor()) - 1
+            mut maxy := i32(f64(fmax(va, fmax(vb, vc))).ceil()) + 1
+            if minx < 0 { minx = 0 }; if miny < 0 { miny = 0 }
+            if maxx >= size { maxx = size - 1 }; if maxy >= size { maxy = size - 1 }
+
+            pa := pm.positions[ia]; pb := pm.positions[ib]; pc := pm.positions[ic]
+            na := vnorm[ia]; nb := vnorm[ib]; nc := vnorm[ic]
+
+            for py in miny..(maxy + 1) {
+                cy := f32(py) + 0.5
+                for px in minx..(maxx + 1) {
+                    cx := f32(px) + 0.5
+                    w0 := ((ub - cx) * (vc - cy) - (vb - cy) * (uc - cx)) * inv_area
+                    w1 := ((uc - cx) * (va - cy) - (vc - cy) * (ua - cx)) * inv_area
+                    w2 := f32(1.0) - w0 - w1
+                    if w0 < -0.02 || w1 < -0.02 || w2 < -0.02 { continue }
+
+                    bw0 := fclamp(w0, 0.0, 1.0); bw1 := fclamp(w1, 0.0, 1.0); bw2 := fclamp(w2, 0.0, 1.0)
+                    bsum := bw0 + bw1 + bw2
+                    u0 := bw0 / bsum; u1 := bw1 / bsum; u2 := bw2 / bsum
+
+                    p_loc := core.add(core.scale(pa, u0), core.add(core.scale(pb, u1), core.scale(pc, u2)))
+                    n_mix := core.add(core.scale(na, u0), core.add(core.scale(nb, u1), core.scale(nc, u2)))
+                    n_loc := if core.length(n_mix) > 1.0e-7 { core.normalize(n_mix) } else { fn_f }
+
+                    mut cr: f32 = 0.78
+                    mut cg: f32 = 0.78
+                    mut cb: f32 = 0.78
+                    mut ch: f32 = 0.0
+
+                    for li in 0..layers.len {
+                        layer := &layers[li]
+                        ls := &layer.spec
+                        if ls.kind == "fill" {
+                            if layer.has_grad {
+                                lo_c := coord_axis(b_lo, ls.axis)
+                                hi_c := coord_axis(b_hi, ls.axis)
+                                span_c := if (hi_c - lo_c).abs() > 1.0e-5 { hi_c - lo_c } else { f32(1.0) }
+                                t := fclamp((coord_axis(p_loc, ls.axis) - lo_c) / span_c, 0.0, 1.0)
+                                cr = layer.c_bot[0] + (layer.c_top[0] - layer.c_bot[0]) * t
+                                cg = layer.c_bot[1] + (layer.c_top[1] - layer.c_bot[1]) * t
+                                cb = layer.c_bot[2] + (layer.c_top[2] - layer.c_bot[2]) * t
+                            } else {
+                                cr = layer.c_main[0]; cg = layer.c_main[1]; cb = layer.c_main[2]
+                            }
+                        } else if ls.kind == "ellipsoid" {
+                            passes := if ls.symmetry.len > 0 { 2 } else { 1 }
+                            mut alpha: f32 = 0.0
+                            for pass in 0..passes {
+                                cp := if pass == 0 { ls.center } else { mirror_p(ls.center, ls.symmetry) }
+                                dx := (p_loc.x - cp.x) / fmax(ls.radii.x, 1.0e-4)
+                                dy := (p_loc.y - cp.y) / fmax(ls.radii.y, 1.0e-4)
+                                dz := (p_loc.z - cp.z) / fmax(ls.radii.z, 1.0e-4)
+                                mut d := (dx * dx + dy * dy + dz * dz).sqrt()
+                                if ls.noise > 1.0e-5 {
+                                    d += noise3(core.scale(p_loc, 24.0)) * ls.noise
+                                }
+                                a := 1.0 - smoothstep(fmax(1.0 - ls.softness, 0.01), 1.0, d)
+                                if a > alpha { alpha = a }
+                            }
+                            if alpha > 1.0e-4 {
+                                cr = cr + (layer.c_main[0] - cr) * alpha
+                                cg = cg + (layer.c_main[1] - cg) * alpha
+                                cb = cb + (layer.c_main[2] - cb) * alpha
+                            }
+                        } else if ls.kind == "curve" {
+                            passes := if ls.symmetry.len > 0 { 2 } else { 1 }
+                            mut d := dist_polyline(p_loc, &ls.points)
+                            if passes == 2 {
+                                dm := dist_polyline(mirror_p(p_loc, ls.symmetry), &ls.points)
+                                if dm < d { d = dm }
+                            }
+                            outer := ls.radius * (f32(1.0) + ls.softness)
+                            a := f32(1.0) - smoothstep(ls.radius * 0.45, fmax(outer, ls.radius + 1.0e-4), d)
+                            if a > 1.0e-4 {
+                                cr = cr + (layer.c_main[0] - cr) * a
+                                cg = cg + (layer.c_main[1] - cg) * a
+                                cb = cb + (layer.c_main[2] - cb) * a
+                                ch += ls.groove * a
+                            }
+                        } else {
+                            // Procedural patterns: knit herringbone or fur micro-strand variation.
+                            sc := if ls.scale > 0.1 { ls.scale } else { f32(18.0) }
+                            if ls.pattern == "knit" {
+                                theta := f32(math.atan2(f64(p_loc.z), f64(p_loc.x)))
+                                ang := theta * sc
+                                py_k := p_loc.y * sc * 3.0
+                                chevron := f32(f64(ang + (py_k % 1.0).abs() * 1.8).sin())
+                                row_rib := f32(f64(py_k * 3.14159).cos())
+                                pat := chevron * 0.55 + row_rib * 0.45
+                                shade := f32(1.0) + pat * 0.10
+                                cr = fclamp(cr * shade, 0.0, 1.0)
+                                cg = fclamp(cg * shade, 0.0, 1.0)
+                                cb = fclamp(cb * shade, 0.0, 1.0)
+                                ch += pat * ls.bump
+                            } else {
+                                fur_n := noise3(core.vec3(p_loc.x * sc * 1.4, p_loc.y * sc * 0.45, p_loc.z * sc * 1.4))
+                                shade := f32(1.0) + fur_n * 0.075
+                                cr = fclamp(cr * shade, 0.0, 1.0)
+                                cg = fclamp(cg * (shade + fur_n * 0.015), 0.0, 1.0)
+                                cb = fclamp(cb * shade, 0.0, 1.0)
+                                ch += fur_n * ls.bump
+                            }
+                        }
+                    }
+
+                    mut occ: f32 = 1.0
+                    if spec.bake_ao && ao_samples.len > 0 {
+                        p_w := core.transform_point(&wmat, p_loc)
+                        // Upper-3x3 cofactor transform matches inverse-transpose rotation under arbitrary scale.
+                        a00 := wmat.m[0]; a01 := wmat.m[4]; a02 := wmat.m[8]
+                        a10 := wmat.m[1]; a11 := wmat.m[5]; a12 := wmat.m[9]
+                        a20 := wmat.m[2]; a21 := wmat.m[6]; a22 := wmat.m[10]
+                        c00 := a11 * a22 - a12 * a21; c01 := a12 * a20 - a10 * a22; c02 := a10 * a21 - a11 * a20
+                        c10 := a02 * a21 - a01 * a22; c11 := a00 * a22 - a02 * a20; c12 := a01 * a20 - a00 * a21
+                        c20 := a01 * a12 - a02 * a11; c21 := a02 * a10 - a00 * a12; c22 := a00 * a11 - a01 * a10
+                        nw_raw := core.vec3(
+                            c00 * n_loc.x + c01 * n_loc.y + c02 * n_loc.z,
+                            c10 * n_loc.x + c11 * n_loc.y + c12 * n_loc.z,
+                            c20 * n_loc.x + c21 * n_loc.y + c22 * n_loc.z)
+                        n_w := if core.length(nw_raw) > 1.0e-7 { core.normalize(nw_raw) } else { core.vec3(0.0, 1.0, 0.0) }
+                        mut acc: f32 = 0.0
+                        for si in 0..ao_samples.len {
+                            diff := core.sub(ao_samples[si].pos, p_w)
+                            dist := core.length(diff)
+                            if dist <= 0.018 || dist >= ao_rad { continue }
+                            dir := core.scale(diff, f32(1.0) / dist)
+                            ndot := core.dot(n_w, dir)
+                            if ndot > 0.08 {
+                                atten := f32(1.0) - dist / ao_rad
+                                acc += ndot * atten * atten * ao_samples[si].weight
+                            }
+                        }
+                        occ = fclamp(f32(1.0) - acc * 0.22, 0.18, 1.0)
+                        if spec.ao_warmth > 0.0 {
+                            shadow_f := (f32(1.0) - occ) * spec.ao_warmth * 0.38
+                            cr = fclamp(cr * (f32(1.0) - shadow_f * 0.35), 0.0, 1.0)
+                            cg = fclamp(cg * (f32(1.0) - shadow_f * 0.65), 0.0, 1.0)
+                            cb = fclamp(cb * (f32(1.0) - shadow_f * 0.85), 0.0, 1.0)
+                        }
+                    }
+
+                    idx := py * size + px
+                    tex_r[idx] = cr; tex_g[idx] = cg; tex_b[idx] = cb
+                    tex_h[idx] = ch; tex_ao[idx] = occ; cov[idx] = true
+                }
+            }
+        }
+    }
+
+    // Dilate UV chart borders cleanly so bilinear filtering never samples uninitialized texels.
+    for _ in 0..3 {
+        prev_cov := cov.clone()
+        pr := tex_r.clone(); pg := tex_g.clone(); pb := tex_b.clone()
+        ph := tex_h.clone(); pao := tex_ao.clone()
+        for y in 0..size {
+            for x in 0..size {
+                idx := y * size + x
+                if prev_cov[idx] { continue }
+                mut sr: f32 = 0.0; mut sg: f32 = 0.0; mut sb: f32 = 0.0
+                mut sh: f32 = 0.0; mut sao: f32 = 0.0; mut cnt := 0
+                for dy in -1..2 {
+                    ny := y + dy
+                    if ny < 0 || ny >= size { continue }
+                    for dx in -1..2 {
+                        nx := x + dx
+                        if nx < 0 || nx >= size { continue }
+                        nidx := ny * size + nx
+                        if prev_cov[nidx] {
+                            sr += pr[nidx]; sg += pg[nidx]; sb += pb[nidx]
+                            sh += ph[nidx]; sao += pao[nidx]; cnt += 1
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    inv := f32(1.0) / f32(cnt)
+                    tex_r[idx] = sr * inv; tex_g[idx] = sg * inv; tex_b[idx] = sb * inv
+                    tex_h[idx] = sh * inv; tex_ao[idx] = sao * inv; cov[idx] = true
+                }
+            }
+        }
+    }
+
+    mut albedo_rgb: []u8 = []
+    albedo_rgb.reserve(px_count * 3)
+    for i in 0..px_count {
+        albedo_rgb.push(clamp_u8(linear_to_srgb(tex_r[i]) * 255.0))
+        albedo_rgb.push(clamp_u8(linear_to_srgb(tex_g[i]) * 255.0))
+        albedo_rgb.push(clamp_u8(linear_to_srgb(tex_b[i]) * 255.0))
+    }
+    m.parts[part_idx].material.base_color_png = encode_ppm_png(size, size, &albedo_rgb)?
+    m.parts[part_idx].material.red = 1.0
+    m.parts[part_idx].material.green = 1.0
+    m.parts[part_idx].material.blue = 1.0
+
+    if spec.bake_ao {
+        mut ao_rgb: []u8 = []
+        ao_rgb.reserve(px_count * 3)
+        for i in 0..px_count {
+            g := clamp_u8(tex_ao[i] * 255.0)
+            ao_rgb.push(g); ao_rgb.push(g); ao_rgb.push(g)
+        }
+        m.parts[part_idx].material.occlusion_png = encode_ppm_png(size, size, &ao_rgb)?
+        m.parts[part_idx].material.occlusion_strength = fclamp(spec.ao_strength, 0.0, 1.0)
+    }
+
+    if has_bump {
+        mut norm_rgb: []u8 = []
+        norm_rgb.reserve(px_count * 3)
+        gain := f32(1.8) * (f32(size) / 256.0)
+        for y in 0..size {
+            y0 := if y > 0 { y - 1 } else { 0 }
+            y1 := if y + 1 < size { y + 1 } else { size - 1 }
+            for x in 0..size {
+                x0 := if x > 0 { x - 1 } else { 0 }
+                x1 := if x + 1 < size { x + 1 } else { size - 1 }
+                c := y * size + x
+                hl := if cov[y * size + x0] { tex_h[y * size + x0] } else { tex_h[c] }
+                hr := if cov[y * size + x1] { tex_h[y * size + x1] } else { tex_h[c] }
+                ht := if cov[y0 * size + x] { tex_h[y0 * size + x] } else { tex_h[c] }
+                hb := if cov[y1 * size + x] { tex_h[y1 * size + x] } else { tex_h[c] }
+                gx := (hr - hl) * 0.5 * gain
+                gy := (hb - ht) * 0.5 * gain
+                n := core.normalize(core.vec3(-gx, -gy, 1.0))
+                norm_rgb.push(clamp_u8((n.x * 0.5 + 0.5) * 255.0))
+                norm_rgb.push(clamp_u8((n.y * 0.5 + 0.5) * 255.0))
+                norm_rgb.push(clamp_u8((n.z * 0.5 + 0.5) * 255.0))
+            }
+        }
+        m.parts[part_idx].material.normal_png = encode_ppm_png(size, size, &norm_rgb)?
+        m.parts[part_idx].material.normal_scale = 1.0
+    } else {
+        m.parts[part_idx].material.normal_png = []
+    }
+
+    .Ok(())
+}

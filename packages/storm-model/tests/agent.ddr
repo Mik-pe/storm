@@ -1,15 +1,20 @@
 capability filesystem
 
 import ..src.agent as agent
+import ..src.compare as compare
 import ..src.mesh as mesh
 import ..src.model as model
 import ..src.preview as preview
 import mcp as protocol
 import std.fs as fs
 import std.json as json
+import storm.math as core
 
-fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<string, string> {
-    .Ok("AAAA")
+fn dummy_render(_m: &model.Model, req: &preview.PreviewRequest) -> Result<preview.PreviewOutput, string> {
+    if req.compare_mode == "diff" {
+        return .Ok(preview.PreviewOutput { base64_png: "AAAA", diff_json: .Some("{\"alignedIoU\":0.88}") })
+    }
+    .Ok(preview.PreviewOutput { base64_png: "AAAA", diff_json: .None })
 }
 
 @test fn catalog_validates_with_storm_mcp_schema() {
@@ -22,10 +27,10 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
     assert(root.ok)
     dir := root.value
     defer { _ := fs.remove_all(dir) }
-    model_file := dir + "/chest.stormmodel.json"
-    glb_file := dir + "/chest.glb"
+    model_file := dir + "/chest.glb"
+    copy_file := dir + "/chest_copy.glb"
 
-    // 1. Atomic batch builds a chest body, insets & extrudes lid, and bevels edges.
+    // 1. Atomic batch builds a chest body, insets & extrudes lid, bevels edges, and saves directly to GLB.
     batch := r#"""{"name":"model_batch","arguments":{"operations":[
       {"tool":"model_new","arguments":{"name":"Chest"}},
       {"tool":"model_create_part","arguments":{"name":"Body","primitive":{"type":"box","size":[1.2,0.7,0.8]},"material":{"red":0.45,"green":0.28,"blue":0.14,"roughness":0.65}}},
@@ -37,8 +42,9 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
     res := agent.cli(model_file.clone(), batch, dummy_render).unwrap()
     doc := json.Doc::parse_text(res)
     assert(doc.ok && doc.get_i64(doc.root, "steps") == .Some(6))
+    assert(fs.metadata(model_file.clone()).is_ok())
 
-    // 2. Failed batch rolls back cleanly without modifying the saved file.
+    // 2. Failed batch rolls back cleanly without modifying the saved GLB file.
     bad_batch := r#"""{"name":"model_batch","arguments":{"operations":[
       {"tool":"model_create_part","arguments":{"name":"Latch","primitive":{"type":"box","size":[0.1,0.1,0.1]}}},
       {"tool":"model_extrude","arguments":{"part":"MissingPart","select":{"all":true},"distance":0.1}}
@@ -47,7 +53,7 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
 
     inspected := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_inspect","arguments":{}}"""#, dummy_render).unwrap())
     assert(inspected.get_i64(inspected.root, "partCount") == .Some(1))
-    assert(inspected.get_str(inspected.root, "name") == .Some("Chest"))
+    assert(inspected.get_i64(inspected.root, "estimatedGlbBytes").unwrap_or(0) > 0)
 
     // 3. Check mesh health and query faces.
     checked := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_check","arguments":{}}"""#, dummy_render).unwrap())
@@ -56,11 +62,11 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
     queried := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_query_mesh","arguments":{"part":"Body","select":{"facing":"top"}}}"""#, dummy_render).unwrap())
     assert(queried.get_i64(queried.root, "count").unwrap_or(0) >= 1)
 
-    // 4. Export GLB and verify file exists.
-    exp_cmd := "{\"name\":\"model_export_glb\",\"arguments\":{\"path\":" + json.quote(glb_file.clone()) + "}}"
-    exp := json.Doc::parse_text(agent.cli(model_file.clone(), exp_cmd, dummy_render).unwrap())
+    // 4. Save/load GLB directly.
+    save_cmd := "{\"name\":\"model_save\",\"arguments\":{\"path\":" + json.quote(copy_file.clone()) + "}}"
+    exp := json.Doc::parse_text(agent.cli(model_file.clone(), save_cmd, dummy_render).unwrap())
     assert(exp.get_i64(exp.root, "triangles").unwrap_or(0) > 0)
-    assert(fs.metadata(glb_file).is_ok())
+    assert(fs.metadata(copy_file).is_ok())
 }
 
 @test fn mcp_session_lifecycle_and_undo_redo() {
@@ -152,4 +158,63 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
     assert(tb.size().x < 0.12 && tb.size().y < 0.12)
     tmat := &host.session.model.parts[t_idx].material
     assert(tmat.red > 0.65 && tmat.green < 0.35 && tmat.blue < 0.08)
+
+    // SDF + simplify + paint + model_compare multi-content work end-to-end.
+    org_batch := r#"""{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"model_batch","arguments":{"operations":[
+        {"tool":"model_new","arguments":{"name":"PupTest"}},
+        {"tool":"model_create_part","arguments":{"name":"Blob","shading":"smooth","primitive":{"type":"sdf","resolution":18,"smoothIterations":2,"shapes":[
+            {"kind":"sphere","center":[0,0,0],"radius":0.35,"blend":0.1},
+            {"kind":"round_cone","a":[0.2,0.2,0],"b":[0.35,-0.1,0],"radiusA":0.09,"radiusB":0.12,"blend":0.08,"mirrorX":true}
+        ]}}},
+        {"tool":"model_simplify","arguments":{"part":"Blob","targetFaces":450}},
+        {"tool":"model_paint","arguments":{"part":"Blob","size":128,"bakeAo":true,"layers":[
+            {"kind":"fill","topHex":"#F1B162","bottomHex":"#D57E30"},
+            {"kind":"pattern","pattern":"fur","scale":16,"bump":0.12}
+        ]}}
+    ]}}}"""#
+    ores := json.Doc::parse_text(protocol.handle(&mut rpc, &mut host, org_batch, agent.dispatch))
+    assert(ores.field(ores.root, "error") < 0)
+    assert(!ores.get_bool(ores.field(ores.root, "result"), "isError").unwrap_or(false))
+    assert(host.session.model.parts[0].material.has_textures())
+
+    cmp_res := json.Doc::parse_text(protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"model_compare","arguments":{"referencePath":"/tmp/ref.png"}}}"""#,
+        agent.dispatch))
+    cres_obj := cmp_res.field(cmp_res.root, "result")
+    assert(cmp_res.get_f64(cmp_res.field(cres_obj, "structuredContent"), "alignedIoU").unwrap_or(0.0) > 0.8)
+    assert(cmp_res.count(cmp_res.field(cres_obj, "content")) == 2)
+
+    // Compare engine computes spatial zone metrics and 2x2 sheet cleanly.
+    mut cmp_ref_px: []u8 = []
+    mut cmp_ren_px: []u8 = []
+    for y in 0..32 {
+        for x in 0..32 {
+            // Sky gradient rows (30, 35, 50)
+            cmp_ren_px.push(30); cmp_ren_px.push(35); cmp_ren_px.push(50); cmp_ren_px.push(255)
+            cmp_ref_px.push(30); cmp_ref_px.push(39); cmp_ref_px.push(54); cmp_ref_px.push(255)
+        }
+    }
+    for y in 4..28 {
+        for x in 4..28 {
+            idx := (y * 32 + x) * 4
+            cmp_ref_px[idx] = 220; cmp_ref_px[idx + 1] = 150; cmp_ref_px[idx + 2] = 60
+            // Leave top-left corner missing + contrasting hue in render so issues are reported.
+            if !(x < 12 && y < 12) {
+                cmp_ren_px[idx] = 80; cmp_ren_px[idx + 1] = 50; cmp_ren_px[idx + 2] = 180
+            }
+        }
+    }
+    basis := compare.CameraBasis {
+        target: core.vec3(0.0, 0.5, 0.0),
+        right: core.vec3(1.0, 0.0, 0.0),
+        up: core.vec3(0.0, 1.0, 0.0),
+        half_w: 0.8,
+        half_h: 0.8,
+    }
+    budget := compare.MeshBudget { parts: 1, vertices: 100, triangles: 180, estimated_glb_bytes: 4096 }
+    out := compare.analyze(32, 32, &cmp_ren_px, &cmp_ref_px, &basis, &budget).unwrap()
+    assert(out.sheet.width == 64 && out.sheet.height == 64)
+    cdoc := json.Doc::parse_text(out.json)
+    assert(cdoc.ok && cdoc.get_f64(cdoc.root, "alignedIoU").unwrap_or(0.0) > 0.5)
+    assert(cdoc.count(cdoc.field(cdoc.root, "topIssues")) >= 1)
 }

@@ -1,14 +1,15 @@
-// glTF 2.0 binary (.glb) exporter and importer with PBR materials and welded quad/triangle import.
+// glTF 2.0 binary (.glb) encoder and lossless editor importer with compact buffers and embedded PNG textures.
 capability filesystem
 
 import .mesh as mesh
 import .model as model
-import gfx
+import std.array as array
 import std.bytes as bytes
 import std.fs as fs
 import std.json as json
 import std.path as filepath
 import storm.assets.gltf as gltf
+import storm.assets.gltf.textures as gltf_tex
 import storm.math as core
 import storm.math.quat as quat
 import sys
@@ -24,6 +25,7 @@ struct GlbPart {
     part_idx: i32,
     node_idx: i32,
     mesh_idx: i32,
+    mat_idx: i32,
     pos_acc: i32,
     norm_acc: i32,
     uv_acc: i32,
@@ -47,6 +49,22 @@ struct AccSpec {
     max_v: [f32; 3],
 }
 
+struct MatSpec {
+    name: string,
+    red: f32,
+    green: f32,
+    blue: f32,
+    opacity: f32,
+    metallic: f32,
+    roughness: f32,
+    emission: f32,
+    occlusion_strength: f32,
+    normal_scale: f32,
+    base_tex: i32,
+    norm_tex: i32,
+    occ_tex: i32,
+}
+
 fn pad4_zero(buf: &mut []u8) {
     while buf.len % 4 != 0 { buf.push(0) }
 }
@@ -55,21 +73,85 @@ fn append_f32(buf: &mut []u8, v: f32) {
     bytes.append_le(&mut buf, i64(v.to_bits()), 4)
 }
 
+fn append_u16(buf: &mut []u8, v: i32) {
+    bytes.append_le(&mut buf, i64(v), 2)
+}
+
 fn append_u32(buf: &mut []u8, v: u32) {
     bytes.append_le(&mut buf, i64(v), 4)
 }
 
-pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
+fn bytes_equal(a: &[]u8, b: &[]u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn intern_image(bin: &mut []u8, views: &mut []ViewSpec, images: &mut [][]u8, png: &[]u8) -> i32 {
+    if png.len == 0 { return -1 }
+    for i in 0..images.len {
+        if bytes_equal(&images[i], png) { return i }
+    }
+    pad4_zero(&mut bin)
+    off := bin.len
+    bytes.extend(&mut bin, png)
+    view_id := views.len
+    views.push(ViewSpec { byte_offset: off, byte_length: png.len, target: 0 })
+    // Encode corresponding view index in a matching sidecar? We keep views in sync by storing img_views separately.
+    _ := view_id
+    images.push(png.clone())
+    images.len - 1
+}
+
+fn same_float(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1.0e-6
+}
+
+fn intern_material(mats: &mut []MatSpec, part: &model.Part, base_tex: i32, norm_tex: i32, occ_tex: i32) -> i32 {
+    m := &part.material
+    for i in 0..mats.len {
+        k := &mats[i]
+        if same_float(k.red, m.red) && same_float(k.green, m.green) && same_float(k.blue, m.blue) &&
+        same_float(k.opacity, m.opacity) && same_float(k.metallic, m.metallic) && same_float(k.roughness, m.roughness) &&
+        same_float(k.emission, m.emission) && same_float(k.occlusion_strength, m.occlusion_strength) &&
+        same_float(k.normal_scale, m.normal_scale) && k.base_tex == base_tex && k.norm_tex == norm_tex && k.occ_tex == occ_tex {
+            return i
+        }
+    }
+    mats.push(MatSpec {
+        name: part.name + "_mat",
+        red: m.red,
+        green: m.green,
+        blue: m.blue,
+        opacity: m.opacity,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emission: m.emission,
+        occlusion_strength: m.occlusion_strength,
+        normal_scale: m.normal_scale,
+        base_tex: base_tex,
+        norm_tex: norm_tex,
+        occ_tex: occ_tex,
+    })
+    mats.len - 1
+}
+
+pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), string> {
     mut bin: []u8 = []
     mut views: []ViewSpec = []
     mut accessors: []AccSpec = []
     mut glb_parts: []GlbPart = []
+    mut images: [][]u8 = []
+    mut img_views: []i32 = []
+    mut mats: []MatSpec = []
 
     mut total_verts := 0
     mut total_tris := 0
     mut uses_emissive_strength := false
 
-    // Assign node indices only to visible parts (or all parts when part has visible children).
+    // Assign node indices only to visible parts (or invisible parents that have visible children).
     mut include_part: []bool = []
     for p in &m.parts { include_part.push(p.visible) }
     for _ in 0..m.parts.len {
@@ -106,6 +188,27 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
         icount := compiled.indices.len
         total_verts += vcount
         total_tris += icount / 3
+
+        // Embed deduplicated textures first so image views live cleanly alongside geometry.
+        mut base_tex := -1
+        if part.material.base_color_png.len > 0 {
+            prev_len := images.len
+            base_tex = intern_image(&mut bin, &mut views, &mut images, &part.material.base_color_png)
+            if images.len > prev_len { img_views.push(views.len - 1) }
+        }
+        mut norm_tex := -1
+        if part.material.normal_png.len > 0 {
+            prev_len := images.len
+            norm_tex = intern_image(&mut bin, &mut views, &mut images, &part.material.normal_png)
+            if images.len > prev_len { img_views.push(views.len - 1) }
+        }
+        mut occ_tex := -1
+        if part.material.occlusion_png.len > 0 {
+            prev_len := images.len
+            occ_tex = intern_image(&mut bin, &mut views, &mut images, &part.material.occlusion_png)
+            if images.len > prev_len { img_views.push(views.len - 1) }
+        }
+        mat_idx := intern_material(&mut mats, part, base_tex, norm_tex, occ_tex)
 
         mut min_p: [f32; 3] = [compiled.positions[0], compiled.positions[1], compiled.positions[2]]
         mut max_p: [f32; 3] = [compiled.positions[0], compiled.positions[1], compiled.positions[2]]
@@ -153,33 +256,42 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
             has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
         })
 
-        // TANGENT
-        pad4_zero(&mut bin)
-        tan_off := bin.len
-        if compiled.tangents.len == vcount * 4 {
-            for f in &compiled.tangents { append_f32(&mut bin, f) }
-        } else {
-            for _ in 0..vcount {
-                append_f32(&mut bin, 1.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 1.0)
+        // TANGENT only when a normal map is present (otherwise Storm derives MikkTSpace tangents on demand).
+        mut tan_acc := -1
+        if part.material.normal_png.len > 0 {
+            pad4_zero(&mut bin)
+            tan_off := bin.len
+            if compiled.tangents.len == vcount * 4 {
+                for f in &compiled.tangents { append_f32(&mut bin, f) }
+            } else {
+                for _ in 0..vcount {
+                    append_f32(&mut bin, 1.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 1.0)
+                }
             }
+            tan_view := views.len
+            views.push(ViewSpec { byte_offset: tan_off, byte_length: bin.len - tan_off, target: 34962 })
+            tan_acc = accessors.len
+            accessors.push(AccSpec {
+                view: tan_view, component_type: 5126, count: vcount, kind: "VEC4",
+                has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+            })
         }
-        tan_view := views.len
-        views.push(ViewSpec { byte_offset: tan_off, byte_length: bin.len - tan_off, target: 34962 })
-        tan_acc := accessors.len
-        accessors.push(AccSpec {
-            view: tan_view, component_type: 5126, count: vcount, kind: "VEC4",
-            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
-        })
 
-        // INDICES (UNSIGNED_INT)
+        // INDICES: compact UNSIGNED_SHORT (5123) when vcount <= 65535, else UNSIGNED_INT (5125).
         pad4_zero(&mut bin)
         idx_off := bin.len
-        for idx in &compiled.indices { append_u32(&mut bin, u32(idx)) }
+        mut idx_comp := 5123
+        if vcount <= 65535 {
+            for idx in &compiled.indices { append_u16(&mut bin, idx) }
+        } else {
+            idx_comp = 5125
+            for idx in &compiled.indices { append_u32(&mut bin, u32(idx)) }
+        }
         idx_view := views.len
         views.push(ViewSpec { byte_offset: idx_off, byte_length: bin.len - idx_off, target: 34963 })
         idx_acc := accessors.len
         accessors.push(AccSpec {
-            view: idx_view, component_type: 5125, count: icount, kind: "SCALAR",
+            view: idx_view, component_type: idx_comp, count: icount, kind: "SCALAR",
             has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
         })
 
@@ -187,6 +299,7 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
             part_idx: i,
             node_idx: part_to_node[i],
             mesh_idx: glb_parts.len,
+            mat_idx: mat_idx,
             pos_acc: pos_acc,
             norm_acc: norm_acc,
             uv_acc: uv_acc,
@@ -200,7 +313,6 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
     }
     pad4_zero(&mut bin)
 
-    // Build children list and root node list.
     mut node_children: [][]i32 = []
     for _ in 0..node_count { node_children.push([]) }
     mut root_nodes: []i32 = []
@@ -293,44 +405,92 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
         w.key("POSITION"); w.integer(i64(gp.pos_acc))
         w.key("NORMAL"); w.integer(i64(gp.norm_acc))
         w.key("TEXCOORD_0"); w.integer(i64(gp.uv_acc))
-        w.key("TANGENT"); w.integer(i64(gp.tan_acc))
+        if gp.tan_acc >= 0 { w.key("TANGENT"); w.integer(i64(gp.tan_acc)) }
         w.end()
         w.key("indices"); w.integer(i64(gp.idx_acc))
-        w.key("material"); w.integer(i64(gp.mesh_idx))
+        w.key("material"); w.integer(i64(gp.mat_idx))
         w.end()
         w.end()
         w.end()
     }
     w.end()
 
+    if images.len > 0 {
+        w.key("samplers")
+        w.array()
+        w.object()
+        w.key("magFilter"); w.integer(gltf_tex.LINEAR)
+        w.key("minFilter"); w.integer(gltf_tex.LINEAR_MIPMAP_LINEAR)
+        w.key("wrapS"); w.integer(gltf_tex.CLAMP_TO_EDGE)
+        w.key("wrapT"); w.integer(gltf_tex.CLAMP_TO_EDGE)
+        w.end()
+        w.end()
+
+        w.key("images")
+        w.array()
+        for iv in &img_views {
+            w.object()
+            w.key("bufferView"); w.integer(i64(iv))
+            w.key("mimeType"); w.string("image/png")
+            w.end()
+        }
+        w.end()
+
+        w.key("textures")
+        w.array()
+        for k in 0..images.len {
+            w.object()
+            w.key("sampler"); w.integer(0)
+            w.key("source"); w.integer(i64(k))
+            w.end()
+        }
+        w.end()
+    }
+
     w.key("materials")
     w.array()
-    for gp in &glb_parts {
-        part := &m.parts[gp.part_idx]
-        mat := &part.material
+    for ms in &mats {
         w.object()
-        w.key("name"); w.string(part.name + "_mat")
+        w.key("name"); w.string(ms.name)
         w.key("pbrMetallicRoughness")
         w.object()
         w.key("baseColorFactor")
         w.array()
-        w.decimal(f64(mat.red)); w.decimal(f64(mat.green)); w.decimal(f64(mat.blue)); w.decimal(f64(mat.opacity))
+        w.decimal(f64(ms.red)); w.decimal(f64(ms.green)); w.decimal(f64(ms.blue)); w.decimal(f64(ms.opacity))
         w.end()
-        w.key("metallicFactor"); w.decimal(f64(mat.metallic))
-        w.key("roughnessFactor"); w.decimal(f64(mat.roughness))
+        if ms.base_tex >= 0 {
+            w.key("baseColorTexture")
+            w.object(); w.key("index"); w.integer(i64(ms.base_tex)); w.end()
+        }
+        w.key("metallicFactor"); w.decimal(f64(ms.metallic))
+        w.key("roughnessFactor"); w.decimal(f64(ms.roughness))
         w.end()
-        if mat.opacity < 0.999 { w.key("alphaMode"); w.string("BLEND") }
-        if mat.emission > 0.0 {
+        if ms.norm_tex >= 0 {
+            w.key("normalTexture")
+            w.object()
+            w.key("index"); w.integer(i64(ms.norm_tex))
+            w.key("scale"); w.decimal(f64(ms.normal_scale))
+            w.end()
+        }
+        if ms.occ_tex >= 0 {
+            w.key("occlusionTexture")
+            w.object()
+            w.key("index"); w.integer(i64(ms.occ_tex))
+            w.key("strength"); w.decimal(f64(ms.occlusion_strength))
+            w.end()
+        }
+        if ms.opacity < 0.999 { w.key("alphaMode"); w.string("BLEND") }
+        if ms.emission > 0.0 {
             w.key("emissiveFactor")
             w.array()
-            w.decimal(f64(mat.red)); w.decimal(f64(mat.green)); w.decimal(f64(mat.blue))
+            w.decimal(f64(ms.red)); w.decimal(f64(ms.green)); w.decimal(f64(ms.blue))
             w.end()
-            if mat.emission != 1.0 {
+            if ms.emission != 1.0 {
                 w.key("extensions")
                 w.object()
                 w.key("KHR_materials_emissive_strength")
                 w.object()
-                w.key("emissiveStrength"); w.decimal(f64(mat.emission))
+                w.key("emissiveStrength"); w.decimal(f64(ms.emission))
                 w.end()
                 w.end()
             }
@@ -353,7 +513,7 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
         w.key("buffer"); w.integer(0)
         w.key("byteOffset"); w.integer(i64(v.byte_offset))
         w.key("byteLength"); w.integer(i64(v.byte_length))
-        w.key("target"); w.integer(i64(v.target))
+        if v.target > 0 { w.key("target"); w.integer(i64(v.target)) }
         w.end()
     }
     w.end()
@@ -389,121 +549,320 @@ pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
     total_len := 12 + 8 + json_bytes.len + 8 + bin.len
     mut glb: []u8 = []
     glb.reserve(total_len)
-    // Header: magic "glTF", version 2, totalLength
     bytes.append_utf8(&mut glb, "glTF")
     append_u32(&mut glb, u32(2))
     append_u32(&mut glb, u32(total_len))
-    // JSON chunk
     append_u32(&mut glb, u32(json_bytes.len))
     append_u32(&mut glb, gltf.JSON_CHUNK)
     bytes.extend(&mut glb, &json_bytes)
-    // BIN chunk
     append_u32(&mut glb, u32(bin.len))
     append_u32(&mut glb, gltf.BIN_CHUNK)
     bytes.extend(&mut glb, &bin)
 
+    stats := ExportStats { bytes: glb.len, meshes: glb_parts.len, vertices: total_verts, triangles: total_tris }
+    .Ok((move glb, stats))
+}
+
+pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
+    (glb, _) := encode_glb_with_stats(m)?
     .Ok(move glb)
 }
 
 pub fn export_glb(m: &model.Model, path: string) -> Result<ExportStats, string> {
     if path.len == 0 { return .Err("GLB path cannot be empty") }
-    glb := encode_glb(m)?
+    (glb, stats) := encode_glb_with_stats(m)?
     match fs.write_private_atomic(path, &glb) {
         .Ok => {},
         .Err(err) => { return .Err("cannot write GLB '" + path + "': " + err.message()) },
     }
-    mut meshes := 0
-    mut verts := 0
-    mut tris := 0
-    for part in &m.parts {
-        if !part.visible || part.mesh.faces.len == 0 { continue }
-        compiled := mesh.compile(&part.mesh, part.shading, part.crease_angle)
-        if compiled.indices.len == 0 { continue }
-        meshes += 1
-        verts += compiled.positions.len / 3
-        tris += compiled.indices.len / 3
-    }
-    .Ok(ExportStats { bytes: glb.len, meshes: meshes, vertices: verts, triangles: tris })
+    .Ok(stats)
 }
 
-// Reconstruct an indexed triangle PolyMesh from a Storm glTF expanded vertex stream.
-fn poly_from_stream(stream: &[]f32) -> mesh.PolyMesh {
-    corner_count := stream.len / gfx.VERTEX_FLOATS
+struct WeldKey {
+    keys: [i64; 5],
+    orig: i32,
+}
+
+fn by_weld_key(a: &WeldKey, b: &WeldKey) -> Ordering {
+    for i in 0..5 {
+        if a.keys[i] < b.keys[i] { return .Less }
+        if a.keys[i] > b.keys[i] { return .Greater }
+    }
+    if a.orig < b.orig { return .Less }
+    if a.orig > b.orig { return .Greater }
+    .Equal
+}
+
+fn same_weld_key(a: &WeldKey, b: &WeldKey) -> bool {
+    for i in 0..5 {
+        if a.keys[i] != b.keys[i] { return false }
+    }
+    true
+}
+
+fn quantize_coord(v: f32) -> i64 {
+    i64((f64(v) * 1.0e5).round())
+}
+
+// Reconstruct an indexed triangle PolyMesh in O(N log N) from glTF primitive arrays.
+fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool) -> mesh.PolyMesh {
+    has_uv := pm.uvs.len == pm.vertex_count * 2
+    mut keys: []WeldKey = []
+    keys.reserve(pm.vertex_count)
+    for i in 0..pm.vertex_count {
+        u := if preserve_uv_seams && has_uv { quantize_coord(pm.uvs[i * 2]) } else { 0 }
+        v := if preserve_uv_seams && has_uv { quantize_coord(pm.uvs[i * 2 + 1]) } else { 0 }
+        keys.push(WeldKey {
+            keys: [
+                quantize_coord(pm.positions[i * 3]),
+                quantize_coord(pm.positions[i * 3 + 1]),
+                quantize_coord(pm.positions[i * 3 + 2]),
+                u,
+                v,
+            ],
+            orig: i,
+        })
+    }
+    array.sort_by(&mut keys, by_weld_key)
+
     mut positions: []core.Vec3 = []
     mut uvs: []core.Vec2 = []
-    mut faces: []mesh.Face = []
-    mut corner_map: []i32 = []
-    corner_map.reserve(corner_count)
-
-    for c in 0..corner_count {
-        vx := gfx.vertex_at(stream, c * gfx.VERTEX_FLOATS)
-        p := core.vec3(vx.x, vx.y, vx.z)
-        mut found := -1
-        for k in 0..positions.len {
-            q := positions[k]
-            if (p.x - q.x).abs() <= 1.0e-5 && (p.y - q.y).abs() <= 1.0e-5 && (p.z - q.z).abs() <= 1.0e-5 {
-                found = k
-                break
+    mut remap: []i32 = []
+    array.resize(&mut remap, pm.vertex_count, 0)
+    for i in 0..keys.len {
+        if i == 0 || !same_weld_key(&keys[i - 1], &keys[i]) {
+            orig := keys[i].orig
+            positions.push(core.vec3(pm.positions[orig * 3], pm.positions[orig * 3 + 1], pm.positions[orig * 3 + 2]))
+            if has_uv {
+                uvs.push(core.vec2(pm.uvs[orig * 2], pm.uvs[orig * 2 + 1]))
             }
         }
-        if found >= 0 {
-            corner_map.push(found)
-        } else {
-            corner_map.push(positions.len)
-            positions.push(p)
-            uvs.push(core.vec2(vx.u, vx.v))
-        }
+        remap[keys[i].orig] = positions.len - 1
     }
 
+    mut faces: []mesh.Face = []
     mut t := 0
-    while t + 2 < corner_count {
-        a := corner_map[t]
-        b := corner_map[t + 1]
-        c := corner_map[t + 2]
+    while t + 2 < pm.indices.len {
+        a := remap[pm.indices[t]]
+        b := remap[pm.indices[t + 1]]
+        c := remap[pm.indices[t + 2]]
         if a != b && b != c && c != a {
             faces.push(mesh.Face { verts: [a, b, c], tag: "" })
         }
         t += 3
     }
-
     mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces }
+}
+
+fn read_tex_bytes(j: &json.Doc, imgs: &[]gltf_tex.Image, holder: i32, field: string) -> []u8 {
+    info := j.field(holder, field)
+    if info < 0 { return [] }
+    tex_idx := i32(j.get_i64(info, "index").unwrap_or(-1))
+    textures := j.field(j.root, "textures")
+    if tex_idx < 0 || tex_idx >= j.count(textures) { return [] }
+    source := i32(j.get_i64(j.at(textures, tex_idx), "source").unwrap_or(-1))
+    if source < 0 || source >= imgs.len { return [] }
+    imgs[source].data.clone()
+}
+
+fn import_material_at(j: &json.Doc, imgs: &[]gltf_tex.Image, mat_idx: i32) -> model.Material {
+    mut mat := model.Material::default()
+    mats := j.field(j.root, "materials")
+    if mat_idx < 0 || mat_idx >= j.count(mats) { return mat }
+    node := j.at(mats, mat_idx)
+    pbr := j.field(node, "pbrMetallicRoughness")
+    if pbr >= 0 {
+        base := j.field(pbr, "baseColorFactor")
+        if base >= 0 && j.count(base) == 4 {
+            mat.red = f32(j.as_f64(j.at(base, 0)).unwrap_or(1.0))
+            mat.green = f32(j.as_f64(j.at(base, 1)).unwrap_or(1.0))
+            mat.blue = f32(j.as_f64(j.at(base, 2)).unwrap_or(1.0))
+            mat.opacity = f32(j.as_f64(j.at(base, 3)).unwrap_or(1.0))
+        }
+        mat.metallic = f32(j.get_f64(pbr, "metallicFactor").unwrap_or(1.0))
+        mat.roughness = f32(j.get_f64(pbr, "roughnessFactor").unwrap_or(1.0))
+        mat.base_color_png = read_tex_bytes(j, imgs, pbr, "baseColorTexture")
+    }
+    norm_info := j.field(node, "normalTexture")
+    if norm_info >= 0 {
+        mat.normal_png = read_tex_bytes(j, imgs, node, "normalTexture")
+        mat.normal_scale = f32(j.get_f64(norm_info, "scale").unwrap_or(1.0))
+    }
+    occ_info := j.field(node, "occlusionTexture")
+    if occ_info >= 0 {
+        mat.occlusion_png = read_tex_bytes(j, imgs, node, "occlusionTexture")
+        mat.occlusion_strength = f32(j.get_f64(occ_info, "strength").unwrap_or(1.0))
+    }
+    em := j.field(node, "emissiveFactor")
+    mut em_peak: f32 = 0.0
+    if em >= 0 && j.count(em) == 3 {
+        for c in 0..3 {
+            v := f32(j.as_f64(j.at(em, c)).unwrap_or(0.0))
+            if v > em_peak { em_peak = v }
+        }
+    }
+    str_node := j.field(j.field(j.field(node, "extensions"), "KHR_materials_emissive_strength"), "emissiveStrength")
+    em_strength := f32(j.as_f64(str_node).unwrap_or(1.0))
+    if em_peak > 0.0 {
+        total_em := em_peak * em_strength
+        mat.emission = if total_em > 16.0 { f32(16.0) } else { total_em }
+    }
+    mat
+}
+
+fn node_local_transform(j: &json.Doc, node: i32) -> model.Transform {
+    mut tr := model.Transform::identity()
+    mat_arr := j.field(node, "matrix")
+    if mat_arr >= 0 && j.count(mat_arr) == 16 {
+        mut raw := core.identity()
+        for k in 0..16 { raw.m[k] = f32(j.as_f64(j.at(mat_arr, k)).unwrap_or(0.0)) }
+        trs := core.decompose(&raw)
+        tr.position = trs.position
+        tr.rotation = trs.rotation
+        tr.scale = trs.scale
+        return tr
+    }
+    pos_arr := j.field(node, "translation")
+    if pos_arr >= 0 && j.count(pos_arr) == 3 {
+        tr.position = core.vec3(
+            f32(j.as_f64(j.at(pos_arr, 0)).unwrap_or(0.0)),
+            f32(j.as_f64(j.at(pos_arr, 1)).unwrap_or(0.0)),
+            f32(j.as_f64(j.at(pos_arr, 2)).unwrap_or(0.0)))
+    }
+    rot_arr := j.field(node, "rotation")
+    if rot_arr >= 0 && j.count(rot_arr) == 4 {
+        q := quat.make(
+            f32(j.as_f64(j.at(rot_arr, 0)).unwrap_or(0.0)),
+            f32(j.as_f64(j.at(rot_arr, 1)).unwrap_or(0.0)),
+            f32(j.as_f64(j.at(rot_arr, 2)).unwrap_or(0.0)),
+            f32(j.as_f64(j.at(rot_arr, 3)).unwrap_or(1.0)))
+        tr.rotation = quat.to_euler(q)
+    }
+    sc_arr := j.field(node, "scale")
+    if sc_arr >= 0 && j.count(sc_arr) == 3 {
+        tr.scale = core.vec3(
+            f32(j.as_f64(j.at(sc_arr, 0)).unwrap_or(1.0)),
+            f32(j.as_f64(j.at(sc_arr, 1)).unwrap_or(1.0)),
+            f32(j.as_f64(j.at(sc_arr, 2)).unwrap_or(1.0)))
+    }
+    tr
+}
+
+fn unique_part_name(m: &model.Model, desired: string, fallback_idx: i32) -> string {
+    base := if model.valid_part_name(desired) { desired.clone() } else { "Part_" + fallback_idx.str() }
+    if m.find_part(base.clone()).is_none() { return base }
+    mut suffix := 1
+    while m.find_part(base + "_" + suffix.str()).is_some() { suffix += 1 }
+    base + "_" + suffix.str()
 }
 
 pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Model, string> {
     doc := gltf.load_bytes(data)
-    asset := gltf.asset(&doc)?
-    mut m := model.Model::new(if fallback_name.len > 0 { fallback_name.clone() } else { "Imported" })
-    for i in 0..asset.parts.len {
-        part := &asset.parts[i]
-        mut name := if model.valid_part_name(part.name) { part.name.clone() } else { "Part_" + i.str() }
-        if m.find_part(name.clone()).is_some() {
-            name = name + "_" + i.str()
+    if !doc.ok { return .Err(doc.error) }
+    j := json.Doc::parse_text(doc.json_text.clone())
+    if !j.ok { return .Err(j.error) }
+    imgs := gltf_tex.images(&doc, &j)?
+    meshes := j.field(j.root, "meshes")
+    if j.kind(meshes) != .Array || j.count(meshes) == 0 { return .Err("glTF has no meshes") }
+
+    scene_idx := i32(j.get_i64(j.root, "scene").unwrap_or(0))
+    scenes := j.field(j.root, "scenes")
+    scene_name := if scenes >= 0 && scene_idx >= 0 && scene_idx < j.count(scenes) {
+        j.get_str(j.at(scenes, scene_idx), "name").unwrap_or_default()
+    } else { "" }
+    model_name := if scene_name.len > 0 { scene_name } else if fallback_name.len > 0 { fallback_name.clone() } else { "Imported" }
+    mut m := model.Model::new(model_name)
+
+    nodes := j.field(j.root, "nodes")
+    if nodes >= 0 && j.kind(nodes) == .Array && j.count(nodes) > 0 {
+        ncount := j.count(nodes)
+        mut node_parent: []i32 = []
+        mut node_names: []string = []
+        for _ in 0..ncount { node_parent.push(-1); node_names.push("") }
+        for ni in 0..ncount {
+            ch := j.field(j.at(nodes, ni), "children")
+            if ch >= 0 {
+                for c in j.children(ch) {
+                    cid := i32(j.as_i64(c).unwrap_or(-1))
+                    if cid >= 0 && cid < ncount { node_parent[cid] = ni }
+                }
+            }
         }
-        mut emission := part.emissive_factor[0]
-        if part.emissive_factor[1] > emission { emission = part.emissive_factor[1] }
-        if part.emissive_factor[2] > emission { emission = part.emissive_factor[2] }
-        emission = emission * part.emissive_factor[3]
-        if emission > 16.0 { emission = 16.0 }
-        mat := model.Material {
-            red: part.color[0],
-            green: part.color[1],
-            blue: part.color[2],
-            opacity: part.color[3],
-            metallic: part.metallic,
-            roughness: part.roughness,
-            emission: emission,
+        for ni in 0..ncount {
+            raw_n := j.get_str(j.at(nodes, ni), "name").unwrap_or("Node_" + ni.str())
+            node_names[ni] = unique_part_name(&m, raw_n, ni)
+            parent_name := if node_parent[ni] >= 0 { node_names[node_parent[ni]].clone() } else { "" }
+            node := j.at(nodes, ni)
+            tr := node_local_transform(&j, node)
+            mesh_idx := i32(j.get_i64(node, "mesh").unwrap_or(-1))
+            if mesh_idx < 0 || mesh_idx >= j.count(meshes) {
+                ch := j.field(node, "children")
+                if ch >= 0 && j.count(ch) > 0 {
+                    m.parts.push(model.Part {
+                        name: node_names[ni].clone(),
+                        parent: parent_name,
+                        visible: true,
+                        shading: .Auto,
+                        crease_angle: 45.0,
+                        transform: tr,
+                        material: model.Material::default(),
+                        mesh: mesh.PolyMesh::empty(),
+                    })
+                }
+                continue
+            }
+            mesh_node := j.at(meshes, mesh_idx)
+            prims := j.field(mesh_node, "primitives")
+            pcount := j.count(prims)
+            for p in 0..pcount {
+                prim := j.at(prims, p)
+                gm := gltf.primitive_mesh(&doc, &j, prim)
+                if !gm.ok { return .Err(gm.error) }
+                mat_idx := i32(j.get_i64(prim, "material").unwrap_or(-1))
+                mat := import_material_at(&j, &imgs, mat_idx)
+                pm := poly_from_gltf_mesh(&gm, mat.has_textures())
+                pname := if p == 0 { node_names[ni].clone() } else { unique_part_name(&m, node_names[ni] + "_" + p.str(), m.parts.len) }
+                ptr := if p == 0 { tr.clone() } else { tr.clone() }
+                pparent := if p == 0 { parent_name.clone() } else { parent_name.clone() }
+                shading := if gm.normals.len > 0 { mesh.Shading.Auto } else { mesh.Shading.Flat }
+                m.parts.push(model.Part {
+                    name: pname,
+                    parent: pparent,
+                    visible: true,
+                    shading: shading,
+                    crease_angle: 45.0,
+                    transform: ptr,
+                    material: move mat,
+                    mesh: move pm,
+                })
+            }
         }
-        pm := poly_from_stream(&part.vertices)
-        m.parts.push(model.Part {
-            name: move name,
-            parent: "",
-            visible: true,
-            shading: .Auto,
-            crease_angle: 45.0,
-            transform: model.Transform::identity(),
-            material: move mat,
-            mesh: move pm,
-        })
+        return .Ok(move m)
+    }
+
+    for mi in 0..j.count(meshes) {
+        mesh_node := j.at(meshes, mi)
+        raw_m := j.get_str(mesh_node, "name").unwrap_or("Mesh_" + mi.str())
+        prims := j.field(mesh_node, "primitives")
+        for p in 0..j.count(prims) {
+            prim := j.at(prims, p)
+            gm := gltf.primitive_mesh(&doc, &j, prim)
+            if !gm.ok { return .Err(gm.error) }
+            mat_idx := i32(j.get_i64(prim, "material").unwrap_or(-1))
+            mat := import_material_at(&j, &imgs, mat_idx)
+            pm := poly_from_gltf_mesh(&gm, mat.has_textures())
+            pname := unique_part_name(&m, if p == 0 { raw_m.clone() } else { raw_m + "_" + p.str() }, m.parts.len)
+            m.parts.push(model.Part {
+                name: pname,
+                parent: "",
+                visible: true,
+                shading: if gm.normals.len > 0 { mesh.Shading.Auto } else { mesh.Shading.Flat },
+                crease_angle: 45.0,
+                transform: model.Transform::identity(),
+                material: move mat,
+                mesh: move pm,
+            })
+        }
     }
     .Ok(move m)
 }

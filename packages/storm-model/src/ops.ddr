@@ -1,6 +1,7 @@
 // Composable polygon mesh and model part editing operations.
 import .mesh as mesh
 import .model as model
+import std.array as array
 import std.math as math
 import storm.math as core
 
@@ -1279,4 +1280,370 @@ pub fn sculpt(
         }
     }
     .Ok(empty_summary(0, touched))
+}
+
+struct CollapseEdge {
+    cost: f64,
+    u: i32,
+    v: i32,
+    gen_u: i32,
+    gen_v: i32,
+    target: core.Vec3,
+}
+
+fn heap_push(h: &mut []CollapseEdge, item: CollapseEdge) {
+    h.push(move item)
+    mut idx := h.len - 1
+    while idx > 0 {
+        parent := (idx - 1) / 2
+        if h[parent].cost <= h[idx].cost { break }
+        h.swap(parent, idx)
+        idx = parent
+    }
+}
+
+fn heap_pop(h: &mut []CollapseEdge) -> CollapseEdge {
+    top := h[0].clone()
+    last := h.pop()
+    if h.len > 0 {
+        h[0] = move last
+        mut idx := 0
+        while true {
+            l := idx * 2 + 1
+            r := l + 1
+            mut best := idx
+            if l < h.len && h[l].cost < h[best].cost { best = l }
+            if r < h.len && h[r].cost < h[best].cost { best = r }
+            if best == idx { break }
+            h.swap(idx, best)
+            idx = best
+        }
+    }
+    top
+}
+
+struct EdgePair { lo: i32, hi: i32 }
+
+fn by_edge_pair(a: &EdgePair, b: &EdgePair) -> Ordering {
+    if a.lo < b.lo { return .Less }
+    if a.lo > b.lo { return .Greater }
+    if a.hi < b.hi { return .Less }
+    if a.hi > b.hi { return .Greater }
+    .Equal
+}
+
+fn q_add_plane(q: &mut [f64; 10], nx: f64, ny: f64, nz: f64, d: f64, w: f64) {
+    q[0] += nx * nx * w
+    q[1] += nx * ny * w
+    q[2] += nx * nz * w
+    q[3] += nx * d * w
+    q[4] += ny * ny * w
+    q[5] += ny * nz * w
+    q[6] += ny * d * w
+    q[7] += nz * nz * w
+    q[8] += nz * d * w
+    q[9] += d * d * w
+}
+
+fn q_eval(q: &[f64; 10], p: core.Vec3) -> f64 {
+    x := f64(p.x)
+    y := f64(p.y)
+    z := f64(p.z)
+    val := q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x +
+    q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y +
+    q[7] * z * z + 2.0 * q[8] * z + q[9]
+    if val < 0.0 { 0.0 } else { val }
+}
+
+fn det3(a00: f64, a01: f64, a02: f64, a10: f64, a11: f64, a12: f64, a20: f64, a21: f64, a22: f64) -> f64 {
+    a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+}
+
+fn solve_collapse(qa: &[f64; 10], qb: &[f64; 10], pa: core.Vec3, pb: core.Vec3) -> (f64, core.Vec3) {
+    mut q: [f64; 10] = [0.0; 10]
+    for k in 0..10 { q[k] = qa[k] + qb[k] }
+    a00 := q[0]; a01 := q[1]; a02 := q[2]
+    a11 := q[4]; a12 := q[5]; a22 := q[7]
+    d := det3(a00, a01, a02, a01, a11, a12, a02, a12, a22)
+    edge_len := core.length(core.sub(pb, pa))
+    mid := core.scale(core.add(pa, pb), 0.5)
+    mut best_p := mid
+    mut best_c := q_eval(&q, mid)
+    ca := q_eval(&q, pa)
+    if ca < best_c { best_c = ca; best_p = pa }
+    cb := q_eval(&q, pb)
+    if cb < best_c { best_c = cb; best_p = pb }
+
+    if d.abs() > 1.0e-8 {
+        b0 := -q[3]; b1 := -q[6]; b2 := -q[8]
+        ox := det3(b0, a01, a02, b1, a11, a12, b2, a12, a22) / d
+        oy := det3(a00, b0, a02, a01, b1, a12, a02, b2, a22) / d
+        oz := det3(a00, a01, b0, a01, a11, b1, a02, a12, b2) / d
+        cand := core.vec3(f32(ox), f32(oy), f32(oz))
+        if cand.x.is_finite() && cand.y.is_finite() && cand.z.is_finite() &&
+        core.length(core.sub(cand, mid)) <= edge_len * 1.15 + 1.0e-4 {
+            cc := q_eval(&q, cand)
+            if cc <= best_c {
+                best_c = cc
+                best_p = cand
+            }
+        }
+    }
+    (best_c, best_p)
+}
+
+fn contains_i32(list: &[]i32, v: i32) -> bool {
+    for item in list { if item == v { return true } }
+    false
+}
+
+fn tri_normal_raw(a: core.Vec3, b: core.Vec3, c: core.Vec3) -> core.Vec3 {
+    core.cross(core.sub(b, a), core.sub(c, a))
+}
+
+// Garland-Heckbert QEM manifold mesh simplification down to target_faces triangles.
+pub fn simplify(m: &mut mesh.PolyMesh, target_faces: i32) -> Result<OpSummary, string> {
+    if target_faces < 4 { return .Err("simplify targetFaces must be at least 4") }
+    if m.faces.len == 0 || m.positions.len < 4 { return .Err("cannot simplify an empty mesh") }
+
+    orig_faces := m.faces.len
+    has_uvs := m.uvs.len == m.positions.len
+    mut pos := m.positions.clone()
+    mut uvs := m.uvs.clone()
+    mut tris: [][i32; 3] = []
+    for f in 0..m.faces.len {
+        fnorm := mesh.face_normal(m, f)
+        sub := mesh.triangulate_face(m, &m.faces[f], fnorm)
+        for t in sub { tris.push(t) }
+    }
+    if tris.len <= target_faces {
+        mut out_faces: []mesh.Face = []
+        for t in &tris { out_faces.push(mesh.Face { verts: [t[0], t[1], t[2]], tag: "" }) }
+        m.faces = move out_faces
+        return .Ok(empty_summary(0, 0))
+    }
+
+    vcnt := pos.len
+    tcnt := tris.len
+    mut vert_alive: []bool = []
+    mut v_gen: []i32 = []
+    mut v_tris: [][]i32 = []
+    mut quadrics: [][f64; 10] = []
+    for _ in 0..vcnt {
+        vert_alive.push(true)
+        v_gen.push(0)
+        v_tris.push([])
+        quadrics.push([0.0; 10])
+    }
+
+    mut tri_alive: []bool = []
+    for _ in 0..tcnt { tri_alive.push(true) }
+
+    mut all_edges: []EdgePair = []
+    all_edges.reserve(tcnt * 3)
+    for ti in 0..tcnt {
+        t := tris[ti]
+        for k in 0..3 {
+            v_tris[t[k]].push(ti)
+            a := t[k]
+            b := t[(k + 1) % 3]
+            all_edges.push(EdgePair { lo: if a < b { a } else { b }, hi: if a < b { b } else { a } })
+        }
+        pa := pos[t[0]]
+        pb := pos[t[1]]
+        pc := pos[t[2]]
+        rn := tri_normal_raw(pa, pb, pc)
+        len := core.length(rn)
+        if len > 1.0e-8 {
+            n := core.scale(rn, 1.0 / len)
+            d := -f64(core.dot(n, pa))
+            w := f64(len) * 0.5
+            for k in 0..3 {
+                mut q := quadrics[t[k]]
+                q_add_plane(&mut q, f64(n.x), f64(n.y), f64(n.z), d, w)
+                quadrics[t[k]] = q
+            }
+        }
+    }
+
+    // Add gentle boundary constraints so open UV seams or open edges preserve contour.
+    array.sort_by(&mut all_edges, by_edge_pair)
+    mut heap: []CollapseEdge = []
+    mut ei := 0
+    while ei < all_edges.len {
+        u := all_edges[ei].lo
+        v := all_edges[ei].hi
+        mut rep := 1
+        while ei + rep < all_edges.len && all_edges[ei + rep].lo == u && all_edges[ei + rep].hi == v {
+            rep += 1
+        }
+        if rep == 1 {
+            // Single incident triangle: add perpendicular boundary wall penalty.
+            for ti in &v_tris[u] {
+                t := tris[ti]
+                if contains_i32(&[t[0], t[1], t[2]], v) {
+                    pa := pos[t[0]]; pb := pos[t[1]]; pc := pos[t[2]]
+                    fnorm := core.normalize(tri_normal_raw(pa, pb, pc))
+                    edge_v := core.sub(pos[v], pos[u])
+                    elen := core.length(edge_v)
+                    if elen > 1.0e-6 {
+                        wn := core.normalize(core.cross(edge_v, fnorm))
+                        wd := -f64(core.dot(wn, pos[u]))
+                        wgt := f64(elen * elen) * 2.5
+                        mut qu := quadrics[u]; q_add_plane(&mut qu, f64(wn.x), f64(wn.y), f64(wn.z), wd, wgt); quadrics[u] = qu
+                        mut qv := quadrics[v]; q_add_plane(&mut qv, f64(wn.x), f64(wn.y), f64(wn.z), wd, wgt); quadrics[v] = qv
+                    }
+                    break
+                }
+            }
+        }
+        (cost, target) := solve_collapse(&quadrics[u], &quadrics[v], pos[u], pos[v])
+        heap_push(&mut heap, CollapseEdge { cost: cost, u: u, v: v, gen_u: 0, gen_v: 0, target: target })
+        ei += rep
+    }
+
+    mut active_tris := tcnt
+    while active_tris > target_faces && heap.len > 0 {
+        e := heap_pop(&mut heap)
+        u := e.u
+        v := e.v
+        if !vert_alive[u] || !vert_alive[v] || v_gen[u] != e.gen_u || v_gen[v] != e.gen_v { continue }
+
+        // Gather incident triangles and verify Hoppe's manifold link condition.
+        mut shared_tris: []i32 = []
+        mut u_nbs: []i32 = []
+        mut v_nbs: []i32 = []
+        mut u_only: []i32 = []
+        mut v_only: []i32 = []
+
+        for ti in &v_tris[u] {
+            if !tri_alive[ti] { continue }
+            t := tris[ti]
+            mut has_v := false
+            for k in 0..3 {
+                w := t[k]
+                if w == v { has_v = true }
+                if w != u && w != v && !contains_i32(&u_nbs, w) { u_nbs.push(w) }
+            }
+            if has_v {
+                if !contains_i32(&shared_tris, ti) { shared_tris.push(ti) }
+            } else {
+                u_only.push(ti)
+            }
+        }
+        if shared_tris.len == 0 { continue }
+
+        for ti in &v_tris[v] {
+            if !tri_alive[ti] { continue }
+            t := tris[ti]
+            mut has_u := false
+            for k in 0..3 {
+                w := t[k]
+                if w == u { has_u = true }
+                if w != u && w != v && !contains_i32(&v_nbs, w) { v_nbs.push(w) }
+            }
+            if !has_u { v_only.push(ti) }
+        }
+
+        mut common := 0
+        for w in &u_nbs {
+            if contains_i32(&v_nbs, w) { common += 1 }
+        }
+        if common != shared_tris.len { continue }
+
+        // Normal-flip & degeneracy check on every surviving incident triangle.
+        mut safe := true
+        for ti in &u_only {
+            t := tris[ti]
+            old_r := tri_normal_raw(pos[t[0]], pos[t[1]], pos[t[2]])
+            p0 := if t[0] == u { e.target } else { pos[t[0]] }
+            p1 := if t[1] == u { e.target } else { pos[t[1]] }
+            p2 := if t[2] == u { e.target } else { pos[t[2]] }
+            new_r := tri_normal_raw(p0, p1, p2)
+            ol := core.length(old_r); nl := core.length(new_r)
+            if nl <= 1.0e-9 || (ol > 1.0e-9 && core.dot(old_r, new_r) <= ol * nl * 0.20) {
+                safe = false
+                break
+            }
+        }
+        if !safe { continue }
+        for ti in &v_only {
+            t := tris[ti]
+            old_r := tri_normal_raw(pos[t[0]], pos[t[1]], pos[t[2]])
+            p0 := if t[0] == v { e.target } else { pos[t[0]] }
+            p1 := if t[1] == v { e.target } else { pos[t[1]] }
+            p2 := if t[2] == v { e.target } else { pos[t[2]] }
+            new_r := tri_normal_raw(p0, p1, p2)
+            ol := core.length(old_r); nl := core.length(new_r)
+            if nl <= 1.0e-9 || (ol > 1.0e-9 && core.dot(old_r, new_r) <= ol * nl * 0.20) {
+                safe = false
+                break
+            }
+        }
+        if !safe { continue }
+
+        // Execute collapse v -> u.
+        if has_uvs {
+            span := core.length(core.sub(pos[v], pos[u]))
+            wt: f32 = if span > 1.0e-6 {
+                d_u := core.length(core.sub(e.target, pos[u])) / span
+                if d_u < 0.0 { f32(0.0) } else if d_u > 1.0 { f32(1.0) } else { d_u }
+            } else { f32(0.5) }
+            uvs[u] = core.vec2(uvs[u].x + (uvs[v].x - uvs[u].x) * wt, uvs[u].y + (uvs[v].y - uvs[u].y) * wt)
+        }
+        pos[u] = e.target
+        for k in 0..10 { quadrics[u][k] = quadrics[u][k] + quadrics[v][k] }
+        vert_alive[v] = false
+        v_gen[u] += 1
+
+        for ti in &shared_tris {
+            if tri_alive[ti] {
+                tri_alive[ti] = false
+                active_tris -= 1
+            }
+        }
+        mut cleaned_u: []i32 = []
+        for ti in &u_only { cleaned_u.push(ti) }
+        for ti in &v_only {
+            for k in 0..3 {
+                if tris[ti][k] == v { tris[ti][k] = u }
+            }
+            cleaned_u.push(ti)
+        }
+        v_tris[u] = move cleaned_u
+        v_tris[v] = []
+
+        // Push fresh collapse candidates for all alive neighbors of u.
+        mut seen_nb: []i32 = []
+        for ti in &v_tris[u] {
+            if !tri_alive[ti] { continue }
+            for k in 0..3 {
+                w := tris[ti][k]
+                if w != u && vert_alive[w] && !contains_i32(&seen_nb, w) {
+                    seen_nb.push(w)
+                    lo := if u < w { u } else { w }
+                    hi := if u < w { w } else { u }
+                    (nc, nt) := solve_collapse(&quadrics[lo], &quadrics[hi], pos[lo], pos[hi])
+                    heap_push(&mut heap, CollapseEdge {
+                        cost: nc, u: lo, v: hi, gen_u: v_gen[lo], gen_v: v_gen[hi], target: nt,
+                    })
+                }
+            }
+        }
+    }
+
+    mut out_faces: []mesh.Face = []
+    for ti in 0..tcnt {
+        if tri_alive[ti] {
+            t := tris[ti]
+            if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
+                out_faces.push(mesh.Face { verts: [t[0], t[1], t[2]], tag: "" })
+            }
+        }
+    }
+    m.positions = move pos
+    m.uvs = if has_uvs { move uvs } else { [] }
+    m.faces = move out_faces
+    _ := prune_orphan_vertices(&mut m)
+    .Ok(empty_summary(orig_faces, m.positions.len))
 }

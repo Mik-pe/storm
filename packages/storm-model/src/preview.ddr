@@ -1,6 +1,8 @@
 // Backend-agnostic offscreen GPU preview renderer (turnaround 2x2 grid or single camera angle).
 capability filesystem
 
+import .compare as compare
+import .glb as glb
 import .mesh as mesh
 import .model as model
 import .primitives as primitives
@@ -9,11 +11,17 @@ import gfx
 import gfx.readback as readback
 import std.base64 as base64
 import std.fs as fs
+import std.math as _
 import storm.assets.image as image
 import storm.input as input
 import storm.math as core
 import storm.render.frame as frame_render
 import storm.scene as scene
+
+pub struct PreviewOutput {
+    base64_png: string,
+    diff_json: Option<string>,
+}
 
 pub struct PreviewRequest {
     view: string,
@@ -58,17 +66,17 @@ impl PreviewRequest {
 }
 
 fn preview_sky(center: core.Vec3, radius: f32) -> gfx.Sky {
-    sun := core.normalize(core.vec3(-0.56, 0.78, 0.44))
+    sun := core.normalize(core.vec3(-0.36, 0.72, 0.60))
     span := if radius * 2.5 > 4.0 { radius * 2.5 } else { 4.0 }
     eye := core.add(center, core.scale(sun, span * 1.6))
     mut sky := gfx.sky_params(
-        [sun.x, sun.y, sun.z, 1.2],
-        [1.0, 0.94, 0.86, 1.0],
-        [0.08, 0.11, 0.20, 1.0],
-        [0.28, 0.34, 0.48, 1.0],
+        [sun.x, sun.y, sun.z, 1.15],
+        [1.0, 0.95, 0.89, 1.0],
+        [0.11, 0.14, 0.22, 1.0],
+        [0.34, 0.39, 0.50, 1.0],
         frame_render.shadow_view(sun, center, span).m,
         [sun.x, sun.y, sun.z, core.dot(eye, sun)])
-    sky.diffuse_fill = 0.22
+    sky.diffuse_fill = 0.50
     sky
 }
 
@@ -449,22 +457,78 @@ fn render_single<B: gfx.Backend>(
     render_angle(&mut device, &mut renderer, graph, sky, &size, target, yaw, pitch, dist)
 }
 
-pub fn render_png_bytes<B: gfx.Backend>(
+fn upload_part_textures<B: gfx.Backend>(
+    device: &mut B,
+    graph: &mut scene.Graph,
+    m: &model.Model,
+) -> Result<[]gfx.Texture, string> {
+    mut handles: []gfx.Texture = []
+    sampler := gfx.Sampler { mag: .Linear, min: .Linear, mips: .Linear, wrap: .ClampToEdge }
+    for part in &m.parts {
+        if !part.visible || !part.material.has_textures() { continue }
+        entity := match graph.find(part.name.clone()) {
+            .Some(e) => e,
+            .None => { continue },
+        }
+        mut tex := gfx.no_textures()
+        if part.material.base_color_png.len > 0 {
+            img := image.decode_png(&part.material.base_color_png)?
+            h := device.upload_texture(img.pixels, img.width, img.height, .Srgb, &sampler)?
+            handles.push(h)
+            tex.base = h
+        }
+        if part.material.normal_png.len > 0 {
+            img := image.decode_png(&part.material.normal_png)?
+            h := device.upload_texture(img.pixels, img.width, img.height, .Linear, &sampler)?
+            handles.push(h)
+            tex.normal = h
+        }
+        if part.material.occlusion_png.len > 0 {
+            img := image.decode_png(&part.material.occlusion_png)?
+            h := device.upload_texture(img.pixels, img.width, img.height, .Linear, &sampler)?
+            handles.push(h)
+            tex.occlusion = h
+        }
+        _ := graph.set_textures(entity, move tex)
+    }
+    .Ok(move handles)
+}
+
+fn free_part_textures<B: gfx.Backend>(device: &mut B, handles: &[]gfx.Texture) {
+    for h in handles { device.free_texture(h) }
+}
+
+fn model_budget(m: &model.Model) -> compare.MeshBudget {
+    match glb.encode_glb_with_stats(m) {
+        .Ok((_, stats)) => compare.MeshBudget {
+            parts: stats.meshes,
+            vertices: stats.vertices,
+            triangles: stats.triangles,
+            estimated_glb_bytes: stats.bytes,
+        },
+        .Err(_) => compare.MeshBudget { parts: m.parts.len, vertices: 0, triangles: 0, estimated_glb_bytes: 0 },
+    }
+}
+
+pub fn render_output_bytes<B: gfx.Backend>(
     open_preview: fn(string, i32, i32) -> Result<B, string>,
     m: &model.Model,
     req: &PreviewRequest,
-) -> Result<[]u8, string> {
+) -> Result<([]u8, Option<string>), string> {
     if req.width < 128 || req.width > 1600 || req.height < 128 || req.height > 1600 {
         return .Err("preview width and height must be between 128 and 1600")
     }
     if !req.zoom.is_finite() || req.zoom < 0.1 || req.zoom > 10.0 {
         return .Err("preview zoom must be between 0.1 and 10.0")
     }
-    if req.compare_mode != "side_by_side" && req.compare_mode != "overlay" {
-        return .Err("compareMode must be side_by_side or overlay")
+    if req.compare_mode != "side_by_side" && req.compare_mode != "overlay" && req.compare_mode != "diff" {
+        return .Err("compareMode must be side_by_side, overlay, or diff")
     }
     if !req.reference_opacity.is_finite() || req.reference_opacity < 0.0 || req.reference_opacity > 1.0 {
         return .Err("referenceOpacity must be between 0.0 and 1.0")
+    }
+    if req.compare_mode == "diff" && req.reference_path.is_none() {
+        return .Err("compareMode 'diff' requires referencePath")
     }
     ref_img: Option<image.Image> = match &req.reference_path {
         .Some(path) => {
@@ -474,7 +538,7 @@ pub fn render_png_bytes<B: gfx.Backend>(
         .None => .None,
     }
 
-    (graph, auto_center, radius) := build_preview_scene(m, req)?
+    (mut graph, auto_center, radius) := build_preview_scene(m, req)?
     target := req.target.unwrap_or(auto_center)
     base_dist: f32 = match req.distance {
         .Some(d) => {
@@ -490,12 +554,22 @@ pub fn render_png_bytes<B: gfx.Backend>(
     dist: f32 = if zoomed < 0.08 { f32(0.08) } else { zoomed }
     sky := preview_sky(target, radius)
 
+    mut used_yaw: f32 = 0.68
+    mut used_pitch: f32 = -0.34
     rendered := if req.view == "turnaround" {
         tile_w := req.width / 2
         tile_h := req.height / 2
         mut device := open_preview("Storm Model Preview", tile_w, tile_h)?
         mut renderer := frame_render.Renderer::new()
-        outcome := render_turnaround(&mut device, &mut renderer, &graph, &sky, target, dist, tile_w, tile_h)
+        tex_res := upload_part_textures(&mut device, &mut graph, m)
+        outcome := match tex_res {
+            .Ok(handles) => {
+                r := render_turnaround(&mut device, &mut renderer, &graph, &sky, target, dist, tile_w, tile_h)
+                free_part_textures(&mut device, &handles)
+                r
+            },
+            .Err(err) => .Err(err),
+        }
         renderer.release_geometry(&mut device)
         device.close()
         outcome?
@@ -505,18 +579,47 @@ pub fn render_png_bytes<B: gfx.Backend>(
         } else {
             camera_angles(req.view)?
         }
-        yaw := req.yaw.unwrap_or(def_yaw)
-        pitch := req.pitch.unwrap_or(def_pitch)
-        if !yaw.is_finite() || !pitch.is_finite() || pitch < -1.55 || pitch > 1.55 {
+        used_yaw = req.yaw.unwrap_or(def_yaw)
+        used_pitch = req.pitch.unwrap_or(def_pitch)
+        if !used_yaw.is_finite() || !used_pitch.is_finite() || used_pitch < -1.55 || used_pitch > 1.55 {
             return .Err("camera yaw/pitch out of range")
         }
 
         mut device := open_preview("Storm Model Preview", req.width, req.height)?
         mut renderer := frame_render.Renderer::new()
-        outcome := render_single(&mut device, &mut renderer, &graph, &sky, target, yaw, pitch, dist, req.width, req.height)
+        tex_res := upload_part_textures(&mut device, &mut graph, m)
+        outcome := match tex_res {
+            .Ok(handles) => {
+                r := render_single(&mut device, &mut renderer, &graph, &sky, target, used_yaw, used_pitch, dist, req.width, req.height)
+                free_part_textures(&mut device, &handles)
+                r
+            },
+            .Err(err) => .Err(err),
+        }
         renderer.release_geometry(&mut device)
         device.close()
         outcome?
+    }
+
+    if req.compare_mode == "diff" {
+        ri := match &ref_img {
+            .Some(v) => v,
+            .None => { return .Err("compareMode 'diff' requires referencePath") },
+        }
+        fitted := scale_letterbox(ri.width, ri.height, &ri.pixels, rendered.width, rendered.height)
+        cam := make_camera(target, used_yaw, used_pitch, dist)
+        fwd := cam.forward()
+        r_raw := core.cross(fwd, core.vec3(0.0, 1.0, 0.0))
+        right := if core.length(r_raw) > 1.0e-6 { core.normalize(r_raw) } else { core.vec3(1.0, 0.0, 0.0) }
+        up := core.cross(right, fwd)
+        aspect := f32(rendered.width) / f32(rendered.height)
+        half_h := dist * f32((f64(cam.fov) * 0.5).tan())
+        basis := compare.CameraBasis { target: target, right: right, up: up, half_w: half_h * aspect, half_h: half_h }
+        budget := model_budget(m)
+        cmp := compare.analyze(rendered.width, rendered.height, &rendered.rgba, &fitted, &basis, &budget)?
+        ppm := readback.ppm(&cmp.sheet)
+        png := image.png_with_limit(&ppm, 1600)?
+        return .Ok((move png, .Some(cmp.json)))
     }
 
     final_rb := match &ref_img {
@@ -527,15 +630,25 @@ pub fn render_png_bytes<B: gfx.Backend>(
         .None => rendered,
     }
     ppm := readback.ppm(&final_rb)
-    image.png_with_limit(&ppm, 1600)
+    png := image.png_with_limit(&ppm, 1600)?
+    .Ok((move png, .None))
 }
 
-pub fn render_base64<B: gfx.Backend>(
+pub fn render_png_bytes<B: gfx.Backend>(
     open_preview: fn(string, i32, i32) -> Result<B, string>,
     m: &model.Model,
     req: &PreviewRequest,
-) -> Result<string, string> {
-    png := render_png_bytes(open_preview, m, req)?
+) -> Result<[]u8, string> {
+    (png, _) := render_output_bytes(open_preview, m, req)?
+    .Ok(move png)
+}
+
+pub fn render_output<B: gfx.Backend>(
+    open_preview: fn(string, i32, i32) -> Result<B, string>,
+    m: &model.Model,
+    req: &PreviewRequest,
+) -> Result<PreviewOutput, string> {
+    (png, diff_json) := render_output_bytes(open_preview, m, req)?
     match &req.save_path {
         .Some(path) => {
             if path.len == 0 { return .Err("savePath cannot be empty") }
@@ -546,5 +659,14 @@ pub fn render_base64<B: gfx.Backend>(
         },
         .None => {},
     }
-    .Ok(base64.encode(&png))
+    .Ok(PreviewOutput { base64_png: base64.encode(&png), diff_json: diff_json })
+}
+
+pub fn render_base64<B: gfx.Backend>(
+    open_preview: fn(string, i32, i32) -> Result<B, string>,
+    m: &model.Model,
+    req: &PreviewRequest,
+) -> Result<string, string> {
+    out := render_output(open_preview, m, req)?
+    .Ok(out.base64_png)
 }

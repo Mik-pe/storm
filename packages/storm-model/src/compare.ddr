@@ -1,0 +1,500 @@
+// Quantitative silhouette/color/shading diffing and 2x2 diagnostic visual diff sheet against a reference image.
+import gfx
+import std.array as array
+import std.json as json
+import storm.math as core
+
+pub struct MeshBudget {
+    parts: i32,
+    vertices: i32,
+    triangles: i32,
+    estimated_glb_bytes: i32,
+}
+
+pub struct CameraBasis {
+    target: core.Vec3,
+    right: core.Vec3,
+    up: core.Vec3,
+    half_w: f32,
+    half_h: f32,
+}
+
+pub struct CompareOutput {
+    sheet: gfx.Readback,
+    json: string,
+}
+
+struct BBox {
+    empty: bool,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+struct ZoneIssue {
+    zone: string,
+    severity: f32,
+    kind: string,
+    missing_pct: f32,
+    overflow_pct: f32,
+    color_error: f32,
+    delta_luma: f32,
+    ref_hex: string,
+    render_hex: string,
+    approx_world: core.Vec3,
+    hint: string,
+}
+
+fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 { return 0 }
+    if v >= 255.0 { return 255 }
+    u8(i32(v + 0.5))
+}
+
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn rgb_dist(rgba: &[]u8, idx: i32, br: i32, bg: i32, bb: i32) -> i32 {
+    dr := i32(rgba[idx]) - br
+    dg := i32(rgba[idx + 1]) - bg
+    db := i32(rgba[idx + 2]) - bb
+    (dr * dr + dg * dg + db * db)
+}
+
+fn estimate_border_bg(w: i32, h: i32, rgba: &[]u8) -> [i32; 3] {
+    mut sr: i64 = 0
+    mut sg: i64 = 0
+    mut sb: i64 = 0
+    mut cnt: i64 = 0
+    step_x := if w > 32 { w / 32 } else { 1 }
+    step_y := if h > 32 { h / 32 } else { 1 }
+    mut x := 0
+    while x < w {
+        top := x * 4
+        bot := ((h - 1) * w + x) * 4
+        sr += i64(rgba[top]) + i64(rgba[bot])
+        sg += i64(rgba[top + 1]) + i64(rgba[bot + 1])
+        sb += i64(rgba[top + 2]) + i64(rgba[bot + 2])
+        cnt += 2
+        x += step_x
+    }
+    mut y := 0
+    while y < h {
+        lft := (y * w) * 4
+        rgt := (y * w + (w - 1)) * 4
+        sr += i64(rgba[lft]) + i64(rgba[rgt])
+        sg += i64(rgba[lft + 1]) + i64(rgba[rgt + 1])
+        sb += i64(rgba[lft + 2]) + i64(rgba[rgt + 2])
+        cnt += 2
+        y += step_y
+    }
+    if cnt == 0 { return [30, 39, 54] }
+    [i32(sr / cnt), i32(sg / cnt), i32(sb / cnt)]
+}
+
+fn despeckle_mask(w: i32, h: i32, mask: &mut []bool) {
+    orig := mask.clone()
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            mut n := 0
+            for dy in -1..2 {
+                for dx in -1..2 {
+                    if dx == 0 && dy == 0 { continue }
+                    if orig[(y + dy) * w + (x + dx)] { n += 1 }
+                }
+            }
+            idx := y * w + x
+            if orig[idx] && n <= 1 { mask[idx] = false }
+            else if !orig[idx] && n >= 6 { mask[idx] = true }
+        }
+    }
+}
+
+fn segment_reference(w: i32, h: i32, rgba: &[]u8) -> ([]bool, BBox) {
+    bg := estimate_border_bg(w, h, rgba)
+    thresh_sq := 20 * 20
+    mut mask: []bool = []
+    mask.reserve(w * h)
+    for p in 0..(w * h) {
+        idx := p * 4
+        mask.push(rgb_dist(rgba, idx, bg[0], bg[1], bg[2]) > thresh_sq)
+    }
+    despeckle_mask(w, h, &mut mask)
+    (mask.clone(), compute_bbox(w, h, &mask))
+}
+
+fn segment_render(w: i32, h: i32, rgba: &[]u8) -> ([]bool, BBox) {
+    // Storm preview sky gradient is horizontally constant on each scanline, so left/right borders give exact row sky RGB.
+    thresh_sq := 14 * 14
+    mut mask: []bool = []
+    mask.reserve(w * h)
+    for y in 0..h {
+        l_idx := (y * w) * 4
+        r_idx := (y * w + (w - 1)) * 4
+        br := (i32(rgba[l_idx]) + i32(rgba[r_idx])) / 2
+        bg := (i32(rgba[l_idx + 1]) + i32(rgba[r_idx + 1])) / 2
+        bb := (i32(rgba[l_idx + 2]) + i32(rgba[r_idx + 2])) / 2
+        for x in 0..w {
+            idx := (y * w + x) * 4
+            mask.push(rgb_dist(rgba, idx, br, bg, bb) > thresh_sq)
+        }
+    }
+    despeckle_mask(w, h, &mut mask)
+    (mask.clone(), compute_bbox(w, h, &mask))
+}
+
+fn compute_bbox(w: i32, h: i32, mask: &[]bool) -> BBox {
+    mut x0 := w; mut y0 := h; mut x1 := -1; mut y1 := -1
+    for y in 0..h {
+        for x in 0..w {
+            if mask[y * w + x] {
+                if x < x0 { x0 = x }
+                if x > x1 { x1 = x }
+                if y < y0 { y0 = y }
+                if y > y1 { y1 = y }
+            }
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return BBox { empty: true, x0: 0, y0: 0, x1: 0, y1: 0 }
+    }
+    BBox { empty: false, x0: x0, y0: y0, x1: x1 + 1, y1: y1 + 1 }
+}
+
+fn hex_byte_str(v: i32) -> string {
+    digits := "0123456789ABCDEF"
+    hi := (clamp_i32(v, 0, 255) / 16) % 16
+    lo := clamp_i32(v, 0, 255) % 16
+    digits[hi..(hi + 1)] + digits[lo..(lo + 1)]
+}
+
+fn rgb_hex(r: i32, g: i32, b: i32) -> string {
+    "#" + hex_byte_str(r) + hex_byte_str(g) + hex_byte_str(b)
+}
+
+fn luma_of(rgba: &[]u8, idx: i32) -> f32 {
+    (f32(rgba[idx]) * 0.299 + f32(rgba[idx + 1]) * 0.587 + f32(rgba[idx + 2]) * 0.114) / 255.0
+}
+
+fn by_issue_severity(a: &ZoneIssue, b: &ZoneIssue) -> Ordering {
+    if a.severity > b.severity { return .Less }
+    if a.severity < b.severity { return .Greater }
+    .Equal
+}
+
+fn tile_blit(dst: &mut []u8, dst_w: i32, src: &[]u8, w: i32, h: i32, ox: i32, oy: i32) {
+    for y in 0..h {
+        for x in 0..w {
+            si := (y * w + x) * 4
+            di := ((oy + y) * dst_w + (ox + x)) * 4
+            dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = 255
+        }
+    }
+}
+
+fn zone_name(zx: i32, zy: i32) -> string {
+    row := if zy == 0 { "top" } else if zy == 1 { "upper" } else if zy == 2 { "lower" } else { "bottom" }
+    col := if zx == 0 { "left" } else if zx == 1 { "center_left" } else if zx == 2 { "center_right" } else { "right" }
+    row + "_" + col
+}
+
+fn round3(v: f32) -> f64 {
+    (f64(v) * 1000.0).round() / 1000.0
+}
+
+// Analyze a rendered 3D frame against a letterboxed reference RGBA image of identical dimensions (w x h).
+pub fn analyze(
+    w: i32,
+    h: i32,
+    render_rgba: &[]u8,
+    ref_rgba: &[]u8,
+    cam: &CameraBasis,
+    budget: &MeshBudget,
+) -> Result<CompareOutput, string> {
+    if w <= 0 || h <= 0 || render_rgba.len < w * h * 4 || ref_rgba.len < w * h * 4 {
+        return .Err("compare image dimension mismatch")
+    }
+
+    (ref_mask, ref_box) := segment_reference(w, h, ref_rgba)
+    (ren_mask, ren_box) := segment_render(w, h, render_rgba)
+
+    mut raw_inter := 0
+    mut raw_union := 0
+    for p in 0..(w * h) {
+        a := ref_mask[p]; b := ren_mask[p]
+        if a && b { raw_inter += 1 }
+        if a || b { raw_union += 1 }
+    }
+    raw_iou: f32 = if raw_union > 0 { f32(raw_inter) / f32(raw_union) } else { f32(0.0) }
+
+    // Align rendered bbox onto reference bbox to compute scale- & position-invariant silhouette & color metrics.
+    mut sil_px: []u8 = []
+    mut err_px: []u8 = []
+    sil_px.reserve(w * h * 4)
+    err_px.reserve(w * h * 4)
+    for _ in 0..(w * h) {
+        sil_px.push(20); sil_px.push(24); sil_px.push(32); sil_px.push(255)
+        err_px.push(18); err_px.push(20); err_px.push(28); err_px.push(255)
+    }
+
+    mut aln_inter := 0
+    mut aln_union := 0
+    mut color_sum: f64 = 0.0
+    mut color_cnt := 0
+
+    // 4x4 grid over reference bounding box.
+    mut g_total: [i32; 16] = [0; 16]
+    mut g_miss: [i32; 16] = [0; 16]
+    mut g_over: [i32; 16] = [0; 16]
+    mut g_err: [f64; 16] = [0.0; 16]
+    mut g_dluma: [f64; 16] = [0.0; 16]
+    mut g_both: [i32; 16] = [0; 16]
+    mut g_refr: [i64; 16] = [0; 16]
+    mut g_refg: [i64; 16] = [0; 16]
+    mut g_refb: [i64; 16] = [0; 16]
+    mut g_renr: [i64; 16] = [0; 16]
+    mut g_reng: [i64; 16] = [0; 16]
+    mut g_renb: [i64; 16] = [0; 16]
+
+    ref_bw := if !ref_box.empty { ref_box.x1 - ref_box.x0 } else { w }
+    ref_bh := if !ref_box.empty { ref_box.y1 - ref_box.y0 } else { h }
+    ren_bw := if !ren_box.empty { ren_box.x1 - ren_box.x0 } else { w }
+    ren_bh := if !ren_box.empty { ren_box.y1 - ren_box.y0 } else { h }
+
+    for y in 0..h {
+        for x in 0..w {
+            p := y * w + x
+            in_ref := ref_mask[p]
+
+            // Map (x, y) from reference bbox coordinates into render bbox coordinates cleanly.
+            mut in_ren := false
+            mut rx := x
+            mut ry := y
+            if !ref_box.empty && !ren_box.empty {
+                fx := f32(x - ref_box.x0) / f32(ref_bw)
+                fy := f32(y - ref_box.y0) / f32(ref_bh)
+                if fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0 {
+                    rx = clamp_i32(ren_box.x0 + i32((fx * f32(ren_bw)).round()), 0, w - 1)
+                    ry = clamp_i32(ren_box.y0 + i32((fy * f32(ren_bh)).round()), 0, h - 1)
+                    in_ren = ren_mask[ry * w + rx]
+                }
+            } else {
+                in_ren = ren_mask[p]
+            }
+
+            if in_ref && in_ren { aln_inter += 1 }
+            if in_ref || in_ren { aln_union += 1 }
+
+            // Paint Silhouette Diff pixel: Green = match, Cyan = missing in 3D, Red = overflow in 3D.
+            si := p * 4
+            if in_ref && in_ren {
+                sil_px[si] = 64; sil_px[si + 1] = 200; sil_px[si + 2] = 96
+            } else if in_ref {
+                sil_px[si] = 48; sil_px[si + 1] = 205; sil_px[si + 2] = 235
+            } else if in_ren {
+                sil_px[si] = 232; sil_px[si + 1] = 64; sil_px[si + 2] = 64
+            }
+
+            // Compute color & shading difference inside aligned foreground intersection.
+            if in_ref && in_ren {
+                ri := si
+                mi := (ry * w + rx) * 4
+                dr := f32(i32(render_rgba[mi]) - i32(ref_rgba[ri])) / 255.0
+                dg := f32(i32(render_rgba[mi + 1]) - i32(ref_rgba[ri + 1])) / 255.0
+                db := f32(i32(render_rgba[mi + 2]) - i32(ref_rgba[ri + 2])) / 255.0
+                cd := ((dr * dr + dg * dg + db * db) / 3.0).sqrt()
+                color_sum += f64(cd)
+                color_cnt += 1
+
+                heat := fclamp(cd * 2.4, 0.0, 1.0)
+                err_px[si] = clamp_u8(35.0 + heat * 220.0)
+                err_px[si + 1] = clamp_u8(120.0 + (1.0 - (heat - 0.5).abs() * 2.0) * 120.0 - heat * 50.0)
+                err_px[si + 2] = clamp_u8(50.0 + if heat > 0.5 { (heat - 0.5) * 320.0 } else { 0.0 })
+
+                if !ref_box.empty {
+                    gx := clamp_i32((x - ref_box.x0) * 4 / ref_bw, 0, 3)
+                    gy := clamp_i32((y - ref_box.y0) * 4 / ref_bh, 0, 3)
+                    cell := gy * 4 + gx
+                    g_total[cell] += 1
+                    g_both[cell] += 1
+                    g_err[cell] += f64(cd)
+                    g_dluma[cell] += f64(luma_of(render_rgba, mi) - luma_of(ref_rgba, ri))
+                    g_refr[cell] += i64(ref_rgba[ri]); g_refg[cell] += i64(ref_rgba[ri + 1]); g_refb[cell] += i64(ref_rgba[ri + 2])
+                    g_renr[cell] += i64(render_rgba[mi]); g_reng[cell] += i64(render_rgba[mi + 1]); g_renb[cell] += i64(render_rgba[mi + 2])
+                }
+            } else if !ref_box.empty && x >= ref_box.x0 && x < ref_box.x1 && y >= ref_box.y0 && y < ref_box.y1 {
+                gx := clamp_i32((x - ref_box.x0) * 4 / ref_bw, 0, 3)
+                gy := clamp_i32((y - ref_box.y0) * 4 / ref_bh, 0, 3)
+                cell := gy * 4 + gx
+                g_total[cell] += 1
+                if in_ref { g_miss[cell] += 1 }
+                if in_ren { g_over[cell] += 1 }
+            }
+        }
+    }
+
+    aligned_iou: f32 = if aln_union > 0 { f32(aln_inter) / f32(aln_union) } else { f32(0.0) }
+    mean_color_err: f32 = if color_cnt > 0 { f32(color_sum / f64(color_cnt)) } else { f32(1.0) }
+    color_score: f32 = fclamp(f32(1.0) - mean_color_err * 2.2, 0.0, 1.0)
+
+    scale_ratio: f32 = if !ref_box.empty && !ren_box.empty && ref_bh > 0 {
+        f32(ren_bh) / f32(ref_bh)
+    } else { f32(1.0) }
+    suggested_zoom: f32 = if scale_ratio > 0.1 { fclamp(f32(1.0) / scale_ratio, 0.25, 4.0) } else { f32(1.0) }
+    ref_cx := if !ref_box.empty { (f32(ref_box.x0) + f32(ref_box.x1)) * 0.5 / f32(w) } else { f32(0.5) }
+    ref_cy := if !ref_box.empty { (f32(ref_box.y0) + f32(ref_box.y1)) * 0.5 / f32(h) } else { f32(0.5) }
+    ren_cx := if !ren_box.empty { (f32(ren_box.x0) + f32(ren_box.x1)) * 0.5 / f32(w) } else { f32(0.5) }
+    ren_cy := if !ren_box.empty { (f32(ren_box.y0) + f32(ren_box.y1)) * 0.5 / f32(h) } else { f32(0.5) }
+    target_off := core.add(
+        core.scale(cam.right, (ren_cx - ref_cx) * 2.0 * cam.half_w),
+        core.scale(cam.up, -(ren_cy - ref_cy) * 2.0 * cam.half_h))
+
+    // Build top prioritized zone issues with world-space coordinates on the target plane.
+    mut issues: []ZoneIssue = []
+    if !ref_box.empty {
+        for gy in 0..4 {
+            for gx in 0..4 {
+                c := gy * 4 + gx
+                tot := g_total[c]
+                if tot < 20 { continue }
+                miss := f32(g_miss[c]) / f32(tot)
+                over := f32(g_over[c]) / f32(tot)
+                both := g_both[c]
+                cerr: f32 = if both > 0 { f32(g_err[c] / f64(both)) } else { f32(0.0) }
+                dluma: f32 = if both > 0 { f32(g_dluma[c] / f64(both)) } else { f32(0.0) }
+                sev := miss * 1.15 + over * 1.0 + cerr * 0.9
+                if sev < 0.14 { continue }
+
+                kind := if miss >= over && miss >= cerr * 0.8 {
+                    "silhouette_missing"
+                } else if over >= cerr * 0.8 {
+                    "silhouette_overflow"
+                } else {
+                    "color_or_shading"
+                }
+
+                // Unproject zone center from aligned render bounds into camera target plane.
+                zx_norm := (f32(gx) + 0.5) / 4.0
+                zy_norm := (f32(gy) + 0.5) / 4.0
+                u_scr := if !ren_box.empty { (f32(ren_box.x0) + zx_norm * f32(ren_bw)) / f32(w) } else { (f32(ref_box.x0) + zx_norm * f32(ref_bw)) / f32(w) }
+                v_scr := if !ren_box.empty { (f32(ren_box.y0) + zy_norm * f32(ren_bh)) / f32(h) } else { (f32(ref_box.y0) + zy_norm * f32(ref_bh)) / f32(h) }
+                ndc_x := u_scr * 2.0 - 1.0
+                ndc_y := 1.0 - v_scr * 2.0
+                world_p := core.add(cam.target, core.add(core.scale(cam.right, ndc_x * cam.half_w), core.scale(cam.up, ndc_y * cam.half_h)))
+
+                ref_hex := if both > 0 { rgb_hex(i32(g_refr[c] / i64(both)), i32(g_refg[c] / i64(both)), i32(g_refb[c] / i64(both))) } else { "#000000" }
+                ren_hex := if both > 0 { rgb_hex(i32(g_renr[c] / i64(both)), i32(g_reng[c] / i64(both)), i32(g_renb[c] / i64(both))) } else { "#000000" }
+
+                hint := if kind == "silhouette_missing" {
+                    "Add volume or extend geometry toward approxWorldPos to fill missing reference silhouette."
+                } else if kind == "silhouette_overflow" {
+                    "Trim, tuck, or sculpt geometry inward around approxWorldPos."
+                } else if dluma < -0.06 {
+                    "Surface is darker than reference (" + ren_hex + " vs " + ref_hex + "); brighten albedo or soften crevice AO."
+                } else if dluma > 0.06 {
+                    "Surface is brighter than reference (" + ren_hex + " vs " + ref_hex + "); deepen albedo or add AO/normal relief."
+                } else {
+                    "Adjust painted hue/saturation toward reference (" + ren_hex + " vs " + ref_hex + ")."
+                }
+
+                issues.push(ZoneIssue {
+                    zone: zone_name(gx, gy),
+                    severity: sev,
+                    kind: kind,
+                    missing_pct: miss * 100.0,
+                    overflow_pct: over * 100.0,
+                    color_error: cerr,
+                    delta_luma: dluma,
+                    ref_hex: ref_hex,
+                    render_hex: ren_hex,
+                    approx_world: world_p,
+                    hint: hint,
+                })
+            }
+        }
+    }
+    array.sort_by(&mut issues, by_issue_severity)
+
+    // Assemble 2x2 diagnostic sheet: TL=Reference, TR=3D Render, BL=Silhouette Diff, BR=Color/Shading Error.
+    out_w := w * 2
+    out_h := h * 2
+    mut sheet: []u8 = []
+    sheet.reserve(out_w * out_h * 4)
+    for _ in 0..(out_w * out_h * 4) { sheet.push(0) }
+    tile_blit(&mut sheet, out_w, ref_rgba, w, h, 0, 0)
+    tile_blit(&mut sheet, out_w, render_rgba, w, h, w, 0)
+    tile_blit(&mut sheet, out_w, &sil_px, w, h, 0, h)
+    tile_blit(&mut sheet, out_w, &err_px, w, h, w, h)
+    for y in 0..out_h {
+        for dx in -1..1 {
+            x := w + dx
+            if x >= 0 && x < out_w {
+                idx := (y * out_w + x) * 4
+                sheet[idx] = 44; sheet[idx + 1] = 50; sheet[idx + 2] = 62; sheet[idx + 3] = 255
+            }
+        }
+    }
+    for x in 0..out_w {
+        for dy in -1..1 {
+            y := h + dy
+            if y >= 0 && y < out_h {
+                idx := (y * out_w + x) * 4
+                sheet[idx] = 44; sheet[idx + 1] = 50; sheet[idx + 2] = 62; sheet[idx + 3] = 255
+            }
+        }
+    }
+
+    mut jw := json.Writer::new()
+    jw.object()
+    jw.key("alignedIoU"); jw.decimal(round3(aligned_iou))
+    jw.key("rawIoU"); jw.decimal(round3(raw_iou))
+    jw.key("colorScore"); jw.decimal(round3(color_score))
+    jw.key("meanColorError"); jw.decimal(round3(mean_color_err))
+    jw.key("scaleRatio"); jw.decimal(round3(scale_ratio))
+    jw.key("suggestedZoom"); jw.decimal(round3(suggested_zoom))
+    jw.key("suggestedTargetOffset")
+    jw.array(); jw.decimal(round3(target_off.x)); jw.decimal(round3(target_off.y)); jw.decimal(round3(target_off.z)); jw.end()
+    jw.key("quadrants"); jw.string("topLeft=reference, topRight=render, bottomLeft=silhouetteDiff(green=match,cyan=missing,red=overflow), bottomRight=colorShadingError")
+
+    jw.key("meshBudget")
+    jw.object()
+    jw.key("parts"); jw.integer(i64(budget.parts))
+    jw.key("vertices"); jw.integer(i64(budget.vertices))
+    jw.key("triangles"); jw.integer(i64(budget.triangles))
+    jw.key("estimatedGlbBytes"); jw.integer(i64(budget.estimated_glb_bytes))
+    jw.end()
+
+    jw.key("topIssues")
+    jw.array()
+    limit := if issues.len < 6 { issues.len } else { 6 }
+    for i in 0..limit {
+        iss := &issues[i]
+        jw.object()
+        jw.key("zone"); jw.string(iss.zone)
+        jw.key("kind"); jw.string(iss.kind)
+        jw.key("severity"); jw.decimal(round3(iss.severity))
+        jw.key("missingPct"); jw.decimal(round3(iss.missing_pct))
+        jw.key("overflowPct"); jw.decimal(round3(iss.overflow_pct))
+        jw.key("colorError"); jw.decimal(round3(iss.color_error))
+        jw.key("deltaLuma"); jw.decimal(round3(iss.delta_luma))
+        jw.key("refHex"); jw.string(iss.ref_hex)
+        jw.key("renderHex"); jw.string(iss.render_hex)
+        jw.key("approxWorldPos")
+        jw.array()
+        jw.decimal(round3(iss.approx_world.x)); jw.decimal(round3(iss.approx_world.y)); jw.decimal(round3(iss.approx_world.z))
+        jw.end()
+        jw.key("hint"); jw.string(iss.hint)
+        jw.end()
+    }
+    jw.end()
+    jw.end()
+
+    out_json := jw.finish().unwrap_or("{}")
+    .Ok(CompareOutput { sheet: gfx.Readback { width: out_w, height: out_h, rgba: move sheet }, json: out_json })
+}

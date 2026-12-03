@@ -1,10 +1,12 @@
 # Storm Model
 
 Agentanpassad 3D-modell- och mesh-editor för Storm, byggd utan direkta
-backend-beroenden. Redigerar polygonmeshar (trianglar, fyrhörningar och
-n-hörningar) med semantiska selektorer, taggning av nya ytor, atomära
-flerstegsbatchar (`model_batch`), full ångring/omgörning, GPU-renderad
-fyrvy-förhandsvisning (`turnaround`) och export/import av glTF 2.0 (`.glb`).
+backend-beroenden. Redigerar glTF 2.0-filer (`.glb`) direkt med organiska
+SDF-volymer (Surface Nets), quadric mesh-förenkling (`model_simplify`),
+3D-texturmålning med normal- och AO-inbakning (`model_paint`), semantiska
+selektorer, atomära flerstegsbatchar (`model_batch`), ångring/omgörning,
+GPU-renderad förhandsvisning (`turnaround`) och kvantitativ referensjämförelse
+(`model_compare`).
 
 ## Snabbstart
 
@@ -20,64 +22,63 @@ eller kombinera en hel byggsekvens i ett enda atomärt anrop med `model_batch`.
 
 ### Via CLI (`--model` och `--model-command`)
 
-Samma verktygskatalog och schemavalidering finns direkt från kommandoraden:
+Samma verktygskatalog och schemavalidering finns direkt från kommandoraden och
+arbetar direkt mot `.glb`-filer:
 
 ```sh
 ./build/storm --model-command '{"name":"tools/list"}'
-./build/storm --model lykta.stormmodel.json --model-command '{"name":"model_batch","arguments":{"operations":[
+./build/storm --model lykta.glb --model-command '{"name":"model_batch","arguments":{"operations":[
   {"tool":"model_new","arguments":{"name":"Lykta"}},
   {"tool":"model_create_part","arguments":{"name":"Fot","primitive":{"type":"cylinder","radiusBottom":0.32,"radiusTop":0.22,"height":0.16,"segments":16},"material":{"red":0.18,"green":0.19,"blue":0.22,"metallic":0.85,"roughness":0.35}}},
   {"tool":"model_inset","arguments":{"part":"Fot","select":{"facing":"top"},"amount":0.25,"tag":"sockel"}},
   {"tool":"model_extrude","arguments":{"part":"Fot","select":{"tag":"sockel"},"distance":0.08,"tag":"pelare_bas"}},
   {"tool":"model_recenter","arguments":{}}
 ]}}'
-./build/storm --model lykta.stormmodel.json --model-command '{"name":"model_preview","arguments":{"view":"turnaround","savePath":"lykta.png"}}'
-./build/storm --model lykta.stormmodel.json --model-command '{"name":"model_export_glb","arguments":{"path":"lykta.glb"}}'
+./build/storm --model lykta.glb --model-command '{"name":"model_preview","arguments":{"view":"turnaround","savePath":"lykta.png"}}'
+./build/storm --model lykta.glb --model-command '{"name":"model_compare","arguments":{"referencePath":"ref.png","savePath":"lykta-diff.png","yaw":0.6,"pitch":0.25}}'
 ```
 
 ## Arbetsflöde för agenter
 
-1. **Skapa delar och former** med `model_create_part` (`box`, `sphere`,
-   `icosphere`, `cylinder`, `cone`, `torus`, `capsule`, `plane`, `lathe`,
-   `extrude_profile`, `tube`, `custom`, `empty`).
-   - `tube` stöder Catmull-Rom-utjämning (`smoothSteps` 0–12) och elliptiskt
-     tvärsnitt (`aspect: [sx, sy]`) för mjuka öron, ben och svansar.
-   - `cone` tar `radiusBottom`, valfri `radiusTop` (stympad kon) eller `radius`.
+1. **Skapa delar och organiska SDF-meshar** med `model_create_part` (`sdf`,
+   `box`, `sphere`, `icosphere`, `cylinder`, `cone`, `torus`, `capsule`, `plane`,
+   `lathe`, `extrude_profile`, `tube`, `custom`, `empty`).
+   - `sdf` kombinerar `sphere`, `ellipsoid`, `capsule`, `round_cone`, `torus` och
+     `box` med `union`/`subtract`, mjuk `blend` och `mirrorX: true` till en
+     sammanhängande vattentät quadmesh via Surface Nets.
+   - `model_simplify` minskar triangelantalet med quadric edge collapse
+     (Garland-Heckbert + Hoppes mångfaldsbevarande link-villkor) till spelklar
+     budget.
    - `material.hex` (`#RRGGBB`) konverterar sRGB automatiskt till linjär PBR-RGB.
-2. **Spegla par och skulptera organiskt**:
-   - `model_duplicate_part` med `mirrorAxis` (`"x"`, `"y"`, `"z"`) speglar både
-     transform, lokal mesh och ytorientering (lindning) för vänster/höger-par.
-   - `model_sculpt` tillämpar lokala 3D-penslar (`grab`, `inflate`, `flatten`,
-     `smooth`) med kubisk avklingning runt `center`/`radius` och valfri
-     `symmetry`.
-3. **Välj ytor och punkter semantiskt** med `select`:
-   - `facing`: riktning som `[0, 1, 0]` eller `"top"`, `"bottom"`, `"left"`,
-     `"right"`, `"front"`, `"back"`.
-   - `tag`: namn på ytgrupper (primitiver taggar automatiskt t.ex. `"top"`,
-     `"bottom"`, `"side"`, `"front"`, `"back"`, `"left"`, `"right"`).
-   - `box` (`min`/`max`), `axis` (`"x"`/`"y"`/`"z"` med `min`/`max`),
-     `indices`, `all` och `invert`.
-4. **Kedja redigeringar via taggar**: ge nya ytor från `model_extrude` eller
-   `model_inset` egna `tag`/`sideTag`/`borderTag` så att efterföljande steg i
-   samma `model_batch` direkt kan bearbeta dem vidare med `model_bevel`,
-   `model_subdivide`, `model_transform_mesh` (med mjuk `falloff`),
-   `model_deform` (`taper`, `twist`, `bend`, `bulge`, `smooth`, `noise`) eller
-   `model_mirror`.
-5. **Kontrollera topologi och jämför mot referensbild**: kör `model_check`
-   (öppna kanter, icke-mångfalds-kanter, degenererade ytor) och `model_preview`
-   (som standard en 2×2-turnaround med +X röd, +Y grön, +Z blå). Ange `zoom`
-   samt `referencePath`, `compareMode` (`"side_by_side"` eller `"overlay"`) och
-   `referenceOpacity` för att iterera direkt mot en referensbild.
-6. **Spara och exportera**: spara källmodellen med `model_save`
-   (`.stormmodel.json`, bevarar fyrhörningar och taggar), exportera `.glb` med
-   `model_export_glb` och importera direkt till Studio med `editor_import_glb`.
+2. **Måla texturer, normaler och AO i 3D-rymden** med `model_paint`:
+   - Packar automatiskt överlappningsfria UV-atlasar och bakar `baseColor`-,
+     `normal`- (tangent-space) och `occlusion`-PNG direkt in i `.glb`-materialet.
+   - Stöder mjuka gradientfyllningar (`fill`), speglade ellipsoid-fält
+     (`ellipsoid`), skulpterade 3D-kurvor (`curve` med räffling i normalkartan),
+     samt procedurmönster (`knit`, `fur`).
+3. **Välj, spegla och redigera meshar** med `select` (`facing`, `tag`, `box`,
+   `axis`, `indices`, `all`, `invert`), `model_duplicate_part` (`mirrorAxis`),
+   `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`,
+   `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt` och
+   `model_edit_topology`.
+4. **Kontrollera topologi och jämför iterativt mot referensbild**:
+   - `model_check` verifierar öppna kanter, icke-mångfalds-kanter och
+     degenererade ytor; `model_inspect` visar verklig filstorlek
+     (`estimatedGlbBytes`) och texturstatus.
+   - `model_compare` (eller `model_preview` med `compareMode: "diff"`) returnerar
+     både en 2×2-diagnosbild (Referens | Rendering | Silhuett-diff |
+     Färg-/skuggfelkarta) och strukturerad JSON med `alignedIoU`, `rawIoU`,
+     `colorScore`, kamera-/skalförslag och toppavvikelser i världskoordinater.
+5. **Spara direkt som `.glb`**: `model_load` och `model_save` läser och skriver
+   glTF 2.0 (`.glb`) direkt med noder, inbäddade PBR-texturer och förlustfritt
+   bevarad lokal geometri — redo för `--glb` och `editor_import_glb`.
 
 ## Verktygskatalog
 
 | Kategori | Verktyg |
 | --- | --- |
-| Inspektion | `model_inspect`, `model_query_mesh`, `model_check`, `model_preview` |
-| Dokument & I/O | `model_new`, `model_load`, `model_save`, `model_import_glb`, `model_export_glb`, `model_export_scene` |
+| Inspektion & jämförelse | `model_inspect`, `model_query_mesh`, `model_check`, `model_preview`, `model_compare` |
+| Dokument & I/O | `model_new`, `model_load`, `model_save`, `model_export_scene` |
 | Delar | `model_create_part`, `model_edit_part`, `model_delete_part`, `model_duplicate_part`, `model_merge_parts`, `model_recenter` |
-| Meshredigering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt`, `model_edit_topology` |
+| Mesh & texturering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_simplify`, `model_paint`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt`, `model_edit_topology` |
 | Transaktion & historik | `model_batch`, `model_undo`, `model_redo` |

@@ -1,0 +1,469 @@
+// Organic smooth-union / smooth-subtract SDF Surface Nets generator with Taubin smoothing.
+import .mesh as mesh
+import storm.math as core
+
+pub struct SdfShape {
+    kind: string,
+    op: string,
+    blend: f32,
+    mirror_x: bool,
+    center: core.Vec3,
+    rotation: core.Vec3,
+    radii: core.Vec3,
+    a: core.Vec3,
+    b: core.Vec3,
+    radius_a: f32,
+    radius_b: f32,
+}
+
+impl SdfShape {
+    pub fn sphere(center: core.Vec3, radius: f32, blend: f32) -> Self {
+        Self {
+            kind: "sphere",
+            op: "union",
+            blend: blend,
+            mirror_x: false,
+            center: center,
+            rotation: core.vec3(0.0, 0.0, 0.0),
+            radii: core.vec3(radius, radius, radius),
+            a: core.vec3(0.0, 0.0, 0.0),
+            b: core.vec3(0.0, 0.0, 0.0),
+            radius_a: radius,
+            radius_b: radius,
+        }
+    }
+
+    pub fn ellipsoid(center: core.Vec3, radii: core.Vec3, blend: f32) -> Self {
+        Self {
+            kind: "ellipsoid",
+            op: "union",
+            blend: blend,
+            mirror_x: false,
+            center: center,
+            rotation: core.vec3(0.0, 0.0, 0.0),
+            radii: radii,
+            a: core.vec3(0.0, 0.0, 0.0),
+            b: core.vec3(0.0, 0.0, 0.0),
+            radius_a: 0.0,
+            radius_b: 0.0,
+        }
+    }
+
+    pub fn round_cone(a: core.Vec3, b: core.Vec3, ra: f32, rb: f32, blend: f32) -> Self {
+        Self {
+            kind: "round_cone",
+            op: "union",
+            blend: blend,
+            mirror_x: false,
+            center: core.scale(core.add(a, b), 0.5),
+            rotation: core.vec3(0.0, 0.0, 0.0),
+            radii: core.vec3(ra, rb, ra),
+            a: a,
+            b: b,
+            radius_a: ra,
+            radius_b: rb,
+        }
+    }
+}
+
+fn inv_rotate_euler(v: core.Vec3, rot: core.Vec3) -> core.Vec3 {
+    // Inverse of Rz * Ry * Rx is Rx(-x) * Ry(-y) * Rz(-z).
+    mut x := v.x
+    mut y := v.y
+    mut z := v.z
+    if rot.z.abs() > 1.0e-7 {
+        c := f32(f64(-rot.z).cos()); s := f32(f64(-rot.z).sin())
+        nx := x * c - y * s
+        ny := x * s + y * c
+        x = nx; y = ny
+    }
+    if rot.y.abs() > 1.0e-7 {
+        c := f32(f64(-rot.y).cos()); s := f32(f64(-rot.y).sin())
+        nx := x * c + z * s
+        nz := -x * s + z * c
+        x = nx; z = nz
+    }
+    if rot.x.abs() > 1.0e-7 {
+        c := f32(f64(-rot.x).cos()); s := f32(f64(-rot.x).sin())
+        ny := y * c - z * s
+        nz := y * s + z * c
+        y = ny; z = nz
+    }
+    core.vec3(x, y, z)
+}
+
+fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn sd_round_cone(p: core.Vec3, a: core.Vec3, b: core.Vec3, r1: f32, r2: f32) -> f32 {
+    ba := core.sub(b, a)
+    l2 := core.dot(ba, ba)
+    if l2 <= 1.0e-10 { return core.length(core.sub(p, a)) - fmax(r1, r2) }
+    pa := core.sub(p, a)
+    y := core.dot(pa, ba)
+    if (r1 - r2).abs() <= 1.0e-5 {
+        proj := fclamp(y / l2, 0.0, 1.0)
+        return core.length(core.sub(pa, core.scale(ba, proj))) - r1
+    }
+    rr := r1 - r2
+    a2 := l2 - rr * rr
+    il2 := f32(1.0) / l2
+    z := y - l2
+    d := core.sub(core.scale(pa, l2), core.scale(ba, y))
+    x2 := core.dot(d, d)
+    y2 := y * y * l2
+    z2 := z * z * l2
+    sgn_rr: f32 = if rr > 0.0 { f32(1.0) } else { f32(-1.0) }
+    kk := sgn_rr * rr * rr * x2
+    if z > 0.0 && a2 * z2 > kk {
+        return (x2 + z2).sqrt() * il2 - r2
+    }
+    if y < 0.0 && a2 * y2 > -kk {
+        return (x2 + y2).sqrt() * il2 - r1
+    }
+    ((x2 * a2 * il2).sqrt() + y * rr) * il2 - r1
+}
+
+fn eval_single(s: &SdfShape, p: core.Vec3) -> f32 {
+    if s.kind == "sphere" {
+        r := if s.radius_a > 0.0 { s.radius_a } else { s.radii.x }
+        return core.length(core.sub(p, s.center)) - r
+    }
+    if s.kind == "ellipsoid" {
+        q := inv_rotate_euler(core.sub(p, s.center), s.rotation)
+        rx := fmax(s.radii.x, 1.0e-4)
+        ry := fmax(s.radii.y, 1.0e-4)
+        rz := fmax(s.radii.z, 1.0e-4)
+        k0 := core.length(core.vec3(q.x / rx, q.y / ry, q.z / rz))
+        k1 := core.length(core.vec3(q.x / (rx * rx), q.y / (ry * ry), q.z / (rz * rz)))
+        if k1 <= 1.0e-8 { return -fmin(rx, fmin(ry, rz)) }
+        return k0 * (k0 - 1.0) / k1
+    }
+    if s.kind == "capsule" {
+        pa := core.sub(p, s.a)
+        ba := core.sub(s.b, s.a)
+        l2 := core.dot(ba, ba)
+        h := if l2 > 1.0e-10 { fclamp(core.dot(pa, ba) / l2, 0.0, 1.0) } else { f32(0.0) }
+        return core.length(core.sub(pa, core.scale(ba, h))) - s.radius_a
+    }
+    if s.kind == "round_cone" {
+        return sd_round_cone(p, s.a, s.b, s.radius_a, s.radius_b)
+    }
+    if s.kind == "torus" {
+        q := inv_rotate_euler(core.sub(p, s.center), s.rotation)
+        xz := (q.x * q.x + q.z * q.z).sqrt() - s.radius_a
+        return (xz * xz + q.y * q.y).sqrt() - s.radius_b
+    }
+    // Box with optional corner rounding (radius_a).
+    q := inv_rotate_euler(core.sub(p, s.center), s.rotation)
+    r := s.radius_a
+    bx := core.vec3(fmax(s.radii.x - r, 1.0e-4), fmax(s.radii.y - r, 1.0e-4), fmax(s.radii.z - r, 1.0e-4))
+    d := core.vec3(q.x.abs() - bx.x, q.y.abs() - bx.y, q.z.abs() - bx.z)
+    out := core.length(core.vec3(fmax(d.x, 0.0), fmax(d.y, 0.0), fmax(d.z, 0.0)))
+    inside := fmin(fmax(d.x, fmax(d.y, d.z)), 0.0)
+    out + inside - r
+}
+
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1.0e-6 { return fmin(a, b) }
+    h := fmax(k - (a - b).abs(), 0.0) / k
+    fmin(a, b) - h * h * k * 0.25
+}
+
+fn smax(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 1.0e-6 { return fmax(a, b) }
+    h := fmax(k - (a - b).abs(), 0.0) / k
+    fmax(a, b) + h * h * k * 0.25
+}
+
+fn eval_field(shapes: &[]SdfShape, p: core.Vec3) -> f32 {
+    mut dist: f32 = 1.0e6
+    for i in 0..shapes.len {
+        s := &shapes[i]
+        d := if s.mirror_x {
+            d1 := eval_single(s, p)
+            d2 := eval_single(s, core.vec3(-p.x, p.y, p.z))
+            if s.op == "subtract" { fmin(d1, d2) } else { smin(d1, d2, s.blend * 0.65) }
+        } else {
+            eval_single(s, p)
+        }
+        if i == 0 {
+            dist = d
+        } else if s.op == "subtract" {
+            dist = smax(dist, -d, s.blend)
+        } else {
+            dist = smin(dist, d, s.blend)
+        }
+    }
+    dist
+}
+
+fn shape_bounds(s: &SdfShape, min_v: &mut core.Vec3, max_v: &mut core.Vec3) {
+    mut lo := core.vec3(0.0, 0.0, 0.0)
+    mut hi := core.vec3(0.0, 0.0, 0.0)
+    if s.kind == "sphere" {
+        r := if s.radius_a > 0.0 { s.radius_a } else { s.radii.x }
+        lo = core.sub(s.center, core.vec3(r, r, r))
+        hi = core.add(s.center, core.vec3(r, r, r))
+    } else if s.kind == "capsule" || s.kind == "round_cone" {
+        r := fmax(s.radius_a, s.radius_b)
+        lo = core.vec3(fmin(s.a.x, s.b.x) - r, fmin(s.a.y, s.b.y) - r, fmin(s.a.z, s.b.z) - r)
+        hi = core.vec3(fmax(s.a.x, s.b.x) + r, fmax(s.a.y, s.b.y) + r, fmax(s.a.z, s.b.z) + r)
+    } else if s.kind == "torus" {
+        ext := s.radius_a + s.radius_b
+        lo = core.sub(s.center, core.vec3(ext, ext, ext))
+        hi = core.add(s.center, core.vec3(ext, ext, ext))
+    } else {
+        ext := fmax(s.radii.x, fmax(s.radii.y, s.radii.z))
+        lo = core.sub(s.center, core.vec3(ext, ext, ext))
+        hi = core.add(s.center, core.vec3(ext, ext, ext))
+    }
+    min_v.x = fmin(min_v.x, lo.x); min_v.y = fmin(min_v.y, lo.y); min_v.z = fmin(min_v.z, lo.z)
+    max_v.x = fmax(max_v.x, hi.x); max_v.y = fmax(max_v.y, hi.y); max_v.z = fmax(max_v.z, hi.z)
+    if s.mirror_x {
+        min_v.x = fmin(min_v.x, -hi.x)
+        max_v.x = fmax(max_v.x, -lo.x)
+    }
+}
+
+fn taubin_step(positions: &mut []core.Vec3, neighbors: &[][]i32, factor: f32) {
+    prev := positions.clone()
+    for v in 0..positions.len {
+        if neighbors[v].len == 0 { continue }
+        mut avg := core.vec3(0.0, 0.0, 0.0)
+        for nb in &neighbors[v] { avg = core.add(avg, prev[nb]) }
+        avg = core.scale(avg, f32(1.0) / f32(neighbors[v].len))
+        positions[v] = core.add(prev[v], core.scale(core.sub(avg, prev[v]), factor))
+    }
+}
+
+pub fn validate_shape(s: &SdfShape) -> Result<(), string> {
+    if s.kind != "sphere" && s.kind != "ellipsoid" && s.kind != "capsule" &&
+    s.kind != "round_cone" && s.kind != "torus" && s.kind != "box" {
+        return .Err("unknown SDF shape kind '" + s.kind + "'")
+    }
+    if s.op != "union" && s.op != "subtract" {
+        return .Err("SDF shape op must be union or subtract")
+    }
+    if !s.blend.is_finite() || s.blend < 0.0 {
+        return .Err("SDF blend radius must be non-negative")
+    }
+    if s.kind == "sphere" {
+        r := if s.radius_a > 0.0 { s.radius_a } else { s.radii.x }
+        if !r.is_finite() || r <= 0.0 { return .Err("SDF sphere requires positive radius") }
+    } else if s.kind == "ellipsoid" || s.kind == "box" {
+        if s.radii.x <= 0.0 || s.radii.y <= 0.0 || s.radii.z <= 0.0 {
+            return .Err("SDF ellipsoid/box requires positive radii")
+        }
+    } else if s.kind == "torus" {
+        if s.radius_a <= 0.0 || s.radius_b <= 0.0 { return .Err("SDF torus requires positive radii") }
+    } else {
+        if s.radius_a <= 0.0 || s.radius_b <= 0.0 { return .Err("SDF capsule/round_cone requires positive radii") }
+    }
+    .Ok(())
+}
+
+// Build a watertight organic quad mesh from smooth-CSG shapes via Surface Nets + Taubin smoothing.
+pub fn build(shapes: &[]SdfShape, resolution: i32, smooth_iterations: i32) -> Result<mesh.PolyMesh, string> {
+    if shapes.len == 0 { return .Err("SDF primitive requires at least 1 shape") }
+    if resolution < 12 || resolution > 56 { return .Err("SDF resolution must be between 12 and 56") }
+    if smooth_iterations < 0 || smooth_iterations > 12 {
+        return .Err("SDF smoothIterations must be between 0 and 12")
+    }
+    mut has_union := false
+    mut max_blend: f32 = 0.0
+    mut bmin := core.vec3(1.0e9, 1.0e9, 1.0e9)
+    mut bmax := core.vec3(-1.0e9, -1.0e9, -1.0e9)
+    for s in shapes {
+        validate_shape(s)?
+        if s.blend > max_blend { max_blend = s.blend }
+        if s.op == "union" {
+            has_union = true
+            shape_bounds(s, &mut bmin, &mut bmax)
+        }
+    }
+    if !has_union { return .Err("SDF primitive requires at least one union shape") }
+
+    raw_span := fmax(bmax.x - bmin.x, fmax(bmax.y - bmin.y, bmax.z - bmin.z))
+    if raw_span <= 1.0e-5 { return .Err("SDF bounds collapsed to zero") }
+    // Ensure outer shell sits strictly outside surface so Surface Nets always closes seamlessly.
+    approx_voxel := raw_span / f32(resolution)
+    pad := approx_voxel * 2.6 + max_blend * 0.45
+    gmin := core.sub(bmin, core.vec3(pad, pad, pad))
+    gmax := core.add(bmax, core.vec3(pad, pad, pad))
+    span := core.sub(gmax, gmin)
+    longest := fmax(span.x, fmax(span.y, span.z))
+    voxel := longest / f32(resolution + 4)
+    nx := i32((f64(span.x) / f64(voxel)).ceil())
+    ny := i32((f64(span.y) / f64(voxel)).ceil())
+    nz := i32((f64(span.z) / f64(voxel)).ceil())
+    cx_n := if nx < 4 { 4 } else if nx > 64 { 64 } else { nx }
+    cy_n := if ny < 4 { 4 } else if ny > 64 { 64 } else { ny }
+    cz_n := if nz < 4 { 4 } else if nz > 64 { 64 } else { nz }
+
+    vx := span.x / f32(cx_n)
+    vy := span.y / f32(cy_n)
+    vz := span.z / f32(cz_n)
+    nx1 := cx_n + 1
+    ny1 := cy_n + 1
+    nz1 := cz_n + 1
+
+    mut vals: []f32 = []
+    vals.reserve(nx1 * ny1 * nz1)
+    for gz in 0..nz1 {
+        pz := gmin.z + f32(gz) * vz
+        for gy in 0..ny1 {
+            py := gmin.y + f32(gy) * vy
+            for gx in 0..nx1 {
+                px := gmin.x + f32(gx) * vx
+                vals.push(eval_field(shapes, core.vec3(px, py, pz)))
+            }
+        }
+    }
+
+    // Cube corner table for Surface Nets cell crossing placement.
+    cx_off: [i32; 8] = [0, 1, 1, 0, 0, 1, 1, 0]
+    cy_off: [i32; 8] = [0, 0, 1, 1, 0, 0, 1, 1]
+    cz_off: [i32; 8] = [0, 0, 0, 0, 1, 1, 1, 1]
+    ea: [i32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
+    eb: [i32; 12] = [1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7]
+
+    cell_total := cx_n * cy_n * cz_n
+    mut cell_vert: []i32 = []
+    cell_vert.reserve(cell_total)
+    for _ in 0..cell_total { cell_vert.push(-1) }
+    mut positions: []core.Vec3 = []
+
+    for cz in 0..cz_n {
+        for cy in 0..cy_n {
+            for cx in 0..cx_n {
+                mut cvals: [f32; 8] = [0.0; 8]
+                mut mask := 0
+                for k in 0..8 {
+                    idx := ((cz + cz_off[k]) * ny1 + (cy + cy_off[k])) * nx1 + (cx + cx_off[k])
+                    v := vals[idx]
+                    cvals[k] = v
+                    if v <= 0.0 { mask += 1 }
+                }
+                if mask == 0 || mask == 8 { continue }
+                mut sum := core.vec3(0.0, 0.0, 0.0)
+                mut count := 0
+                for e in 0..12 {
+                    a := ea[e]
+                    b := eb[e]
+                    va := cvals[a]
+                    vb := cvals[b]
+                    if (va <= 0.0) == (vb <= 0.0) { continue }
+                    denom := va - vb
+                    t: f32 = if denom.abs() > 1.0e-7 { fclamp(va / denom, 0.0, 1.0) } else { f32(0.5) }
+                    pa := core.vec3(
+                        gmin.x + f32(cx + cx_off[a]) * vx,
+                        gmin.y + f32(cy + cy_off[a]) * vy,
+                        gmin.z + f32(cz + cz_off[a]) * vz)
+                    pb := core.vec3(
+                        gmin.x + f32(cx + cx_off[b]) * vx,
+                        gmin.y + f32(cy + cy_off[b]) * vy,
+                        gmin.z + f32(cz + cz_off[b]) * vz)
+                    cross_p := core.add(pa, core.scale(core.sub(pb, pa), t))
+                    sum = core.add(sum, cross_p)
+                    count += 1
+                }
+                if count > 0 {
+                    cell_idx := (cz * cy_n + cy) * cx_n + cx
+                    cell_vert[cell_idx] = positions.len
+                    positions.push(core.scale(sum, f32(1.0) / f32(count)))
+                }
+            }
+        }
+    }
+
+    if positions.len == 0 {
+        return .Err("SDF surface produced no geometry (shapes too small for resolution)")
+    }
+
+    mut faces: []mesh.Face = []
+    // Emit quads across sign-changing interior X edges.
+    for cz in 1..cz_n {
+        for cy in 1..cy_n {
+            for cx in 0..cx_n {
+                v0 := vals[(cz * ny1 + cy) * nx1 + cx]
+                v1 := vals[(cz * ny1 + cy) * nx1 + (cx + 1)]
+                if (v0 <= 0.0) == (v1 <= 0.0) { continue }
+                c00 := cell_vert[((cz - 1) * cy_n + (cy - 1)) * cx_n + cx]
+                c10 := cell_vert[((cz - 1) * cy_n + cy) * cx_n + cx]
+                c11 := cell_vert[(cz * cy_n + cy) * cx_n + cx]
+                c01 := cell_vert[(cz * cy_n + (cy - 1)) * cx_n + cx]
+                if c00 < 0 || c10 < 0 || c11 < 0 || c01 < 0 { continue }
+                if v0 <= 0.0 {
+                    faces.push(mesh.Face { verts: [c00, c10, c11, c01], tag: "sdf" })
+                } else {
+                    faces.push(mesh.Face { verts: [c00, c01, c11, c10], tag: "sdf" })
+                }
+            }
+        }
+    }
+
+    // Emit quads across sign-changing interior Y edges.
+    for cz in 1..cz_n {
+        for cy in 0..cy_n {
+            for cx in 1..cx_n {
+                v0 := vals[(cz * ny1 + cy) * nx1 + cx]
+                v1 := vals[(cz * ny1 + (cy + 1)) * nx1 + cx]
+                if (v0 <= 0.0) == (v1 <= 0.0) { continue }
+                c00 := cell_vert[((cz - 1) * cy_n + cy) * cx_n + (cx - 1)]
+                c01 := cell_vert[(cz * cy_n + cy) * cx_n + (cx - 1)]
+                c11 := cell_vert[(cz * cy_n + cy) * cx_n + cx]
+                c10 := cell_vert[((cz - 1) * cy_n + cy) * cx_n + cx]
+                if c00 < 0 || c01 < 0 || c11 < 0 || c10 < 0 { continue }
+                if v0 <= 0.0 {
+                    faces.push(mesh.Face { verts: [c00, c01, c11, c10], tag: "sdf" })
+                } else {
+                    faces.push(mesh.Face { verts: [c00, c10, c11, c01], tag: "sdf" })
+                }
+            }
+        }
+    }
+
+    // Emit quads across sign-changing interior Z edges.
+    for cz in 0..cz_n {
+        for cy in 1..cy_n {
+            for cx in 1..cx_n {
+                v0 := vals[(cz * ny1 + cy) * nx1 + cx]
+                v1 := vals[((cz + 1) * ny1 + cy) * nx1 + cx]
+                if (v0 <= 0.0) == (v1 <= 0.0) { continue }
+                c00 := cell_vert[(cz * cy_n + (cy - 1)) * cx_n + (cx - 1)]
+                c10 := cell_vert[(cz * cy_n + (cy - 1)) * cx_n + cx]
+                c11 := cell_vert[(cz * cy_n + cy) * cx_n + cx]
+                c01 := cell_vert[(cz * cy_n + cy) * cx_n + (cx - 1)]
+                if c00 < 0 || c10 < 0 || c11 < 0 || c01 < 0 { continue }
+                if v0 <= 0.0 {
+                    faces.push(mesh.Face { verts: [c00, c10, c11, c01], tag: "sdf" })
+                } else {
+                    faces.push(mesh.Face { verts: [c00, c01, c11, c10], tag: "sdf" })
+                }
+            }
+        }
+    }
+
+    if smooth_iterations > 0 {
+        mut neighbors: [][]i32 = []
+        for _ in 0..positions.len { neighbors.push([]) }
+        for f in &faces {
+            for k in 0..f.verts.len {
+                a := f.verts[k]
+                b := f.verts[(k + 1) % f.verts.len]
+                neighbors[a].push(b)
+                neighbors[b].push(a)
+            }
+        }
+        for _ in 0..smooth_iterations {
+            taubin_step(&mut positions, &neighbors, 0.50)
+            taubin_step(&mut positions, &neighbors, -0.53)
+        }
+    }
+
+    out := mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces }
+    mesh.validate(&out)?
+    .Ok(move out)
+}

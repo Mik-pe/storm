@@ -440,30 +440,30 @@ PNG-bild. CLI:t listar verktygen med
 
 ## Skapa och redigera 3D-modeller med en agent
 
-Paketet `storm-model` låter agenter skapa och redigera 3D-modeller och
-polygonmeshar via MCP-servern `storm-model` (`./build/storm --model-mcp`)
-eller direkt via CLI:t med samma JSON-verktyg.
+Paketet `storm-model` låter agenter skapa och redigera spelklara `.glb`-modeller
+via MCP-servern `storm-model` (`./build/storm --model-mcp`) eller direkt via
+CLI:t med samma JSON-verktyg.
 
 ```sh
 ./build/storm --model-command '{"name":"tools/list"}'
-./build/storm --model modell.stormmodel.json --model-command '{"name":"model_batch","arguments":{"operations":[
+./build/storm --model kanna.glb --model-command '{"name":"model_batch","arguments":{"operations":[
   {"tool":"model_new","arguments":{"name":"Kanna"}},
   {"tool":"model_create_part","arguments":{"name":"Kropp","primitive":{"type":"lathe","points":[[0.0,0.0],[0.35,0.0],[0.42,0.5],[0.26,0.9],[0.30,1.05]]}}},
   {"tool":"model_subdivide","arguments":{"part":"Kropp","mode":"catmull_clark","iterations":1}},
   {"tool":"model_recenter","arguments":{}}
 ]}}'
-./build/storm --model modell.stormmodel.json --model-command '{"name":"model_preview","arguments":{"view":"turnaround","savePath":"kanna.png"}}'
-./build/storm --model modell.stormmodel.json --model-command '{"name":"model_export_glb","arguments":{"path":"kanna.glb"}}'
+./build/storm --model kanna.glb --model-command '{"name":"model_preview","arguments":{"view":"turnaround","savePath":"kanna.png"}}'
+./build/storm --model kanna.glb --model-command '{"name":"model_compare","arguments":{"referencePath":"ref.png","savePath":"kanna-diff.png","yaw":0.6,"pitch":0.25}}'
 ```
 
 `model_batch` kör multipla steg atomärt som en ångerbar transaktion (inklusive
-`model_sculpt` för organisk skulptering och `model_duplicate_part` med
-`mirrorAxis`), `material.hex` översätter sRGB-färgkoder till linjär PBR, och
-semantiska selektorer (`facing`, `tag`, `box`, `axis`) kan kedjas mellan steg
-via yttaggar. Med `referencePath` och `compareMode` (`"side_by_side"` eller
-`"overlay"`) i `model_preview` kan agenter iterera direkt mot referensbilder.
-Exporterade `.glb`-filer kan sedan laddas direkt med `--glb kanna.glb` eller
-importeras i Studio med `editor_import_glb`.
+`sdf`-primitiver med Surface Nets, `model_simplify` med quadric edge collapse,
+`model_paint` med 3D-penslar, procedurmönster och normal-/AO-inbakning, samt
+`model_sculpt` och `model_duplicate_part` med `mirrorAxis`). Med `model_compare`
+(eller `compareMode: "diff"`) får agenten tillbaka både en 2×2-diagnosbild och
+strukturerad JSON med silhuett-IoU, färgpoäng och världskoordinater för största
+avvikelserna. Redigerade `.glb`-filer laddas direkt med `--glb kanna.glb`
+eller importeras i Studio med `editor_import_glb`.
 [Dokumentationen för storm-model](packages/storm-model/README.md) · [MCP-konfigurationen](.mcp.json)
 
 ## Provspela First light med en agent
