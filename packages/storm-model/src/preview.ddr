@@ -6,6 +6,7 @@ import .glb as glb
 import .mesh as mesh
 import .model as model
 import .primitives as primitives
+import .rig as rig
 import .select as select
 import gfx
 import gfx.readback as readback
@@ -39,6 +40,9 @@ pub struct PreviewRequest {
     reference_path: Option<string>,
     compare_mode: string,
     reference_opacity: f32,
+    pose: Option<string>,
+    pose_time: f32,
+    show_skeleton: bool,
     save_path: Option<string>,
 }
 
@@ -60,6 +64,9 @@ impl PreviewRequest {
             reference_path: .None,
             compare_mode: "side_by_side",
             reference_opacity: 0.38,
+            pose: .None,
+            pose_time: 0.0,
+            show_skeleton: false,
             save_path: .None,
         }
     }
@@ -92,8 +99,73 @@ fn add_axis_bar(graph: &mut scene.Graph, name: string, center: core.Vec3, size: 
     _ := graph.set_material(node, scene.emissive_material(r, g, b, 1.0, 0.0, 0.4, 0.55))
 }
 
+fn resolve_preview_poses(m: &model.Model, req: &PreviewRequest) -> Result<[]rig.JointPose, string> {
+    match &req.pose {
+        .Some(name) => {
+            if name == "bind" { return .Ok([]) }
+            for clip in &m.clips {
+                if clip.name == name {
+                    return .Ok(rig.sample_clip(clip, req.pose_time))
+                }
+            }
+            .Err("animation clip '" + name + "' not found")
+        },
+        .None => .Ok(m.active_pose.clone()),
+    }
+}
+
+fn model_for_preview(m: &model.Model, req: &PreviewRequest) -> model.Model {
+    if !req.show_skeleton { return m.clone() }
+    mut ghost := m.clone()
+    for i in 0..ghost.parts.len {
+        if ghost.parts[i].material.opacity > 0.45 {
+            ghost.parts[i].material.opacity = 0.45
+        }
+    }
+    ghost
+}
+
+fn add_bone_segment(graph: &mut scene.Graph, name: string, a: core.Vec3, b: core.Vec3, thick: f32, r: f32, g: f32, bl: f32) {
+    delta := core.sub(b, a)
+    len := core.length(delta)
+    if len <= 1.0e-4 { return }
+    fwd := core.scale(delta, 1.0 / len)
+    up_ref := if fwd.y.abs() < 0.9 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
+    right := core.scale(core.normalize(core.cross(up_ref, fwd)), thick)
+    up := core.scale(core.cross(fwd, right), 1.0)
+    // Build a thin rectangular prism connecting `a` to `b` in world space.
+    p0 := core.sub(core.sub(a, right), up)
+    p1 := core.sub(core.add(a, right), up)
+    p2 := core.add(core.add(a, right), up)
+    p3 := core.add(core.sub(a, right), up)
+    p4 := core.sub(core.sub(b, right), up)
+    p5 := core.sub(core.add(b, right), up)
+    p6 := core.add(core.add(b, right), up)
+    p7 := core.add(core.sub(b, right), up)
+    faces := [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ]
+    match primitives.custom([p0, p1, p2, p3, p4, p5, p6, p7], faces, [], []) {
+        .Ok(pm) => {
+            compiled := mesh.compile(&pm, .Flat, 45.0)
+            node := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+            _ := graph.set_name(node, name.clone())
+            _ := graph.set_mesh(node, compiled.stream)
+            _ := graph.set_material(node, scene.emissive_material(r, g, bl, 1.0, 0.0, 0.35, 1.1))
+        },
+        .Err(_) => {},
+    }
+}
+
 fn build_preview_scene(m: &model.Model, req: &PreviewRequest) -> Result<(scene.Graph, core.Vec3, f32), string> {
-    mut graph := m.to_scene_graph()
+    poses := resolve_preview_poses(m, req)?
+    view_model := model_for_preview(m, req)
+    mut graph := view_model.to_scene_graph_posed(&poses)
 
     match &req.highlight_part {
         .Some(part_name) => {
@@ -150,11 +222,51 @@ fn build_preview_scene(m: &model.Model, req: &PreviewRequest) -> Result<(scene.G
         .None => {},
     }
 
-    b := m.world_bounds()
+    b := m.world_bounds_posed(&poses)
     center := if b.empty { core.vec3(0.0, 0.5, 0.0) } else { b.center() }
     raw_radius: f32 = if b.empty { f32(1.0) } else { b.radius() }
     radius: f32 = if raw_radius < 0.25 { f32(0.5) } else { raw_radius }
     base_y: f32 = if b.empty { f32(0.0) } else { b.min.y }
+
+    if req.show_skeleton && m.joints.len > 0 {
+        posed_w := if poses.len > 0 && m.joints.len > 0 {
+            rig.posed_world_matrices(&m.joints, &poses)
+        } else {
+            rig.rest_world_matrices(&m.joints)
+        }
+        jrad := if radius * 0.032 > 0.012 { radius * 0.032 } else { f32(0.012) }
+        bthick := jrad * 0.45
+        for ji in 0..m.joints.len {
+            jp := core.vec3(posed_w[ji].m[12], posed_w[ji].m[13], posed_w[ji].m[14])
+            match primitives.sphere(jrad, 10, 6) {
+                .Ok(sph) => {
+                    compiled := mesh.compile(&sph, .Smooth, 45.0)
+                    node := graph.create_root(jp)
+                    _ := graph.set_name(node, "__joint_" + ji.str())
+                    _ := graph.set_mesh(node, compiled.stream)
+                    _ := graph.set_material(node, scene.emissive_material(0.15, 0.95, 1.0, 1.0, 0.0, 0.3, 1.3))
+                },
+                .Err(_) => {},
+            }
+            if m.joints[ji].parent.len > 0 {
+                match rig.find_joint(&m.joints, m.joints[ji].parent.clone()) {
+                    .Some(pji) => {
+                        pp := core.vec3(posed_w[pji].m[12], posed_w[pji].m[13], posed_w[pji].m[14])
+                        add_bone_segment(&mut graph, "__bone_p_" + ji.str(), pp, jp, bthick, 1.0, 0.85, 0.15)
+                    },
+                    .None => {},
+                }
+            }
+            mut has_child := false
+            for cj in 0..m.joints.len {
+                if m.joints[cj].parent == m.joints[ji].name { has_child = true; break }
+            }
+            if !has_child {
+                tip := rig.joint_posed_tip(&m.joints, &posed_w, ji)
+                add_bone_segment(&mut graph, "__bone_tip_" + ji.str(), jp, tip, bthick * 0.75, 1.0, 0.65, 0.10)
+            }
+        }
+    }
 
     if req.ground {
         plinth_r: f32 = if radius * 1.9 > 1.2 { radius * 1.9 } else { f32(1.2) }

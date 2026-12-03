@@ -1,5 +1,6 @@
-// Storm 3D model representation: hierarchical parts, PBR materials, and scene graph conversion.
+// Storm 3D model representation: hierarchical parts, skeletal rigs, animation clips, PBR materials, and scene graph conversion.
 import .mesh as mesh
+import .rig as rig
 import storm.app.args as args
 import storm.ecs
 import storm.math as core
@@ -94,6 +95,9 @@ pub struct Part {
 pub struct Model {
     name: string,
     parts: []Part,
+    joints: []rig.Joint,
+    clips: []rig.AnimationClip,
+    active_pose: []rig.JointPose,
 }
 
 pub fn valid_part_name(name: string) -> bool {
@@ -106,7 +110,7 @@ pub fn valid_part_name(name: string) -> bool {
 
 impl Model {
     pub fn new(name: string) -> Self {
-        Self { name: name.clone(), parts: [] }
+        Self { name: name.clone(), parts: [], joints: [], clips: [], active_pose: [] }
     }
 
     pub fn find_part(&self, name: string) -> Option<i32> {
@@ -159,27 +163,75 @@ impl Model {
         result
     }
 
+    pub fn bake_part_world_transform(&mut self, index: i32) {
+        if index < 0 || index >= self.parts.len { return }
+        world := self.world_matrix(index)
+        m := &world.m
+        det := core.dot(
+            core.vec3(m[0], m[1], m[2]),
+            core.cross(core.vec3(m[4], m[5], m[6]), core.vec3(m[8], m[9], m[10])))
+        part := &mut self.parts[index]
+        for v in 0..part.mesh.positions.len {
+            part.mesh.positions[v] = core.transform_point(&world, part.mesh.positions[v])
+        }
+        if det < 0.0 {
+            for f in 0..part.mesh.faces.len {
+                n := part.mesh.faces[f].verts.len
+                mut lo := 0
+                mut hi := n - 1
+                while lo < hi {
+                    part.mesh.faces[f].verts.swap(lo, hi)
+                    lo += 1
+                    hi -= 1
+                }
+            }
+        }
+        part.transform = Transform::identity()
+        part.parent = ""
+    }
+
     pub fn part_world_bounds(&self, index: i32) -> mesh.Bounds {
+        self.part_world_bounds_posed(index, &[])
+    }
+
+    pub fn part_world_bounds_posed(&self, index: i32, palette: &[]core.Mat4) -> mesh.Bounds {
         mut b := mesh.Bounds::empty()
         if index < 0 || index >= self.parts.len { return b }
+        part := &self.parts[index]
+        skinned := palette.len > 0 && part.mesh.influences.len == part.mesh.positions.len && self.joints.len > 0
+        if skinned {
+            for v in 0..part.mesh.positions.len {
+                b.include_point(rig.deform_point(part.mesh.positions[v], &part.mesh.influences[v], palette))
+            }
+            return b
+        }
         world := self.world_matrix(index)
-        for p in &self.parts[index].mesh.positions {
+        for p in &part.mesh.positions {
             b.include_point(core.transform_point(&world, p))
         }
         b
     }
 
     pub fn world_bounds(&self) -> mesh.Bounds {
+        self.world_bounds_posed(&[])
+    }
+
+    pub fn world_bounds_posed(&self, poses: &[]rig.JointPose) -> mesh.Bounds {
         mut b := mesh.Bounds::empty()
+        palette := if poses.len > 0 && self.joints.len > 0 { rig.skin_palette(&self.joints, poses) } else { [] }
         for i in 0..self.parts.len {
             if !self.parts[i].visible { continue }
-            pb := self.part_world_bounds(i)
+            pb := self.part_world_bounds_posed(i, &palette)
             b.include_bounds(&pb)
         }
         b
     }
 
     pub fn to_scene_graph(&self) -> scene.Graph {
+        self.to_scene_graph_posed(&[])
+    }
+
+    pub fn to_scene_graph_posed(&self, poses: &[]rig.JointPose) -> scene.Graph {
         mut graph := scene.Graph::new()
         mut created: []bool = []
         mut entities: []ecs.Entity = []
@@ -188,6 +240,7 @@ impl Model {
             created.push(false)
             entities.push(missing)
         }
+        palette := if poses.len > 0 && self.joints.len > 0 { rig.skin_palette(&self.joints, poses) } else { [] }
 
         // Create parents before children while remaining safe if a parent name is missing.
         mut remaining := self.parts.len
@@ -202,19 +255,30 @@ impl Model {
                     .Some(p) => created[p],
                 }
                 if !ready { continue }
-                entity := match parent_idx {
-                    .None => graph.create_root(part.transform.position),
-                    .Some(p) => graph.create_child(entities[p], part.transform.position),
+                skinned := palette.len > 0 && part.mesh.influences.len == part.mesh.positions.len && self.joints.len > 0
+                entity := if skinned {
+                    graph.create_root(core.vec3(0.0, 0.0, 0.0))
+                } else {
+                    match parent_idx {
+                        .None => graph.create_root(part.transform.position),
+                        .Some(p) => graph.create_child(entities[p], part.transform.position),
+                    }
                 }
                 _ := graph.set_name(entity, part.name.clone())
-                graph.set_angles(entity, part.transform.rotation.x, part.transform.rotation.y, part.transform.rotation.z)
-                graph.set_scale(entity, part.transform.scale)
+                if !skinned {
+                    graph.set_angles(entity, part.transform.rotation.x, part.transform.rotation.y, part.transform.rotation.z)
+                    graph.set_scale(entity, part.transform.scale)
+                }
                 graph.set_visible(entity, part.visible)
                 _ := graph.set_material(entity, part.material.to_scene())
                 if part.mesh.faces.len > 0 && part.mesh.positions.len > 0 {
                     compiled := mesh.compile(&part.mesh, part.shading, part.crease_angle)
                     if compiled.stream.len > 0 {
-                        _ := graph.set_mesh(entity, compiled.stream)
+                        if skinned {
+                            _ := graph.set_mesh(entity, rig.deform_compiled(&compiled, &palette))
+                        } else {
+                            _ := graph.set_mesh(entity, compiled.stream)
+                        }
                     }
                 }
                 created[i] = true
@@ -227,16 +291,27 @@ impl Model {
                 for i in 0..self.parts.len {
                     if created[i] { continue }
                     part := &self.parts[i]
-                    entity := graph.create_root(part.transform.position)
+                    skinned := palette.len > 0 && part.mesh.influences.len == part.mesh.positions.len && self.joints.len > 0
+                    entity := if skinned {
+                        graph.create_root(core.vec3(0.0, 0.0, 0.0))
+                    } else {
+                        graph.create_root(part.transform.position)
+                    }
                     _ := graph.set_name(entity, part.name.clone())
-                    graph.set_angles(entity, part.transform.rotation.x, part.transform.rotation.y, part.transform.rotation.z)
-                    graph.set_scale(entity, part.transform.scale)
+                    if !skinned {
+                        graph.set_angles(entity, part.transform.rotation.x, part.transform.rotation.y, part.transform.rotation.z)
+                        graph.set_scale(entity, part.transform.scale)
+                    }
                     graph.set_visible(entity, part.visible)
                     _ := graph.set_material(entity, part.material.to_scene())
                     if part.mesh.faces.len > 0 && part.mesh.positions.len > 0 {
                         compiled := mesh.compile(&part.mesh, part.shading, part.crease_angle)
                         if compiled.stream.len > 0 {
-                            _ := graph.set_mesh(entity, compiled.stream)
+                            if skinned {
+                                _ := graph.set_mesh(entity, rig.deform_compiled(&compiled, &palette))
+                            } else {
+                                _ := graph.set_mesh(entity, compiled.stream)
+                            }
                         }
                     }
                     created[i] = true

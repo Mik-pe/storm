@@ -3,9 +3,13 @@ capability filesystem
 import ..src.glb as glb
 import ..src.mesh as mesh
 import ..src.model as model
+import ..src.paint as paint
 import ..src.primitives as primitives
+import ..src.rig as rig
 import std.fs as fs
+import std.json as json
 import storm.assets.gltf as gltf
+import storm.assets.gltf.animations as gltf_anim
 import storm.assets.image as image
 import storm.math as core
 import storm.scene.codec as scene_codec
@@ -129,4 +133,92 @@ fn sample_model() -> model.Model {
     scene_json := scene_codec.encode(&scene_codec.Document { graph: graph, sky: .None, camera: .None }).unwrap()
     scene_doc := scene_codec.decode(scene_json).unwrap()
     assert(scene_doc.graph.len() == 3)
+}
+
+@test fn rig_skin_animation_and_glb_round_trip() {
+    mut m := model.Model::new("Arm")
+    leg_mesh := primitives.capsule(0.12, 0.80, 12, 4).unwrap()
+    mut mat := model.Material::default()
+    m.parts.push(model.Part {
+        name: "Limb",
+        parent: "",
+        visible: true,
+        shading: .Smooth,
+        crease_angle: 45.0,
+        transform: model.Transform {
+            position: core.vec3(0.0, 0.4, 0.0),
+            rotation: core.vec3(0.0, 0.0, 0.0),
+            scale: core.vec3(1.0, 1.0, 1.0),
+        },
+        material: move mat,
+        mesh: move leg_mesh,
+    })
+    m.joints = [
+        rig.Joint {
+            name: "hip", parent: "",
+            rest_pos: core.vec3(0.0, 0.0, 0.0), tail_pos: core.vec3(0.0, 0.4, 0.0),
+            rest_rot: core.vec3(0.0, 0.0, 0.0), radius: 0.14,
+        },
+        rig.Joint {
+            name: "knee", parent: "hip",
+            rest_pos: core.vec3(0.0, 0.4, 0.0), tail_pos: core.vec3(0.0, 0.85, 0.0),
+            rest_rot: core.vec3(0.0, 0.0, 0.0), radius: 0.14,
+        },
+    ]
+    m.bake_part_world_transform(0)
+    _ := rig.auto_skin_mesh(&mut m.parts[0].mesh, &m.joints, &[], .None, 0.8, 2).unwrap()
+    assert(m.parts[0].mesh.influences.len == m.parts[0].mesh.positions.len)
+
+    // Ensure painting UV chart splits preserve vertex skinning weights cleanly.
+    mut layers: []paint.PaintLayer = []
+    layers.push(paint.PaintLayer::fill("#D89248"))
+    paint.paint_part(&mut m, "Limb", &paint.PaintSpec {
+        size: 128, unwrap: true, bake_ao: false, ao_strength: 0.0, ao_radius: 0.1, ao_warmth: 0.0, layers: move layers,
+    }).unwrap()
+    assert(m.parts[0].mesh.influences.len == m.parts[0].mesh.positions.len)
+
+    m.clips.push(rig.AnimationClip {
+        name: "bend",
+        duration: 1.0,
+        keyframes: [
+            rig.PoseKeyframe {
+                time: 0.0,
+                joints: [rig.JointPose {
+                    joint: "knee", rotation: core.vec3(0.0, 0.0, 0.0),
+                    has_translation: false, translation: core.vec3(0.0, 0.0, 0.0),
+                }],
+            },
+            rig.PoseKeyframe {
+                time: 1.0,
+                joints: [rig.JointPose {
+                    joint: "knee", rotation: core.vec3(1.2, 0.0, 0.0),
+                    has_translation: false, translation: core.vec3(0.0, 0.0, 0.0),
+                }],
+            },
+        ],
+    })
+
+    bind_b := m.world_bounds()
+    bent_pose := rig.sample_clip(&m.clips[0], 1.0)
+    bent_b := m.world_bounds_posed(&bent_pose)
+    assert(bent_b.max.z > bind_b.max.z + 0.15)
+    compiled := mesh.compile(&m.parts[0].mesh, .Smooth, 45.0)
+    deformed := rig.deform_compiled(&compiled, &rig.skin_palette(&m.joints, &bent_pose))
+    assert(deformed.len == compiled.stream.len)
+
+    (bytes, _) := glb.encode_glb_with_stats(&m).unwrap()
+    doc := gltf.load_bytes(&bytes)
+    assert(doc.ok)
+    j := json.Doc::parse_text(doc.json_text.clone())
+    assert(j.ok)
+    bindings := gltf.skin_bindings(&doc, &j).unwrap()
+    assert(bindings.len == 1 && bindings[0].joints.len == 2)
+    anims := gltf_anim.animations(&doc, &j).unwrap()
+    assert(anims.len == 1 && anims[0].name == "bend" && anims[0].tracks.len == 1)
+
+    reloaded := glb.import_glb_bytes(&bytes, "Arm").unwrap()
+    assert(reloaded.joints.len == 2 && reloaded.clips.len == 1)
+    assert(reloaded.parts[0].mesh.influences.len == reloaded.parts[0].mesh.positions.len)
+    rb := reloaded.world_bounds_posed(&rig.sample_clip(&reloaded.clips[0], 1.0))
+    assert((rb.max.z - bent_b.max.z).abs() < 1.0e-3)
 }

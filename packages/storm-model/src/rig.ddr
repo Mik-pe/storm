@@ -1,0 +1,748 @@
+// Skeletal rigging, Linear Blend Skinning, automatic capsule weight painting, and animation sampling.
+import .mesh as mesh
+import std.array as array
+import std.math as math
+import storm.math as core
+import storm.math.quat as quat
+import gfx
+
+pub struct Joint {
+    name: string,
+    parent: string,
+    rest_pos: core.Vec3,
+    tail_pos: core.Vec3,
+    rest_rot: core.Vec3,
+    radius: f32,
+}
+
+pub struct JointPose {
+    joint: string,
+    rotation: core.Vec3,
+    has_translation: bool,
+    translation: core.Vec3,
+}
+
+pub struct PoseKeyframe {
+    time: f32,
+    joints: []JointPose,
+}
+
+pub struct AnimationClip {
+    name: string,
+    duration: f32,
+    keyframes: []PoseKeyframe,
+}
+
+pub fn valid_joint_name(name: string) -> bool {
+    if name.len == 0 || name.len > 128 { return false }
+    for b in name.bytes() {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn find_joint(joints: &[]Joint, name: string) -> Option<i32> {
+    for i in 0..joints.len {
+        if joints[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn vec3_finite(v: core.Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+pub fn validate_joints(joints: &[]Joint) -> Result<(), string> {
+    for i in 0..joints.len {
+        j := &joints[i]
+        if !valid_joint_name(j.name.clone()) {
+            return .Err("invalid joint name '" + j.name + "'")
+        }
+        if !vec3_finite(j.rest_pos) || !vec3_finite(j.tail_pos) || !vec3_finite(j.rest_rot) {
+            return .Err("joint '" + j.name + "' has non-finite transform")
+        }
+        if !j.radius.is_finite() || j.radius <= 0.0 {
+            return .Err("joint '" + j.name + "' radius must be positive and finite")
+        }
+        for k in (i + 1)..joints.len {
+            if joints[k].name == j.name {
+                return .Err("duplicate joint name '" + j.name + "'")
+            }
+        }
+    }
+    for i in 0..joints.len {
+        j := &joints[i]
+        if j.parent.len == 0 { continue }
+        if j.parent == j.name {
+            return .Err("joint '" + j.name + "' cannot parent itself")
+        }
+        if find_joint(joints, j.parent.clone()).is_none() {
+            return .Err("joint '" + j.name + "' references unknown parent '" + j.parent + "'")
+        }
+        // Detect hierarchy cycles.
+        mut cur := j.parent.clone()
+        for _ in 0..joints.len {
+            match find_joint(joints, cur.clone()) {
+                .None => { break },
+                .Some(pi) => {
+                    if pi == i { return .Err("skeleton hierarchy cycle at '" + j.name + "'") }
+                    if joints[pi].parent.len == 0 { break }
+                    cur = joints[pi].parent.clone()
+                },
+            }
+        }
+    }
+    .Ok
+}
+
+pub fn quat_to_mat4(q: quat.Quat) -> core.Mat4 {
+    b := quat.basis(q)
+    core.Mat4 {
+        m: [
+            b[0].x, b[0].y, b[0].z, 0.0,
+            b[1].x, b[1].y, b[1].z, 0.0,
+            b[2].x, b[2].y, b[2].z, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn quat_conj(q: quat.Quat) -> quat.Quat {
+    quat.make(-q.x, -q.y, -q.z, q.w)
+}
+
+pub fn invert_affine(m: &core.Mat4) -> Result<core.Mat4, string> {
+    a := core.vec3(m.m[0], m.m[1], m.m[2])
+    b := core.vec3(m.m[4], m.m[5], m.m[6])
+    c := core.vec3(m.m[8], m.m[9], m.m[10])
+    co0 := core.cross(b, c)
+    co1 := core.cross(c, a)
+    co2 := core.cross(a, b)
+    det := core.dot(a, co0)
+    if !det.is_finite() || det.abs() <= 1.0e-12 {
+        return .Err("singular affine matrix cannot be inverted")
+    }
+    inv_det := 1.0 / det
+    // Columns of R^{-1} are rows of (co0, co1, co2) / det.
+    r00 := co0.x * inv_det; r01 := co1.x * inv_det; r02 := co2.x * inv_det
+    r10 := co0.y * inv_det; r11 := co1.y * inv_det; r12 := co2.y * inv_det
+    r20 := co0.z * inv_det; r21 := co1.z * inv_det; r22 := co2.z * inv_det
+    tx := m.m[12]; ty := m.m[13]; tz := m.m[14]
+    itx := -(r00 * tx + r10 * ty + r20 * tz)
+    ity := -(r01 * tx + r11 * ty + r21 * tz)
+    itz := -(r02 * tx + r12 * ty + r22 * tz)
+    .Ok(core.Mat4 {
+        m: [
+            r00, r01, r02, 0.0,
+            r10, r11, r12, 0.0,
+            r20, r21, r22, 0.0,
+            itx, ity, itz, 1.0,
+        ],
+    })
+}
+
+pub fn topo_order(joints: &[]Joint) -> []i32 {
+    mut done: []bool = []
+    for _ in 0..joints.len { done.push(false) }
+    mut order: []i32 = []
+    mut remaining := joints.len
+    while remaining > 0 {
+        mut progressed := false
+        for i in 0..joints.len {
+            if done[i] { continue }
+            ready := if joints[i].parent.len == 0 {
+                true
+            } else {
+                match find_joint(joints, joints[i].parent.clone()) {
+                    .None => true,
+                    .Some(p) => done[p],
+                }
+            }
+            if ready {
+                order.push(i)
+                done[i] = true
+                remaining -= 1
+                progressed = true
+            }
+        }
+        if !progressed {
+            for i in 0..joints.len {
+                if !done[i] {
+                    order.push(i)
+                    done[i] = true
+                    remaining -= 1
+                }
+            }
+        }
+    }
+    order
+}
+
+pub fn rest_world_matrices(joints: &[]Joint) -> []core.Mat4 {
+    mut worlds: []core.Mat4 = []
+    for _ in 0..joints.len { worlds.push(core.identity()) }
+    order := topo_order(joints)
+    for idx in order {
+        j := &joints[idx]
+        parent_w := if j.parent.len == 0 {
+            core.identity()
+        } else {
+            match find_joint(joints, j.parent.clone()) {
+                .Some(p) => worlds[p].clone(),
+                .None => core.identity(),
+            }
+        }
+        local_pos := if j.parent.len == 0 {
+            j.rest_pos
+        } else {
+            match find_joint(joints, j.parent.clone()) {
+                .Some(p) => {
+                    match invert_affine(&worlds[p]) {
+                        .Ok(inv_p) => core.transform_point(&inv_p, j.rest_pos),
+                        .Err(_) => j.rest_pos,
+                    }
+                },
+                .None => j.rest_pos,
+            }
+        }
+        rot_q := quat.from_euler(j.rest_rot.x, j.rest_rot.y, j.rest_rot.z)
+        local_mat := core.multiply(core.translation(local_pos.x, local_pos.y, local_pos.z), quat_to_mat4(rot_q))
+        worlds[idx] = core.multiply(parent_w, local_mat)
+    }
+    worlds
+}
+
+pub fn local_rest_translation(joints: &[]Joint, idx: i32) -> core.Vec3 {
+    if idx < 0 || idx >= joints.len { return core.vec3(0.0, 0.0, 0.0) }
+    j := &joints[idx]
+    if j.parent.len == 0 { return j.rest_pos }
+    match find_joint(joints, j.parent.clone()) {
+        .None => j.rest_pos,
+        .Some(p) => {
+            worlds := rest_world_matrices(joints)
+            match invert_affine(&worlds[p]) {
+                .Ok(inv_p) => core.transform_point(&inv_p, j.rest_pos),
+                .Err(_) => j.rest_pos,
+            }
+        },
+    }
+}
+
+pub fn inverse_bind_matrices(joints: &[]Joint) -> []core.Mat4 {
+    worlds := rest_world_matrices(joints)
+    mut out: []core.Mat4 = []
+    out.reserve(worlds.len)
+    for w in &worlds {
+        out.push(invert_affine(w).unwrap_or(core.identity()))
+    }
+    out
+}
+
+pub fn posed_world_matrices(joints: &[]Joint, poses: &[]JointPose) -> []core.Mat4 {
+    rest_w := rest_world_matrices(joints)
+    mut pose_idx: []i32 = []
+    for _ in 0..joints.len { pose_idx.push(-1) }
+    for pi in 0..poses.len {
+        match find_joint(joints, poses[pi].joint.clone()) {
+            .Some(ji) => { pose_idx[ji] = pi },
+            .None => {},
+        }
+    }
+
+    mut worlds: []core.Mat4 = []
+    for _ in 0..joints.len { worlds.push(core.identity()) }
+    order := topo_order(joints)
+    for idx in order {
+        j := &joints[idx]
+        parent_w := if j.parent.len == 0 {
+            core.identity()
+        } else {
+            match find_joint(joints, j.parent.clone()) {
+                .Some(p) => worlds[p].clone(),
+                .None => core.identity(),
+            }
+        }
+        // Rest local translation relative to parent's rest world matrix.
+        local_pos := if j.parent.len == 0 {
+            j.rest_pos
+        } else {
+            match find_joint(joints, j.parent.clone()) {
+                .Some(p) => {
+                    match invert_affine(&rest_w[p]) {
+                        .Ok(inv_p) => core.transform_point(&inv_p, j.rest_pos),
+                        .Err(_) => j.rest_pos,
+                    }
+                },
+                .None => j.rest_pos,
+            }
+        }
+        q_rest := quat.from_euler(j.rest_rot.x, j.rest_rot.y, j.rest_rot.z)
+        mut pos := local_pos
+        mut q_rot := q_rest
+        if pose_idx[idx] >= 0 {
+            pr := &poses[pose_idx[idx]]
+            if pr.has_translation {
+                pos = core.add(pos, pr.translation)
+            }
+            q_delta := quat.from_euler(pr.rotation.x, pr.rotation.y, pr.rotation.z)
+            q_rot = quat.multiply(q_rest, q_delta)
+        }
+        local_mat := core.multiply(core.translation(pos.x, pos.y, pos.z), quat_to_mat4(q_rot))
+        worlds[idx] = core.multiply(parent_w, local_mat)
+    }
+    worlds
+}
+
+pub fn skin_palette(joints: &[]Joint, poses: &[]JointPose) -> []core.Mat4 {
+    if joints.len == 0 { return [] }
+    if poses.len == 0 {
+        mut id: []core.Mat4 = []
+        for _ in 0..joints.len { id.push(core.identity()) }
+        return id
+    }
+    worlds := posed_world_matrices(joints, poses)
+    ibms := inverse_bind_matrices(joints)
+    mut palette: []core.Mat4 = []
+    palette.reserve(joints.len)
+    for i in 0..joints.len {
+        palette.push(core.multiply(worlds[i], ibms[i]))
+    }
+    palette
+}
+
+fn find_joint_pose(kf: &PoseKeyframe, name: string) -> Option<i32> {
+    for i in 0..kf.joints.len {
+        if kf.joints[i].joint == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn sample_clip(clip: &AnimationClip, time: f32) -> []JointPose {
+    if clip.keyframes.len == 0 { return [] }
+    mut names: []string = []
+    for kf in &clip.keyframes {
+        for jp in &kf.joints {
+            mut seen := false
+            for existing in &names {
+                if existing == jp.joint { seen = true; break }
+            }
+            if !seen { names.push(jp.joint.clone()) }
+        }
+    }
+    if names.len == 0 { return [] }
+    if clip.keyframes.len == 1 {
+        return clip.keyframes[0].joints.clone()
+    }
+
+    t := if clip.duration > 0.0 {
+        if time < 0.0 { f32(0.0) } else if time > clip.duration { clip.duration } else { time }
+    } else {
+        f32(0.0)
+    }
+
+    mut out: []JointPose = []
+    for name in names {
+        mut lo := -1
+        mut hi := -1
+        for i in 0..clip.keyframes.len {
+            if find_joint_pose(&clip.keyframes[i], name.clone()).is_some() {
+                if clip.keyframes[i].time <= t + 1.0e-6 {
+                    lo = i
+                }
+                if hi < 0 && clip.keyframes[i].time >= t - 1.0e-6 {
+                    hi = i
+                }
+            }
+        }
+        if lo < 0 && hi < 0 { continue }
+        if lo < 0 { lo = hi }
+        if hi < 0 { hi = lo }
+        span := clip.keyframes[hi].time - clip.keyframes[lo].time
+        alpha: f32 = if lo == hi || span <= 1.0e-6 { f32(0.0) } else { (t - clip.keyframes[lo].time) / span }
+
+        qa := match find_joint_pose(&clip.keyframes[lo], name.clone()) {
+            .Some(ji) => {
+                jp := &clip.keyframes[lo].joints[ji]
+                quat.from_euler(jp.rotation.x, jp.rotation.y, jp.rotation.z)
+            },
+            .None => quat.identity(),
+        }
+        qb := match find_joint_pose(&clip.keyframes[hi], name.clone()) {
+            .Some(ji) => {
+                jp := &clip.keyframes[hi].joints[ji]
+                quat.from_euler(jp.rotation.x, jp.rotation.y, jp.rotation.z)
+            },
+            .None => quat.identity(),
+        }
+        rot := quat.to_euler(quat.slerp(qa, qb, alpha))
+
+        ta := match find_joint_pose(&clip.keyframes[lo], name.clone()) {
+            .Some(ji) => {
+                jp := &clip.keyframes[lo].joints[ji]
+                if jp.has_translation { (true, jp.translation) } else { (false, core.vec3(0.0, 0.0, 0.0)) }
+            },
+            .None => (false, core.vec3(0.0, 0.0, 0.0)),
+        }
+        tb := match find_joint_pose(&clip.keyframes[hi], name.clone()) {
+            .Some(ji) => {
+                jp := &clip.keyframes[hi].joints[ji]
+                if jp.has_translation { (true, jp.translation) } else { (false, core.vec3(0.0, 0.0, 0.0)) }
+            },
+            .None => (false, core.vec3(0.0, 0.0, 0.0)),
+        }
+        has_tr := ta.0 || tb.0
+        tr := if has_tr {
+            core.add(core.scale(ta.1, 1.0 - alpha), core.scale(tb.1, alpha))
+        } else {
+            core.vec3(0.0, 0.0, 0.0)
+        }
+        out.push(JointPose {
+            joint: name,
+            rotation: rot,
+            has_translation: has_tr,
+            translation: tr,
+        })
+    }
+    out
+}
+
+pub fn joint_posed_tip(joints: &[]Joint, posed_worlds: &[]core.Mat4, idx: i32) -> core.Vec3 {
+    j := &joints[idx]
+    rest_w := rest_world_matrices(joints)
+    match invert_affine(&rest_w[idx]) {
+        .Ok(inv_rest) => {
+            local_tail := core.transform_point(&inv_rest, j.tail_pos)
+            core.transform_point(&posed_worlds[idx], local_tail)
+        },
+        .Err(_) => core.vec3(posed_worlds[idx].m[12], posed_worlds[idx].m[13], posed_worlds[idx].m[14]),
+    }
+}
+
+fn influence_matrix(palette: &[]core.Mat4, inf: &core.Influence) -> core.Mat4 {
+    mut m := core.Mat4 { m: [0.0; 16] }
+    for i in 0..4 {
+        w := inf.weights[i]
+        if w == 0.0 { continue }
+        ji := inf.joints[i]
+        if ji < 0 || ji >= palette.len { continue }
+        bone := &palette[ji]
+        if w == 1.0 { return bone.clone() }
+        for c in 0..4 {
+            for r in 0..3 {
+                m.m[4 * c + r] += w * bone.m[4 * c + r]
+            }
+        }
+    }
+    m.m[15] = 1.0
+    m
+}
+
+pub fn deform_point(p: core.Vec3, inf: &core.Influence, palette: &[]core.Mat4) -> core.Vec3 {
+    m := influence_matrix(palette, inf)
+    core.transform_point(&m, p)
+}
+
+// Deform a compiled mesh with Linear Blend Skinning into an expanded world-space gfx.Vertex stream.
+pub fn deform_compiled(compiled: &mesh.CompiledMesh, palette: &[]core.Mat4) -> []f32 {
+    vcount := compiled.positions.len / 3
+    if vcount == 0 || compiled.influences.len != vcount || palette.len == 0 {
+        return compiled.stream.clone()
+    }
+    mut def_pos: []f32 = []
+    mut def_norm: []f32 = []
+    mut def_tan: []f32 = []
+    def_pos.reserve(compiled.positions.len)
+    def_norm.reserve(compiled.normals.len)
+    def_tan.reserve(compiled.tangents.len)
+    has_tan := compiled.tangents.len == vcount * 4
+
+    for i in 0..vcount {
+        m := influence_matrix(palette, &compiled.influences[i])
+        a := core.vec3(m.m[0], m.m[1], m.m[2])
+        b := core.vec3(m.m[4], m.m[5], m.m[6])
+        c := core.vec3(m.m[8], m.m[9], m.m[10])
+        co_a := core.cross(b, c)
+        co_b := core.cross(c, a)
+        co_c := core.cross(a, b)
+        reflected := core.dot(a, co_a) < 0.0
+
+        p := core.transform_point(&m, core.vec3(compiled.positions[i * 3], compiled.positions[i * 3 + 1], compiled.positions[i * 3 + 2]))
+        def_pos.push(p.x); def_pos.push(p.y); def_pos.push(p.z)
+
+        mut n := core.add(core.scale(co_a, compiled.normals[i * 3]),
+            core.add(core.scale(co_b, compiled.normals[i * 3 + 1]), core.scale(co_c, compiled.normals[i * 3 + 2])))
+        if core.length(n) > 1.0e-12 { n = core.normalize(n) } else { n = core.vec3(0.0, 1.0, 0.0) }
+        if reflected { n = core.scale(n, -1.0) }
+        def_norm.push(n.x); def_norm.push(n.y); def_norm.push(n.z)
+
+        if has_tan {
+            mut t := core.add(core.scale(co_a, compiled.tangents[i * 4]),
+                core.add(core.scale(co_b, compiled.tangents[i * 4 + 1]), core.scale(co_c, compiled.tangents[i * 4 + 2])))
+            if core.length(t) > 1.0e-12 { t = core.normalize(t) } else { t = core.vec3(1.0, 0.0, 0.0) }
+            def_tan.push(t.x); def_tan.push(t.y); def_tan.push(t.z); def_tan.push(compiled.tangents[i * 4 + 3])
+        }
+    }
+
+    mut stream: []f32 = []
+    stream.reserve(compiled.indices.len * gfx.VERTEX_FLOATS)
+    for v in &compiled.indices {
+        mut vx := gfx.vertex(
+            def_pos[v * 3], def_pos[v * 3 + 1], def_pos[v * 3 + 2],
+            def_norm[v * 3], def_norm[v * 3 + 1], def_norm[v * 3 + 2],
+            compiled.uvs[v * 2], compiled.uvs[v * 2 + 1])
+        if has_tan {
+            vx.tx = def_tan[v * 4]
+            vx.ty = def_tan[v * 4 + 1]
+            vx.tz = def_tan[v * 4 + 2]
+            vx.tw = def_tan[v * 4 + 3]
+        }
+        gfx.push_vertex(&mut stream, vx)
+    }
+    stream
+}
+
+fn seg_distance(p: core.Vec3, a: core.Vec3, b: core.Vec3) -> f32 {
+    ab := core.sub(b, a)
+    len2 := core.dot(ab, ab)
+    if len2 <= 1.0e-10 { return core.length(core.sub(p, a)) }
+    mut t := core.dot(core.sub(p, a), ab) / len2
+    if t < 0.0 { t = 0.0 } else if t > 1.0 { t = 1.0 }
+    closest := core.add(a, core.scale(ab, t))
+    core.length(core.sub(p, closest))
+}
+
+fn ends_with(s: string, suffix: string) -> bool {
+    if s.len < suffix.len { return false }
+    sb := s.bytes()
+    xb := suffix.bytes()
+    off := sb.len - xb.len
+    for i in 0..xb.len {
+        if sb[off + i] != xb[i] { return false }
+    }
+    true
+}
+
+// -1 = right (-X), +1 = left (+X), 0 = center/unspecified
+fn joint_bilateral_side(j: &Joint) -> i32 {
+    if (ends_with(j.name.clone(), "_l") || ends_with(j.name.clone(), "_L") || ends_with(j.name.clone(), ".L")) &&
+    j.rest_pos.x > 0.015 && j.tail_pos.x > 0.015 {
+        return 1
+    }
+    if (ends_with(j.name.clone(), "_r") || ends_with(j.name.clone(), "_R") || ends_with(j.name.clone(), ".R")) &&
+    j.rest_pos.x < -0.015 && j.tail_pos.x < -0.015 {
+        return -1
+    }
+    0
+}
+
+struct SpatialKey {
+    bits: [i32; 3],
+    vert: i32,
+}
+
+fn by_spatial(a: &SpatialKey, b: &SpatialKey) -> Ordering {
+    for i in 0..3 {
+        if a.bits[i] < b.bits[i] { return .Less }
+        if a.bits[i] > b.bits[i] { return .Greater }
+    }
+    if a.vert < b.vert { return .Less }
+    if a.vert > b.vert { return .Greater }
+    .Equal
+}
+
+fn quantize_p(p: core.Vec3) -> [i32; 3] {
+    [i32((f64(p.x) * 1.0e4).round()), i32((f64(p.y) * 1.0e4).round()), i32((f64(p.z) * 1.0e4).round())]
+}
+
+fn same_spatial(a: &SpatialKey, b: &SpatialKey) -> bool {
+    a.bits[0] == b.bits[0] && a.bits[1] == b.bits[1] && a.bits[2] == b.bits[2]
+}
+
+fn insert_top4(inf: &mut core.Influence, ji: i32, w: f32) {
+    if w <= 0.0 { return }
+    // Replace matching joint or weakest slot.
+    for k in 0..4 {
+        if inf.weights[k] > 0.0 && inf.joints[k] == ji {
+            inf.weights[k] += w
+            return
+        }
+    }
+    mut min_k := 0
+    for k in 1..4 {
+        if inf.weights[k] < inf.weights[min_k] { min_k = k }
+    }
+    if w > inf.weights[min_k] {
+        inf.joints[min_k] = ji
+        inf.weights[min_k] = w
+    }
+}
+
+fn normalize_influence(inf: &mut core.Influence, fallback_joint: i32) {
+    mut sum: f32 = 0.0
+    for k in 0..4 {
+        if inf.weights[k] < 0.0 || !inf.weights[k].is_finite() { inf.weights[k] = 0.0 }
+        if inf.joints[k] < 0 { inf.joints[k] = 0; inf.weights[k] = 0.0 }
+        sum += inf.weights[k]
+    }
+    if sum <= 1.0e-12 {
+        inf.joints = [fallback_joint, 0, 0, 0]
+        inf.weights = [1.0, 0.0, 0.0, 0.0]
+        return
+    }
+    for k in 0..4 {
+        if inf.weights[k] == 0.0 { inf.joints[k] = 0 }
+        else { inf.weights[k] /= sum }
+    }
+}
+
+// Automatically compute smooth normalized 4-bone Linear Blend Skinning weights for a bind-world mesh.
+// Coincident vertices (such as UV chart seams) receive identical weights so seams never tear.
+pub fn auto_skin_mesh(
+    m: &mut mesh.PolyMesh,
+    joints: &[]Joint,
+    allowed_joints: &[]i32,
+    rigid_joint: Option<i32>,
+    falloff: f32,
+    smooth_iterations: i32,
+) -> Result<i32, string> {
+    if joints.len == 0 { return .Err("skeleton has no joints") }
+    if m.positions.len == 0 { return .Err("cannot skin an empty mesh") }
+    vcnt := m.positions.len
+
+    match rigid_joint {
+        .Some(ji) => {
+            if ji < 0 || ji >= joints.len { return .Err("rigidJoint out of range") }
+            mut out: []core.Influence = []
+            out.reserve(vcnt)
+            for _ in 0..vcnt {
+                out.push(core.Influence { joints: [ji, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] })
+            }
+            m.influences = move out
+            return .Ok(vcnt)
+        },
+        .None => {},
+    }
+
+    mut active: []i32 = []
+    if allowed_joints.len > 0 {
+        for ji in allowed_joints {
+            if ji < 0 || ji >= joints.len { return .Err("allowed joint index out of range") }
+            active.push(ji)
+        }
+    } else {
+        for ji in 0..joints.len { active.push(ji) }
+    }
+    if active.len == 0 { return .Err("no active joints selected for skinning") }
+
+    mut sides: []i32 = []
+    for ji in &active { sides.push(joint_bilateral_side(&joints[ji])) }
+
+    // Deduplicate spatial vertices so UV seams share exact skin weights & adjacency.
+    mut skeys: []SpatialKey = []
+    skeys.reserve(vcnt)
+    for v in 0..vcnt {
+        skeys.push(SpatialKey { bits: quantize_p(m.positions[v]), vert: v })
+    }
+    array.sort_by(&mut skeys, by_spatial)
+
+    mut v_to_s: []i32 = []
+    array.resize(&mut v_to_s, vcnt, 0)
+    mut s_pos: []core.Vec3 = []
+    for i in 0..skeys.len {
+        if i == 0 || !same_spatial(&skeys[i - 1], &skeys[i]) {
+            s_pos.push(m.positions[skeys[i].vert])
+        }
+        v_to_s[skeys[i].vert] = s_pos.len - 1
+    }
+    scnt := s_pos.len
+
+    scale_f := if falloff > 0.05 { falloff } else { 0.05 }
+    mut s_inf: []core.Influence = []
+    s_inf.reserve(scnt)
+
+    for si in 0..scnt {
+        p := s_pos[si]
+        mut inf := core.Influence { joints: [0; 4], weights: [0.0; 4] }
+        mut best_ji := active[0]
+        mut best_dist: f32 = 1.0e20
+
+        for k in 0..active.len {
+            ji := active[k]
+            j := &joints[ji]
+            mut d := seg_distance(p, j.rest_pos, j.tail_pos)
+            // Keep opposite-side bilateral limbs cleanly separated.
+            side := sides[k]
+            if side > 0 && p.x < -0.015 { d += (-0.015 - p.x) * 4.0 + j.radius * 3.0 }
+            if side < 0 && p.x > 0.015 { d += (p.x - 0.015) * 4.0 + j.radius * 3.0 }
+            if d < best_dist {
+                best_dist = d
+                best_ji = ji
+            }
+            eff_r := if j.radius * scale_f > 0.005 { j.radius * scale_f } else { f32(0.005) }
+            u := d / eff_r
+            // Smooth Gaussian falloff with clamped exponent.
+            exp_arg := if u * u > 36.0 { f32(36.0) } else { u * u }
+            w := f32(math.exp(-f64(exp_arg)))
+            insert_top4(&mut inf, ji, w)
+        }
+        normalize_influence(&mut inf, best_ji)
+        s_inf.push(move inf)
+    }
+
+    if smooth_iterations > 0 && active.len > 1 {
+        mut adj: [][]i32 = []
+        adj.reserve(scnt)
+        for _ in 0..scnt { adj.push([]) }
+        for f in &m.faces {
+            n := f.verts.len
+            for k in 0..n {
+                a := v_to_s[f.verts[k]]
+                b := v_to_s[f.verts[(k + 1) % n]]
+                if a == b { continue }
+                mut seen_a := false
+                for ex in &adj[a] { if ex == b { seen_a = true; break } }
+                if !seen_a { adj[a].push(b) }
+                mut seen_b := false
+                for ex in &adj[b] { if ex == a { seen_b = true; break } }
+                if !seen_b { adj[b].push(a) }
+            }
+        }
+
+        iters := if smooth_iterations > 12 { 12 } else { smooth_iterations }
+        for _ in 0..iters {
+            mut next_inf: []core.Influence = []
+            next_inf.reserve(scnt)
+            for si in 0..scnt {
+                if adj[si].len == 0 {
+                    next_inf.push(s_inf[si])
+                    continue
+                }
+                mut acc := core.Influence { joints: [0; 4], weights: [0.0; 4] }
+                for k in 0..4 {
+                    if s_inf[si].weights[k] > 0.0 {
+                        insert_top4(&mut acc, s_inf[si].joints[k], s_inf[si].weights[k] * 0.55)
+                    }
+                }
+                nb_w := f32(0.45) / f32(adj[si].len)
+                for nb in &adj[si] {
+                    for k in 0..4 {
+                        if s_inf[nb].weights[k] > 0.0 {
+                            insert_top4(&mut acc, s_inf[nb].joints[k], s_inf[nb].weights[k] * nb_w)
+                        }
+                    }
+                }
+                normalize_influence(&mut acc, s_inf[si].joints[0])
+                next_inf.push(move acc)
+            }
+            s_inf = move next_inf
+        }
+    }
+
+    mut out: []core.Influence = []
+    out.reserve(vcnt)
+    for v in 0..vcnt {
+        out.push(s_inf[v_to_s[v]])
+    }
+    m.influences = move out
+    .Ok(vcnt)
+}

@@ -1,14 +1,16 @@
-// glTF 2.0 binary (.glb) encoder and lossless editor importer with compact buffers and embedded PNG textures.
+// glTF 2.0 binary (.glb) encoder and lossless editor importer with compact buffers, skins, animations, and PNG textures.
 capability filesystem
 
 import .mesh as mesh
 import .model as model
+import .rig as rig
 import std.array as array
 import std.bytes as bytes
 import std.fs as fs
 import std.json as json
 import std.path as filepath
 import storm.assets.gltf as gltf
+import storm.assets.gltf.animations as gltf_anim
 import storm.assets.gltf.textures as gltf_tex
 import storm.math as core
 import storm.math.quat as quat
@@ -26,11 +28,32 @@ struct GlbPart {
     node_idx: i32,
     mesh_idx: i32,
     mat_idx: i32,
+    has_skin: bool,
     pos_acc: i32,
     norm_acc: i32,
     uv_acc: i32,
     tan_acc: i32,
+    joints_acc: i32,
+    weights_acc: i32,
     idx_acc: i32,
+}
+
+struct AnimSamplerSpec {
+    input_acc: i32,
+    output_acc: i32,
+    interpolation: string,
+}
+
+struct AnimChannelSpec {
+    sampler: i32,
+    target_node: i32,
+    path: string,
+}
+
+struct AnimSpec {
+    name: string,
+    samplers: []AnimSamplerSpec,
+    channels: []AnimChannelSpec,
 }
 
 struct ViewSpec {
@@ -44,7 +67,7 @@ struct AccSpec {
     component_type: i32,
     count: i32,
     kind: string,
-    has_minmax: bool,
+    minmax_count: i32,
     min_v: [f32; 3],
     max_v: [f32; 3],
 }
@@ -226,11 +249,12 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         for f in &compiled.positions { append_f32(&mut bin, f) }
         pos_view := views.len
         views.push(ViewSpec { byte_offset: pos_off, byte_length: bin.len - pos_off, target: 34962 })
-        pos_acc := accessors.len
+        acc := accessors.len
         accessors.push(AccSpec {
             view: pos_view, component_type: 5126, count: vcount, kind: "VEC3",
-            has_minmax: true, min_v: min_p, max_v: max_p,
+            minmax_count: 3, min_v: min_p, max_v: max_p,
         })
+        pos_acc := acc
 
         // NORMAL
         pad4_zero(&mut bin)
@@ -241,7 +265,7 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         norm_acc := accessors.len
         accessors.push(AccSpec {
             view: norm_view, component_type: 5126, count: vcount, kind: "VEC3",
-            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+            minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
         })
 
         // TEXCOORD_0
@@ -253,7 +277,7 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         uv_acc := accessors.len
         accessors.push(AccSpec {
             view: uv_view, component_type: 5126, count: vcount, kind: "VEC2",
-            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+            minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
         })
 
         // TANGENT only when a normal map is present (otherwise Storm derives MikkTSpace tangents on demand).
@@ -273,7 +297,42 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
             tan_acc = accessors.len
             accessors.push(AccSpec {
                 view: tan_view, component_type: 5126, count: vcount, kind: "VEC4",
-                has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+                minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
+            })
+        }
+
+        // JOINTS_0 & WEIGHTS_0 when the model has a skeleton and this part carries valid vertex weights.
+        has_skin := m.joints.len > 0 && compiled.influences.len == vcount
+        mut joints_acc := -1
+        mut weights_acc := -1
+        if has_skin {
+            pad4_zero(&mut bin)
+            j_off := bin.len
+            for inf in &compiled.influences {
+                for k in 0..4 {
+                    ji := if inf.joints[k] >= 0 && inf.joints[k] < m.joints.len { inf.joints[k] } else { 0 }
+                    append_u16(&mut bin, ji)
+                }
+            }
+            j_view := views.len
+            views.push(ViewSpec { byte_offset: j_off, byte_length: bin.len - j_off, target: 34962 })
+            joints_acc = accessors.len
+            accessors.push(AccSpec {
+                view: j_view, component_type: 5123, count: vcount, kind: "VEC4",
+                minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
+            })
+
+            pad4_zero(&mut bin)
+            w_off := bin.len
+            for inf in &compiled.influences {
+                for k in 0..4 { append_f32(&mut bin, inf.weights[k]) }
+            }
+            w_view := views.len
+            views.push(ViewSpec { byte_offset: w_off, byte_length: bin.len - w_off, target: 34962 })
+            weights_acc = accessors.len
+            accessors.push(AccSpec {
+                view: w_view, component_type: 5126, count: vcount, kind: "VEC4",
+                minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
             })
         }
 
@@ -292,7 +351,7 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         idx_acc := accessors.len
         accessors.push(AccSpec {
             view: idx_view, component_type: idx_comp, count: icount, kind: "SCALAR",
-            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+            minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
         })
 
         glb_parts.push(GlbPart {
@@ -300,16 +359,156 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
             node_idx: part_to_node[i],
             mesh_idx: glb_parts.len,
             mat_idx: mat_idx,
+            has_skin: has_skin,
             pos_acc: pos_acc,
             norm_acc: norm_acc,
             uv_acc: uv_acc,
             tan_acc: tan_acc,
+            joints_acc: joints_acc,
+            weights_acc: weights_acc,
             idx_acc: idx_acc,
         })
     }
 
     if glb_parts.len == 0 {
         return .Err("model has no visible geometry to export")
+    }
+
+    // Emit skeleton inverseBindMatrices and glTF animation samplers when joints are present.
+    mut any_skinned := false
+    for gp in &glb_parts {
+        if gp.has_skin { any_skinned = true; break }
+    }
+    emit_skin := m.joints.len > 0
+    joint_node_base := node_count
+    mut ibm_acc := -1
+    mut anim_specs: []AnimSpec = []
+    if emit_skin {
+        if any_skinned {
+            ibms := rig.inverse_bind_matrices(&m.joints)
+            pad4_zero(&mut bin)
+            ibm_off := bin.len
+            for ibm in &ibms {
+                for f in &ibm.m { append_f32(&mut bin, f) }
+            }
+            ibm_view := views.len
+            views.push(ViewSpec { byte_offset: ibm_off, byte_length: bin.len - ibm_off, target: 0 })
+            ibm_acc = accessors.len
+            accessors.push(AccSpec {
+                view: ibm_view, component_type: 5126, count: m.joints.len, kind: "MAT4",
+                minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
+            })
+        }
+
+        // Write animation clips as rotation (+ optional translation) tracks per targeted joint.
+        mut local_rest_pos: []core.Vec3 = []
+        for ji in 0..m.joints.len {
+            local_rest_pos.push(rig.local_rest_translation(&m.joints, ji))
+        }
+        for clip in &m.clips {
+            if clip.keyframes.len == 0 { continue }
+            mut targeted: []i32 = []
+            for kf in &clip.keyframes {
+                for jp in &kf.joints {
+                    match rig.find_joint(&m.joints, jp.joint.clone()) {
+                        .Some(ji) => {
+                            mut seen := false
+                            for ex in &targeted { if ex == ji { seen = true; break } }
+                            if !seen { targeted.push(ji) }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            if targeted.len == 0 { continue }
+
+            mut samplers: []AnimSamplerSpec = []
+            mut channels: []AnimChannelSpec = []
+            for ji in targeted {
+                j := &m.joints[ji]
+                q_rest := quat.from_euler(j.rest_rot.x, j.rest_rot.y, j.rest_rot.z)
+                mut times: []f32 = []
+                mut rots: []quat.Quat = []
+                mut trans: []core.Vec3 = []
+                mut has_any_tr := false
+                for kf in &clip.keyframes {
+                    mut found_jp := -1
+                    for k in 0..kf.joints.len {
+                        if kf.joints[k].joint == j.name { found_jp = k; break }
+                    }
+                    if found_jp >= 0 {
+                        jp := &kf.joints[found_jp]
+                        times.push(kf.time)
+                        q_delta := quat.from_euler(jp.rotation.x, jp.rotation.y, jp.rotation.z)
+                        rots.push(quat.normalize(quat.multiply(q_rest, q_delta)))
+                        if jp.has_translation { has_any_tr = true }
+                        tr := if jp.has_translation {
+                            core.add(local_rest_pos[ji], jp.translation)
+                        } else {
+                            local_rest_pos[ji]
+                        }
+                        trans.push(tr)
+                    } else if kf.time == 0.0 || times.len == 0 {
+                        times.push(kf.time)
+                        rots.push(quat.normalize(q_rest))
+                        trans.push(local_rest_pos[ji])
+                    }
+                }
+                if times.len == 0 { continue }
+
+                pad4_zero(&mut bin)
+                t_off := bin.len
+                for t in &times { append_f32(&mut bin, t) }
+                t_view := views.len
+                views.push(ViewSpec { byte_offset: t_off, byte_length: bin.len - t_off, target: 0 })
+                t_acc := accessors.len
+                t_min := times[0]
+                mut t_max := times[times.len - 1]
+                if clip.duration > t_max { t_max = clip.duration }
+                accessors.push(AccSpec {
+                    view: t_view, component_type: 5126, count: times.len, kind: "SCALAR",
+                    minmax_count: 1, min_v: [t_min, 0.0, 0.0], max_v: [t_max, 0.0, 0.0],
+                })
+
+                pad4_zero(&mut bin)
+                r_off := bin.len
+                for q in &rots {
+                    append_f32(&mut bin, q.x); append_f32(&mut bin, q.y); append_f32(&mut bin, q.z); append_f32(&mut bin, q.w)
+                }
+                r_view := views.len
+                views.push(ViewSpec { byte_offset: r_off, byte_length: bin.len - r_off, target: 0 })
+                r_acc := accessors.len
+                accessors.push(AccSpec {
+                    view: r_view, component_type: 5126, count: rots.len, kind: "VEC4",
+                    minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
+                })
+
+                rot_sampler := samplers.len
+                samplers.push(AnimSamplerSpec { input_acc: t_acc, output_acc: r_acc, interpolation: "LINEAR" })
+                channels.push(AnimChannelSpec { sampler: rot_sampler, target_node: joint_node_base + ji, path: "rotation" })
+
+                if has_any_tr {
+                    pad4_zero(&mut bin)
+                    tr_off := bin.len
+                    for tv in &trans {
+                        append_f32(&mut bin, tv.x); append_f32(&mut bin, tv.y); append_f32(&mut bin, tv.z)
+                    }
+                    tr_view := views.len
+                    views.push(ViewSpec { byte_offset: tr_off, byte_length: bin.len - tr_off, target: 0 })
+                    tr_acc := accessors.len
+                    accessors.push(AccSpec {
+                        view: tr_view, component_type: 5126, count: trans.len, kind: "VEC3",
+                        minmax_count: 0, min_v: [0.0; 3], max_v: [0.0; 3],
+                    })
+                    tr_sampler := samplers.len
+                    samplers.push(AnimSamplerSpec { input_acc: t_acc, output_acc: tr_acc, interpolation: "LINEAR" })
+                    channels.push(AnimChannelSpec { sampler: tr_sampler, target_node: joint_node_base + ji, path: "translation" })
+                }
+            }
+            if channels.len > 0 {
+                anim_specs.push(AnimSpec { name: clip.name.clone(), samplers: move samplers, channels: move channels })
+            }
+        }
     }
     pad4_zero(&mut bin)
 
@@ -331,6 +530,28 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         } else {
             root_nodes.push(nidx)
         }
+    }
+
+    mut joint_children: [][]i32 = []
+    mut skin_root_node := -1
+    if emit_skin {
+        for _ in 0..m.joints.len { joint_children.push([]) }
+        for ji in 0..m.joints.len {
+            p := &m.joints[ji].parent
+            if p.len > 0 {
+                match rig.find_joint(&m.joints, p.clone()) {
+                    .Some(pji) => { joint_children[pji].push(joint_node_base + ji) },
+                    .None => {
+                        if skin_root_node < 0 { skin_root_node = joint_node_base + ji }
+                        root_nodes.push(joint_node_base + ji)
+                    },
+                }
+            } else {
+                if skin_root_node < 0 { skin_root_node = joint_node_base + ji }
+                root_nodes.push(joint_node_base + ji)
+            }
+        }
+        if skin_root_node < 0 { skin_root_node = joint_node_base }
     }
 
     mut w := json.Writer::new()
@@ -369,10 +590,16 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         w.object()
         w.key("name"); w.string(part.name)
         mut mesh_id := -1
+        mut part_skinned := false
         for gp in &glb_parts {
-            if gp.part_idx == i { mesh_id = gp.mesh_idx; break }
+            if gp.part_idx == i {
+                mesh_id = gp.mesh_idx
+                part_skinned = gp.has_skin
+                break
+            }
         }
         if mesh_id >= 0 { w.key("mesh"); w.integer(i64(mesh_id)) }
+        if part_skinned && ibm_acc >= 0 { w.key("skin"); w.integer(0) }
         if node_children[nidx].len > 0 {
             w.key("children")
             w.array()
@@ -388,6 +615,26 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         w.key("scale")
         w.array(); w.decimal(f64(t.scale.x)); w.decimal(f64(t.scale.y)); w.decimal(f64(t.scale.z)); w.end()
         w.end()
+    }
+    if emit_skin {
+        for ji in 0..m.joints.len {
+            j := &m.joints[ji]
+            w.object()
+            w.key("name"); w.string(j.name)
+            if joint_children[ji].len > 0 {
+                w.key("children")
+                w.array()
+                for ch in &joint_children[ji] { w.integer(i64(ch)) }
+                w.end()
+            }
+            ltr := rig.local_rest_translation(&m.joints, ji)
+            w.key("translation")
+            w.array(); w.decimal(f64(ltr.x)); w.decimal(f64(ltr.y)); w.decimal(f64(ltr.z)); w.end()
+            jq := quat.normalize(quat.from_euler(j.rest_rot.x, j.rest_rot.y, j.rest_rot.z))
+            w.key("rotation")
+            w.array(); w.decimal(f64(jq.x)); w.decimal(f64(jq.y)); w.decimal(f64(jq.z)); w.decimal(f64(jq.w)); w.end()
+            w.end()
+        }
     }
     w.end()
 
@@ -406,6 +653,10 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         w.key("NORMAL"); w.integer(i64(gp.norm_acc))
         w.key("TEXCOORD_0"); w.integer(i64(gp.uv_acc))
         if gp.tan_acc >= 0 { w.key("TANGENT"); w.integer(i64(gp.tan_acc)) }
+        if gp.has_skin {
+            w.key("JOINTS_0"); w.integer(i64(gp.joints_acc))
+            w.key("WEIGHTS_0"); w.integer(i64(gp.weights_acc))
+        }
         w.end()
         w.key("indices"); w.integer(i64(gp.idx_acc))
         w.key("material"); w.integer(i64(gp.mat_idx))
@@ -414,6 +665,55 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         w.end()
     }
     w.end()
+
+    if emit_skin && ibm_acc >= 0 {
+        w.key("skins")
+        w.array()
+        w.object()
+        w.key("name"); w.string("Armature")
+        w.key("skeleton"); w.integer(i64(skin_root_node))
+        w.key("inverseBindMatrices"); w.integer(i64(ibm_acc))
+        w.key("joints")
+        w.array()
+        for ji in 0..m.joints.len { w.integer(i64(joint_node_base + ji)) }
+        w.end()
+        w.end()
+        w.end()
+    }
+
+    if anim_specs.len > 0 {
+        w.key("animations")
+        w.array()
+        for anim in &anim_specs {
+            w.object()
+            w.key("name"); w.string(anim.name)
+            w.key("samplers")
+            w.array()
+            for sp in &anim.samplers {
+                w.object()
+                w.key("input"); w.integer(i64(sp.input_acc))
+                w.key("interpolation"); w.string(sp.interpolation)
+                w.key("output"); w.integer(i64(sp.output_acc))
+                w.end()
+            }
+            w.end()
+            w.key("channels")
+            w.array()
+            for ch in &anim.channels {
+                w.object()
+                w.key("sampler"); w.integer(i64(ch.sampler))
+                w.key("target")
+                w.object()
+                w.key("node"); w.integer(i64(ch.target_node))
+                w.key("path"); w.string(ch.path)
+                w.end()
+                w.end()
+            }
+            w.end()
+            w.end()
+        }
+        w.end()
+    }
 
     if images.len > 0 {
         w.key("samplers")
@@ -526,7 +826,12 @@ pub fn encode_glb_with_stats(m: &model.Model) -> Result<([]u8, ExportStats), str
         w.key("componentType"); w.integer(i64(a.component_type))
         w.key("count"); w.integer(i64(a.count))
         w.key("type"); w.string(a.kind)
-        if a.has_minmax {
+        if a.minmax_count == 1 {
+            w.key("min")
+            w.array(); w.decimal(f64(a.min_v[0])); w.end()
+            w.key("max")
+            w.array(); w.decimal(f64(a.max_v[0])); w.end()
+        } else if a.minmax_count == 3 {
             w.key("min")
             w.array(); w.decimal(f64(a.min_v[0])); w.decimal(f64(a.min_v[1])); w.decimal(f64(a.min_v[2])); w.end()
             w.key("max")
@@ -604,9 +909,10 @@ fn quantize_coord(v: f32) -> i64 {
     i64((f64(v) * 1.0e5).round())
 }
 
-// Reconstruct an indexed triangle PolyMesh in O(N log N) from glTF primitive arrays.
-fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool) -> mesh.PolyMesh {
+// Reconstruct an indexed triangle PolyMesh in O(N log N) from glTF primitive arrays, preserving skin weights when present.
+fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool, raw_inf: &[]core.Influence) -> mesh.PolyMesh {
     has_uv := pm.uvs.len == pm.vertex_count * 2
+    has_inf := raw_inf.len == pm.vertex_count
     mut keys: []WeldKey = []
     keys.reserve(pm.vertex_count)
     for i in 0..pm.vertex_count {
@@ -627,6 +933,7 @@ fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool) -> mesh.PolyMesh
 
     mut positions: []core.Vec3 = []
     mut uvs: []core.Vec2 = []
+    mut influences: []core.Influence = []
     mut remap: []i32 = []
     array.resize(&mut remap, pm.vertex_count, 0)
     for i in 0..keys.len {
@@ -635,6 +942,9 @@ fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool) -> mesh.PolyMesh
             positions.push(core.vec3(pm.positions[orig * 3], pm.positions[orig * 3 + 1], pm.positions[orig * 3 + 2]))
             if has_uv {
                 uvs.push(core.vec2(pm.uvs[orig * 2], pm.uvs[orig * 2 + 1]))
+            }
+            if has_inf {
+                influences.push(raw_inf[orig])
             }
         }
         remap[keys[i].orig] = positions.len - 1
@@ -651,7 +961,42 @@ fn poly_from_gltf_mesh(pm: &gltf.Mesh, preserve_uv_seams: bool) -> mesh.PolyMesh
         }
         t += 3
     }
-    mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces }
+    mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces, influences: move influences }
+}
+
+fn read_primitive_influences(doc: &gltf.Document, j: &json.Doc, prim: i32, vertex_count: i32, joint_count: i32) -> []core.Influence {
+    if joint_count <= 0 || vertex_count <= 0 { return [] }
+    attrs := j.field(prim, "attributes")
+    ji_acc := i32(j.get_i64(attrs, "JOINTS_0").unwrap_or(-1))
+    wi_acc := i32(j.get_i64(attrs, "WEIGHTS_0").unwrap_or(-1))
+    if ji_acc < 0 || wi_acc < 0 { return [] }
+    jv := gltf.read_accessor_f32(doc, j, ji_acc, "VEC4")
+    wv := gltf.read_accessor_f32(doc, j, wi_acc, "VEC4")
+    if jv.len != vertex_count * 4 || wv.len != vertex_count * 4 { return [] }
+    mut out: []core.Influence = []
+    out.reserve(vertex_count)
+    for v in 0..vertex_count {
+        mut joints_v: [i32; 4] = [0; 4]
+        mut weights_v: [f32; 4] = [0.0; 4]
+        mut sum: f32 = 0.0
+        for k in 0..4 {
+            ji := i32(jv[v * 4 + k] + 0.5)
+            w := wv[v * 4 + k]
+            if ji >= 0 && ji < joint_count && w > 0.0 {
+                joints_v[k] = ji
+                weights_v[k] = w
+                sum += w
+            }
+        }
+        if sum > 1.0e-12 {
+            for k in 0..4 { weights_v[k] /= sum }
+        } else {
+            joints_v = [0, 0, 0, 0]
+            weights_v = [1.0, 0.0, 0.0, 0.0]
+        }
+        out.push(core.Influence { joints: joints_v, weights: weights_v })
+    }
+    out
 }
 
 fn read_tex_bytes(j: &json.Doc, imgs: &[]gltf_tex.Image, holder: i32, field: string) -> []u8 {
@@ -756,6 +1101,59 @@ fn unique_part_name(m: &model.Model, desired: string, fallback_idx: i32) -> stri
     base + "_" + suffix.str()
 }
 
+fn by_f32(a: &f32, b: &f32) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+fn track_has_key_at(t: &gltf_anim.Track, kt: f32) -> bool {
+    for tk in &t.times {
+        if (tk - kt).abs() <= 1.0e-4 { return true }
+    }
+    false
+}
+
+fn sample_track_quat(t: &gltf_anim.Track, kt: f32) -> quat.Quat {
+    if t.times.len == 0 { return quat.identity() }
+    if t.times.len == 1 || kt <= t.times[0] {
+        return quat.normalize(quat.make(t.values[0], t.values[1], t.values[2], t.values[3]))
+    }
+    last := t.times.len - 1
+    if kt >= t.times[last] {
+        return quat.normalize(quat.make(t.values[last * 4], t.values[last * 4 + 1], t.values[last * 4 + 2], t.values[last * 4 + 3]))
+    }
+    seg := t.segment(kt)
+    lo := if seg >= last { last - 1 } else { seg }
+    hi := lo + 1
+    qa := quat.make(t.values[lo * 4], t.values[lo * 4 + 1], t.values[lo * 4 + 2], t.values[lo * 4 + 3])
+    if t.interpolation == .Step { return quat.normalize(qa) }
+    qb := quat.make(t.values[hi * 4], t.values[hi * 4 + 1], t.values[hi * 4 + 2], t.values[hi * 4 + 3])
+    span := t.times[hi] - t.times[lo]
+    alpha: f32 = if span > 1.0e-6 { (kt - t.times[lo]) / span } else { f32(0.0) }
+    quat.slerp(qa, qb, alpha)
+}
+
+fn sample_track_vec3(t: &gltf_anim.Track, kt: f32) -> core.Vec3 {
+    if t.times.len == 0 { return core.vec3(0.0, 0.0, 0.0) }
+    if t.times.len == 1 || kt <= t.times[0] {
+        return core.vec3(t.values[0], t.values[1], t.values[2])
+    }
+    last := t.times.len - 1
+    if kt >= t.times[last] {
+        return core.vec3(t.values[last * 3], t.values[last * 3 + 1], t.values[last * 3 + 2])
+    }
+    seg := t.segment(kt)
+    lo := if seg >= last { last - 1 } else { seg }
+    hi := lo + 1
+    a := core.vec3(t.values[lo * 3], t.values[lo * 3 + 1], t.values[lo * 3 + 2])
+    if t.interpolation == .Step { return a }
+    b := core.vec3(t.values[hi * 3], t.values[hi * 3 + 1], t.values[hi * 3 + 2])
+    span := t.times[hi] - t.times[lo]
+    alpha: f32 = if span > 1.0e-6 { (kt - t.times[lo]) / span } else { f32(0.0) }
+    core.add(core.scale(a, 1.0 - alpha), core.scale(b, alpha))
+}
+
 pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Model, string> {
     doc := gltf.load_bytes(data)
     if !doc.ok { return .Err(doc.error) }
@@ -778,7 +1176,20 @@ pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Mode
         ncount := j.count(nodes)
         mut node_parent: []i32 = []
         mut node_names: []string = []
-        for _ in 0..ncount { node_parent.push(-1); node_names.push("") }
+        mut node_locals: []model.Transform = []
+        mut node_worlds: []core.Mat4 = []
+        mut node_world_done: []bool = []
+        mut is_joint_node: []bool = []
+        mut node_to_joint: []i32 = []
+        for ni in 0..ncount {
+            node_parent.push(-1)
+            node_names.push("")
+            node_locals.push(node_local_transform(&j, j.at(nodes, ni)))
+            node_worlds.push(core.identity())
+            node_world_done.push(false)
+            is_joint_node.push(false)
+            node_to_joint.push(-1)
+        }
         for ni in 0..ncount {
             ch := j.field(j.at(nodes, ni), "children")
             if ch >= 0 {
@@ -788,12 +1199,125 @@ pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Mode
                 }
             }
         }
+
+        // Evaluate node world matrices top-down for skin rest pose extraction.
+        mut rem_nodes := ncount
+        while rem_nodes > 0 {
+            mut progressed := false
+            for ni in 0..ncount {
+                if node_world_done[ni] { continue }
+                p := node_parent[ni]
+                if p < 0 || node_world_done[p] {
+                    pw := if p >= 0 { node_worlds[p].clone() } else { core.identity() }
+                    node_worlds[ni] = core.multiply(pw, node_locals[ni].local_matrix())
+                    node_world_done[ni] = true
+                    rem_nodes -= 1
+                    progressed = true
+                }
+            }
+            if !progressed {
+                for ni in 0..ncount {
+                    if !node_world_done[ni] {
+                        node_worlds[ni] = node_locals[ni].local_matrix()
+                        node_world_done[ni] = true
+                        rem_nodes -= 1
+                    }
+                }
+            }
+        }
+
+        // Import skin skeleton from skins[0] when present.
+        skins := j.field(j.root, "skins")
+        mut joint_nodes: []i32 = []
+        if skins >= 0 && j.kind(skins) == .Array && j.count(skins) > 0 {
+            skin0 := j.at(skins, 0)
+            jlist := j.field(skin0, "joints")
+            if jlist >= 0 && j.kind(jlist) == .Array {
+                for k in 0..j.count(jlist) {
+                    nid := i32(j.as_i64(j.at(jlist, k)).unwrap_or(-1))
+                    if nid >= 0 && nid < ncount && !is_joint_node[nid] {
+                        is_joint_node[nid] = true
+                        node_to_joint[nid] = joint_nodes.len
+                        joint_nodes.push(nid)
+                    }
+                }
+            }
+        }
+        if joint_nodes.len > 0 {
+            mut raw_jnames: []string = []
+            for k in 0..joint_nodes.len {
+                nid := joint_nodes[k]
+                raw_n := j.get_str(j.at(nodes, nid), "name").unwrap_or("Joint_" + k.str())
+                mut jn := if rig.valid_joint_name(raw_n.clone()) { raw_n.clone() } else { "Joint_" + k.str() }
+                // Ensure unique joint names without altering valid unique ones.
+                mut conflict := false
+                for ex in &raw_jnames { if ex == jn { conflict = true; break } }
+                if conflict { jn = jn + "_" + k.str() }
+                raw_jnames.push(move jn)
+            }
+            for k in 0..joint_nodes.len {
+                nid := joint_nodes[k]
+                pnid := node_parent[nid]
+                pj_name := if pnid >= 0 && node_to_joint[pnid] >= 0 {
+                    raw_jnames[node_to_joint[pnid]].clone()
+                } else {
+                    ""
+                }
+                w := &node_worlds[nid]
+                rp := core.vec3(w.m[12], w.m[13], w.m[14])
+                m.joints.push(rig.Joint {
+                    name: raw_jnames[k].clone(),
+                    parent: pj_name,
+                    rest_pos: rp,
+                    tail_pos: rp,
+                    rest_rot: node_locals[nid].rotation,
+                    radius: 0.06,
+                })
+            }
+            // Infer clean tail_pos from child joints or parent->joint direction.
+            for ji in 0..m.joints.len {
+                mut child_sum := core.vec3(0.0, 0.0, 0.0)
+                mut child_cnt := 0
+                for cj in 0..m.joints.len {
+                    if m.joints[cj].parent == m.joints[ji].name {
+                        child_sum = core.add(child_sum, m.joints[cj].rest_pos)
+                        child_cnt += 1
+                    }
+                }
+                if child_cnt > 0 {
+                    m.joints[ji].tail_pos = core.scale(child_sum, 1.0 / f32(child_cnt))
+                } else if m.joints[ji].parent.len > 0 {
+                    match rig.find_joint(&m.joints, m.joints[ji].parent.clone()) {
+                        .Some(pji) => {
+                            dir := core.sub(m.joints[ji].rest_pos, m.joints[pji].rest_pos)
+                            offset := if core.length(dir) > 1.0e-4 {
+                                core.scale(core.normalize(dir), 0.08)
+                            } else {
+                                core.vec3(0.0, 0.08, 0.0)
+                            }
+                            m.joints[ji].tail_pos = core.add(m.joints[ji].rest_pos, offset)
+                        },
+                        .None => {
+                            m.joints[ji].tail_pos = core.add(m.joints[ji].rest_pos, core.vec3(0.0, 0.08, 0.0))
+                        },
+                    }
+                } else {
+                    m.joints[ji].tail_pos = core.add(m.joints[ji].rest_pos, core.vec3(0.0, 0.08, 0.0))
+                }
+            }
+        }
+
         for ni in 0..ncount {
+            if is_joint_node[ni] { continue }
             raw_n := j.get_str(j.at(nodes, ni), "name").unwrap_or("Node_" + ni.str())
             node_names[ni] = unique_part_name(&m, raw_n, ni)
-            parent_name := if node_parent[ni] >= 0 { node_names[node_parent[ni]].clone() } else { "" }
+            parent_name := if node_parent[ni] >= 0 && !is_joint_node[node_parent[ni]] {
+                node_names[node_parent[ni]].clone()
+            } else {
+                ""
+            }
             node := j.at(nodes, ni)
-            tr := node_local_transform(&j, node)
+            tr := &node_locals[ni]
             mesh_idx := i32(j.get_i64(node, "mesh").unwrap_or(-1))
             if mesh_idx < 0 || mesh_idx >= j.count(meshes) {
                 ch := j.field(node, "children")
@@ -804,7 +1328,7 @@ pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Mode
                         visible: true,
                         shading: .Auto,
                         crease_angle: 45.0,
-                        transform: tr,
+                        transform: tr.clone(),
                         material: model.Material::default(),
                         mesh: mesh.PolyMesh::empty(),
                     })
@@ -820,21 +1344,95 @@ pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Mode
                 if !gm.ok { return .Err(gm.error) }
                 mat_idx := i32(j.get_i64(prim, "material").unwrap_or(-1))
                 mat := import_material_at(&j, &imgs, mat_idx)
-                pm := poly_from_gltf_mesh(&gm, mat.has_textures())
+                raw_inf := read_primitive_influences(&doc, &j, prim, gm.vertex_count, m.joints.len)
+                pm := poly_from_gltf_mesh(&gm, mat.has_textures(), &raw_inf)
                 pname := if p == 0 { node_names[ni].clone() } else { unique_part_name(&m, node_names[ni] + "_" + p.str(), m.parts.len) }
-                ptr := if p == 0 { tr.clone() } else { tr.clone() }
-                pparent := if p == 0 { parent_name.clone() } else { parent_name.clone() }
-                shading := if gm.normals.len > 0 { mesh.Shading.Auto } else { mesh.Shading.Flat }
+                shading := if gm.normals.len == 0 {
+                    mesh.Shading.Flat
+                } else if gm.vertex_count <= pm.positions.len + pm.positions.len / 5 {
+                    mesh.Shading.Smooth
+                } else {
+                    mesh.Shading.Auto
+                }
                 m.parts.push(model.Part {
                     name: pname,
-                    parent: pparent,
+                    parent: parent_name.clone(),
                     visible: true,
                     shading: shading,
                     crease_angle: 45.0,
-                    transform: ptr,
+                    transform: tr.clone(),
                     material: move mat,
                     mesh: move pm,
                 })
+            }
+        }
+
+        // Import glTF animation clips targeting skeleton joints.
+        if m.joints.len > 0 && j.field(j.root, "animations") >= 0 {
+            anims := gltf_anim.animations(&doc, &j)?
+            mut local_rest_pos: []core.Vec3 = []
+            for ji in 0..m.joints.len {
+                local_rest_pos.push(rig.local_rest_translation(&m.joints, ji))
+            }
+            for anim in &anims {
+                mut raw_times: []f32 = []
+                for t in &anim.tracks {
+                    if rig.find_joint(&m.joints, t.target.clone()).is_none() { continue }
+                    for kt in &t.times { raw_times.push(kt) }
+                }
+                if raw_times.len == 0 { continue }
+                array.sort_by(&mut raw_times, by_f32)
+                mut key_times: []f32 = []
+                for kt in raw_times {
+                    if key_times.len == 0 || (kt - key_times[key_times.len - 1]).abs() > 1.0e-4 {
+                        key_times.push(kt)
+                    }
+                }
+                mut kfs: []rig.PoseKeyframe = []
+                for kt in key_times {
+                    mut jposes: []rig.JointPose = []
+                    for ji in 0..m.joints.len {
+                        jn := m.joints[ji].name.clone()
+                        mut rot_track: i32 = -1
+                        mut tr_track: i32 = -1
+                        mut keyed_here := false
+                        for ti in 0..anim.tracks.len {
+                            if anim.tracks[ti].target != jn { continue }
+                            if anim.tracks[ti].path == .Rotation { rot_track = ti }
+                            if anim.tracks[ti].path == .Translation { tr_track = ti }
+                            if track_has_key_at(&anim.tracks[ti], kt) { keyed_here = true }
+                        }
+                        if !keyed_here { continue }
+                        mut rot_e := core.vec3(0.0, 0.0, 0.0)
+                        if rot_track >= 0 {
+                            q_key := sample_track_quat(&anim.tracks[rot_track], kt)
+                            q_rest := quat.from_euler(m.joints[ji].rest_rot.x, m.joints[ji].rest_rot.y, m.joints[ji].rest_rot.z)
+                            q_delta := quat.normalize(quat.multiply(rig.quat_conj(q_rest), q_key))
+                            rot_e = quat.to_euler(q_delta)
+                        }
+                        mut has_tr := false
+                        mut tr_delta := core.vec3(0.0, 0.0, 0.0)
+                        if tr_track >= 0 {
+                            has_tr = true
+                            tr_total := sample_track_vec3(&anim.tracks[tr_track], kt)
+                            tr_delta = core.sub(tr_total, local_rest_pos[ji])
+                        }
+                        jposes.push(rig.JointPose {
+                            joint: jn.clone(),
+                            rotation: rot_e,
+                            has_translation: has_tr,
+                            translation: tr_delta,
+                        })
+                    }
+                    if jposes.len > 0 {
+                        kfs.push(rig.PoseKeyframe { time: kt, joints: move jposes })
+                    }
+                }
+                if kfs.len > 0 {
+                    mut dur := anim.duration
+                    if dur <= 0.0 && key_times.len > 0 { dur = key_times[key_times.len - 1] }
+                    m.clips.push(rig.AnimationClip { name: anim.name.clone(), duration: dur, keyframes: move kfs })
+                }
             }
         }
         return .Ok(move m)
@@ -850,13 +1448,20 @@ pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Mode
             if !gm.ok { return .Err(gm.error) }
             mat_idx := i32(j.get_i64(prim, "material").unwrap_or(-1))
             mat := import_material_at(&j, &imgs, mat_idx)
-            pm := poly_from_gltf_mesh(&gm, mat.has_textures())
+            pm := poly_from_gltf_mesh(&gm, mat.has_textures(), &[])
             pname := unique_part_name(&m, if p == 0 { raw_m.clone() } else { raw_m + "_" + p.str() }, m.parts.len)
+            shading := if gm.normals.len == 0 {
+                mesh.Shading.Flat
+            } else if gm.vertex_count <= pm.positions.len + pm.positions.len / 5 {
+                mesh.Shading.Smooth
+            } else {
+                mesh.Shading.Auto
+            }
             m.parts.push(model.Part {
                 name: pname,
                 parent: "",
                 visible: true,
-                shading: if gm.normals.len > 0 { mesh.Shading.Auto } else { mesh.Shading.Flat },
+                shading: shading,
                 crease_angle: 45.0,
                 transform: model.Transform::identity(),
                 material: move mat,

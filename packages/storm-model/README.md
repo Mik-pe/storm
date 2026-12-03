@@ -3,10 +3,12 @@
 Agentanpassad 3D-modell- och mesh-editor för Storm, byggd utan direkta
 backend-beroenden. Redigerar glTF 2.0-filer (`.glb`) direkt med organiska
 SDF-volymer (Surface Nets), quadric mesh-förenkling (`model_simplify`),
-3D-texturmålning med normal- och AO-inbakning (`model_paint`), semantiska
-selektorer, atomära flerstegsbatchar (`model_batch`), ångring/omgörning,
-GPU-renderad förhandsvisning (`turnaround`) och kvantitativ referensjämförelse
-(`model_compare`).
+3D-texturmålning med normal- och AO-inbakning (`model_paint`), skelett-riggning
+(`model_set_skeleton`), automatisk skinning (`model_auto_skin`), posering och
+glTF-animationer (`model_pose`, `model_set_animation`), semantiska selektorer,
+atomära flerstegsbatchar (`model_batch`), ångring/omgörning, GPU-renderad
+förhandsvisning (`turnaround` med `pose` och `showSkeleton`) samt kvantitativ
+referensjämförelse (`model_compare`).
 
 ## Snabbstart
 
@@ -61,17 +63,30 @@ arbetar direkt mot `.glb`-filer:
    `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`,
    `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt` och
    `model_edit_topology`.
-4. **Kontrollera topologi och jämför iterativt mot referensbild**:
-   - `model_check` verifierar öppna kanter, icke-mångfalds-kanter och
-     degenererade ytor; `model_inspect` visar verklig filstorlek
-     (`estimatedGlbBytes`) och texturstatus.
-   - `model_compare` (eller `model_preview` med `compareMode: "diff"`) returnerar
-     både en 2×2-diagnosbild (Referens | Rendering | Silhuett-diff |
+4. **Rigga skelett, skinna och animera i bind-pose**:
+   - Skapa alltid artikulerade figurer i en ren anatomisk bind-pose (t.ex.
+     stående med fyra väl åtskilda ben) så att lemmar aldrig växer ihop.
+   - `model_set_skeleton` skapar ledhierarkin i världsrymden (`mirrorX: true`
+     speglar automatiskt vänster-/högerben `_l`/`_r`).
+   - `model_auto_skin` bakar delarnas vilotransformer och beräknar mjuka
+     normaliserade 4-bensvikter längs kapselavstånd (eller `rigidJoint` för
+     ögon/nos), och `model_set_animation` / `model_pose` lägger in riktiga
+     glTF 2.0-animationsklipp (`skins` + `animations` direkt i `.glb`).
+5. **Kontrollera topologi och jämför iterativt mot referensbild**:
+   - `model_check` verifierar öppna kanter, icke-mångfalds-kanter, degenererade
+     ytor och skelett-/skinninghälsa (`skeletonHealthy`, `skinnedParts`);
+     `model_inspect` visar verklig filstorlek (`estimatedGlbBytes`) och textur-
+     samt animationsstatus.
+   - `model_compare` (eller `model_preview` med `compareMode: "diff"`) stöder
+     `pose`, `poseTime` och `showSkeleton: true` för att inspektera både
+     bind-pose med röntgenskelett och poserade bildrutor mot en referensbild.
+     Returnerar både en 2×2-diagnosbild (Referens | Rendering | Silhuett-diff |
      Färg-/skuggfelkarta) och strukturerad JSON med `alignedIoU`, `rawIoU`,
      `colorScore`, kamera-/skalförslag och toppavvikelser i världskoordinater.
-5. **Spara direkt som `.glb`**: `model_load` och `model_save` läser och skriver
-   glTF 2.0 (`.glb`) direkt med noder, inbäddade PBR-texturer och förlustfritt
-   bevarad lokal geometri — redo för `--glb` och `editor_import_glb`.
+6. **Spara direkt som `.glb`**: `model_load` och `model_save` läser och skriver
+   glTF 2.0 (`.glb`) direkt med noder, inbäddade PBR-texturer, `skins`,
+   `animations` och bevarad lokal geometri — redo för `--glb` och
+   `editor_import_glb`.
 
 ## Verktygskatalog
 
@@ -81,4 +96,5 @@ arbetar direkt mot `.glb`-filer:
 | Dokument & I/O | `model_new`, `model_load`, `model_save`, `model_export_scene` |
 | Delar | `model_create_part`, `model_edit_part`, `model_delete_part`, `model_duplicate_part`, `model_merge_parts`, `model_recenter` |
 | Mesh & texturering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_simplify`, `model_paint`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt`, `model_edit_topology` |
+| Skelett & animation | `model_set_skeleton`, `model_auto_skin`, `model_pose`, `model_set_animation` |
 | Transaktion & historik | `model_batch`, `model_undo`, `model_redo` |
