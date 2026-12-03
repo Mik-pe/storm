@@ -10,7 +10,7 @@ eller stegas från en agent. Räven Vallmo och hennes glänta hör till spelet
 
 ## Kom igång
 
-Installera Dunder 1.0.0 eller senare. Första bygget behöver Git i
+Installera Dunder 1.2.0 eller senare. Första bygget behöver Git i
 `PATH` och nätåtkomst för de låsta källkodsberoendena.
 
 - **macOS** använder systemets Metal och AppKit. Editorns typsnitt är Arial.

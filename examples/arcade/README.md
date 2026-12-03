@@ -12,7 +12,7 @@ andra banan börjar. Välj en egen musikfil med `--game platformer --soundtrack 
 
 ## Snabbstart
 
-Installera Dunder 1.0.0 eller senare och Git. Det första bygget hämtar de
+Installera Dunder 1.2.0 eller senare och Git. Det första bygget hämtar de
 låsta beroendena. På macOS används Metal. För Linux behövs en Vulkan-drivrutin
 och SDL 2. Pulse Relay använder systemets OpenAL på Mac och `libopenal.so.1` på Linux.
 Ett synligt Linux-fönster behöver en aktiv Wayland-session.
