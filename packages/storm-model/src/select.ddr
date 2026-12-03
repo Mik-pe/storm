@@ -1,0 +1,273 @@
+// Semantic selectors for faces and vertices so agents can target geometry by orientation, tag, or bounds.
+import .mesh as mesh
+import std.json as json
+import storm.math as core
+
+pub struct Selector {
+    all: bool,
+    indices: Option<[]i32>,
+    tag: Option<string>,
+    facing: Option<core.Vec3>,
+    min_dot: f32,
+    box_min: Option<core.Vec3>,
+    box_max: Option<core.Vec3>,
+    axis: Option<string>,
+    axis_min: Option<f32>,
+    axis_max: Option<f32>,
+    invert: bool,
+}
+
+impl Selector {
+    pub fn all_faces() -> Self {
+        Self {
+            all: true, indices: .None, tag: .None, facing: .None, min_dot: 0.7,
+            box_min: .None, box_max: .None, axis: .None, axis_min: .None, axis_max: .None, invert: false,
+        }
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.all || self.indices.is_some() || self.tag.is_some() || self.facing.is_some() ||
+        self.box_min.is_some() || self.box_max.is_some() || self.axis.is_some()
+    }
+}
+
+fn axis_coord(p: core.Vec3, axis: string) -> Result<f32, string> {
+    if axis == "x" { return .Ok(p.x) }
+    if axis == "y" { return .Ok(p.y) }
+    if axis == "z" { return .Ok(p.z) }
+    .Err("axis must be x, y, or z")
+}
+
+fn in_box(p: core.Vec3, bmin: &Option<core.Vec3>, bmax: &Option<core.Vec3>) -> bool {
+    match bmin {
+        .Some(lo) => { if p.x < lo.x || p.y < lo.y || p.z < lo.z { return false } },
+        .None => {},
+    }
+    match bmax {
+        .Some(hi) => { if p.x > hi.x || p.y > hi.y || p.z > hi.z { return false } },
+        .None => {},
+    }
+    true
+}
+
+fn in_axis_range(p: core.Vec3, axis: &Option<string>, amin: Option<f32>, amax: Option<f32>) -> Result<bool, string> {
+    name := match axis {
+        .Some(a) => a.clone(),
+        .None => { return .Ok(true) },
+    }
+    val := axis_coord(p, name)?
+    match amin { .Some(lo) => { if val < lo { return .Ok(false) } }, .None => {} }
+    match amax { .Some(hi) => { if val > hi { return .Ok(false) } }, .None => {} }
+    .Ok(true)
+}
+
+fn contains_i32(list: &[]i32, value: i32) -> bool {
+    for item in list { if item == value { return true } }
+    false
+}
+
+pub fn select_faces(m: &mesh.PolyMesh, sel: &Selector) -> Result<[]i32, string> {
+    if !sel.has_filter() {
+        return .Err("selector must specify all, indices, tag, facing, box, or axis")
+    }
+    match &sel.indices {
+        .Some(list) => {
+            for idx in list {
+                if idx < 0 || idx >= m.faces.len {
+                    return .Err("face index " + idx.str() + " out of range (0.." + m.faces.len.str() + ")")
+                }
+            }
+        },
+        .None => {},
+    }
+    facing_dir := match sel.facing {
+        .Some(v) => {
+            if core.length(v) <= 1.0e-8 { return .Err("facing vector cannot be zero") }
+            .Some(core.normalize(v))
+        },
+        .None => Option < core.Vec3 > .None,
+    }
+
+    mut out: []i32 = []
+    for f in 0..m.faces.len {
+        mut ok := true
+        match &sel.indices {
+            .Some(list) => { if !contains_i32(list, f) { ok = false } },
+            .None => {},
+        }
+        if ok {
+            match &sel.tag {
+                .Some(t) => { if m.faces[f].tag != t { ok = false } },
+                .None => {},
+            }
+        }
+        if ok {
+            match facing_dir {
+                .Some(dir) => {
+                    fnorm := mesh.face_normal(m, f)
+                    if core.dot(fnorm, dir) < sel.min_dot { ok = false }
+                },
+                .None => {},
+            }
+        }
+        if ok && (sel.box_min.is_some() || sel.box_max.is_some() || sel.axis.is_some()) {
+            c := mesh.face_centroid(m, f)
+            if !in_box(c, &sel.box_min, &sel.box_max) { ok = false }
+            if ok && !in_axis_range(c, &sel.axis, sel.axis_min, sel.axis_max)? { ok = false }
+        }
+        if sel.invert { ok = !ok }
+        if ok { out.push(f) }
+    }
+    .Ok(out)
+}
+
+pub fn select_vertices(m: &mesh.PolyMesh, sel: &Selector) -> Result<[]i32, string> {
+    if !sel.has_filter() {
+        return .Err("selector must specify all, indices, tag, facing, box, or axis")
+    }
+    if sel.tag.is_some() || sel.facing.is_some() {
+        // Resolve matching faces first, then collect unique vertices and apply vertex bounds/invert if any.
+        mut face_sel := Selector {
+            all: sel.all,
+            indices: .None,
+            tag: sel.tag.clone(),
+            facing: sel.facing,
+            min_dot: sel.min_dot,
+            box_min: .None,
+            box_max: .None,
+            axis: .None,
+            axis_min: .None,
+            axis_max: .None,
+            invert: false,
+        }
+        faces := select_faces(m, &face_sel)?
+        mut mark: []bool = []
+        for _ in 0..m.positions.len { mark.push(false) }
+        for f in faces {
+            for v in &m.faces[f].verts {
+                if v >= 0 && v < m.positions.len { mark[v] = true }
+            }
+        }
+        mut out: []i32 = []
+        for v in 0..m.positions.len {
+            mut ok := mark[v]
+            if ok {
+                match &sel.indices {
+                    .Some(list) => { if !contains_i32(list, v) { ok = false } },
+                    .None => {},
+                }
+            }
+            if ok {
+                p := m.positions[v]
+                if !in_box(p, &sel.box_min, &sel.box_max) { ok = false }
+                if ok && !in_axis_range(p, &sel.axis, sel.axis_min, sel.axis_max)? { ok = false }
+            }
+            if sel.invert { ok = !ok }
+            if ok { out.push(v) }
+        }
+        return .Ok(out)
+    }
+
+    match &sel.indices {
+        .Some(list) => {
+            for idx in list {
+                if idx < 0 || idx >= m.positions.len {
+                    return .Err("vertex index " + idx.str() + " out of range (0.." + m.positions.len.str() + ")")
+                }
+            }
+        },
+        .None => {},
+    }
+
+    mut out: []i32 = []
+    for v in 0..m.positions.len {
+        mut ok := true
+        match &sel.indices {
+            .Some(list) => { if !contains_i32(list, v) { ok = false } },
+            .None => {},
+        }
+        if ok {
+            p := m.positions[v]
+            if !in_box(p, &sel.box_min, &sel.box_max) { ok = false }
+            if ok && !in_axis_range(p, &sel.axis, sel.axis_min, sel.axis_max)? { ok = false }
+        }
+        if sel.invert { ok = !ok }
+        if ok { out.push(v) }
+    }
+    .Ok(out)
+}
+
+fn parse_vec3(doc: &json.Doc, node: i32) -> Option<core.Vec3> {
+    if node < 0 || doc.kind(node) != .Array || doc.count(node) != 3 { return .None }
+    x := f32(doc.as_f64(doc.at(node, 0)).unwrap_or(0.0))
+    y := f32(doc.as_f64(doc.at(node, 1)).unwrap_or(0.0))
+    z := f32(doc.as_f64(doc.at(node, 2)).unwrap_or(0.0))
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() { return .None }
+    .Some(core.vec3(x, y, z))
+}
+
+fn parse_facing(doc: &json.Doc, node: i32) -> Result<Option<core.Vec3>, string> {
+    if node < 0 { return .Ok(.None) }
+    if doc.kind(node) == .String {
+        s := doc.as_str(node).unwrap_or_default()
+        return match s {
+            "top" => .Ok(.Some(core.vec3(0.0, 1.0, 0.0))),
+            "bottom" => .Ok(.Some(core.vec3(0.0, -1.0, 0.0))),
+            "left" => .Ok(.Some(core.vec3(-1.0, 0.0, 0.0))),
+            "right" => .Ok(.Some(core.vec3(1.0, 0.0, 0.0))),
+            "front" => .Ok(.Some(core.vec3(0.0, 0.0, 1.0))),
+            "back" => .Ok(.Some(core.vec3(0.0, 0.0, -1.0))),
+            _ => .Err("unknown facing preset '" + s + "'"),
+        }
+    }
+    match parse_vec3(doc, node) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Err("facing must be a 3-number vector or direction preset"),
+    }
+}
+
+pub fn parse_selector(doc: &json.Doc, node: i32) -> Result<Selector, string> {
+    if node < 0 { return .Err("selector object is required") }
+    mut indices: Option<[]i32> = .None
+    idx_node := doc.field(node, "indices")
+    if idx_node >= 0 {
+        mut list: []i32 = []
+        for entry in doc.children(idx_node) {
+            v := doc.as_i64(entry).unwrap_or(-1)
+            list.push(i32(v))
+        }
+        indices = .Some(move list)
+    }
+    facing := parse_facing(doc, doc.field(node, "facing"))?
+    min_dot := match doc.get_f64(node, "minDot") { .Some(v) => f32(v), .None => 0.7 }
+    box_node := doc.field(node, "box")
+    mut box_min: Option<core.Vec3> = .None
+    mut box_max: Option<core.Vec3> = .None
+    if box_node >= 0 {
+        box_min = parse_vec3(doc, doc.field(box_node, "min"))
+        box_max = parse_vec3(doc, doc.field(box_node, "max"))
+    }
+    mut axis: Option<string> = doc.get_str(node, "axis")
+    mut axis_min: Option<f32> = match doc.get_f64(node, "min") { .Some(v) => .Some(f32(v)), .None => .None }
+    mut axis_max: Option<f32> = match doc.get_f64(node, "max") { .Some(v) => .Some(f32(v)), .None => .None }
+    if axis.is_none() && (axis_min.is_some() || axis_max.is_some()) {
+        return .Err("min/max require axis in selector")
+    }
+    sel := Selector {
+        all: doc.get_bool(node, "all").unwrap_or(false),
+        indices: move indices,
+        tag: doc.get_str(node, "tag"),
+        facing: facing,
+        min_dot: min_dot,
+        box_min: box_min,
+        box_max: box_max,
+        axis: move axis,
+        axis_min: axis_min,
+        axis_max: axis_max,
+        invert: doc.get_bool(node, "invert").unwrap_or(false),
+    }
+    if !sel.has_filter() {
+        return .Err("selector must specify at least one filter (all, indices, tag, facing, box, or axis)")
+    }
+    .Ok(move sel)
+}

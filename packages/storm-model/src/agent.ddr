@@ -1,0 +1,869 @@
+// MCP server and CLI adapter for the Storm 3D model and mesh editor.
+capability filesystem, stdio
+
+import .document as document
+import .glb as glb
+import .mesh as mesh
+import .model as model
+import .ops as ops
+import .preview as preview
+import .primitives as primitives
+import .select as select
+import .session as session
+import mcp as protocol
+import mcp.schema as schema
+import std.json as json
+import storm.math as core
+import storm.scene as scene
+import storm.scene.file as scene_file
+import std.text as text
+import sys
+
+const VECTOR3_SCHEMA: string = r#"""{"type":"array","items":{"type":"number","minimum":-100000,"maximum":100000},"minItems":3,"maxItems":3}"""#
+const SCALE3_SCHEMA: string = r#"""{"type":"array","items":{"type":"number","minimum":0.0001,"maximum":10000},"minItems":3,"maxItems":3}"""#
+const CHANNEL_SCHEMA: string = r#"""{"type":"number","minimum":0,"maximum":1}"""#
+const MATERIAL_SCHEMA: string = r#"""{"type":"object","properties":{"red":CHANNEL,"green":CHANNEL,"blue":CHANNEL,"opacity":CHANNEL,"metallic":CHANNEL,"roughness":CHANNEL,"emission":{"type":"number","minimum":0,"maximum":16}},"additionalProperties":false}"""#
+const SELECTOR_SCHEMA: string = r#"""{"type":"object","properties":{"all":{"type":"boolean"},"indices":{"type":"array","items":{"type":"integer","minimum":0}},"tag":{"type":"string"},"facing":{"oneOf":[VECTOR3,{"type":"string","enum":["top","bottom","left","right","front","back"]}]},"minDot":{"type":"number","minimum":-1,"maximum":1},"box":{"type":"object","properties":{"min":VECTOR3,"max":VECTOR3},"additionalProperties":false},"axis":{"type":"string","enum":["x","y","z"]},"min":{"type":"number"},"max":{"type":"number"},"invert":{"type":"boolean"}},"additionalProperties":false}"""#
+
+const TOOLS_RAW: string = r#"""
+{"tools":[
+  {"name":"model_inspect","description":"Inspect the active 3D model: name, part hierarchy, transforms, PBR materials, shading, bounds, vertex/face/triangle counts, and mesh health.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_query_mesh","description":"Query faces or vertices of a part using a semantic selector, or inspect face tags, normals, and centroids.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"target":{"type":"string","enum":["faces","vertices"]},"select":SELECTOR,"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["part"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_check","description":"Run geometry diagnostics on one part or the entire model: boundary edges, non-manifold edges, degenerate faces, and bounding boxes.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_preview","description":"Render a studio-lit PNG preview of the model. Defaults to a 2x2 turnaround sheet (front, right, back, 3/4) with XYZ axes (+X red, +Y green, +Z blue). Optionally highlight a part or face selector, or save the PNG to disk.","inputSchema":{"type":"object","properties":{"view":{"type":"string","enum":["turnaround","three_quarter","front","back","left","right","top","bottom","custom"]},"yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":1.55},"distance":{"type":"number","exclusiveMinimum":0},"target":VECTOR3,"width":{"type":"integer","minimum":128,"maximum":1600},"height":{"type":"integer","minimum":128,"maximum":1600},"ground":{"type":"boolean"},"axes":{"type":"boolean"},"highlightPart":{"type":"string","minLength":1},"highlightFaces":SELECTOR,"savePath":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_new","description":"Start a fresh empty 3D model in the current session.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}},
+  {"name":"model_load","description":"Load an editable .stormmodel.json document from disk, replacing the current session model.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"model_save","description":"Save the editable model (with quads, n-gons, and face tags intact) to a .stormmodel.json file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}},
+  {"name":"model_import_glb","description":"Import an existing .glb/.gltf model into editable parts with welded vertices.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"model_export_glb","description":"Compile normals/tangents/triangulation and export the model to a game-ready .glb file compatible with Storm Studio and Godot/Blender.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}},
+  {"name":"model_export_scene","description":"Export the model directly as a Storm .storm.json scene file.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}},
+  {"name":"model_create_part","description":"Create a named part with a clean quad/poly primitive (box, sphere, icosphere, cylinder, cone, torus, capsule, plane, lathe, extrude_profile, tube, custom, or empty) and optional transform/material.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":128},"parent":{"type":"string","minLength":1},"position":VECTOR3,"rotation":VECTOR3,"scale":SCALE3,"shading":{"type":"string","enum":["flat","smooth","auto"]},"creaseAngle":{"type":"number","minimum":0,"maximum":180},"material":MATERIAL,"primitive":{"type":"object","properties":{"type":{"type":"string","enum":["box","sphere","icosphere","cylinder","cone","torus","capsule","plane","lathe","extrude_profile","tube","custom","empty"]},"size":VECTOR3,"segments":{"oneOf":[{"type":"integer","minimum":1,"maximum":128},{"type":"array","items":{"type":"integer","minimum":1,"maximum":64},"minItems":3,"maxItems":3}]},"rings":{"type":"integer","minimum":1,"maximum":128},"subdivisions":{"type":"integer","minimum":0,"maximum":4},"radius":{"type":"number","exclusiveMinimum":0},"radiusBottom":{"type":"number","minimum":0},"radiusTop":{"type":"number","minimum":0},"majorRadius":{"type":"number","exclusiveMinimum":0},"minorRadius":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0},"width":{"type":"number","exclusiveMinimum":0},"depth":{"type":"number","exclusiveMinimum":0},"segmentsX":{"type":"integer","minimum":1,"maximum":128},"segmentsZ":{"type":"integer","minimum":1,"maximum":128},"openEnded":{"type":"boolean"},"capBottom":{"type":"boolean"},"capTop":{"type":"boolean"},"capStart":{"type":"boolean"},"capEnd":{"type":"boolean"},"closed":{"type":"boolean"},"axis":{"type":"string","enum":["x","y","z"]},"bevel":{"type":"number","minimum":0},"points":{"type":"array","minItems":2,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":4}},"positions":{"type":"array","items":VECTOR3},"faces":{"type":"array","items":{"type":"array","minItems":3,"items":{"type":"integer","minimum":0}}},"uvs":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"tags":{"type":"array","items":{"type":"string"}}},"required":["type"],"additionalProperties":false}},"required":["name","primitive"],"additionalProperties":false}},
+  {"name":"model_edit_part","description":"Patch a part's name, parent, visibility, shading, creaseAngle, local transform, or PBR material.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"name":{"type":"string","minLength":1,"maxLength":128},"parent":{"oneOf":[{"type":"string"},{"type":"null"}]},"visible":{"type":"boolean"},"shading":{"type":"string","enum":["flat","smooth","auto"]},"creaseAngle":{"type":"number","minimum":0,"maximum":180},"position":VECTOR3,"rotation":VECTOR3,"scale":SCALE3,"material":MATERIAL},"required":["part"],"additionalProperties":false}},
+  {"name":"model_delete_part","description":"Delete a named part (its children become root parts preserving names).","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1}},"required":["part"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"model_duplicate_part","description":"Duplicate an existing part under a new name.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"newName":{"type":"string","minLength":1,"maxLength":128},"position":VECTOR3,"rotation":VECTOR3,"scale":SCALE3},"required":["part","newName"],"additionalProperties":false}},
+  {"name":"model_merge_parts","description":"Bake world transforms and merge multiple parts into one combined part.","inputSchema":{"type":"object","properties":{"parts":{"type":"array","minItems":2,"items":{"type":"string","minLength":1}},"targetName":{"type":"string","minLength":1,"maxLength":128}},"required":["parts","targetName"],"additionalProperties":false}},
+  {"name":"model_recenter","description":"Center the whole model on X=0, Z=0 with its bottom resting at Y=0, optionally scaling uniformly to targetHeight.","inputSchema":{"type":"object","properties":{"targetHeight":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false}},
+  {"name":"model_extrude","description":"Extrude selected faces along their normal (distance) or an explicit offset vector, with optional cap scaling and tagging for subsequent edits.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"select":SELECTOR,"distance":{"type":"number"},"offset":VECTOR3,"scale":{"type":"number","exclusiveMinimum":0},"individual":{"type":"boolean"},"tag":{"type":"string"},"sideTag":{"type":"string"}},"required":["part","select"],"additionalProperties":false}},
+  {"name":"model_inset","description":"Inset selected faces toward their centroids with optional depth offset and tagging.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"select":SELECTOR,"amount":{"type":"number","exclusiveMinimum":0,"maximum":0.99},"depth":{"type":"number"},"tag":{"type":"string"},"borderTag":{"type":"string"}},"required":["part","select","amount"],"additionalProperties":false}},
+  {"name":"model_bevel","description":"Chamfer/bevel selected faces by width and optional depth.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"select":SELECTOR,"width":{"type":"number","exclusiveMinimum":0},"depth":{"type":"number"},"tag":{"type":"string"}},"required":["part","select","width"],"additionalProperties":false}},
+  {"name":"model_subdivide","description":"Subdivide a part mesh using Catmull-Clark smooth subdivision or simple quad subdivision (1..3 iterations).","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"mode":{"type":"string","enum":["catmull_clark","simple"]},"iterations":{"type":"integer","minimum":1,"maximum":3}},"required":["part"],"additionalProperties":false}},
+  {"name":"model_transform_mesh","description":"Translate, rotate, or scale selected vertices around an optional pivot with optional smooth proportional falloff radius.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"select":SELECTOR,"translate":VECTOR3,"rotate":VECTOR3,"scale":SCALE3,"pivot":VECTOR3,"falloff":{"type":"number","minimum":0}},"required":["part","select"],"additionalProperties":false}},
+  {"name":"model_deform","description":"Deform selected vertices (or whole mesh) using taper, twist, bend, bulge, smooth, or noise.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"select":SELECTOR,"kind":{"type":"string","enum":["taper","twist","bend","bulge","smooth","noise"]},"axis":{"type":"string","enum":["x","y","z"]},"bendAxis":{"type":"string","enum":["x","y","z"]},"factorMin":{"type":"number"},"factorMax":{"type":"number"},"angle":{"type":"number"},"amount":{"type":"number"},"iterations":{"type":"integer","minimum":1,"maximum":20},"frequency":{"type":"number","exclusiveMinimum":0},"seed":{"type":"integer","minimum":0}},"required":["part","kind"],"additionalProperties":false}},
+  {"name":"model_mirror","description":"Mirror a part mesh across X=0, Y=0, or Z=0, reversing mirrored winding and optionally welding seam vertices.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"axis":{"type":"string","enum":["x","y","z"]},"merge":{"type":"boolean"},"weldEpsilon":{"type":"number","minimum":0}},"required":["part","axis"],"additionalProperties":false}},
+  {"name":"model_edit_topology","description":"Modify face tags, flip normals, delete faces, weld vertices, recompute UVs, or separate selected faces into a new part.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"action":{"type":"string","enum":["tag_faces","flip_normals","delete_faces","weld_vertices","recompute_uvs","separate_faces"]},"select":SELECTOR,"tag":{"type":"string"},"newName":{"type":"string","minLength":1,"maxLength":128},"pruneUnused":{"type":"boolean"},"epsilon":{"type":"number","minimum":0},"projection":{"type":"string","enum":["box","planar_y","planar_z","cylindrical","spherical","clear"]},"scale":{"type":"number","exclusiveMinimum":0}},"required":["part","action"],"additionalProperties":false}},
+  {"name":"model_batch","description":"Execute multiple model creation and mesh editing operations atomically in one turn as a single undoable transaction. Rolls back completely if any step fails.","inputSchema":{"type":"object","properties":{"operations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"tool":{"type":"string","minLength":1},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}}},"required":["operations"],"additionalProperties":false}},
+  {"name":"model_undo","description":"Undo the latest model change or batch.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+  {"name":"model_redo","description":"Redo the last undone model change or batch.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
+]}
+"""#
+
+const INSTRUCTIONS: string = "Build and edit 3D polygon models by parts. Use model_batch to run multiple create/extrude/inset/bevel/subdivide/deform/mirror steps atomically as one undo step, or issue multi-tool calls. Use semantic selectors (facing, tag, box, axis, all) and tag newly created faces for chained edits. Visually verify with model_preview (defaults to a 2x2 turnaround sheet with +X red, +Y green, +Z blue axes). Export game assets with model_export_glb and save editable models with model_save."
+
+pub fn catalog() -> string {
+    with_sel := text.replace(TOOLS_RAW, "SELECTOR", SELECTOR_SCHEMA)
+    with_mat := text.replace(with_sel, "MATERIAL", MATERIAL_SCHEMA)
+    with_scale := text.replace(with_mat, "SCALE3", SCALE3_SCHEMA)
+    with_vec := text.replace(with_scale, "VECTOR3", VECTOR3_SCHEMA)
+    text.replace(with_vec, "CHANNEL", CHANNEL_SCHEMA)
+}
+
+fn shading_name(s: mesh.Shading) -> string {
+    match s { .Flat => "flat", .Smooth => "smooth", .Auto => "auto" }
+}
+
+fn parse_shading(s: string) -> Result<mesh.Shading, string> {
+    match s {
+        "flat" => .Ok(.Flat),
+        "smooth" => .Ok(.Smooth),
+        "auto" => .Ok(.Auto),
+        _ => .Err("shading must be flat, smooth, or auto"),
+    }
+}
+
+fn vec3_field(doc: &json.Doc, node: i32, key: string) -> Option<core.Vec3> {
+    arr := doc.field(node, key)
+    if arr < 0 { return .None }
+    x := f32(doc.as_f64(doc.at(arr, 0)).unwrap_or(0.0))
+    y := f32(doc.as_f64(doc.at(arr, 1)).unwrap_or(0.0))
+    z := f32(doc.as_f64(doc.at(arr, 2)).unwrap_or(0.0))
+    .Some(core.vec3(x, y, z))
+}
+
+fn patch_material(mat: &mut model.Material, doc: &json.Doc, node: i32) -> Result<(), string> {
+    if node < 0 { return .Ok(()) }
+    match doc.get_f64(node, "red") { .Some(v) => { mat.red = f32(v) }, .None => {} }
+    match doc.get_f64(node, "green") { .Some(v) => { mat.green = f32(v) }, .None => {} }
+    match doc.get_f64(node, "blue") { .Some(v) => { mat.blue = f32(v) }, .None => {} }
+    match doc.get_f64(node, "opacity") { .Some(v) => { mat.opacity = f32(v) }, .None => {} }
+    match doc.get_f64(node, "metallic") { .Some(v) => { mat.metallic = f32(v) }, .None => {} }
+    match doc.get_f64(node, "roughness") { .Some(v) => { mat.roughness = f32(v) }, .None => {} }
+    match doc.get_f64(node, "emission") { .Some(v) => { mat.emission = f32(v) }, .None => {} }
+    for v in [mat.red, mat.green, mat.blue, mat.opacity, mat.metallic, mat.roughness] {
+        if !v.is_finite() || v < 0.0 || v > 1.0 { return .Err("material value out of [0, 1]") }
+    }
+    if !mat.emission.is_finite() || mat.emission < 0.0 || mat.emission > 16.0 {
+        return .Err("material emission out of range")
+    }
+    .Ok(())
+}
+
+fn write_vec3(w: &mut json.Writer, key: string, v: core.Vec3) {
+    w.key(key)
+    w.array(); w.decimal(f64(v.x)); w.decimal(f64(v.y)); w.decimal(f64(v.z)); w.end()
+}
+
+fn write_bounds(w: &mut json.Writer, key: string, b: &mesh.Bounds) {
+    w.key(key)
+    if b.empty { w.null(); return }
+    w.object()
+    write_vec3(&mut w, "min", b.min)
+    write_vec3(&mut w, "max", b.max)
+    write_vec3(&mut w, "center", b.center())
+    write_vec3(&mut w, "size", b.size())
+    w.end()
+}
+
+fn inspect_json(s: &session.Session) -> Result<string, string> {
+    m := &s.model
+    mut w := json.Writer::new()
+    w.object()
+    w.key("name"); w.string(m.name)
+    w.key("revision"); w.integer(s.revision)
+    w.key("canUndo"); w.boolean(s.can_undo())
+    w.key("canRedo"); w.boolean(s.can_redo())
+    w.key("partCount"); w.integer(i64(m.parts.len))
+    wb := m.world_bounds()
+    write_bounds(&mut w, "worldBounds", &wb)
+
+    mut total_verts := 0
+    mut total_faces := 0
+    mut total_tris := 0
+    w.key("parts")
+    w.array()
+    for i in 0..m.parts.len {
+        part := &m.parts[i]
+        diag := mesh.diagnose(&part.mesh)
+        total_verts += diag.vertex_count
+        total_faces += diag.face_count
+        total_tris += diag.triangle_count
+        w.object()
+        w.key("name"); w.string(part.name)
+        w.key("parent")
+        if part.parent.len > 0 { w.string(part.parent) } else { w.null() }
+        w.key("visible"); w.boolean(part.visible)
+        w.key("shading"); w.string(shading_name(part.shading))
+        w.key("creaseAngle"); w.decimal(f64(part.crease_angle))
+        write_vec3(&mut w, "position", part.transform.position)
+        write_vec3(&mut w, "rotation", part.transform.rotation)
+        write_vec3(&mut w, "scale", part.transform.scale)
+        w.key("material")
+        w.object()
+        w.key("red"); w.decimal(f64(part.material.red))
+        w.key("green"); w.decimal(f64(part.material.green))
+        w.key("blue"); w.decimal(f64(part.material.blue))
+        w.key("opacity"); w.decimal(f64(part.material.opacity))
+        w.key("metallic"); w.decimal(f64(part.material.metallic))
+        w.key("roughness"); w.decimal(f64(part.material.roughness))
+        w.key("emission"); w.decimal(f64(part.material.emission))
+        w.end()
+        w.key("vertices"); w.integer(i64(diag.vertex_count))
+        w.key("faces"); w.integer(i64(diag.face_count))
+        w.key("triangles"); w.integer(i64(diag.triangle_count))
+        w.key("boundaryEdges"); w.integer(i64(diag.boundary_edges))
+        w.key("nonManifoldEdges"); w.integer(i64(diag.non_manifold_edges))
+        w.key("degenerateFaces"); w.integer(i64(diag.degenerate_faces))
+        write_bounds(&mut w, "localBounds", &diag.bounds)
+        pb := m.part_world_bounds(i)
+        write_bounds(&mut w, "worldBounds", &pb)
+        w.end()
+    }
+    w.end()
+    w.key("totalVertices"); w.integer(i64(total_verts))
+    w.key("totalFaces"); w.integer(i64(total_faces))
+    w.key("totalTriangles"); w.integer(i64(total_tris))
+    w.end()
+    match w.finish() { .Ok(out) => .Ok(out), .Err(_) => .Err("failed to encode inspect JSON") }
+}
+
+fn check_json(m: &model.Model, part_filter: Option<string>) -> Result<string, string> {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("parts")
+    w.array()
+    mut found_any := false
+    mut clean := true
+    for part in &m.parts {
+        match &part_filter {
+            .Some(name) => { if part.name != name { continue } },
+            .None => {},
+        }
+        found_any = true
+        diag := mesh.diagnose(&part.mesh)
+        if diag.non_manifold_edges > 0 || diag.degenerate_faces > 0 { clean = false }
+        w.object()
+        w.key("part"); w.string(part.name)
+        w.key("vertices"); w.integer(i64(diag.vertex_count))
+        w.key("faces"); w.integer(i64(diag.face_count))
+        w.key("triangles"); w.integer(i64(diag.triangle_count))
+        w.key("boundaryEdges"); w.integer(i64(diag.boundary_edges))
+        w.key("nonManifoldEdges"); w.integer(i64(diag.non_manifold_edges))
+        w.key("degenerateFaces"); w.integer(i64(diag.degenerate_faces))
+        w.key("watertight"); w.boolean(diag.boundary_edges == 0 && diag.non_manifold_edges == 0 && diag.face_count > 0)
+        write_bounds(&mut w, "localBounds", &diag.bounds)
+        w.end()
+    }
+    w.end()
+    match &part_filter {
+        .Some(name) => { if !found_any { return .Err("part '" + name + "' not found") } },
+        .None => {},
+    }
+    w.key("healthy"); w.boolean(clean)
+    w.end()
+    match w.finish() { .Ok(out) => .Ok(out), .Err(_) => .Err("failed to encode check JSON") }
+}
+
+fn query_mesh_json(m: &model.Model, doc: &json.Doc, args: i32) -> Result<string, string> {
+    part_name := doc.get_str(args, "part").unwrap()
+    idx := match m.find_part(part_name.clone()) {
+        .Some(i) => i,
+        .None => { return .Err("part '" + part_name + "' not found") },
+    }
+    pm := &m.parts[idx].mesh
+    target := doc.get_str(args, "target").unwrap_or("faces")
+    limit := i32(doc.get_i64(args, "limit").unwrap_or(64))
+    sel := if doc.field(args, "select") >= 0 {
+        select.parse_selector(doc, doc.field(args, "select"))?
+    } else {
+        select.Selector::all_faces()
+    }
+
+    mut w := json.Writer::new()
+    w.object()
+    w.key("part"); w.string(part_name)
+    w.key("target"); w.string(target)
+    if target == "vertices" {
+        verts := select.select_vertices(pm, &sel)?
+        w.key("count"); w.integer(i64(verts.len))
+        w.key("items")
+        w.array()
+        shown := if verts.len < limit { verts.len } else { limit }
+        for i in 0..shown {
+            v := verts[i]
+            w.object()
+            w.key("index"); w.integer(i64(v))
+            write_vec3(&mut w, "position", pm.positions[v])
+            w.end()
+        }
+        w.end()
+        w.key("truncated"); w.boolean(verts.len > shown)
+    } else {
+        faces := select.select_faces(pm, &sel)?
+        w.key("count"); w.integer(i64(faces.len))
+        w.key("items")
+        w.array()
+        shown := if faces.len < limit { faces.len } else { limit }
+        for i in 0..shown {
+            f := faces[i]
+            w.object()
+            w.key("index"); w.integer(i64(f))
+            w.key("tag"); w.string(pm.faces[f].tag)
+            w.key("verts")
+            w.array()
+            for v in &pm.faces[f].verts { w.integer(i64(v)) }
+            w.end()
+            write_vec3(&mut w, "normal", mesh.face_normal(pm, f))
+            write_vec3(&mut w, "centroid", mesh.face_centroid(pm, f))
+            w.end()
+        }
+        w.end()
+        w.key("truncated"); w.boolean(faces.len > shown)
+    }
+    w.end()
+    match w.finish() { .Ok(out) => .Ok(out), .Err(_) => .Err("failed to encode query JSON") }
+}
+
+fn build_primitive(doc: &json.Doc, prim: i32) -> Result<mesh.PolyMesh, string> {
+    kind := doc.get_str(prim, "type").unwrap()
+    if kind == "empty" { return .Ok(mesh.PolyMesh::empty()) }
+    if kind == "box" {
+        size := vec3_field(doc, prim, "size").unwrap_or(core.vec3(1.0, 1.0, 1.0))
+        seg_node := doc.field(prim, "segments")
+        segs: [i32; 3] = if seg_node < 0 { [1, 1, 1] } else if doc.kind(seg_node) == .Array {
+            [i32(doc.as_i64(doc.at(seg_node, 0)).unwrap_or(1)),
+                i32(doc.as_i64(doc.at(seg_node, 1)).unwrap_or(1)),
+                i32(doc.as_i64(doc.at(seg_node, 2)).unwrap_or(1))]
+        } else {
+            n := i32(doc.as_i64(seg_node).unwrap_or(1))
+            [n, n, n]
+        }
+        return primitives.box(size, segs)
+    }
+    if kind == "sphere" {
+        radius := f32(doc.get_f64(prim, "radius").unwrap_or(0.5))
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(24)) } else { 24 }
+        rings := i32(doc.get_i64(prim, "rings").unwrap_or(12))
+        return primitives.sphere(radius, segs, rings)
+    }
+    if kind == "icosphere" {
+        radius := f32(doc.get_f64(prim, "radius").unwrap_or(0.5))
+        sub := i32(doc.get_i64(prim, "subdivisions").unwrap_or(2))
+        return primitives.icosphere(radius, sub)
+    }
+    if kind == "cylinder" {
+        r_default := f32(doc.get_f64(prim, "radius").unwrap_or(0.5))
+        rb := f32(doc.get_f64(prim, "radiusBottom").unwrap_or(f64(r_default)))
+        rt := f32(doc.get_f64(prim, "radiusTop").unwrap_or(f64(r_default)))
+        h := f32(doc.get_f64(prim, "height").unwrap_or(1.0))
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(24)) } else { 24 }
+        rings := i32(doc.get_i64(prim, "rings").unwrap_or(1))
+        open_ended := doc.get_bool(prim, "openEnded").unwrap_or(false)
+        return primitives.cylinder(rb, rt, h, segs, rings, open_ended)
+    }
+    if kind == "cone" {
+        r := f32(doc.get_f64(prim, "radius").unwrap_or(0.5))
+        h := f32(doc.get_f64(prim, "height").unwrap_or(1.0))
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(24)) } else { 24 }
+        return primitives.cone(r, h, segs)
+    }
+    if kind == "torus" {
+        maj := f32(doc.get_f64(prim, "majorRadius").unwrap_or(0.5))
+        min := f32(doc.get_f64(prim, "minorRadius").unwrap_or(0.15))
+        seg_node := doc.field(prim, "segments")
+        maj_s := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(32)) } else { 32 }
+        min_s := i32(doc.get_i64(prim, "rings").unwrap_or(16))
+        return primitives.torus(maj, min, maj_s, min_s)
+    }
+    if kind == "capsule" {
+        r := f32(doc.get_f64(prim, "radius").unwrap_or(0.3))
+        h := f32(doc.get_f64(prim, "height").unwrap_or(0.8))
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(24)) } else { 24 }
+        rings := i32(doc.get_i64(prim, "rings").unwrap_or(6))
+        return primitives.capsule(r, h, segs, rings)
+    }
+    if kind == "plane" {
+        w := f32(doc.get_f64(prim, "width").unwrap_or(1.0))
+        d := f32(doc.get_f64(prim, "depth").unwrap_or(1.0))
+        sx := i32(doc.get_i64(prim, "segmentsX").unwrap_or(1))
+        sz := i32(doc.get_i64(prim, "segmentsZ").unwrap_or(1))
+        return primitives.plane(w, d, sx, sz)
+    }
+    if kind == "lathe" {
+        pts_node := doc.field(prim, "points")
+        if pts_node < 0 { return .Err("lathe requires points [[radius, y], ...]") }
+        mut pts: [][f32; 2] = []
+        for entry in doc.children(pts_node) {
+            if doc.count(entry) != 2 { return .Err("lathe points must be [radius, y] pairs") }
+            pts.push([f32(doc.as_f64(doc.at(entry, 0)).unwrap_or(0.0)), f32(doc.as_f64(doc.at(entry, 1)).unwrap_or(0.0))])
+        }
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(24)) } else { 24 }
+        cap_b := doc.get_bool(prim, "capBottom").unwrap_or(true)
+        cap_t := doc.get_bool(prim, "capTop").unwrap_or(true)
+        return primitives.lathe(&pts, segs, cap_b, cap_t)
+    }
+    if kind == "extrude_profile" {
+        pts_node := doc.field(prim, "points")
+        if pts_node < 0 { return .Err("extrude_profile requires points [[x, y], ...]") }
+        mut pts: [][f32; 2] = []
+        for entry in doc.children(pts_node) {
+            if doc.count(entry) != 2 { return .Err("extrude_profile points must be [u, v] pairs") }
+            pts.push([f32(doc.as_f64(doc.at(entry, 0)).unwrap_or(0.0)), f32(doc.as_f64(doc.at(entry, 1)).unwrap_or(0.0))])
+        }
+        depth := f32(doc.get_f64(prim, "depth").unwrap_or(0.2))
+        axis := doc.get_str(prim, "axis").unwrap_or("z")
+        bevel := f32(doc.get_f64(prim, "bevel").unwrap_or(0.0))
+        return primitives.extrude_profile(&pts, depth, axis, bevel)
+    }
+    if kind == "tube" {
+        pts_node := doc.field(prim, "points")
+        if pts_node < 0 { return .Err("tube requires points [[x, y, z, radius], ...]") }
+        mut pts: [][f32; 4] = []
+        for entry in doc.children(pts_node) {
+            if doc.count(entry) != 4 { return .Err("tube points must be [x, y, z, radius]") }
+            pts.push([
+                f32(doc.as_f64(doc.at(entry, 0)).unwrap_or(0.0)),
+                f32(doc.as_f64(doc.at(entry, 1)).unwrap_or(0.0)),
+                f32(doc.as_f64(doc.at(entry, 2)).unwrap_or(0.0)),
+                f32(doc.as_f64(doc.at(entry, 3)).unwrap_or(0.05)),
+                ])
+        }
+        seg_node := doc.field(prim, "segments")
+        segs := if seg_node >= 0 && doc.kind(seg_node) != .Array { i32(doc.as_i64(seg_node).unwrap_or(16)) } else { 16 }
+        cap_s := doc.get_bool(prim, "capStart").unwrap_or(true)
+        cap_e := doc.get_bool(prim, "capEnd").unwrap_or(true)
+        closed := doc.get_bool(prim, "closed").unwrap_or(false)
+        return primitives.tube(&pts, segs, cap_s, cap_e, closed)
+    }
+    if kind == "custom" {
+        pos_node := doc.field(prim, "positions")
+        faces_node := doc.field(prim, "faces")
+        if pos_node < 0 || faces_node < 0 { return .Err("custom primitive requires positions and faces") }
+        mut positions: []core.Vec3 = []
+        for p in doc.children(pos_node) {
+            positions.push(core.vec3(
+                f32(doc.as_f64(doc.at(p, 0)).unwrap_or(0.0)),
+                f32(doc.as_f64(doc.at(p, 1)).unwrap_or(0.0)),
+                f32(doc.as_f64(doc.at(p, 2)).unwrap_or(0.0))))
+        }
+        mut faces: [][]i32 = []
+        for f in doc.children(faces_node) {
+            mut verts: []i32 = []
+            for v in doc.children(f) { verts.push(i32(doc.as_i64(v).unwrap_or(-1))) }
+            faces.push(move verts)
+        }
+        mut uvs: []core.Vec2 = []
+        uv_node := doc.field(prim, "uvs")
+        if uv_node >= 0 {
+            for u in doc.children(uv_node) {
+                uvs.push(core.vec2(f32(doc.as_f64(doc.at(u, 0)).unwrap_or(0.0)), f32(doc.as_f64(doc.at(u, 1)).unwrap_or(0.0))))
+            }
+        }
+        mut tags: []string = []
+        tag_node := doc.field(prim, "tags")
+        if tag_node >= 0 {
+            for t in doc.children(tag_node) { tags.push(doc.as_str(t).unwrap_or_default()) }
+        }
+        return primitives.custom(move positions, move faces, move uvs, move tags)
+    }
+    .Err("unknown primitive type '" + kind + "'")
+}
+
+fn summary_json(part: string, s: &ops.OpSummary) -> string {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("part"); w.string(part)
+    w.key("affectedFaces"); w.integer(i64(s.affected_faces))
+    w.key("affectedVertices"); w.integer(i64(s.affected_vertices))
+    w.key("createdFaces"); w.integer(i64(s.created_faces.len))
+    w.key("createdVertices"); w.integer(i64(s.created_vertices.len))
+    w.end()
+    w.finish().unwrap_or("{}")
+}
+
+fn apply_model_edit(m: &mut model.Model, name: string, doc: &json.Doc, args: i32) -> Result<string, string> {
+    if name == "model_new" {
+        model_name := doc.get_str(args, "name").unwrap_or("Untitled")
+        m = model.Model::new(model_name)
+        return .Ok("{\"name\":" + json.quote(m.name) + "}")
+    }
+    if name == "model_create_part" {
+        pname := doc.get_str(args, "name").unwrap()
+        if !model.valid_part_name(pname) { return .Err("invalid part name") }
+        if m.find_part(pname.clone()).is_some() { return .Err("part '" + pname + "' already exists") }
+        parent := doc.get_str(args, "parent").unwrap_or_default()
+        if parent.len > 0 && m.find_part(parent.clone()).is_none() {
+            return .Err("parent part '" + parent + "' not found")
+        }
+        pm := build_primitive(doc, doc.field(args, "primitive"))?
+        mut mat := model.Material::default()
+        patch_material(&mut mat, doc, doc.field(args, "material"))?
+        mut tr := model.Transform::identity()
+        match vec3_field(doc, args, "position") { .Some(v) => { tr.position = v }, .None => {} }
+        match vec3_field(doc, args, "rotation") { .Some(v) => { tr.rotation = v }, .None => {} }
+        match vec3_field(doc, args, "scale") { .Some(v) => { tr.scale = v }, .None => {} }
+        shading := parse_shading(doc.get_str(args, "shading").unwrap_or("auto"))?
+        crease := f32(doc.get_f64(args, "creaseAngle").unwrap_or(45.0))
+        diag := mesh.diagnose(&pm)
+        m.parts.push(model.Part {
+            name: pname.clone(), parent: move parent, visible: true, shading: shading,
+            crease_angle: crease, transform: move tr, material: move mat, mesh: move pm,
+        })
+        return .Ok("{\"part\":" + json.quote(pname) + ",\"vertices\":" + diag.vertex_count.str() + ",\"faces\":" + diag.face_count.str() + "}")
+    }
+    if name == "model_recenter" {
+        th := match doc.get_f64(args, "targetHeight") { .Some(v) => .Some(f32(v)), .None => Option < f32 > .None }
+        ops.recenter(&mut m, th)?
+        return .Ok("{\"recentered\":true}")
+    }
+    if name == "model_merge_parts" {
+        parts_node := doc.field(args, "parts")
+        mut names: []string = []
+        for entry in doc.children(parts_node) { names.push(doc.as_str(entry).unwrap_or_default()) }
+        target := doc.get_str(args, "targetName").unwrap()
+        ops.merge_parts(&mut m, &names, target.clone())?
+        return .Ok("{\"part\":" + json.quote(target) + "}")
+    }
+
+    part_name := doc.get_str(args, "part").unwrap_or_default()
+    idx := match m.find_part(part_name.clone()) {
+        .Some(i) => i,
+        .None => { return .Err("part '" + part_name + "' not found") },
+    }
+
+    if name == "model_edit_part" {
+        if doc.field(args, "parent") >= 0 {
+            pnode := doc.field(args, "parent")
+            new_parent := if doc.kind(pnode) == .Null { "" } else { doc.as_str(pnode).unwrap_or_default() }
+            if new_parent.len > 0 && m.find_part(new_parent.clone()).is_none() {
+                return .Err("parent part '" + new_parent + "' not found")
+            }
+            if m.has_cycle(idx, new_parent.clone()) { return .Err("parent relationship would create a cycle") }
+            m.parts[idx].parent = move new_parent
+        }
+        match doc.get_bool(args, "visible") { .Some(v) => { m.parts[idx].visible = v }, .None => {} }
+        match doc.get_str(args, "shading") { .Some(s) => { m.parts[idx].shading = parse_shading(s)? }, .None => {} }
+        match doc.get_f64(args, "creaseAngle") { .Some(c) => { m.parts[idx].crease_angle = f32(c) }, .None => {} }
+        match vec3_field(doc, args, "position") { .Some(v) => { m.parts[idx].transform.position = v }, .None => {} }
+        match vec3_field(doc, args, "rotation") { .Some(v) => { m.parts[idx].transform.rotation = v }, .None => {} }
+        match vec3_field(doc, args, "scale") { .Some(v) => { m.parts[idx].transform.scale = v }, .None => {} }
+        patch_material(&mut m.parts[idx].material, doc, doc.field(args, "material"))?
+        match doc.get_str(args, "name") {
+            .Some(new_name) => {
+                if new_name != m.parts[idx].name {
+                    if !model.valid_part_name(new_name) { return .Err("invalid part name") }
+                    if m.find_part(new_name.clone()).is_some() { return .Err("part '" + new_name + "' already exists") }
+                    old_name := m.parts[idx].name.clone()
+                    m.parts[idx].name = new_name.clone()
+                    for k in 0..m.parts.len {
+                        if m.parts[k].parent == old_name { m.parts[k].parent = new_name.clone() }
+                    }
+                }
+            },
+            .None => {},
+        }
+        return .Ok("{\"part\":" + json.quote(m.parts[idx].name) + "}")
+    }
+
+    if name == "model_delete_part" {
+        grandparent := m.parts[idx].parent.clone()
+        for k in 0..m.parts.len {
+            if m.parts[k].parent == part_name { m.parts[k].parent = grandparent.clone() }
+        }
+        m.parts.remove(idx)
+        return .Ok("{\"removed\":" + json.quote(part_name) + "}")
+    }
+
+    if name == "model_duplicate_part" {
+        new_name := doc.get_str(args, "newName").unwrap()
+        ops.duplicate_part(&mut m, part_name, new_name.clone())?
+        new_idx := m.find_part(new_name.clone()).unwrap()
+        match vec3_field(doc, args, "position") { .Some(v) => { m.parts[new_idx].transform.position = v }, .None => {} }
+        match vec3_field(doc, args, "rotation") { .Some(v) => { m.parts[new_idx].transform.rotation = v }, .None => {} }
+        match vec3_field(doc, args, "scale") { .Some(v) => { m.parts[new_idx].transform.scale = v }, .None => {} }
+        return .Ok("{\"part\":" + json.quote(new_name) + "}")
+    }
+
+    if name == "model_extrude" {
+        sel := select.parse_selector(doc, doc.field(args, "select"))?
+        faces := select.select_faces(&m.parts[idx].mesh, &sel)?
+        dist := f32(doc.get_f64(args, "distance").unwrap_or(0.0))
+        off := vec3_field(doc, args, "offset")
+        if doc.field(args, "distance") < 0 && off.is_none() {
+            return .Err("model_extrude requires distance or offset")
+        }
+        scale := f32(doc.get_f64(args, "scale").unwrap_or(1.0))
+        individual := doc.get_bool(args, "individual").unwrap_or(false)
+        sum := ops.extrude_faces(&mut m.parts[idx].mesh, &faces, dist, off, scale, individual,
+            doc.get_str(args, "tag"), doc.get_str(args, "sideTag"))?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_inset" {
+        sel := select.parse_selector(doc, doc.field(args, "select"))?
+        faces := select.select_faces(&m.parts[idx].mesh, &sel)?
+        amount := f32(doc.get_f64(args, "amount").unwrap())
+        depth := f32(doc.get_f64(args, "depth").unwrap_or(0.0))
+        sum := ops.inset_faces(&mut m.parts[idx].mesh, &faces, amount, depth,
+            doc.get_str(args, "tag"), doc.get_str(args, "borderTag"))?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_bevel" {
+        sel := select.parse_selector(doc, doc.field(args, "select"))?
+        faces := select.select_faces(&m.parts[idx].mesh, &sel)?
+        width := f32(doc.get_f64(args, "width").unwrap())
+        depth := match doc.get_f64(args, "depth") { .Some(d) => .Some(f32(d)), .None => Option < f32 > .None }
+        sum := ops.bevel_faces(&mut m.parts[idx].mesh, &faces, width, depth, doc.get_str(args, "tag"))?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_subdivide" {
+        mode := doc.get_str(args, "mode").unwrap_or("catmull_clark")
+        iters := i32(doc.get_i64(args, "iterations").unwrap_or(1))
+        sum := ops.subdivide(&mut m.parts[idx].mesh, mode != "simple", iters)?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_transform_mesh" {
+        sel := select.parse_selector(doc, doc.field(args, "select"))?
+        verts := select.select_vertices(&m.parts[idx].mesh, &sel)?
+        tr := vec3_field(doc, args, "translate").unwrap_or(core.vec3(0.0, 0.0, 0.0))
+        rot := vec3_field(doc, args, "rotate").unwrap_or(core.vec3(0.0, 0.0, 0.0))
+        sc := vec3_field(doc, args, "scale").unwrap_or(core.vec3(1.0, 1.0, 1.0))
+        pivot := vec3_field(doc, args, "pivot")
+        falloff := f32(doc.get_f64(args, "falloff").unwrap_or(0.0))
+        sum := ops.transform_vertices(&mut m.parts[idx].mesh, &verts, tr, rot, sc, pivot, falloff)?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_deform" {
+        sel := if doc.field(args, "select") >= 0 {
+            select.parse_selector(doc, doc.field(args, "select"))?
+        } else {
+            select.Selector::all_faces()
+        }
+        verts := select.select_vertices(&m.parts[idx].mesh, &sel)?
+        kind := doc.get_str(args, "kind").unwrap()
+        axis := doc.get_str(args, "axis").unwrap_or("y")
+        bend_axis := doc.get_str(args, "bendAxis").unwrap_or("x")
+        fmin := f32(doc.get_f64(args, "factorMin").unwrap_or(1.0))
+        fmax := f32(doc.get_f64(args, "factorMax").unwrap_or(0.5))
+        angle := f32(doc.get_f64(args, "angle").unwrap_or(0.5))
+        amount := f32(doc.get_f64(args, "amount").unwrap_or(0.25))
+        iters := i32(doc.get_i64(args, "iterations").unwrap_or(2))
+        freq := f32(doc.get_f64(args, "frequency").unwrap_or(2.0))
+        seed := u32(doc.get_i64(args, "seed").unwrap_or(1))
+        sum := ops.deform(&mut m.parts[idx].mesh, &verts, kind, axis, bend_axis, fmin, fmax, angle, amount, iters, freq, seed)?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_mirror" {
+        axis := doc.get_str(args, "axis").unwrap()
+        merge := doc.get_bool(args, "merge").unwrap_or(true)
+        eps := f32(doc.get_f64(args, "weldEpsilon").unwrap_or(1.0e-4))
+        sum := ops.mirror(&mut m.parts[idx].mesh, axis, merge, eps)?
+        return .Ok(summary_json(part_name, &sum))
+    }
+
+    if name == "model_edit_topology" {
+        action := doc.get_str(args, "action").unwrap()
+        if action == "weld_vertices" {
+            eps := f32(doc.get_f64(args, "epsilon").unwrap_or(1.0e-4))
+            sum := ops.weld_vertices(&mut m.parts[idx].mesh, eps)?
+            return .Ok(summary_json(part_name, &sum))
+        }
+        if action == "recompute_uvs" {
+            proj := doc.get_str(args, "projection").unwrap_or("box")
+            sc := f32(doc.get_f64(args, "scale").unwrap_or(1.0))
+            sum := ops.recompute_uvs(&mut m.parts[idx].mesh, proj, sc)?
+            return .Ok(summary_json(part_name, &sum))
+        }
+        if doc.field(args, "select") < 0 {
+            return .Err("topology action '" + action + "' requires a select object")
+        }
+        sel := select.parse_selector(doc, doc.field(args, "select"))?
+        faces := select.select_faces(&m.parts[idx].mesh, &sel)?
+        if action == "tag_faces" {
+            tag := doc.get_str(args, "tag").unwrap_or_default()
+            sum := ops.tag_faces(&mut m.parts[idx].mesh, &faces, tag)?
+            return .Ok(summary_json(part_name, &sum))
+        }
+        if action == "flip_normals" {
+            sum := ops.flip_normals(&mut m.parts[idx].mesh, &faces)?
+            return .Ok(summary_json(part_name, &sum))
+        }
+        if action == "delete_faces" {
+            prune := doc.get_bool(args, "pruneUnused").unwrap_or(true)
+            sum := ops.delete_faces(&mut m.parts[idx].mesh, &faces, prune)?
+            return .Ok(summary_json(part_name, &sum))
+        }
+        if action == "separate_faces" {
+            new_name := match doc.get_str(args, "newName") {
+                .Some(s) => s,
+                .None => { return .Err("separate_faces requires newName") },
+            }
+            ops.separate_faces(&mut m, part_name, &faces, new_name.clone())?
+            return .Ok("{\"part\":" + json.quote(new_name) + ",\"separatedFaces\":" + faces.len.str() + "}")
+        }
+        return .Err("unknown topology action '" + action + "'")
+    }
+
+    .Err("unsupported model edit tool '" + name + "'")
+}
+
+fn is_batch_allowed(name: string) -> bool {
+    match name {
+        "model_new" | "model_create_part" | "model_edit_part" | "model_delete_part" |
+        "model_duplicate_part" | "model_merge_parts" | "model_recenter" | "model_extrude" |
+        "model_inset" | "model_bevel" | "model_subdivide" | "model_transform_mesh" |
+        "model_deform" | "model_mirror" | "model_edit_topology" => true,
+        _ => false,
+    }
+}
+
+fn parse_preview(doc: &json.Doc, args: i32) -> Result<preview.PreviewRequest, string> {
+    mut req := preview.PreviewRequest::turnaround()
+    if args < 0 { return .Ok(move req) }
+    match doc.get_str(args, "view") { .Some(v) => { req.view = v }, .None => {} }
+    match doc.get_f64(args, "yaw") { .Some(v) => { req.yaw = .Some(f32(v)) }, .None => {} }
+    match doc.get_f64(args, "pitch") { .Some(v) => { req.pitch = .Some(f32(v)) }, .None => {} }
+    match doc.get_f64(args, "distance") { .Some(v) => { req.distance = .Some(f32(v)) }, .None => {} }
+    req.target = vec3_field(doc, args, "target")
+    match doc.get_i64(args, "width") { .Some(v) => { req.width = i32(v) }, .None => {} }
+    match doc.get_i64(args, "height") { .Some(v) => { req.height = i32(v) }, .None => {} }
+    match doc.get_bool(args, "ground") { .Some(v) => { req.ground = v }, .None => {} }
+    match doc.get_bool(args, "axes") { .Some(v) => { req.axes = v }, .None => {} }
+    req.highlight_part = doc.get_str(args, "highlightPart")
+    if doc.field(args, "highlightFaces") >= 0 {
+        if req.highlight_part.is_none() { return .Err("highlightFaces requires highlightPart") }
+        req.highlight_faces = .Some(select.parse_selector(doc, doc.field(args, "highlightFaces"))?)
+    }
+    req.save_path = doc.get_str(args, "savePath")
+    .Ok(move req)
+}
+
+pub struct Host {
+    session: session.Session,
+    specs: json.Doc,
+    render: fn(&model.Model, &preview.PreviewRequest) -> Result<string, string>,
+}
+
+impl Host {
+    pub fn new(render: fn(&model.Model, &preview.PreviewRequest) -> Result<string, string>) -> Self {
+        Self {
+            session: session.Session::new("Untitled"),
+            specs: json.Doc::parse_text(catalog()),
+            render: render,
+        }
+    }
+}
+
+pub fn dispatch(host: &mut Host, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
+    if name == "model_inspect" { return .Ok(.Json(inspect_json(&host.session)?)) }
+    if name == "model_query_mesh" { return .Ok(.Json(query_mesh_json(&host.session.model, doc, args)?)) }
+    if name == "model_check" { return .Ok(.Json(check_json(&host.session.model, doc.get_str(args, "part"))?)) }
+    if name == "model_preview" {
+        req := parse_preview(doc, args)?
+        png := (host.render)(&host.session.model, &req)?
+        match &req.save_path {
+            .Some(path) => {
+                return .Ok(.Json("{\"saved\":" + json.quote(path.clone()) + ",\"mimeType\":\"image/png\",\"base64Bytes\":" + png.len.str() + "}"))
+            },
+            .None => {
+                return .Ok(.Image(protocol.Image { mime_type: "image/png", data: png }))
+            },
+        }
+    }
+    if name == "model_undo" {
+        host.session.undo()?
+        return .Ok(.Json(inspect_json(&host.session)?))
+    }
+    if name == "model_redo" {
+        host.session.redo()?
+        return .Ok(.Json(inspect_json(&host.session)?))
+    }
+    if name == "model_save" {
+        path := doc.get_str(args, "path").unwrap()
+        document.save(&host.session.model, path.clone())?
+        return .Ok(.Json("{\"path\":" + json.quote(path) + ",\"parts\":" + host.session.model.parts.len.str() + "}"))
+    }
+    if name == "model_load" {
+        path := doc.get_str(args, "path").unwrap()
+        loaded := document.load(path.clone())?
+        host.session.reset(move loaded)
+        return .Ok(.Json(inspect_json(&host.session)?))
+    }
+    if name == "model_import_glb" {
+        path := doc.get_str(args, "path").unwrap()
+        imported := glb.import_glb(path.clone())?
+        host.session.commit(move imported)
+        return .Ok(.Json(inspect_json(&host.session)?))
+    }
+    if name == "model_export_glb" {
+        path := doc.get_str(args, "path").unwrap()
+        stats := glb.export_glb(&host.session.model, path.clone())?
+        return .Ok(.Json("{\"path\":" + json.quote(path) + ",\"bytes\":" + stats.bytes.str() +
+            ",\"meshes\":" + stats.meshes.str() + ",\"vertices\":" + stats.vertices.str() +
+            ",\"triangles\":" + stats.triangles.str() + "}"))
+    }
+    if name == "model_export_scene" {
+        path := doc.get_str(args, "path").unwrap()
+        graph := host.session.model.to_scene_graph()
+        no_sky: Option<scene.Lighting> = .None
+        scene_file.save_graph(&graph, &no_sky, .None, path.clone())?
+        return .Ok(.Json("{\"path\":" + json.quote(path) + ",\"nodes\":" + graph.len().str() + "}"))
+    }
+    if name == "model_batch" {
+        ops_node := doc.field(args, "operations")
+        mut draft := host.session.model.clone()
+        mut results: []string = []
+        mut step := 0
+        for op in doc.children(ops_node) {
+            op_name := doc.get_str(op, "tool").unwrap_or_default()
+            op_args := doc.field(op, "arguments")
+            if !is_batch_allowed(op_name) {
+                return .Err("batch step " + step.str() + " (" + op_name + "): tool is not allowed inside model_batch")
+            }
+            spec := schema.schema(&host.specs, op_name)
+            if spec < 0 {
+                return .Err("batch step " + step.str() + " (" + op_name + "): unknown tool")
+            }
+            err := schema.validate(&host.specs, spec, doc, op_args, "arguments")
+            if err.len > 0 {
+                return .Err("batch step " + step.str() + " (" + op_name + "): " + err)
+            }
+            res := match apply_model_edit(&mut draft, op_name.clone(), doc, op_args) {
+                .Ok(r) => r,
+                .Err(msg) => { return .Err("batch step " + step.str() + " (" + op_name + "): " + msg) },
+            }
+            results.push(move res)
+            step += 1
+        }
+        host.session.commit(move draft)
+        mut out := "{\"steps\":" + step.str() + ",\"revision\":" + host.session.revision.str() + ",\"results\":["
+        for i in 0..results.len {
+            if i > 0 { out = out + "," }
+            out = out + results[i]
+        }
+        out = out + "]}"
+        return .Ok(.Json(out))
+    }
+
+    mut draft := host.session.model.clone()
+    result := apply_model_edit(&mut draft, name, doc, args)?
+    host.session.commit(move draft)
+    .Ok(.Json(result))
+}
+
+struct Server {
+    rpc: protocol.Protocol,
+    host: Host,
+}
+
+fn handle(server: &mut Server, line: string) -> string {
+    protocol.handle(&mut server.rpc, &mut server.host, line, dispatch)
+}
+
+pub fn serve(render: fn(&model.Model, &preview.PreviewRequest) -> Result<string, string>) -> i32 {
+    rpc := match protocol.new("storm-model", catalog(), INSTRUCTIONS) {
+        .Ok(r) => r,
+        .Err(message) => { _ := sys.eprint("storm-model: " + message); return 1 },
+    }
+    protocol.serve(Server { rpc: rpc, host: Host::new(render) }, handle)
+}
+
+pub fn cli(model_path: string, body: string, render: fn(&model.Model, &preview.PreviewRequest) -> Result<string, string>) -> Result<string, string> {
+    doc := json.Doc::parse_text(body)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err("Expected a JSON object with name and arguments")
+    }
+    name := doc.get_str(doc.root, "name").unwrap_or_default()
+    if name == "tools/list" { return .Ok(catalog()) }
+
+    mut host := Host::new(render)
+    spec := schema.schema(&host.specs, name)
+    if spec < 0 { return .Err("Unknown model command: " + name) }
+    args := doc.field(doc.root, "arguments")
+    err := schema.validate(&host.specs, spec, &doc, args, "arguments")
+    if err.len > 0 { return .Err(err) }
+
+    if model_path.len > 0 && name != "model_new" && name != "model_load" && sys.metadata(model_path).is_file {
+        host.session.reset(document.load(model_path.clone())?)
+    }
+
+    before_rev := host.session.revision
+    content := dispatch(&mut host, name.clone(), &doc, args)?
+    if model_path.len > 0 && host.session.revision != before_rev && name != "model_load" {
+        document.save(&host.session.model, model_path)?
+    }
+
+    match content {
+        .Json(s) => .Ok(s),
+        .Text(s) => .Ok("{\"text\":" + json.quote(s) + "}"),
+        .Image(img) => .Ok("{\"mimeType\":" + json.quote(img.mime_type) + ",\"data\":" + json.quote(img.data) + "}"),
+    }
+}

@@ -1,0 +1,1090 @@
+// Composable polygon mesh and model part editing operations.
+import .mesh as mesh
+import .model as model
+import std.math as math
+import storm.math as core
+
+pub struct OpSummary {
+    affected_faces: i32,
+    affected_vertices: i32,
+    created_faces: []i32,
+    created_vertices: []i32,
+}
+
+fn empty_summary(faces: i32, verts: i32) -> OpSummary {
+    OpSummary { affected_faces: faces, affected_vertices: verts, created_faces: [], created_vertices: [] }
+}
+
+fn rotate_euler(v: core.Vec3, angles: core.Vec3) -> core.Vec3 {
+    if angles.x == 0.0 && angles.y == 0.0 && angles.z == 0.0 { return v }
+    // Apply Ry * Rx * Rz matching storm.scene.matrix_for.
+    cz := angles.z.cos()
+    sz := angles.z.sin()
+    x1 := v.x * cz - v.y * sz
+    y1 := v.x * sz + v.y * cz
+    z1 := v.z
+
+    cx := angles.x.cos()
+    sx := angles.x.sin()
+    x2 := x1
+    y2 := y1 * cx - z1 * sx
+    z2 := y1 * sx + z1 * cx
+
+    cy := angles.y.cos()
+    sy := angles.y.sin()
+    core.vec3(x2 * cy + z2 * sy, y2, -x2 * sy + z2 * cy)
+}
+
+fn scale_vec(v: core.Vec3, s: core.Vec3) -> core.Vec3 {
+    core.vec3(v.x * s.x, v.y * s.y, v.z * s.z)
+}
+
+fn lerp_vec3(a: core.Vec3, b: core.Vec3, t: f32) -> core.Vec3 {
+    core.add(a, core.scale(core.sub(b, a), t))
+}
+
+fn lerp_vec2(a: core.Vec2, b: core.Vec2, t: f32) -> core.Vec2 {
+    core.vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+fn alloc_vertex(m: &mut mesh.PolyMesh, pos: core.Vec3, uv: core.Vec2) -> i32 {
+    idx := m.positions.len
+    m.positions.push(pos)
+    if m.uvs.len == idx {
+        m.uvs.push(uv)
+    }
+    idx
+}
+
+fn uv_at(m: &mesh.PolyMesh, idx: i32) -> core.Vec2 {
+    if idx >= 0 && idx < m.uvs.len { m.uvs[idx] } else { core.vec2(0.0, 0.0) }
+}
+
+pub fn extrude_faces(
+    m: &mut mesh.PolyMesh,
+    face_indices: &[]i32,
+    distance: f32,
+    offset: Option<core.Vec3>,
+    scale: f32,
+    individual: bool,
+    tag: Option<string>,
+    side_tag: Option<string>,
+) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for extrude") }
+    if !distance.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return .Err("extrude distance must be finite and scale must be positive")
+    }
+    match offset {
+        .Some(o) => { if !o.x.is_finite() || !o.y.is_finite() || !o.z.is_finite() { return .Err("extrude offset must be finite") } },
+        .None => {},
+    }
+
+    mut selected: []bool = []
+    for _ in 0..m.faces.len { selected.push(false) }
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        selected[f] = true
+    }
+
+    wall_tag := match &side_tag { .Some(s) => s.clone(), .None => "extrude_side" }
+    mut created_faces: []i32 = []
+    mut created_vertices: []i32 = []
+
+    if individual {
+        for f in face_indices {
+            fnorm := mesh.face_normal(m, f)
+            center := mesh.face_centroid(m, f)
+            delta := match offset { .Some(o) => o, .None => core.scale(fnorm, distance) }
+            orig := m.faces[f].verts.clone()
+            mut new_ring: []i32 = []
+            for v in orig {
+                p := m.positions[v]
+                scaled := core.add(center, core.scale(core.sub(p, center), scale))
+                moved := core.add(scaled, delta)
+                nv := alloc_vertex(&mut m, moved, uv_at(m, v))
+                new_ring.push(nv)
+                created_vertices.push(nv)
+            }
+            for k in 0..orig.len {
+                next := (k + 1) % orig.len
+                idx := m.faces.len
+                m.faces.push(mesh.Face { verts: [orig[k], orig[next], new_ring[next], new_ring[k]], tag: wall_tag.clone() })
+                created_faces.push(idx)
+            }
+            m.faces[f].verts = move new_ring
+            match &tag { .Some(t) => { m.faces[f].tag = t.clone() }, .None => {} }
+        }
+        return .Ok(OpSummary {
+            affected_faces: face_indices.len,
+            affected_vertices: created_vertices.len,
+            created_faces: move created_faces,
+            created_vertices: move created_vertices,
+        })
+    }
+
+    // Region extrude: track which vertices are touched by selected vs unselected faces.
+    mut used_sel: []bool = []
+    mut used_unsel: []bool = []
+    for _ in 0..m.positions.len { used_sel.push(false); used_unsel.push(false) }
+    for f in 0..m.faces.len {
+        for v in &m.faces[f].verts {
+            if selected[f] { used_sel[v] = true } else { used_unsel[v] = true }
+        }
+    }
+
+    // Compute region centroid and average outward normal across selected faces.
+    mut normal_sum := core.vec3(0.0, 0.0, 0.0)
+    mut pos_sum := core.vec3(0.0, 0.0, 0.0)
+    mut count := 0
+    for f in face_indices {
+        normal_sum = core.add(normal_sum, mesh.face_normal(m, f))
+    }
+    for v in 0..used_sel.len {
+        if used_sel[v] {
+            pos_sum = core.add(pos_sum, m.positions[v])
+            count += 1
+        }
+    }
+    avg_normal := if core.length(normal_sum) > 1.0e-8 { core.normalize(normal_sum) } else { core.vec3(0.0, 1.0, 0.0) }
+    region_center := if count > 0 { core.scale(pos_sum, 1.0 / f32(count)) } else { core.vec3(0.0, 0.0, 0.0) }
+    delta := match offset { .Some(o) => o, .None => core.scale(avg_normal, distance) }
+
+    mut remap: []i32 = []
+    for v in 0..used_sel.len {
+        if !used_sel[v] {
+            remap.push(-1)
+        } else if used_unsel[v] {
+            nv := alloc_vertex(&mut m, m.positions[v], uv_at(m, v))
+            remap.push(nv)
+            created_vertices.push(nv)
+        } else {
+            remap.push(v)
+        }
+    }
+
+    // Find directed edges of selected faces whose reverse is not in any selected face.
+    mut boundary_u: []i32 = []
+    mut boundary_v: []i32 = []
+    for f in face_indices {
+        verts := &m.faces[f].verts
+        for k in 0..verts.len {
+            u := verts[k]
+            v := verts[(k + 1) % verts.len]
+            mut has_twin := false
+            for g in face_indices {
+                gverts := &m.faces[g].verts
+                for gk in 0..gverts.len {
+                    gu := gverts[gk]
+                    gv := gverts[(gk + 1) % gverts.len]
+                    if gu == v && gv == u { has_twin = true; break }
+                }
+                if has_twin { break }
+            }
+            if !has_twin {
+                boundary_u.push(u)
+                boundary_v.push(v)
+            }
+        }
+    }
+
+    // Update selected faces to use extruded vertices and build side walls.
+    for f in face_indices {
+        for k in 0..m.faces[f].verts.len {
+            m.faces[f].verts[k] = remap[m.faces[f].verts[k]]
+        }
+        match &tag { .Some(t) => { m.faces[f].tag = t.clone() }, .None => {} }
+    }
+    for i in 0..boundary_u.len {
+        u := boundary_u[i]
+        v := boundary_v[i]
+        idx := m.faces.len
+        m.faces.push(mesh.Face { verts: [u, v, remap[v], remap[u]], tag: wall_tag.clone() })
+        created_faces.push(idx)
+    }
+
+    // Apply scale & translation to each unique extruded vertex once.
+    mut moved_count := 0
+    for v in 0..used_sel.len {
+        if !used_sel[v] { continue }
+        target := remap[v]
+        p := m.positions[target]
+        scaled := core.add(region_center, core.scale(core.sub(p, region_center), scale))
+        m.positions[target] = core.add(scaled, delta)
+        moved_count += 1
+    }
+
+    .Ok(OpSummary {
+        affected_faces: face_indices.len,
+        affected_vertices: moved_count,
+        created_faces: move created_faces,
+        created_vertices: move created_vertices,
+    })
+}
+
+pub fn inset_faces(
+    m: &mut mesh.PolyMesh,
+    face_indices: &[]i32,
+    amount: f32,
+    depth: f32,
+    tag: Option<string>,
+    border_tag: Option<string>,
+) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for inset") }
+    if !amount.is_finite() || amount <= 0.0 || amount >= 0.99 || !depth.is_finite() {
+        return .Err("inset amount must be in (0, 0.99) and depth must be finite")
+    }
+    ring_tag := match &border_tag { .Some(s) => s.clone(), .None => "inset_border" }
+    mut created_faces: []i32 = []
+    mut created_vertices: []i32 = []
+
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        fnorm := mesh.face_normal(m, f)
+        center := mesh.face_centroid(m, f)
+        mut uv_center := core.vec2(0.0, 0.0)
+        has_uvs := m.uvs.len == m.positions.len
+        orig := m.faces[f].verts.clone()
+        if has_uvs {
+            for v in orig { uv_center = core.vec2(uv_center.x + m.uvs[v].x, uv_center.y + m.uvs[v].y) }
+            uv_center = core.vec2(uv_center.x / f32(orig.len), uv_center.y / f32(orig.len))
+        }
+        mut inner: []i32 = []
+        for v in orig {
+            p := core.add(lerp_vec3(m.positions[v], center, amount), core.scale(fnorm, depth))
+            uv := if has_uvs { lerp_vec2(m.uvs[v], uv_center, amount) } else { core.vec2(0.0, 0.0) }
+            nv := alloc_vertex(&mut m, p, uv)
+            inner.push(nv)
+            created_vertices.push(nv)
+        }
+        for k in 0..orig.len {
+            next := (k + 1) % orig.len
+            idx := m.faces.len
+            m.faces.push(mesh.Face { verts: [orig[k], orig[next], inner[next], inner[k]], tag: ring_tag.clone() })
+            created_faces.push(idx)
+        }
+        m.faces[f].verts = move inner
+        match &tag { .Some(t) => { m.faces[f].tag = t.clone() }, .None => {} }
+    }
+
+    .Ok(OpSummary {
+        affected_faces: face_indices.len,
+        affected_vertices: created_vertices.len,
+        created_faces: move created_faces,
+        created_vertices: move created_vertices,
+    })
+}
+
+pub fn bevel_faces(
+    m: &mut mesh.PolyMesh,
+    face_indices: &[]i32,
+    width: f32,
+    depth: Option<f32>,
+    tag: Option<string>,
+) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for bevel") }
+    if !width.is_finite() || width <= 0.0 { return .Err("bevel width must be finite and positive") }
+    actual_depth := match depth {
+        .Some(d) => {
+            if !d.is_finite() { return .Err("bevel depth must be finite") }
+            d
+        },
+        .None => width * 0.5,
+    }
+    mut created_faces: []i32 = []
+    mut created_vertices: []i32 = []
+
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        fnorm := mesh.face_normal(m, f)
+        center := mesh.face_centroid(m, f)
+        orig := m.faces[f].verts.clone()
+        mut min_rad: f32 = 1.0e9
+        for v in orig {
+            d := core.length(core.sub(center, m.positions[v]))
+            if d < min_rad { min_rad = d }
+        }
+        amount: f32 = if min_rad > 1.0e-6 {
+            raw := width / min_rad
+            if raw > 0.45 { f32(0.45) } else { raw }
+        } else { f32(0.1) }
+        has_uvs := m.uvs.len == m.positions.len
+        mut uv_center := core.vec2(0.0, 0.0)
+        if has_uvs {
+            for v in orig { uv_center = core.vec2(uv_center.x + m.uvs[v].x, uv_center.y + m.uvs[v].y) }
+            uv_center = core.vec2(uv_center.x / f32(orig.len), uv_center.y / f32(orig.len))
+        }
+        mut inner: []i32 = []
+        for v in orig {
+            p := core.add(lerp_vec3(m.positions[v], center, amount), core.scale(fnorm, actual_depth))
+            uv := if has_uvs { lerp_vec2(m.uvs[v], uv_center, amount) } else { core.vec2(0.0, 0.0) }
+            nv := alloc_vertex(&mut m, p, uv)
+            inner.push(nv)
+            created_vertices.push(nv)
+        }
+        for k in 0..orig.len {
+            next := (k + 1) % orig.len
+            idx := m.faces.len
+            m.faces.push(mesh.Face { verts: [orig[k], orig[next], inner[next], inner[k]], tag: "bevel" })
+            created_faces.push(idx)
+        }
+        m.faces[f].verts = move inner
+        match &tag { .Some(t) => { m.faces[f].tag = t.clone() }, .None => {} }
+    }
+
+    .Ok(OpSummary {
+        affected_faces: face_indices.len,
+        affected_vertices: created_vertices.len,
+        created_faces: move created_faces,
+        created_vertices: move created_vertices,
+    })
+}
+
+struct SubEdge {
+    a: i32,
+    b: i32,
+    face: i32,
+    mid_idx: i32,
+}
+
+fn find_sub_edge(edges: &[]SubEdge, a: i32, b: i32) -> i32 {
+    lo := if a < b { a } else { b }
+    hi := if a < b { b } else { a }
+    for i in 0..edges.len {
+        if edges[i].a == lo && edges[i].b == hi { return i }
+    }
+    -1
+}
+
+fn subdivide_once(m: &mut mesh.PolyMesh, catmull_clark: bool) -> Result<(), string> {
+    if m.faces.len == 0 { return .Err("cannot subdivide an empty mesh") }
+    mut total_quads := 0
+    for f in &m.faces { total_quads += f.verts.len }
+    if total_quads > 65536 { return .Err("subdivision would exceed 65536 faces") }
+
+    orig_verts := m.positions.len
+    has_uvs := m.uvs.len == m.positions.len
+
+    // 1. Face points
+    mut face_pt: []core.Vec3 = []
+    mut face_uv: []core.Vec2 = []
+    face_pt.reserve(m.faces.len)
+    for f in 0..m.faces.len {
+        face_pt.push(mesh.face_centroid(m, f))
+        if has_uvs {
+            mut u := core.vec2(0.0, 0.0)
+            for v in &m.faces[f].verts { u = core.vec2(u.x + m.uvs[v].x, u.y + m.uvs[v].y) }
+            face_uv.push(core.vec2(u.x / f32(m.faces[f].verts.len), u.y / f32(m.faces[f].verts.len)))
+        }
+    }
+
+    // 2. Collect unique undirected edges with incident face list.
+    mut edges: []SubEdge = []
+    mut edge_faces: [][]i32 = []
+    for f in 0..m.faces.len {
+        verts := &m.faces[f].verts
+        for k in 0..verts.len {
+            u := verts[k]
+            v := verts[(k + 1) % verts.len]
+            lo := if u < v { u } else { v }
+            hi := if u < v { v } else { u }
+            existing := find_sub_edge(&edges, lo, hi)
+            if existing >= 0 {
+                edge_faces[existing].push(f)
+            } else {
+                edges.push(SubEdge { a: lo, b: hi, face: f, mid_idx: -1 })
+                edge_faces.push([f])
+            }
+        }
+    }
+
+    // Build new vertex buffer: [updated orig_verts..., face_pts..., edge_pts...]
+    mut new_pos: []core.Vec3 = []
+    mut new_uv: []core.Vec2 = []
+    new_pos.reserve(orig_verts + m.faces.len + edges.len)
+
+    // Precompute vertex incident faces and incident edges for Catmull-Clark smoothing.
+    mut v_faces: [][]i32 = []
+    mut v_edges: [][]i32 = []
+    for _ in 0..orig_verts { v_faces.push([]); v_edges.push([]) }
+    for f in 0..m.faces.len {
+        for v in &m.faces[f].verts { v_faces[v].push(f) }
+    }
+    for e in 0..edges.len {
+        v_edges[edges[e].a].push(e)
+        v_edges[edges[e].b].push(e)
+    }
+
+    for v in 0..orig_verts {
+        p := m.positions[v]
+        if !catmull_clark {
+            new_pos.push(p)
+        } else {
+            // Check if vertex lies on any boundary edge (edge_faces[e].len == 1).
+            mut boundary_mids: []core.Vec3 = []
+            for e in &v_edges[v] {
+                if edge_faces[e].len == 1 {
+                    mid := core.scale(core.add(m.positions[edges[e].a], m.positions[edges[e].b]), 0.5)
+                    boundary_mids.push(mid)
+                }
+            }
+            if boundary_mids.len >= 2 {
+                // Boundary crease smoothing rule: (mid0 + 6*P + mid1) / 8 (or average all boundary mids).
+                mut msum := core.vec3(0.0, 0.0, 0.0)
+                for bm in &boundary_mids { msum = core.add(msum, bm) }
+                mavg := core.scale(msum, 1.0 / f32(boundary_mids.len))
+                new_pos.push(core.scale(core.add(core.scale(mavg, 2.0), core.scale(p, 6.0)), 0.125))
+            } else {
+                n := v_faces[v].len
+                valence := v_edges[v].len
+                if n < 3 || valence != n {
+                    new_pos.push(p)
+                } else {
+                    mut fsum := core.vec3(0.0, 0.0, 0.0)
+                    for f in &v_faces[v] { fsum = core.add(fsum, face_pt[f]) }
+                    favg := core.scale(fsum, 1.0 / f32(n))
+                    mut rsum := core.vec3(0.0, 0.0, 0.0)
+                    for e in &v_edges[v] {
+                        rsum = core.add(rsum, core.scale(core.add(m.positions[edges[e].a], m.positions[edges[e].b]), 0.5))
+                    }
+                    ravg := core.scale(rsum, 1.0 / f32(valence))
+                    nf := f32(n)
+                    new_pos.push(core.scale(core.add(favg, core.add(core.scale(ravg, 2.0), core.scale(p, nf - 3.0))), 1.0 / nf))
+                }
+            }
+        }
+        if has_uvs { new_uv.push(m.uvs[v]) }
+    }
+
+    face_base := new_pos.len
+    for f in 0..m.faces.len {
+        new_pos.push(face_pt[f])
+        if has_uvs { new_uv.push(face_uv[f]) }
+    }
+
+    for e in 0..edges.len {
+        edges[e].mid_idx = new_pos.len
+        pa := m.positions[edges[e].a]
+        pb := m.positions[edges[e].b]
+        ep := if catmull_clark && edge_faces[e].len == 2 {
+            fa := face_pt[edge_faces[e][0]]
+            fb := face_pt[edge_faces[e][1]]
+            core.scale(core.add(core.add(pa, pb), core.add(fa, fb)), 0.25)
+        } else {
+            core.scale(core.add(pa, pb), 0.5)
+        }
+        new_pos.push(ep)
+        if has_uvs {
+            new_uv.push(lerp_vec2(m.uvs[edges[e].a], m.uvs[edges[e].b], 0.5))
+        }
+    }
+
+    mut new_faces: []mesh.Face = []
+    new_faces.reserve(total_quads)
+    for f in 0..m.faces.len {
+        verts := &m.faces[f].verts
+        klen := verts.len
+        fc := face_base + f
+        tag := m.faces[f].tag.clone()
+        for k in 0..klen {
+            prev := verts[(k + klen - 1) % klen]
+            curr := verts[k]
+            next := verts[(k + 1) % klen]
+            e_prev := edges[find_sub_edge(&edges, prev, curr)].mid_idx
+            e_next := edges[find_sub_edge(&edges, curr, next)].mid_idx
+            new_faces.push(mesh.Face { verts: [curr, e_next, fc, e_prev], tag: tag.clone() })
+        }
+    }
+
+    m.positions = move new_pos
+    m.uvs = move new_uv
+    m.faces = move new_faces
+    .Ok(())
+}
+
+pub fn subdivide(m: &mut mesh.PolyMesh, catmull_clark: bool, iterations: i32) -> Result<OpSummary, string> {
+    if iterations < 1 || iterations > 3 { return .Err("subdivide iterations must be between 1 and 3") }
+    for _ in 0..iterations {
+        subdivide_once(&mut m, catmull_clark)?
+    }
+    .Ok(empty_summary(m.faces.len, m.positions.len))
+}
+
+pub fn transform_vertices(
+    m: &mut mesh.PolyMesh,
+    vert_indices: &[]i32,
+    translate: core.Vec3,
+    rotate: core.Vec3,
+    scale: core.Vec3,
+    pivot: Option<core.Vec3>,
+    falloff: f32,
+) -> Result<OpSummary, string> {
+    if vert_indices.len == 0 { return .Err("no vertices selected for transform") }
+    if !falloff.is_finite() || falloff < 0.0 { return .Err("falloff must be finite and non-negative") }
+    for v in [translate, rotate, scale] {
+        if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { return .Err("transform values must be finite") }
+    }
+
+    mut is_selected: []bool = []
+    for _ in 0..m.positions.len { is_selected.push(false) }
+    mut sum := core.vec3(0.0, 0.0, 0.0)
+    for idx in vert_indices {
+        if idx < 0 || idx >= m.positions.len { return .Err("vertex index out of range") }
+        if !is_selected[idx] {
+            is_selected[idx] = true
+            sum = core.add(sum, m.positions[idx])
+        }
+    }
+    center := match pivot {
+        .Some(p) => p,
+        .None => core.scale(sum, 1.0 / f32(vert_indices.len)),
+    }
+
+    orig := m.positions.clone()
+    mut moved := 0
+    for i in 0..m.positions.len {
+        mut w: f32 = 0.0
+        if is_selected[i] {
+            w = 1.0
+        } else if falloff > 0.0 {
+            mut best_dist: f32 = falloff + 1.0
+            for idx in vert_indices {
+                d := core.length(core.sub(orig[i], orig[idx]))
+                if d < best_dist { best_dist = d }
+            }
+            if best_dist < falloff {
+                t := 1.0 - best_dist / falloff
+                w = t * t * (3.0 - 2.0 * t)
+            }
+        }
+        if w <= 0.0 { continue }
+        rel := core.sub(orig[i], center)
+        transformed := core.add(core.add(center, rotate_euler(scale_vec(rel, scale), rotate)), translate)
+        m.positions[i] = lerp_vec3(orig[i], transformed, w)
+        moved += 1
+    }
+
+    .Ok(empty_summary(0, moved))
+}
+
+fn coord_of(p: core.Vec3, axis: string) -> f32 {
+    if axis == "x" { return p.x }
+    if axis == "y" { return p.y }
+    p.z
+}
+
+fn hash_u32(mut x: u32) -> u32 {
+    x = x.bit_xor(x.shr(16))
+    x = x * u32(0x7feb352d)
+    x = x.bit_xor(x.shr(15))
+    x = x * u32(0x846ca68b)
+    x = x.bit_xor(x.shr(16))
+    x
+}
+
+fn noise3(p: core.Vec3, seed: u32) -> f32 {
+    s1 := hash_u32(seed.bit_xor(u32(i32((p.x * 13.37).round_ties_even())) * u32(73856093)))
+    s2 := hash_u32(s1.bit_xor(u32(i32((p.y * 17.91).round_ties_even())) * u32(19349663)))
+    s3 := hash_u32(s2.bit_xor(u32(i32((p.z * 23.13).round_ties_even())) * u32(83492791)))
+    // Smooth deterministic trig blend + hash offset in [-1, 1]
+    base := (p.x * 3.1 + f32(seed % u32(17))).sin() * (p.y * 2.7 + 0.5).cos() * (p.z * 3.7 - 0.3).sin()
+    jitter := f32(i32(s3.bit_and(1023)) - 512) / 512.0
+    (base * 0.65 + jitter * 0.35)
+}
+
+pub fn deform(
+    m: &mut mesh.PolyMesh,
+    vert_indices: &[]i32,
+    kind: string,
+    axis: string,
+    bend_axis: string,
+    factor_min: f32,
+    factor_max: f32,
+    angle: f32,
+    amount: f32,
+    iterations: i32,
+    frequency: f32,
+    seed: u32,
+) -> Result<OpSummary, string> {
+    if vert_indices.len == 0 { return .Err("no vertices selected for deform") }
+    if axis != "x" && axis != "y" && axis != "z" { return .Err("axis must be x, y, or z") }
+    if bend_axis != "x" && bend_axis != "y" && bend_axis != "z" { return .Err("bend_axis must be x, y, or z") }
+
+    mut is_sel: []bool = []
+    for _ in 0..m.positions.len { is_sel.push(false) }
+    mut lo: f32 = 1.0e9
+    mut hi: f32 = -1.0e9
+    mut center := core.vec3(0.0, 0.0, 0.0)
+    for idx in vert_indices {
+        if idx < 0 || idx >= m.positions.len { return .Err("vertex index out of range") }
+        is_sel[idx] = true
+        p := m.positions[idx]
+        center = core.add(center, p)
+        c := coord_of(p, axis)
+        if c < lo { lo = c }
+        if c > hi { hi = c }
+    }
+    center = core.scale(center, 1.0 / f32(vert_indices.len))
+    span := if (hi - lo).abs() > 1.0e-6 { hi - lo } else { 1.0 }
+
+    if kind == "smooth" {
+        if iterations < 1 || iterations > 20 { return .Err("smooth iterations must be between 1 and 20") }
+        mut neighbors: [][]i32 = []
+        for _ in 0..m.positions.len { neighbors.push([]) }
+        for f in &m.faces {
+            verts := &f.verts
+            for k in 0..verts.len {
+                u := verts[k]
+                v := verts[(k + 1) % verts.len]
+                neighbors[u].push(v)
+                neighbors[v].push(u)
+            }
+        }
+        fac: f32 = if amount < 0.0 { f32(0.0) } else if amount > 1.0 { f32(1.0) } else { amount }
+        for _ in 0..iterations {
+            prev := m.positions.clone()
+            for v in 0..m.positions.len {
+                if !is_sel[v] || neighbors[v].len == 0 { continue }
+                mut avg := core.vec3(0.0, 0.0, 0.0)
+                for nb in &neighbors[v] { avg = core.add(avg, prev[nb]) }
+                avg = core.scale(avg, 1.0 / f32(neighbors[v].len))
+                m.positions[v] = lerp_vec3(prev[v], avg, fac)
+            }
+        }
+        return .Ok(empty_summary(0, vert_indices.len))
+    }
+
+    if kind == "noise" {
+        // Compute smooth vertex normals for displacement along normal.
+        mut vnorm: []core.Vec3 = []
+        for _ in 0..m.positions.len { vnorm.push(core.vec3(0.0, 0.0, 0.0)) }
+        for f in 0..m.faces.len {
+            fnorm := mesh.face_normal(m, f)
+            for v in &m.faces[f].verts { vnorm[v] = core.add(vnorm[v], fnorm) }
+        }
+        for v in 0..m.positions.len {
+            if !is_sel[v] { continue }
+            n := if core.length(vnorm[v]) > 1.0e-8 { core.normalize(vnorm[v]) } else { core.vec3(0.0, 1.0, 0.0) }
+            d := noise3(core.scale(m.positions[v], frequency), seed) * amount
+            m.positions[v] = core.add(m.positions[v], core.scale(n, d))
+        }
+        return .Ok(empty_summary(0, vert_indices.len))
+    }
+
+    for v in 0..m.positions.len {
+        if !is_sel[v] { continue }
+        p := m.positions[v]
+        t := (coord_of(p, axis) - lo) / span
+        if kind == "taper" {
+            s := factor_min + (factor_max - factor_min) * t
+            if axis == "y" {
+                m.positions[v] = core.vec3(center.x + (p.x - center.x) * s, p.y, center.z + (p.z - center.z) * s)
+            } else if axis == "x" {
+                m.positions[v] = core.vec3(p.x, center.y + (p.y - center.y) * s, center.z + (p.z - center.z) * s)
+            } else {
+                m.positions[v] = core.vec3(center.x + (p.x - center.x) * s, center.y + (p.y - center.y) * s, p.z)
+            }
+        } else if kind == "twist" {
+            a := angle * (t - 0.5)
+            rel := core.sub(p, center)
+            euler := if axis == "x" { core.vec3(a, 0.0, 0.0) } else if axis == "y" { core.vec3(0.0, a, 0.0) } else { core.vec3(0.0, 0.0, a) }
+            m.positions[v] = core.add(center, rotate_euler(rel, euler))
+        } else if kind == "bulge" {
+            s := 1.0 + amount * (t * 3.14159265).sin()
+            if axis == "y" {
+                m.positions[v] = core.vec3(center.x + (p.x - center.x) * s, p.y, center.z + (p.z - center.z) * s)
+            } else if axis == "x" {
+                m.positions[v] = core.vec3(p.x, center.y + (p.y - center.y) * s, center.z + (p.z - center.z) * s)
+            } else {
+                m.positions[v] = core.vec3(center.x + (p.x - center.x) * s, center.y + (p.y - center.y) * s, p.z)
+            }
+        } else if kind == "bend" {
+            a := angle * (t - 0.5)
+            rel := core.sub(p, center)
+            euler := if bend_axis == "x" { core.vec3(a, 0.0, 0.0) } else if bend_axis == "y" { core.vec3(0.0, a, 0.0) } else { core.vec3(0.0, 0.0, a) }
+            m.positions[v] = core.add(center, rotate_euler(rel, euler))
+        } else {
+            return .Err("unknown deform kind '" + kind + "'")
+        }
+    }
+
+    .Ok(empty_summary(0, vert_indices.len))
+}
+
+pub fn mirror(m: &mut mesh.PolyMesh, axis: string, merge: bool, weld_epsilon: f32) -> Result<OpSummary, string> {
+    if axis != "x" && axis != "y" && axis != "z" { return .Err("mirror axis must be x, y, or z") }
+    if !weld_epsilon.is_finite() || weld_epsilon < 0.0 { return .Err("weld_epsilon must be non-negative") }
+    if m.faces.len == 0 { return .Err("cannot mirror an empty mesh") }
+
+    orig_vert_count := m.positions.len
+    orig_face_count := m.faces.len
+    has_uvs := m.uvs.len == m.positions.len
+
+    mut mirror_map: []i32 = []
+    mut on_plane: []bool = []
+    for i in 0..orig_vert_count {
+        p := m.positions[i]
+        coord := coord_of(p, axis)
+        is_seam := merge && coord.abs() <= weld_epsilon
+        on_plane.push(is_seam)
+        if is_seam {
+            if axis == "x" { m.positions[i].x = 0.0 }
+            else if axis == "y" { m.positions[i].y = 0.0 }
+            else { m.positions[i].z = 0.0 }
+            mirror_map.push(i)
+        } else {
+            mp := if axis == "x" { core.vec3(-p.x, p.y, p.z) }
+            else if axis == "y" { core.vec3(p.x, -p.y, p.z) }
+            else { core.vec3(p.x, p.y, -p.z) }
+            nv := alloc_vertex(&mut m, mp, if has_uvs { m.uvs[i] } else { core.vec2(0.0, 0.0) })
+            mirror_map.push(nv)
+        }
+    }
+
+    mut created_faces: []i32 = []
+    mut keep_faces: []mesh.Face = []
+    for f in 0..orig_face_count {
+        face := &m.faces[f]
+        if merge {
+            mut all_on_plane := true
+            for v in &face.verts { if !on_plane[v] { all_on_plane = false; break } }
+            if all_on_plane { continue }
+        }
+        keep_faces.push(face.clone())
+        mut mverts: []i32 = []
+        mut k := face.verts.len - 1
+        while k >= 0 {
+            mverts.push(mirror_map[face.verts[k]])
+            k -= 1
+        }
+        created_faces.push(keep_faces.len)
+        keep_faces.push(mesh.Face { verts: move mverts, tag: face.tag.clone() })
+    }
+    m.faces = move keep_faces
+    .Ok(OpSummary {
+        affected_faces: orig_face_count,
+        affected_vertices: m.positions.len - orig_vert_count,
+        created_faces: move created_faces,
+        created_vertices: [],
+    })
+}
+
+pub fn delete_faces(m: &mut mesh.PolyMesh, face_indices: &[]i32, prune_unused: bool) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for delete") }
+    mut drop_flag: []bool = []
+    for _ in 0..m.faces.len { drop_flag.push(false) }
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        drop_flag[f] = true
+    }
+    mut remaining: []mesh.Face = []
+    for f in 0..m.faces.len {
+        if !drop_flag[f] { remaining.push(m.faces[f].clone()) }
+    }
+    m.faces = move remaining
+    if prune_unused {
+        _ := prune_orphan_vertices(&mut m)
+    }
+    .Ok(empty_summary(face_indices.len, 0))
+}
+
+fn prune_orphan_vertices(m: &mut mesh.PolyMesh) -> i32 {
+    mut used: []bool = []
+    for _ in 0..m.positions.len { used.push(false) }
+    for f in &m.faces {
+        for v in &f.verts { used[v] = true }
+    }
+    has_uvs := m.uvs.len == m.positions.len
+    mut new_pos: []core.Vec3 = []
+    mut new_uv: []core.Vec2 = []
+    mut remap: []i32 = []
+    mut removed := 0
+    for v in 0..m.positions.len {
+        if used[v] {
+            remap.push(new_pos.len)
+            new_pos.push(m.positions[v])
+            if has_uvs { new_uv.push(m.uvs[v]) }
+        } else {
+            remap.push(-1)
+            removed += 1
+        }
+    }
+    for f in 0..m.faces.len {
+        for k in 0..m.faces[f].verts.len {
+            m.faces[f].verts[k] = remap[m.faces[f].verts[k]]
+        }
+    }
+    m.positions = move new_pos
+    m.uvs = move new_uv
+    removed
+}
+
+pub fn tag_faces(m: &mut mesh.PolyMesh, face_indices: &[]i32, tag: string) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for tagging") }
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        m.faces[f].tag = tag.clone()
+    }
+    .Ok(empty_summary(face_indices.len, 0))
+}
+
+pub fn flip_normals(m: &mut mesh.PolyMesh, face_indices: &[]i32) -> Result<OpSummary, string> {
+    if face_indices.len == 0 { return .Err("no faces selected for flip_normals") }
+    for f in face_indices {
+        if f < 0 || f >= m.faces.len { return .Err("face index out of range") }
+        orig := m.faces[f].verts.clone()
+        mut rev: []i32 = []
+        mut k := orig.len - 1
+        while k >= 0 { rev.push(orig[k]); k -= 1 }
+        m.faces[f].verts = move rev
+    }
+    .Ok(empty_summary(face_indices.len, 0))
+}
+
+pub fn weld_vertices(m: &mut mesh.PolyMesh, epsilon: f32) -> Result<OpSummary, string> {
+    if !epsilon.is_finite() || epsilon < 0.0 { return .Err("weld epsilon must be finite and non-negative") }
+    has_uvs := m.uvs.len == m.positions.len
+    mut new_pos: []core.Vec3 = []
+    mut new_uv: []core.Vec2 = []
+    mut remap: []i32 = []
+    mut merged := 0
+    for i in 0..m.positions.len {
+        p := m.positions[i]
+        mut found := -1
+        for k in 0..new_pos.len {
+            if core.length(core.sub(p, new_pos[k])) <= epsilon {
+                found = k
+                break
+            }
+        }
+        if found >= 0 {
+            remap.push(found)
+            merged += 1
+        } else {
+            remap.push(new_pos.len)
+            new_pos.push(p)
+            if has_uvs { new_uv.push(m.uvs[i]) }
+        }
+    }
+    mut new_faces: []mesh.Face = []
+    for f in &m.faces {
+        mut verts: []i32 = []
+        for v in &f.verts {
+            nv := remap[v]
+            if verts.len == 0 || verts[verts.len - 1] != nv {
+                verts.push(nv)
+            }
+        }
+        if verts.len > 1 && verts[verts.len - 1] == verts[0] { verts.pop() }
+        if verts.len >= 3 {
+            new_faces.push(mesh.Face { verts: move verts, tag: f.tag.clone() })
+        }
+    }
+    m.positions = move new_pos
+    m.uvs = move new_uv
+    m.faces = move new_faces
+    .Ok(empty_summary(m.faces.len, merged))
+}
+
+pub fn recompute_uvs(m: &mut mesh.PolyMesh, projection: string, scale: f32) -> Result<OpSummary, string> {
+    if !scale.is_finite() || scale <= 0.0 { return .Err("UV scale must be finite and positive") }
+    if projection == "clear" {
+        m.uvs.clear()
+        return .Ok(empty_summary(0, m.positions.len))
+    }
+    if projection != "box" && projection != "planar_y" && projection != "planar_z" &&
+    projection != "cylindrical" && projection != "spherical" {
+        return .Err("projection must be box, planar_y, planar_z, cylindrical, or spherical")
+    }
+    mut uvs: []core.Vec2 = []
+    uvs.reserve(m.positions.len)
+    if projection == "box" {
+        mut vnorm: []core.Vec3 = []
+        for _ in 0..m.positions.len { vnorm.push(core.vec3(0.0, 0.0, 0.0)) }
+        for f in 0..m.faces.len {
+            fnorm := mesh.face_normal(m, f)
+            for v in &m.faces[f].verts { vnorm[v] = core.add(vnorm[v], fnorm) }
+        }
+        for i in 0..m.positions.len {
+            n := if core.length(vnorm[i]) > 1.0e-8 { core.normalize(vnorm[i]) } else { core.vec3(0.0, 1.0, 0.0) }
+            uvs.push(mesh.box_uv(m.positions[i], n, scale))
+        }
+    } else if projection == "planar_y" {
+        for p in &m.positions { uvs.push(core.vec2(p.x * scale, p.z * scale)) }
+    } else if projection == "planar_z" {
+        for p in &m.positions { uvs.push(core.vec2(p.x * scale, -p.y * scale)) }
+    } else if projection == "cylindrical" {
+        for p in &m.positions {
+            u := f32((math.atan2(f64(-p.z), f64(p.x)) + math.PI) / (2.0 * math.PI))
+            uvs.push(core.vec2(u * scale, -p.y * scale))
+        }
+    } else {
+        for p in &m.positions {
+            len := core.length(p)
+            if len <= 1.0e-8 {
+                uvs.push(core.vec2(0.0, 0.0))
+            } else {
+                u := f32((math.atan2(f64(-p.z), f64(p.x)) + math.PI) / (2.0 * math.PI))
+                lat := f32(math.atan2(f64(p.y), f64((p.x * p.x + p.z * p.z).sqrt())) / math.PI + 0.5)
+                uvs.push(core.vec2(u * scale, (1.0 - lat) * scale))
+            }
+        }
+    }
+    m.uvs = move uvs
+    .Ok(empty_summary(0, m.positions.len))
+}
+
+pub fn duplicate_part(m: &mut model.Model, source_name: string, new_name: string) -> Result<(), string> {
+    if !model.valid_part_name(new_name) { return .Err("invalid part name") }
+    if m.find_part(new_name.clone()).is_some() { return .Err("part '" + new_name + "' already exists") }
+    idx := match m.find_part(source_name.clone()) {
+        .Some(i) => i,
+        .None => { return .Err("part '" + source_name + "' not found") },
+    }
+    mut copy := m.parts[idx].clone()
+    copy.name = new_name.clone()
+    m.parts.push(move copy)
+    .Ok(())
+}
+
+pub fn merge_parts(m: &mut model.Model, source_names: &[]string, target_name: string) -> Result<(), string> {
+    if source_names.len < 2 { return .Err("merge_parts requires at least 2 parts") }
+    if !model.valid_part_name(target_name) { return .Err("invalid target part name") }
+
+    mut indices: []i32 = []
+    for name in source_names {
+        idx := match m.find_part(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("part '" + name + "' not found") },
+        }
+        for prev in &indices { if prev == idx { return .Err("duplicate part '" + name + "' in merge list") } }
+        indices.push(idx)
+    }
+
+    match m.find_part(target_name.clone()) {
+        .Some(existing) => {
+            mut inside := false
+            for idx in &indices { if idx == existing { inside = true; break } }
+            if !inside { return .Err("target part '" + target_name + "' already exists outside source list") }
+        },
+        .None => {},
+    }
+
+    // Bake each part's world transform into the merged mesh so the combined part stands at identity transform.
+    mut combined := mesh.PolyMesh::empty()
+    mut all_have_uv := true
+    for idx in &indices {
+        pm := &m.parts[idx].mesh
+        if pm.positions.len > 0 && pm.uvs.len != pm.positions.len { all_have_uv = false }
+    }
+    for idx in &indices {
+        part := &m.parts[idx]
+        world := m.world_matrix(idx)
+        base := combined.positions.len
+        for p in &part.mesh.positions {
+            combined.positions.push(core.transform_point(&world, p))
+        }
+        if all_have_uv {
+            for uv in &part.mesh.uvs { combined.uvs.push(uv) }
+        }
+        for face in &part.mesh.faces {
+            mut verts: []i32 = []
+            for v in &face.verts { verts.push(base + v) }
+            combined.faces.push(mesh.Face { verts: move verts, tag: face.tag.clone() })
+        }
+    }
+
+    first := &m.parts[indices[0]]
+    merged_part := model.Part {
+        name: target_name.clone(),
+        parent: "",
+        visible: true,
+        shading: first.shading,
+        crease_angle: first.crease_angle,
+        transform: model.Transform::identity(),
+        material: first.material.clone(),
+        mesh: move combined,
+    }
+
+    mut dropped: []bool = []
+    for _ in 0..m.parts.len { dropped.push(false) }
+    for idx in &indices { dropped[idx] = true }
+    mut remaining: []model.Part = []
+    for i in 0..m.parts.len {
+        if !dropped[i] {
+            mut p := m.parts[i].clone()
+            for name in source_names {
+                if p.parent == name { p.parent = target_name.clone() }
+            }
+            remaining.push(move p)
+        }
+    }
+    remaining.push(move merged_part)
+    m.parts = move remaining
+    .Ok(())
+}
+
+pub fn separate_faces(m: &mut model.Model, part_name: string, face_indices: &[]i32, new_name: string) -> Result<(), string> {
+    if face_indices.len == 0 { return .Err("no faces selected to separate") }
+    if !model.valid_part_name(new_name) { return .Err("invalid new part name") }
+    if m.find_part(new_name.clone()).is_some() { return .Err("part '" + new_name + "' already exists") }
+    idx := match m.find_part(part_name.clone()) {
+        .Some(i) => i,
+        .None => { return .Err("part '" + part_name + "' not found") },
+    }
+    src := &m.parts[idx].mesh
+    if face_indices.len >= src.faces.len { return .Err("cannot separate all faces from part") }
+
+    mut new_mesh := mesh.PolyMesh::empty()
+    mut vmap: []i32 = []
+    for _ in 0..src.positions.len { vmap.push(-1) }
+    has_uvs := src.uvs.len == src.positions.len
+    for f in face_indices {
+        if f < 0 || f >= src.faces.len { return .Err("face index out of range") }
+        mut verts: []i32 = []
+        for v in &src.faces[f].verts {
+            if vmap[v] < 0 {
+                vmap[v] = new_mesh.positions.len
+                new_mesh.positions.push(src.positions[v])
+                if has_uvs { new_mesh.uvs.push(src.uvs[v]) }
+            }
+            verts.push(vmap[v])
+        }
+        new_mesh.faces.push(mesh.Face { verts: move verts, tag: src.faces[f].tag.clone() })
+    }
+
+    _ := delete_faces(&mut m.parts[idx].mesh, face_indices, true)?
+    mut new_part := m.parts[idx].clone()
+    new_part.name = new_name.clone()
+    new_part.mesh = move new_mesh
+    m.parts.push(move new_part)
+    .Ok(())
+}
+
+// Center the model on X=0, Z=0 and rest its bottom at Y=0, optionally scaling to target_height.
+pub fn recenter(m: &mut model.Model, target_height: Option<f32>) -> Result<(), string> {
+    match target_height {
+        .Some(h) => { if !h.is_finite() || h <= 0.0 { return .Err("target_height must be finite and positive") } },
+        .None => {},
+    }
+    b := m.world_bounds()
+    if b.empty { return .Err("cannot recenter an empty model") }
+    center := b.center()
+    size := b.size()
+    scale := match target_height {
+        .Some(h) => {
+            if size.y <= 1.0e-6 { return .Err("cannot scale flat model to target height") }
+            h / size.y
+        },
+        .None => 1.0,
+    }
+    offset := core.vec3(-center.x * scale, -b.min.y * scale, -center.z * scale)
+
+    // Adjust root parts directly (children follow via hierarchy).
+    for i in 0..m.parts.len {
+        if m.parts[i].parent.len == 0 {
+            m.parts[i].transform.position = core.add(core.scale(m.parts[i].transform.position, scale), offset)
+            m.parts[i].transform.scale = core.scale(m.parts[i].transform.scale, scale)
+        }
+    }
+    .Ok(())
+}

@@ -1,0 +1,93 @@
+import ..src.mesh as mesh
+import ..src.model as model
+import ..src.ops as ops
+import ..src.primitives as primitives
+import ..src.select as select
+import storm.math as core
+
+fn tag_sel(tag: string) -> select.Selector {
+    mut s := select.Selector::all_faces()
+    s.all = false
+    s.tag = .Some(tag.clone())
+    s
+}
+
+@test fn selectors_and_face_ops_keep_watertight_topology() {
+    mut m := primitives.box(core.vec3(1.0, 1.0, 1.0), [1, 1, 1]).unwrap()
+    top := select.select_faces(&m, &tag_sel("top")).unwrap()
+    assert(top.len == 1)
+
+    mut facing_top := select.Selector::all_faces()
+    facing_top.all = false
+    facing_top.facing = .Some(core.vec3(0.0, 1.0, 0.0))
+    assert(select.select_faces(&m, &facing_top).unwrap() == top)
+
+    // Inset top face, then extrude the inset cap upward with a custom tag.
+    _ := ops.inset_faces(&mut m, &top, 0.25, 0.0, .Some("cap"), .Some("rim")).unwrap()
+    d_inset := mesh.diagnose(&m)
+    assert(d_inset.boundary_edges == 0 && d_inset.non_manifold_edges == 0)
+
+    cap_faces := select.select_faces(&m, &tag_sel("cap")).unwrap()
+    assert(cap_faces.len == 1)
+    _ := ops.extrude_faces(&mut m, &cap_faces, 0.5, .None, 0.7, false, .Some("spire"), .None).unwrap()
+    d_ext := mesh.diagnose(&m)
+    assert(d_ext.boundary_edges == 0 && d_ext.non_manifold_edges == 0)
+    assert((d_ext.bounds.max.y - 1.0).abs() < 1.0e-5)
+
+    // Bevel the spire cap and verify watertightness.
+    spire := select.select_faces(&m, &tag_sel("spire")).unwrap()
+    _ := ops.bevel_faces(&mut m, &spire, 0.05, .None, .None).unwrap()
+    d_bev := mesh.diagnose(&m)
+    assert(d_bev.boundary_edges == 0 && d_bev.non_manifold_edges == 0 && d_bev.degenerate_faces == 0)
+}
+
+@test fn catmull_clark_subdivision_and_mirror_preserve_manifold() {
+    mut cube := primitives.box(core.vec3(1.0, 1.0, 1.0), [1, 1, 1]).unwrap()
+    _ := ops.subdivide(&mut cube, true, 2).unwrap()
+    d := mesh.diagnose(&cube)
+    // 6 faces * 4 * 4 = 96 quads
+    assert(d.face_count == 96)
+    assert(d.boundary_edges == 0 && d.non_manifold_edges == 0)
+    // Catmull-Clark shrinks a unit cube into a smooth rounded sphere-like hull inside [-0.5, 0.5].
+    assert(d.bounds.max.x < 0.45 && d.bounds.max.x > 0.30)
+
+    // Build half-wing on +X and mirror across X=0 with seam welding.
+    mut half := primitives.box(core.vec3(1.0, 0.5, 0.5), [1, 1, 1]).unwrap()
+    all_v := select.select_vertices(&half, &select.Selector::all_faces()).unwrap()
+    _ := ops.transform_vertices(&mut half, &all_v, core.vec3(0.5, 0.0, 0.0),
+        core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 1.0, 1.0), .None, 0.0).unwrap()
+    _ := ops.mirror(&mut half, "x", true, 1.0e-4).unwrap()
+    dm := mesh.diagnose(&half)
+    assert(dm.boundary_edges == 0 && dm.non_manifold_edges == 0)
+    assert((dm.bounds.min.x + 1.0).abs() < 1.0e-5 && (dm.bounds.max.x - 1.0).abs() < 1.0e-5)
+}
+
+@test fn deform_part_merge_separate_and_recenter_work() {
+    mut mdl := model.Model::new("Prop")
+    mut body := primitives.cylinder(0.5, 0.5, 2.0, 12, 4, false).unwrap()
+    all_v := select.select_vertices(&body, &select.Selector::all_faces()).unwrap()
+    _ := ops.deform(&mut body, &all_v, "taper", "y", "x", 1.0, 0.4, 0.0, 0.0, 1, 1.0, 1).unwrap()
+    assert(mesh.diagnose(&body).non_manifold_edges == 0)
+    _ := ops.deform(&mut body, &all_v, "twist", "y", "x", 1.0, 1.0, 0.8, 0.0, 1, 1.0, 1).unwrap()
+    _ := ops.recompute_uvs(&mut body, "cylindrical", 1.0).unwrap()
+    assert(body.uvs.len == body.positions.len)
+
+    mdl.parts.push(model.Part {
+        name: "Body", parent: "", visible: true, shading: .Auto, crease_angle: 45.0,
+        transform: model.Transform { position: core.vec3(2.0, 5.0, -1.0), rotation: core.vec3(0.0, 0.0, 0.0), scale: core.vec3(1.0, 1.0, 1.0) },
+        material: model.Material::default(), mesh: move body,
+    })
+    ops.duplicate_part(&mut mdl, "Body", "Arm").unwrap()
+    mdl.parts[1].transform.position = core.vec3(2.5, 5.5, -1.0)
+    ops.merge_parts(&mut mdl, &["Body", "Arm"], "Merged").unwrap()
+    assert(mdl.parts.len == 1 && mdl.parts[0].name == "Merged")
+
+    top := select.select_faces(&mdl.parts[0].mesh, &tag_sel("top")).unwrap()
+    ops.separate_faces(&mut mdl, "Merged", &top, "Cap").unwrap()
+    assert(mdl.parts.len == 2)
+
+    ops.recenter(&mut mdl, .Some(2.0)).unwrap()
+    wb := mdl.world_bounds()
+    assert(wb.min.y.abs() < 1.0e-4 && (wb.max.y - 2.0).abs() < 1.0e-4)
+    assert(wb.center().x.abs() < 1.0e-4 && wb.center().z.abs() < 1.0e-4)
+}

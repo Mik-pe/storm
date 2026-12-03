@@ -1,0 +1,527 @@
+// Indexed polygon mesh representation, triangulation, normal/tangent compilation, and diagnostics.
+import gfx
+import gfx.tangents as tangents
+import std.array as array
+import std.math as math
+import storm.math as core
+
+pub struct Face {
+    verts: []i32,
+    tag: string,
+}
+
+pub enum Shading {
+    Flat = 0,
+    Smooth = 1,
+    Auto = 2,
+}
+
+pub struct Bounds {
+    empty: bool,
+    min: core.Vec3,
+    max: core.Vec3,
+}
+
+impl Bounds {
+    pub fn empty() -> Self {
+        Self { empty: true, min: core.vec3(0.0, 0.0, 0.0), max: core.vec3(0.0, 0.0, 0.0) }
+    }
+
+    pub fn include_point(&mut self, p: core.Vec3) {
+        if self.empty {
+            self.empty = false
+            self.min = p
+            self.max = p
+            return
+        }
+        if p.x < self.min.x { self.min.x = p.x }
+        if p.y < self.min.y { self.min.y = p.y }
+        if p.z < self.min.z { self.min.z = p.z }
+        if p.x > self.max.x { self.max.x = p.x }
+        if p.y > self.max.y { self.max.y = p.y }
+        if p.z > self.max.z { self.max.z = p.z }
+    }
+
+    pub fn include_bounds(&mut self, other: &Bounds) {
+        if other.empty { return }
+        self.include_point(other.min)
+        self.include_point(other.max)
+    }
+
+    pub fn center(&self) -> core.Vec3 {
+        if self.empty { return core.vec3(0.0, 0.0, 0.0) }
+        core.scale(core.add(self.min, self.max), 0.5)
+    }
+
+    pub fn size(&self) -> core.Vec3 {
+        if self.empty { return core.vec3(0.0, 0.0, 0.0) }
+        core.sub(self.max, self.min)
+    }
+
+    pub fn radius(&self) -> f32 {
+        if self.empty { return 0.0 }
+        core.length(self.size()) * 0.5
+    }
+}
+
+pub struct PolyMesh {
+    positions: []core.Vec3,
+    uvs: []core.Vec2,
+    faces: []Face,
+}
+
+impl PolyMesh {
+    pub fn empty() -> Self {
+        Self { positions: [], uvs: [], faces: [] }
+    }
+}
+
+pub struct CompiledMesh {
+    positions: []f32,
+    normals: []f32,
+    uvs: []f32,
+    tangents: []f32,
+    indices: []i32,
+    stream: []f32,
+}
+
+pub struct Diagnostics {
+    vertex_count: i32,
+    face_count: i32,
+    triangle_count: i32,
+    boundary_edges: i32,
+    non_manifold_edges: i32,
+    degenerate_faces: i32,
+    bounds: Bounds,
+}
+
+pub fn validate(mesh: &PolyMesh) -> Result<(), string> {
+    for i in 0..mesh.positions.len {
+        p := mesh.positions[i]
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            return .Err("vertex " + i.str() + " has a non-finite position")
+        }
+    }
+    if mesh.uvs.len != 0 && mesh.uvs.len != mesh.positions.len {
+        return .Err("UV count must be 0 or match vertex count")
+    }
+    for i in 0..mesh.uvs.len {
+        uv := mesh.uvs[i]
+        if !uv.x.is_finite() || !uv.y.is_finite() {
+            return .Err("vertex " + i.str() + " has a non-finite UV")
+        }
+    }
+    for f in 0..mesh.faces.len {
+        face := &mesh.faces[f]
+        if face.verts.len < 3 {
+            return .Err("face " + f.str() + " must have at least 3 vertices")
+        }
+        for k in 0..face.verts.len {
+            v := face.verts[k]
+            if v < 0 || v >= mesh.positions.len {
+                return .Err("face " + f.str() + " references out-of-range vertex " + v.str())
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Compute the outward polygon normal using Newell's method.
+pub fn face_normal(mesh: &PolyMesh, face_idx: i32) -> core.Vec3 {
+    if face_idx < 0 || face_idx >= mesh.faces.len { return core.vec3(0.0, 1.0, 0.0) }
+    verts := &mesh.faces[face_idx].verts
+    if verts.len < 3 { return core.vec3(0.0, 1.0, 0.0) }
+    mut nx: f32 = 0.0
+    mut ny: f32 = 0.0
+    mut nz: f32 = 0.0
+    for i in 0..verts.len {
+        a := mesh.positions[verts[i]]
+        b := mesh.positions[verts[(i + 1) % verts.len]]
+        nx += (a.y - b.y) * (a.z + b.z)
+        ny += (a.z - b.z) * (a.x + b.x)
+        nz += (a.x - b.x) * (a.y + b.y)
+    }
+    n := core.vec3(nx, ny, nz)
+    if core.length(n) <= 1.0e-12 { return core.vec3(0.0, 1.0, 0.0) }
+    core.normalize(n)
+}
+
+pub fn face_area(mesh: &PolyMesh, face_idx: i32) -> f32 {
+    if face_idx < 0 || face_idx >= mesh.faces.len { return 0.0 }
+    verts := &mesh.faces[face_idx].verts
+    if verts.len < 3 { return 0.0 }
+    mut sx: f32 = 0.0
+    mut sy: f32 = 0.0
+    mut sz: f32 = 0.0
+    for i in 0..verts.len {
+        a := mesh.positions[verts[i]]
+        b := mesh.positions[verts[(i + 1) % verts.len]]
+        sx += (a.y - b.y) * (a.z + b.z)
+        sy += (a.z - b.z) * (a.x + b.x)
+        sz += (a.x - b.x) * (a.y + b.y)
+    }
+    core.length(core.vec3(sx, sy, sz)) * 0.5
+}
+
+pub fn face_centroid(mesh: &PolyMesh, face_idx: i32) -> core.Vec3 {
+    if face_idx < 0 || face_idx >= mesh.faces.len { return core.vec3(0.0, 0.0, 0.0) }
+    verts := &mesh.faces[face_idx].verts
+    if verts.len == 0 { return core.vec3(0.0, 0.0, 0.0) }
+    mut sum := core.vec3(0.0, 0.0, 0.0)
+    for v in verts { sum = core.add(sum, mesh.positions[v]) }
+    core.scale(sum, 1.0 / f32(verts.len))
+}
+
+pub fn bounds(mesh: &PolyMesh) -> Bounds {
+    mut b := Bounds::empty()
+    for p in &mesh.positions { b.include_point(p) }
+    b
+}
+
+pub fn box_uv(pos: core.Vec3, normal: core.Vec3, scale: f32) -> core.Vec2 {
+    ax := normal.x.abs()
+    ay := normal.y.abs()
+    az := normal.z.abs()
+    if ax >= ay && ax >= az {
+        u := if normal.x >= 0.0 { -pos.z } else { pos.z }
+        return core.vec2(u * scale, -pos.y * scale)
+    }
+    if ay >= ax && ay >= az {
+        v := if normal.y >= 0.0 { pos.z } else { -pos.z }
+        return core.vec2(pos.x * scale, v * scale)
+    }
+    u := if normal.z >= 0.0 { pos.x } else { -pos.x }
+    core.vec2(u * scale, -pos.y * scale)
+}
+
+fn cross2(a: core.Vec2, b: core.Vec2, c: core.Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn point_in_tri2(p: core.Vec2, a: core.Vec2, b: core.Vec2, c: core.Vec2) -> bool {
+    c1 := cross2(a, b, p)
+    c2 := cross2(b, c, p)
+    c3 := cross2(c, a, p)
+    c1 >= -1.0e-7 && c2 >= -1.0e-7 && c3 >= -1.0e-7
+}
+
+// Triangulate a polygon face into index triples preserving CCW winding relative to its Newell normal.
+pub fn triangulate_face(mesh: &PolyMesh, face: &Face, normal: core.Vec3) -> [][i32; 3] {
+    n := face.verts.len
+    if n < 3 { return [] }
+    if n == 3 {
+        return [[face.verts[0], face.verts[1], face.verts[2]]]
+    }
+    if n == 4 {
+        // Split convex or nearly planar quad along the shorter diagonal to minimize skinny triangles.
+        p0 := mesh.positions[face.verts[0]]
+        p1 := mesh.positions[face.verts[1]]
+        p2 := mesh.positions[face.verts[2]]
+        p3 := mesh.positions[face.verts[3]]
+        d02 := core.length(core.sub(p2, p0))
+        d13 := core.length(core.sub(p3, p1))
+        n02 := core.cross(core.sub(p1, p0), core.sub(p2, p0))
+        n13 := core.cross(core.sub(p2, p0), core.sub(p3, p0))
+        m0 := core.cross(core.sub(p2, p1), core.sub(p3, p1))
+        m1 := core.cross(core.sub(p3, p1), core.sub(p0, p1))
+        convex_02 := core.dot(n02, normal) >= 0.0 && core.dot(n13, normal) >= 0.0
+        convex_13 := core.dot(m0, normal) >= 0.0 && core.dot(m1, normal) >= 0.0
+        if convex_02 && (!convex_13 || d02 <= d13) {
+            return [[face.verts[0], face.verts[1], face.verts[2]], [face.verts[0], face.verts[2], face.verts[3]]]
+        }
+        if convex_13 {
+            return [[face.verts[1], face.verts[2], face.verts[3]], [face.verts[1], face.verts[3], face.verts[0]]]
+        }
+    }
+
+    // Project onto an orthonormal 2D plane aligned with the polygon normal for ear clipping.
+    ref_up := if normal.y.abs() < 0.9 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
+    tangent := core.normalize(core.cross(ref_up, normal))
+    bitangent := core.cross(normal, tangent)
+    origin := mesh.positions[face.verts[0]]
+    mut pts: []core.Vec2 = []
+    mut poly: []i32 = []
+    pts.reserve(n)
+    poly.reserve(n)
+    for i in 0..n {
+        rel := core.sub(mesh.positions[face.verts[i]], origin)
+        pts.push(core.vec2(core.dot(rel, tangent), core.dot(rel, bitangent)))
+        poly.push(i)
+    }
+
+    mut signed_area: f32 = 0.0
+    for i in 0..n {
+        a := pts[i]
+        b := pts[(i + 1) % n]
+        signed_area += a.x * b.y - b.x * a.y
+    }
+    if signed_area < 0.0 {
+        // Flip working index order temporarily for ear clipping? No, reverse orientation check instead.
+        // We keep face vertex order so output triangles always retain original CCW winding.
+        mut tris: [][i32; 3] = []
+        for i in 1..(n - 1) {
+            tris.push([face.verts[0], face.verts[i], face.verts[i + 1]])
+        }
+        return tris
+    }
+
+    mut out: [][i32; 3] = []
+    out.reserve(n - 2)
+    mut guard := n * n
+    while poly.len > 3 && guard > 0 {
+        guard -= 1
+        mut clipped := false
+        m := poly.len
+        for i in 0..m {
+            prev := poly[(i + m - 1) % m]
+            curr := poly[i]
+            next := poly[(i + 1) % m]
+            a := pts[prev]
+            b := pts[curr]
+            c := pts[next]
+            if cross2(a, b, c) <= 1.0e-7 { continue }
+            mut contains := false
+            for j in 0..m {
+                idx := poly[j]
+                if idx == prev || idx == curr || idx == next { continue }
+                if point_in_tri2(pts[idx], a, b, c) { contains = true; break }
+            }
+            if contains { continue }
+            out.push([face.verts[prev], face.verts[curr], face.verts[next]])
+            poly.remove(i)
+            clipped = true
+            break
+        }
+        if !clipped { break }
+    }
+    if poly.len == 3 {
+        out.push([face.verts[poly[0]], face.verts[poly[1]], face.verts[poly[2]]])
+    } else if out.len != n - 2 {
+        out.clear()
+        for i in 1..(n - 1) {
+            out.push([face.verts[0], face.verts[i], face.verts[i + 1]])
+        }
+    }
+    out
+}
+
+struct CompileCorner {
+    bits: [i32; 8],
+    face: i32,
+    vert: i32,
+    pos: core.Vec3,
+    normal: core.Vec3,
+    uv: core.Vec2,
+}
+
+fn by_compile_corner(a: &CompileCorner, b: &CompileCorner) -> Ordering {
+    for i in 0..8 {
+        if a.bits[i] < b.bits[i] { return .Less }
+        if a.bits[i] > b.bits[i] { return .Greater }
+    }
+    .Equal
+}
+
+fn same_compile_corner(a: &CompileCorner, b: &CompileCorner) -> bool {
+    for i in 0..8 {
+        if a.bits[i] != b.bits[i] { return false }
+    }
+    true
+}
+
+pub fn compile(mesh: &PolyMesh, shading: Shading, crease_deg: f32) -> CompiledMesh {
+    if mesh.positions.len == 0 || mesh.faces.len == 0 {
+        return CompiledMesh { positions: [], normals: [], uvs: [], tangents: [], indices: [], stream: [] }
+    }
+
+    // Precompute face normals and vertex -> incident face adjacency.
+    mut face_normals: []core.Vec3 = []
+    face_normals.reserve(mesh.faces.len)
+    for f in 0..mesh.faces.len {
+        face_normals.push(face_normal(mesh, f))
+    }
+
+    mut incident: [][]i32 = []
+    incident.reserve(mesh.positions.len)
+    for _ in 0..mesh.positions.len { incident.push([]) }
+    for f in 0..mesh.faces.len {
+        for v in &mesh.faces[f].verts {
+            if v >= 0 && v < mesh.positions.len {
+                incident[v].push(f)
+            }
+        }
+    }
+
+    cos_limit := f32((f64(crease_deg) * math.PI / 180.0).cos())
+    has_uvs := mesh.uvs.len == mesh.positions.len
+
+    mut corners: []CompileCorner = []
+    mut tri_indices: []i32 = []
+
+    for f in 0..mesh.faces.len {
+        face := &mesh.faces[f]
+        if face.verts.len < 3 { continue }
+        fnorm := face_normals[f]
+        tris := triangulate_face(mesh, face, fnorm)
+        for tri in tris {
+            for k in 0..3 {
+                v := tri[k]
+                pos := mesh.positions[v]
+                n := match shading {
+                    .Flat => fnorm,
+                    .Smooth => {
+                        mut sum := core.vec3(0.0, 0.0, 0.0)
+                        for adj in &incident[v] { sum = core.add(sum, face_normals[adj]) }
+                        if core.length(sum) > 1.0e-12 { core.normalize(sum) } else { fnorm }
+                    },
+                    .Auto => {
+                        mut sum := fnorm
+                        for adj in &incident[v] {
+                            if adj == f { continue }
+                            other := face_normals[adj]
+                            if core.dot(fnorm, other) >= cos_limit {
+                                sum = core.add(sum, other)
+                            }
+                        }
+                        if core.length(sum) > 1.0e-12 { core.normalize(sum) } else { fnorm }
+                    },
+                }
+                uv := if has_uvs { mesh.uvs[v] } else { box_uv(pos, fnorm, 1.0) }
+                // Quantize normal lightly to exact bits for identical flat/smooth corners to share vertices.
+                bits: [i32; 8] = [
+                    pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits(),
+                    n.x.to_bits(), n.y.to_bits(), n.z.to_bits(),
+                    uv.x.to_bits(), uv.y.to_bits(),
+                ]
+                idx := corners.len
+                corners.push(CompileCorner { bits: bits, face: f, vert: idx, pos: pos, normal: n, uv: uv })
+                tri_indices.push(idx)
+            }
+        }
+    }
+
+    if corners.len == 0 {
+        return CompiledMesh { positions: [], normals: [], uvs: [], tangents: [], indices: [], stream: [] }
+    }
+
+    // Deduplicate identical (pos, normal, uv) corners for compact GLB export and shared MikkTSpace welding.
+    mut sorted := corners.clone()
+    array.sort_by(&mut sorted, by_compile_corner)
+    mut remap: []i32 = []
+    array.resize(&mut remap, corners.len, 0)
+    mut positions: []f32 = []
+    mut normals: []f32 = []
+    mut uvs: []f32 = []
+    mut unique_count := 0
+    for i in 0..sorted.len {
+        if i == 0 || !same_compile_corner(&sorted[i - 1], &sorted[i]) {
+            c := &sorted[i]
+            positions.push(c.pos.x); positions.push(c.pos.y); positions.push(c.pos.z)
+            normals.push(c.normal.x); normals.push(c.normal.y); normals.push(c.normal.z)
+            uvs.push(c.uv.x); uvs.push(c.uv.y)
+            unique_count += 1
+        }
+        remap[sorted[i].vert] = unique_count - 1
+    }
+
+    mut indices: []i32 = []
+    indices.reserve(tri_indices.len)
+    for raw in tri_indices { indices.push(remap[raw]) }
+
+    tan := tangents.mikk_tangents(&positions, &normals, &uvs, &indices, unique_count)
+    mut stream: []f32 = []
+    stream.reserve(indices.len * gfx.VERTEX_FLOATS)
+    for i in 0..indices.len {
+        v := indices[i]
+        mut vx := gfx.vertex(
+            positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2],
+            normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2],
+            uvs[v * 2], uvs[v * 2 + 1])
+        if tan.len >= (v + 1) * 4 {
+            vx.tx = tan[v * 4]
+            vx.ty = tan[v * 4 + 1]
+            vx.tz = tan[v * 4 + 2]
+            vx.tw = tan[v * 4 + 3]
+        }
+        gfx.push_vertex(&mut stream, vx)
+    }
+
+    CompiledMesh {
+        positions: move positions,
+        normals: move normals,
+        uvs: move uvs,
+        tangents: move tan,
+        indices: move indices,
+        stream: move stream,
+    }
+}
+
+struct EdgeKey {
+    a: i32,
+    b: i32,
+}
+
+fn by_edge_key(x: &EdgeKey, y: &EdgeKey) -> Ordering {
+    if x.a < y.a { return .Less }
+    if x.a > y.a { return .Greater }
+    if x.b < y.b { return .Less }
+    if x.b > y.b { return .Greater }
+    .Equal
+}
+
+pub fn diagnose(mesh: &PolyMesh) -> Diagnostics {
+    mut edges: []EdgeKey = []
+    mut triangle_count := 0
+    mut degenerate_faces := 0
+    for f in 0..mesh.faces.len {
+        verts := &mesh.faces[f].verts
+        if verts.len < 3 {
+            degenerate_faces += 1
+            continue
+        }
+        mut valid := true
+        for i in 0..verts.len {
+            v := verts[i]
+            if v < 0 || v >= mesh.positions.len { valid = false; break }
+            for j in (i + 1)..verts.len {
+                if verts[j] == v { valid = false; break }
+            }
+            if !valid { break }
+        }
+        if !valid || face_area(mesh, f) <= 1.0e-8 {
+            degenerate_faces += 1
+        }
+        triangle_count += verts.len - 2
+        for i in 0..verts.len {
+            u := verts[i]
+            v := verts[(i + 1) % verts.len]
+            if u < 0 || v < 0 || u >= mesh.positions.len || v >= mesh.positions.len || u == v { continue }
+            edges.push(if u < v { EdgeKey { a: u, b: v } } else { EdgeKey { a: v, b: u } })
+        }
+    }
+
+    array.sort_by(&mut edges, by_edge_key)
+    mut boundary_edges := 0
+    mut non_manifold_edges := 0
+    mut i := 0
+    while i < edges.len {
+        mut j := i + 1
+        while j < edges.len && edges[j].a == edges[i].a && edges[j].b == edges[i].b {
+            j += 1
+        }
+        count := j - i
+        if count == 1 { boundary_edges += 1 }
+        else if count > 2 { non_manifold_edges += 1 }
+        i = j
+    }
+
+    Diagnostics {
+        vertex_count: mesh.positions.len,
+        face_count: mesh.faces.len,
+        triangle_count: triangle_count,
+        boundary_edges: boundary_edges,
+        non_manifold_edges: non_manifold_edges,
+        degenerate_faces: degenerate_faces,
+        bounds: bounds(mesh),
+    }
+}

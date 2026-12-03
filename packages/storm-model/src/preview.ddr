@@ -1,0 +1,390 @@
+// Backend-agnostic offscreen GPU preview renderer (turnaround 2x2 grid or single camera angle).
+capability filesystem
+
+import .mesh as mesh
+import .model as model
+import .primitives as primitives
+import .select as select
+import gfx
+import gfx.readback as readback
+import std.base64 as base64
+import std.fs as fs
+import storm.assets.image as image
+import storm.input as input
+import storm.math as core
+import storm.render.frame as frame_render
+import storm.scene as scene
+
+pub struct PreviewRequest {
+    view: string,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+    distance: Option<f32>,
+    target: Option<core.Vec3>,
+    width: i32,
+    height: i32,
+    ground: bool,
+    axes: bool,
+    highlight_part: Option<string>,
+    highlight_faces: Option<select.Selector>,
+    save_path: Option<string>,
+}
+
+impl PreviewRequest {
+    pub fn turnaround() -> Self {
+        Self {
+            view: "turnaround",
+            yaw: .None,
+            pitch: .None,
+            distance: .None,
+            target: .None,
+            width: 768,
+            height: 768,
+            ground: true,
+            axes: true,
+            highlight_part: .None,
+            highlight_faces: .None,
+            save_path: .None,
+        }
+    }
+}
+
+fn preview_sky(center: core.Vec3, radius: f32) -> gfx.Sky {
+    sun := core.normalize(core.vec3(-0.56, 0.78, 0.44))
+    span := if radius * 2.5 > 4.0 { radius * 2.5 } else { 4.0 }
+    eye := core.add(center, core.scale(sun, span * 1.6))
+    mut sky := gfx.sky_params(
+        [sun.x, sun.y, sun.z, 1.2],
+        [1.0, 0.94, 0.86, 1.0],
+        [0.08, 0.11, 0.20, 1.0],
+        [0.28, 0.34, 0.48, 1.0],
+        frame_render.shadow_view(sun, center, span).m,
+        [sun.x, sun.y, sun.z, core.dot(eye, sun)])
+    sky.diffuse_fill = 0.22
+    sky
+}
+
+fn add_axis_bar(graph: &mut scene.Graph, name: string, center: core.Vec3, size: core.Vec3, r: f32, g: f32, b: f32) {
+    box := match primitives.box(size, [1, 1, 1]) {
+        .Ok(m) => m,
+        .Err(_) => { return },
+    }
+    compiled := mesh.compile(&box, .Flat, 45.0)
+    node := graph.create_root(center)
+    _ := graph.set_name(node, name.clone())
+    _ := graph.set_mesh(node, compiled.stream)
+    _ := graph.set_material(node, scene.emissive_material(r, g, b, 1.0, 0.0, 0.4, 0.55))
+}
+
+fn build_preview_scene(m: &model.Model, req: &PreviewRequest) -> Result<(scene.Graph, core.Vec3, f32), string> {
+    mut graph := m.to_scene_graph()
+
+    match &req.highlight_part {
+        .Some(part_name) => {
+            idx := match m.find_part(part_name.clone()) {
+                .Some(i) => i,
+                .None => { return .Err("highlightPart '" + part_name + "' not found") },
+            }
+            match &req.highlight_faces {
+                .Some(sel) => {
+                    faces := select.select_faces(&m.parts[idx].mesh, sel)?
+                    if faces.len > 0 {
+                        // Emit a slightly offset coral overlay for matched faces so selectors are unmistakable.
+                        src := &m.parts[idx].mesh
+                        mut overlay := mesh.PolyMesh::empty()
+                        mut map_v: []i32 = []
+                        for _ in 0..src.positions.len { map_v.push(-1) }
+                        for f in faces {
+                            fnorm := mesh.face_normal(src, f)
+                            mut verts: []i32 = []
+                            for v in &src.faces[f].verts {
+                                if map_v[v] < 0 {
+                                    map_v[v] = overlay.positions.len
+                                    overlay.positions.push(core.add(src.positions[v], core.scale(fnorm, 0.004)))
+                                }
+                                verts.push(map_v[v])
+                            }
+                            overlay.faces.push(mesh.Face { verts: move verts, tag: "" })
+                        }
+                        compiled := mesh.compile(&overlay, .Flat, 45.0)
+                        if compiled.stream.len > 0 {
+                            parent_world := m.world_matrix(idx)
+                            trs := core.decompose(&parent_world)
+                            ov := graph.create_root(trs.position)
+                            _ := graph.set_name(ov, "__highlight_faces")
+                            graph.set_angles(ov, trs.rotation.x, trs.rotation.y, trs.rotation.z)
+                            graph.set_scale(ov, trs.scale)
+                            _ := graph.set_mesh(ov, compiled.stream)
+                            _ := graph.set_material(ov, scene.emissive_material(1.0, 0.25, 0.15, 1.0, 0.0, 0.35, 1.2))
+                        }
+                    }
+                },
+                .None => {
+                    match graph.find(part_name.clone()) {
+                        .Some(entity) => {
+                            if graph.has_material(entity) {
+                                _ := graph.set_material_value(entity, .Emissive, 0.45)
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        },
+        .None => {},
+    }
+
+    b := m.world_bounds()
+    center := if b.empty { core.vec3(0.0, 0.5, 0.0) } else { b.center() }
+    raw_radius: f32 = if b.empty { f32(1.0) } else { b.radius() }
+    radius: f32 = if raw_radius < 0.25 { f32(0.5) } else { raw_radius }
+    base_y: f32 = if b.empty { f32(0.0) } else { b.min.y }
+
+    if req.ground {
+        plinth_r: f32 = if radius * 1.9 > 1.2 { radius * 1.9 } else { f32(1.2) }
+        plinth_h: f32 = if radius * 0.06 > 0.03 { radius * 0.06 } else { f32(0.03) }
+        match primitives.cylinder(plinth_r, plinth_r * 0.97, plinth_h, 48, 1, false) {
+            .Ok(disc) => {
+                compiled := mesh.compile(&disc, .Auto, 45.0)
+                node := graph.create_root(core.vec3(center.x, base_y - plinth_h * 0.5 - 0.002, center.z))
+                _ := graph.set_name(node, "__studio_plinth")
+                _ := graph.set_mesh(node, compiled.stream)
+                _ := graph.set_material(node, scene.material(0.28, 0.30, 0.33, 1.0, 0.0, 0.78))
+            },
+            .Err(_) => {},
+        }
+    }
+
+    if req.axes {
+        axis_len: f32 = if radius * 0.65 > 0.35 { radius * 0.65 } else { f32(0.35) }
+        thickness := axis_len * 0.045
+        origin := core.vec3(0.0, base_y + thickness * 0.6, 0.0)
+        // +X red, +Y green, +Z blue
+        add_axis_bar(&mut graph, "__axis_x", core.add(origin, core.vec3(axis_len * 0.5, 0.0, 0.0)), core.vec3(axis_len, thickness, thickness), 0.95, 0.18, 0.18)
+        add_axis_bar(&mut graph, "__axis_y", core.add(origin, core.vec3(0.0, axis_len * 0.5, 0.0)), core.vec3(thickness, axis_len, thickness), 0.18, 0.88, 0.28)
+        add_axis_bar(&mut graph, "__axis_z", core.add(origin, core.vec3(0.0, 0.0, axis_len * 0.5)), core.vec3(thickness, thickness, axis_len), 0.20, 0.45, 0.98)
+    }
+
+    graph.propagate()
+    .Ok((move graph, center, radius))
+}
+
+fn camera_angles(view_name: string) -> Result<(f32, f32), string> {
+    match view_name {
+        "front" => .Ok((0.0, -0.14)),
+        "right" => .Ok((-1.5707963, -0.14)),
+        "back" => .Ok((3.1415927, -0.14)),
+        "left" => .Ok((1.5707963, -0.14)),
+        "top" => .Ok((0.0, -1.48)),
+        "bottom" => .Ok((0.0, 1.48)),
+        "three_quarter" => .Ok((0.68, -0.34)),
+        _ => .Err("unknown view '" + view_name + "'"),
+    }
+}
+
+fn make_camera(target: core.Vec3, yaw: f32, pitch: f32, dist: f32) -> input.Camera {
+    mut cam := input.Camera::new(core.vec3(0.0, 0.0, 0.0))
+    cam.yaw = yaw
+    cam.pitch = pitch
+    cam.fov = 0.72
+    cam.near_clip = if dist * 0.02 > 0.01 { dist * 0.02 } else { 0.01 }
+    cam.far_clip = if dist * 20.0 > 200.0 { dist * 20.0 } else { 200.0 }
+    fwd := cam.forward()
+    cam.position = core.sub(target, core.scale(fwd, dist))
+    cam
+}
+
+fn render_angle<B: gfx.Backend>(
+    device: &mut B,
+    renderer: &mut frame_render.Renderer,
+    graph: &scene.Graph,
+    sky: &gfx.Sky,
+    size: &gfx.FrameSize,
+    target: core.Vec3,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+) -> Result<gfx.Readback, string> {
+    cam := make_camera(target, yaw, pitch, dist)
+    aspect := f32(size.width) / f32(size.height)
+    view_mat := cam.view_projection(aspect)
+    inv_mat := input.inverse_view_projection(&cam, aspect)
+    view := frame_render.View {
+        projection: view_mat,
+        inverse_projection: inv_mat,
+        mesh: gfx.mesh_view([cam.position.x, cam.position.y, cam.position.z]),
+        sky: sky.clone(),
+    }
+    finish := gfx.PostProcess { antialias: true, strength: 0.65 }
+    device.capture_next()?
+    draw := renderer.draw_view(&mut device, graph, size, &view, true, &finish)?
+    match draw {
+        .Skipped => { return .Err("preview render surface unavailable") },
+        .Ready(_) => {},
+    }
+    _ := device.end()?
+    rb := device.read_capture()?
+    if !rb.valid() { return .Err("preview readback produced invalid dimensions") }
+    .Ok(move rb)
+}
+
+fn blit_tile(dst: &mut []u8, dst_w: i32, tile: &gfx.Readback, ox: i32, oy: i32) {
+    for y in 0..tile.height {
+        for x in 0..tile.width {
+            src_idx := (y * tile.width + x) * 4
+            dst_idx := ((oy + y) * dst_w + (ox + x)) * 4
+            dst[dst_idx] = tile.rgba[src_idx]
+            dst[dst_idx + 1] = tile.rgba[src_idx + 1]
+            dst[dst_idx + 2] = tile.rgba[src_idx + 2]
+            dst[dst_idx + 3] = 255
+        }
+    }
+}
+
+fn draw_divider(dst: &mut []u8, w: i32, h: i32) {
+    cx := w / 2
+    cy := h / 2
+    for y in 0..h {
+        for dx in -1..1 {
+            x := cx + dx
+            if x >= 0 && x < w {
+                idx := (y * w + x) * 4
+                dst[idx] = 36; dst[idx + 1] = 40; dst[idx + 2] = 48; dst[idx + 3] = 255
+            }
+        }
+    }
+    for x in 0..w {
+        for dy in -1..1 {
+            y := cy + dy
+            if y >= 0 && y < h {
+                idx := (y * w + x) * 4
+                dst[idx] = 36; dst[idx + 1] = 40; dst[idx + 2] = 48; dst[idx + 3] = 255
+            }
+        }
+    }
+}
+
+fn render_turnaround<B: gfx.Backend>(
+    device: &mut B,
+    renderer: &mut frame_render.Renderer,
+    graph: &scene.Graph,
+    sky: &gfx.Sky,
+    target: core.Vec3,
+    dist: f32,
+    tile_w: i32,
+    tile_h: i32,
+) -> Result<[]u8, string> {
+    out_w := tile_w * 2
+    out_h := tile_h * 2
+    if device.features().irradiance { _ := device.build_environment(sky) }
+    size := gfx.FrameSize { width: tile_w, height: tile_h, scale: 1.0 }
+
+    // Top-left: front (+Z), Top-right: right (+X), Bottom-left: back (-Z), Bottom-right: 3/4.
+    t_front := render_angle(&mut device, &mut renderer, graph, sky, &size, target, 0.0, -0.14, dist)?
+    t_right := render_angle(&mut device, &mut renderer, graph, sky, &size, target, -1.5707963, -0.14, dist)?
+    t_back := render_angle(&mut device, &mut renderer, graph, sky, &size, target, 3.1415927, -0.14, dist)?
+    t_hero := render_angle(&mut device, &mut renderer, graph, sky, &size, target, 0.68, -0.34, dist)?
+
+    mut composite: []u8 = []
+    composite.reserve(out_w * out_h * 4)
+    for _ in 0..(out_w * out_h * 4) { composite.push(0) }
+    blit_tile(&mut composite, out_w, &t_front, 0, 0)
+    blit_tile(&mut composite, out_w, &t_right, tile_w, 0)
+    blit_tile(&mut composite, out_w, &t_back, 0, tile_h)
+    blit_tile(&mut composite, out_w, &t_hero, tile_w, tile_h)
+    draw_divider(&mut composite, out_w, out_h)
+
+    rb := gfx.Readback { width: out_w, height: out_h, rgba: move composite }
+    ppm := readback.ppm(&rb)
+    image.png(&ppm)
+}
+
+fn render_single<B: gfx.Backend>(
+    device: &mut B,
+    renderer: &mut frame_render.Renderer,
+    graph: &scene.Graph,
+    sky: &gfx.Sky,
+    target: core.Vec3,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    width: i32,
+    height: i32,
+) -> Result<[]u8, string> {
+    if device.features().irradiance { _ := device.build_environment(sky) }
+    size := gfx.FrameSize { width: width, height: height, scale: 1.0 }
+    rb := render_angle(&mut device, &mut renderer, graph, sky, &size, target, yaw, pitch, dist)?
+    ppm := readback.ppm(&rb)
+    image.png(&ppm)
+}
+
+pub fn render_png_bytes<B: gfx.Backend>(
+    open_preview: fn(string, i32, i32) -> Result<B, string>,
+    m: &model.Model,
+    req: &PreviewRequest,
+) -> Result<[]u8, string> {
+    if req.width < 128 || req.width > 1600 || req.height < 128 || req.height > 1600 {
+        return .Err("preview width and height must be between 128 and 1600")
+    }
+    (graph, auto_center, radius) := build_preview_scene(m, req)?
+    target := req.target.unwrap_or(auto_center)
+    dist: f32 = match req.distance {
+        .Some(d) => {
+            if !d.is_finite() || d <= 0.05 { return .Err("camera distance must be positive") }
+            d
+        },
+        .None => {
+            fit := radius * 3.1
+            if fit > 1.2 { fit } else { f32(1.2) }
+        },
+    }
+    sky := preview_sky(target, radius)
+
+    if req.view == "turnaround" {
+        tile_w := req.width / 2
+        tile_h := req.height / 2
+        mut device := open_preview("Storm Model Preview", tile_w, tile_h)?
+        mut renderer := frame_render.Renderer::new()
+        outcome := render_turnaround(&mut device, &mut renderer, &graph, &sky, target, dist, tile_w, tile_h)
+        renderer.release_geometry(&mut device)
+        device.close()
+        return outcome
+    }
+
+    (def_yaw, def_pitch) := if req.view == "custom" {
+        (f32(0.68), f32(-0.34))
+    } else {
+        camera_angles(req.view)?
+    }
+    yaw := req.yaw.unwrap_or(def_yaw)
+    pitch := req.pitch.unwrap_or(def_pitch)
+    if !yaw.is_finite() || !pitch.is_finite() || pitch < -1.55 || pitch > 1.55 {
+        return .Err("camera yaw/pitch out of range")
+    }
+
+    mut device := open_preview("Storm Model Preview", req.width, req.height)?
+    mut renderer := frame_render.Renderer::new()
+    outcome := render_single(&mut device, &mut renderer, &graph, &sky, target, yaw, pitch, dist, req.width, req.height)
+    renderer.release_geometry(&mut device)
+    device.close()
+    outcome
+}
+
+pub fn render_base64<B: gfx.Backend>(
+    open_preview: fn(string, i32, i32) -> Result<B, string>,
+    m: &model.Model,
+    req: &PreviewRequest,
+) -> Result<string, string> {
+    png := render_png_bytes(open_preview, m, req)?
+    match &req.save_path {
+        .Some(path) => {
+            if path.len == 0 { return .Err("savePath cannot be empty") }
+            match fs.write_private_atomic(path.clone(), &png) {
+                .Ok => {},
+                .Err(err) => { return .Err("cannot save preview PNG '" + path + "': " + err.message()) },
+            }
+        },
+        .None => {},
+    }
+    .Ok(base64.encode(&png))
+}

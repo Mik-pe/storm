@@ -1,0 +1,516 @@
+// glTF 2.0 binary (.glb) exporter and importer with PBR materials and welded quad/triangle import.
+capability filesystem
+
+import .mesh as mesh
+import .model as model
+import gfx
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.path as filepath
+import storm.assets.gltf as gltf
+import storm.math as core
+import storm.math.quat as quat
+import sys
+
+pub struct ExportStats {
+    bytes: i32,
+    meshes: i32,
+    vertices: i32,
+    triangles: i32,
+}
+
+struct GlbPart {
+    part_idx: i32,
+    node_idx: i32,
+    mesh_idx: i32,
+    pos_acc: i32,
+    norm_acc: i32,
+    uv_acc: i32,
+    tan_acc: i32,
+    idx_acc: i32,
+}
+
+struct ViewSpec {
+    byte_offset: i32,
+    byte_length: i32,
+    target: i32,
+}
+
+struct AccSpec {
+    view: i32,
+    component_type: i32,
+    count: i32,
+    kind: string,
+    has_minmax: bool,
+    min_v: [f32; 3],
+    max_v: [f32; 3],
+}
+
+fn pad4_zero(buf: &mut []u8) {
+    while buf.len % 4 != 0 { buf.push(0) }
+}
+
+fn append_f32(buf: &mut []u8, v: f32) {
+    bytes.append_le(&mut buf, i64(v.to_bits()), 4)
+}
+
+fn append_u32(buf: &mut []u8, v: u32) {
+    bytes.append_le(&mut buf, i64(v), 4)
+}
+
+pub fn encode_glb(m: &model.Model) -> Result<[]u8, string> {
+    mut bin: []u8 = []
+    mut views: []ViewSpec = []
+    mut accessors: []AccSpec = []
+    mut glb_parts: []GlbPart = []
+
+    mut total_verts := 0
+    mut total_tris := 0
+    mut uses_emissive_strength := false
+
+    // Assign node indices only to visible parts (or all parts when part has visible children).
+    mut include_part: []bool = []
+    for p in &m.parts { include_part.push(p.visible) }
+    for _ in 0..m.parts.len {
+        for i in 0..m.parts.len {
+            if include_part[i] && m.parts[i].parent.len > 0 {
+                match m.find_part(m.parts[i].parent.clone()) {
+                    .Some(parent_idx) => { include_part[parent_idx] = true },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    mut part_to_node: []i32 = []
+    mut node_count := 0
+    for i in 0..m.parts.len {
+        if include_part[i] {
+            part_to_node.push(node_count)
+            node_count += 1
+        } else {
+            part_to_node.push(-1)
+        }
+    }
+
+    for i in 0..m.parts.len {
+        if !include_part[i] { continue }
+        part := &m.parts[i]
+        if !part.visible || part.mesh.faces.len == 0 || part.mesh.positions.len == 0 { continue }
+        compiled := mesh.compile(&part.mesh, part.shading, part.crease_angle)
+        if compiled.indices.len == 0 || compiled.positions.len == 0 { continue }
+        if part.material.emission > 1.0 { uses_emissive_strength = true }
+
+        vcount := compiled.positions.len / 3
+        icount := compiled.indices.len
+        total_verts += vcount
+        total_tris += icount / 3
+
+        mut min_p: [f32; 3] = [compiled.positions[0], compiled.positions[1], compiled.positions[2]]
+        mut max_p: [f32; 3] = [compiled.positions[0], compiled.positions[1], compiled.positions[2]]
+        for v in 0..vcount {
+            for k in 0..3 {
+                val := compiled.positions[v * 3 + k]
+                if val < min_p[k] { min_p[k] = val }
+                if val > max_p[k] { max_p[k] = val }
+            }
+        }
+
+        // POSITION
+        pad4_zero(&mut bin)
+        pos_off := bin.len
+        for f in &compiled.positions { append_f32(&mut bin, f) }
+        pos_view := views.len
+        views.push(ViewSpec { byte_offset: pos_off, byte_length: bin.len - pos_off, target: 34962 })
+        pos_acc := accessors.len
+        accessors.push(AccSpec {
+            view: pos_view, component_type: 5126, count: vcount, kind: "VEC3",
+            has_minmax: true, min_v: min_p, max_v: max_p,
+        })
+
+        // NORMAL
+        pad4_zero(&mut bin)
+        norm_off := bin.len
+        for f in &compiled.normals { append_f32(&mut bin, f) }
+        norm_view := views.len
+        views.push(ViewSpec { byte_offset: norm_off, byte_length: bin.len - norm_off, target: 34962 })
+        norm_acc := accessors.len
+        accessors.push(AccSpec {
+            view: norm_view, component_type: 5126, count: vcount, kind: "VEC3",
+            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+        })
+
+        // TEXCOORD_0
+        pad4_zero(&mut bin)
+        uv_off := bin.len
+        for f in &compiled.uvs { append_f32(&mut bin, f) }
+        uv_view := views.len
+        views.push(ViewSpec { byte_offset: uv_off, byte_length: bin.len - uv_off, target: 34962 })
+        uv_acc := accessors.len
+        accessors.push(AccSpec {
+            view: uv_view, component_type: 5126, count: vcount, kind: "VEC2",
+            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+        })
+
+        // TANGENT
+        pad4_zero(&mut bin)
+        tan_off := bin.len
+        if compiled.tangents.len == vcount * 4 {
+            for f in &compiled.tangents { append_f32(&mut bin, f) }
+        } else {
+            for _ in 0..vcount {
+                append_f32(&mut bin, 1.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 0.0); append_f32(&mut bin, 1.0)
+            }
+        }
+        tan_view := views.len
+        views.push(ViewSpec { byte_offset: tan_off, byte_length: bin.len - tan_off, target: 34962 })
+        tan_acc := accessors.len
+        accessors.push(AccSpec {
+            view: tan_view, component_type: 5126, count: vcount, kind: "VEC4",
+            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+        })
+
+        // INDICES (UNSIGNED_INT)
+        pad4_zero(&mut bin)
+        idx_off := bin.len
+        for idx in &compiled.indices { append_u32(&mut bin, u32(idx)) }
+        idx_view := views.len
+        views.push(ViewSpec { byte_offset: idx_off, byte_length: bin.len - idx_off, target: 34963 })
+        idx_acc := accessors.len
+        accessors.push(AccSpec {
+            view: idx_view, component_type: 5125, count: icount, kind: "SCALAR",
+            has_minmax: false, min_v: [0.0; 3], max_v: [0.0; 3],
+        })
+
+        glb_parts.push(GlbPart {
+            part_idx: i,
+            node_idx: part_to_node[i],
+            mesh_idx: glb_parts.len,
+            pos_acc: pos_acc,
+            norm_acc: norm_acc,
+            uv_acc: uv_acc,
+            tan_acc: tan_acc,
+            idx_acc: idx_acc,
+        })
+    }
+
+    if glb_parts.len == 0 {
+        return .Err("model has no visible geometry to export")
+    }
+    pad4_zero(&mut bin)
+
+    // Build children list and root node list.
+    mut node_children: [][]i32 = []
+    for _ in 0..node_count { node_children.push([]) }
+    mut root_nodes: []i32 = []
+    for i in 0..m.parts.len {
+        nidx := part_to_node[i]
+        if nidx < 0 { continue }
+        parent := &m.parts[i].parent
+        if parent.len > 0 {
+            match m.find_part(parent.clone()) {
+                .Some(pidx) => {
+                    pn := part_to_node[pidx]
+                    if pn >= 0 { node_children[pn].push(nidx) } else { root_nodes.push(nidx) }
+                },
+                .None => { root_nodes.push(nidx) },
+            }
+        } else {
+            root_nodes.push(nidx)
+        }
+    }
+
+    mut w := json.Writer::new()
+    w.object()
+    w.key("asset")
+    w.object()
+    w.key("version"); w.string("2.0")
+    w.key("generator"); w.string("Storm Model Editor")
+    w.end()
+
+    if uses_emissive_strength {
+        w.key("extensionsUsed")
+        w.array()
+        w.string("KHR_materials_emissive_strength")
+        w.end()
+    }
+
+    w.key("scene"); w.integer(0)
+    w.key("scenes")
+    w.array()
+    w.object()
+    w.key("name"); w.string(m.name)
+    w.key("nodes")
+    w.array()
+    for r in root_nodes { w.integer(i64(r)) }
+    w.end()
+    w.end()
+    w.end()
+
+    w.key("nodes")
+    w.array()
+    for i in 0..m.parts.len {
+        nidx := part_to_node[i]
+        if nidx < 0 { continue }
+        part := &m.parts[i]
+        w.object()
+        w.key("name"); w.string(part.name)
+        mut mesh_id := -1
+        for gp in &glb_parts {
+            if gp.part_idx == i { mesh_id = gp.mesh_idx; break }
+        }
+        if mesh_id >= 0 { w.key("mesh"); w.integer(i64(mesh_id)) }
+        if node_children[nidx].len > 0 {
+            w.key("children")
+            w.array()
+            for ch in &node_children[nidx] { w.integer(i64(ch)) }
+            w.end()
+        }
+        t := &part.transform
+        w.key("translation")
+        w.array(); w.decimal(f64(t.position.x)); w.decimal(f64(t.position.y)); w.decimal(f64(t.position.z)); w.end()
+        q := quat.from_euler(t.rotation.x, t.rotation.y, t.rotation.z)
+        w.key("rotation")
+        w.array(); w.decimal(f64(q.x)); w.decimal(f64(q.y)); w.decimal(f64(q.z)); w.decimal(f64(q.w)); w.end()
+        w.key("scale")
+        w.array(); w.decimal(f64(t.scale.x)); w.decimal(f64(t.scale.y)); w.decimal(f64(t.scale.z)); w.end()
+        w.end()
+    }
+    w.end()
+
+    w.key("meshes")
+    w.array()
+    for gp in &glb_parts {
+        part := &m.parts[gp.part_idx]
+        w.object()
+        w.key("name"); w.string(part.name)
+        w.key("primitives")
+        w.array()
+        w.object()
+        w.key("attributes")
+        w.object()
+        w.key("POSITION"); w.integer(i64(gp.pos_acc))
+        w.key("NORMAL"); w.integer(i64(gp.norm_acc))
+        w.key("TEXCOORD_0"); w.integer(i64(gp.uv_acc))
+        w.key("TANGENT"); w.integer(i64(gp.tan_acc))
+        w.end()
+        w.key("indices"); w.integer(i64(gp.idx_acc))
+        w.key("material"); w.integer(i64(gp.mesh_idx))
+        w.end()
+        w.end()
+        w.end()
+    }
+    w.end()
+
+    w.key("materials")
+    w.array()
+    for gp in &glb_parts {
+        part := &m.parts[gp.part_idx]
+        mat := &part.material
+        w.object()
+        w.key("name"); w.string(part.name + "_mat")
+        w.key("pbrMetallicRoughness")
+        w.object()
+        w.key("baseColorFactor")
+        w.array()
+        w.decimal(f64(mat.red)); w.decimal(f64(mat.green)); w.decimal(f64(mat.blue)); w.decimal(f64(mat.opacity))
+        w.end()
+        w.key("metallicFactor"); w.decimal(f64(mat.metallic))
+        w.key("roughnessFactor"); w.decimal(f64(mat.roughness))
+        w.end()
+        if mat.opacity < 0.999 { w.key("alphaMode"); w.string("BLEND") }
+        if mat.emission > 0.0 {
+            w.key("emissiveFactor")
+            w.array()
+            w.decimal(f64(mat.red)); w.decimal(f64(mat.green)); w.decimal(f64(mat.blue))
+            w.end()
+            if mat.emission != 1.0 {
+                w.key("extensions")
+                w.object()
+                w.key("KHR_materials_emissive_strength")
+                w.object()
+                w.key("emissiveStrength"); w.decimal(f64(mat.emission))
+                w.end()
+                w.end()
+            }
+        }
+        w.end()
+    }
+    w.end()
+
+    w.key("buffers")
+    w.array()
+    w.object()
+    w.key("byteLength"); w.integer(i64(bin.len))
+    w.end()
+    w.end()
+
+    w.key("bufferViews")
+    w.array()
+    for v in &views {
+        w.object()
+        w.key("buffer"); w.integer(0)
+        w.key("byteOffset"); w.integer(i64(v.byte_offset))
+        w.key("byteLength"); w.integer(i64(v.byte_length))
+        w.key("target"); w.integer(i64(v.target))
+        w.end()
+    }
+    w.end()
+
+    w.key("accessors")
+    w.array()
+    for a in &accessors {
+        w.object()
+        w.key("bufferView"); w.integer(i64(a.view))
+        w.key("componentType"); w.integer(i64(a.component_type))
+        w.key("count"); w.integer(i64(a.count))
+        w.key("type"); w.string(a.kind)
+        if a.has_minmax {
+            w.key("min")
+            w.array(); w.decimal(f64(a.min_v[0])); w.decimal(f64(a.min_v[1])); w.decimal(f64(a.min_v[2])); w.end()
+            w.key("max")
+            w.array(); w.decimal(f64(a.max_v[0])); w.decimal(f64(a.max_v[1])); w.decimal(f64(a.max_v[2])); w.end()
+        }
+        w.end()
+    }
+    w.end()
+
+    w.end()
+    json_str := match w.finish() {
+        .Ok(s) => s,
+        .Err(_) => { return .Err("failed to encode glTF JSON chunk") },
+    }
+
+    mut json_bytes: []u8 = []
+    bytes.append_utf8(&mut json_bytes, json_str)
+    while json_bytes.len % 4 != 0 { json_bytes.push(32) }
+
+    total_len := 12 + 8 + json_bytes.len + 8 + bin.len
+    mut glb: []u8 = []
+    glb.reserve(total_len)
+    // Header: magic "glTF", version 2, totalLength
+    bytes.append_utf8(&mut glb, "glTF")
+    append_u32(&mut glb, u32(2))
+    append_u32(&mut glb, u32(total_len))
+    // JSON chunk
+    append_u32(&mut glb, u32(json_bytes.len))
+    append_u32(&mut glb, gltf.JSON_CHUNK)
+    bytes.extend(&mut glb, &json_bytes)
+    // BIN chunk
+    append_u32(&mut glb, u32(bin.len))
+    append_u32(&mut glb, gltf.BIN_CHUNK)
+    bytes.extend(&mut glb, &bin)
+
+    .Ok(move glb)
+}
+
+pub fn export_glb(m: &model.Model, path: string) -> Result<ExportStats, string> {
+    if path.len == 0 { return .Err("GLB path cannot be empty") }
+    glb := encode_glb(m)?
+    match fs.write_private_atomic(path, &glb) {
+        .Ok => {},
+        .Err(err) => { return .Err("cannot write GLB '" + path + "': " + err.message()) },
+    }
+    mut meshes := 0
+    mut verts := 0
+    mut tris := 0
+    for part in &m.parts {
+        if !part.visible || part.mesh.faces.len == 0 { continue }
+        compiled := mesh.compile(&part.mesh, part.shading, part.crease_angle)
+        if compiled.indices.len == 0 { continue }
+        meshes += 1
+        verts += compiled.positions.len / 3
+        tris += compiled.indices.len / 3
+    }
+    .Ok(ExportStats { bytes: glb.len, meshes: meshes, vertices: verts, triangles: tris })
+}
+
+// Reconstruct an indexed triangle PolyMesh from a Storm glTF expanded vertex stream.
+fn poly_from_stream(stream: &[]f32) -> mesh.PolyMesh {
+    corner_count := stream.len / gfx.VERTEX_FLOATS
+    mut positions: []core.Vec3 = []
+    mut uvs: []core.Vec2 = []
+    mut faces: []mesh.Face = []
+    mut corner_map: []i32 = []
+    corner_map.reserve(corner_count)
+
+    for c in 0..corner_count {
+        vx := gfx.vertex_at(stream, c * gfx.VERTEX_FLOATS)
+        p := core.vec3(vx.x, vx.y, vx.z)
+        mut found := -1
+        for k in 0..positions.len {
+            q := positions[k]
+            if (p.x - q.x).abs() <= 1.0e-5 && (p.y - q.y).abs() <= 1.0e-5 && (p.z - q.z).abs() <= 1.0e-5 {
+                found = k
+                break
+            }
+        }
+        if found >= 0 {
+            corner_map.push(found)
+        } else {
+            corner_map.push(positions.len)
+            positions.push(p)
+            uvs.push(core.vec2(vx.u, vx.v))
+        }
+    }
+
+    mut t := 0
+    while t + 2 < corner_count {
+        a := corner_map[t]
+        b := corner_map[t + 1]
+        c := corner_map[t + 2]
+        if a != b && b != c && c != a {
+            faces.push(mesh.Face { verts: [a, b, c], tag: "" })
+        }
+        t += 3
+    }
+
+    mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces }
+}
+
+pub fn import_glb_bytes(data: &[]u8, fallback_name: string) -> Result<model.Model, string> {
+    doc := gltf.load_bytes(data)
+    asset := gltf.asset(&doc)?
+    mut m := model.Model::new(if fallback_name.len > 0 { fallback_name.clone() } else { "Imported" })
+    for i in 0..asset.parts.len {
+        part := &asset.parts[i]
+        mut name := if model.valid_part_name(part.name) { part.name.clone() } else { "Part_" + i.str() }
+        if m.find_part(name.clone()).is_some() {
+            name = name + "_" + i.str()
+        }
+        mut emission := part.emissive_factor[0]
+        if part.emissive_factor[1] > emission { emission = part.emissive_factor[1] }
+        if part.emissive_factor[2] > emission { emission = part.emissive_factor[2] }
+        emission = emission * part.emissive_factor[3]
+        if emission > 16.0 { emission = 16.0 }
+        mat := model.Material {
+            red: part.color[0],
+            green: part.color[1],
+            blue: part.color[2],
+            opacity: part.color[3],
+            metallic: part.metallic,
+            roughness: part.roughness,
+            emission: emission,
+        }
+        pm := poly_from_stream(&part.vertices)
+        m.parts.push(model.Part {
+            name: move name,
+            parent: "",
+            visible: true,
+            shading: .Auto,
+            crease_angle: 45.0,
+            transform: model.Transform::identity(),
+            material: move mat,
+            mesh: move pm,
+        })
+    }
+    .Ok(move m)
+}
+
+pub fn import_glb(path: string) -> Result<model.Model, string> {
+    if path.len == 0 { return .Err("GLB path cannot be empty") }
+    data := sys.read_u8(path)
+    if !data.ok { return .Err("cannot read GLB '" + path + "': " + sys.error_message(data.error)) }
+    import_glb_bytes(&data.value, filepath.stem(path))
+}

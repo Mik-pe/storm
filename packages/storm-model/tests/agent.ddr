@@ -1,0 +1,102 @@
+capability filesystem
+
+import ..src.agent as agent
+import ..src.mesh as mesh
+import ..src.model as model
+import ..src.preview as preview
+import mcp as protocol
+import std.fs as fs
+import std.json as json
+
+fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<string, string> {
+    .Ok("AAAA")
+}
+
+@test fn catalog_validates_with_storm_mcp_schema() {
+    rpc := protocol.new("storm-model", agent.catalog(), "test")
+    assert(rpc.is_ok())
+}
+
+@test fn cli_batch_undo_redo_and_rollback_work_atomically() {
+    root := fs.temp_dir("storm-model-agent-")
+    assert(root.ok)
+    dir := root.value
+    defer { _ := fs.remove_all(dir) }
+    model_file := dir + "/chest.stormmodel.json"
+    glb_file := dir + "/chest.glb"
+
+    // 1. Atomic batch builds a chest body, insets & extrudes lid, and bevels edges.
+    batch := r#"""{"name":"model_batch","arguments":{"operations":[
+      {"tool":"model_new","arguments":{"name":"Chest"}},
+      {"tool":"model_create_part","arguments":{"name":"Body","primitive":{"type":"box","size":[1.2,0.7,0.8]},"material":{"red":0.45,"green":0.28,"blue":0.14,"roughness":0.65}}},
+      {"tool":"model_inset","arguments":{"part":"Body","select":{"facing":"top"},"amount":0.12,"tag":"lid_base"}},
+      {"tool":"model_extrude","arguments":{"part":"Body","select":{"tag":"lid_base"},"distance":0.25,"scale":0.88,"tag":"lid_top"}},
+      {"tool":"model_bevel","arguments":{"part":"Body","select":{"tag":"lid_top"},"width":0.04}},
+      {"tool":"model_recenter","arguments":{}}
+    ]}}"""#
+    res := agent.cli(model_file.clone(), batch, dummy_render).unwrap()
+    doc := json.Doc::parse_text(res)
+    assert(doc.ok && doc.get_i64(doc.root, "steps") == .Some(6))
+
+    // 2. Failed batch rolls back cleanly without modifying the saved file.
+    bad_batch := r#"""{"name":"model_batch","arguments":{"operations":[
+      {"tool":"model_create_part","arguments":{"name":"Latch","primitive":{"type":"box","size":[0.1,0.1,0.1]}}},
+      {"tool":"model_extrude","arguments":{"part":"MissingPart","select":{"all":true},"distance":0.1}}
+    ]}}"""#
+    assert(agent.cli(model_file.clone(), bad_batch, dummy_render).is_err())
+
+    inspected := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_inspect","arguments":{}}"""#, dummy_render).unwrap())
+    assert(inspected.get_i64(inspected.root, "partCount") == .Some(1))
+    assert(inspected.get_str(inspected.root, "name") == .Some("Chest"))
+
+    // 3. Check mesh health and query faces.
+    checked := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_check","arguments":{}}"""#, dummy_render).unwrap())
+    assert(checked.get_bool(checked.root, "healthy") == .Some(true))
+
+    queried := json.Doc::parse_text(agent.cli(model_file.clone(), r#"""{"name":"model_query_mesh","arguments":{"part":"Body","select":{"facing":"top"}}}"""#, dummy_render).unwrap())
+    assert(queried.get_i64(queried.root, "count").unwrap_or(0) >= 1)
+
+    // 4. Export GLB and verify file exists.
+    exp_cmd := "{\"name\":\"model_export_glb\",\"arguments\":{\"path\":" + json.quote(glb_file.clone()) + "}}"
+    exp := json.Doc::parse_text(agent.cli(model_file.clone(), exp_cmd, dummy_render).unwrap())
+    assert(exp.get_i64(exp.root, "triangles").unwrap_or(0) > 0)
+    assert(fs.metadata(glb_file).is_ok())
+}
+
+@test fn mcp_session_lifecycle_and_undo_redo() {
+    mut rpc := protocol.new("storm-model", agent.catalog(), "test").unwrap()
+    mut host := agent.Host::new(dummy_render)
+
+    // Initialize
+    init_params := r#"""{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}"""#
+    init_res := protocol.handle(&mut rpc, &mut host,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" + init_params + "}",
+        agent.dispatch)
+    assert(json.Doc::parse_text(init_res).field(json.Doc::parse_text(init_res).root, "result") >= 0)
+    _ := protocol.handle(&mut rpc, &mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", agent.dispatch)
+
+    // Create + undo + redo
+    _ := protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"model_create_part","arguments":{"name":"Cube","primitive":{"type":"box","size":[1,1,1]}}}}"""#,
+        agent.dispatch)
+    assert(host.session.model.parts.len == 1)
+    assert(mesh.diagnose(&host.session.model.parts[0].mesh).face_count == 6)
+
+    _ := protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"model_undo","arguments":{}}}"""#,
+        agent.dispatch)
+    assert(host.session.model.parts.len == 0)
+
+    _ := protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"model_redo","arguments":{}}}"""#,
+        agent.dispatch)
+    assert(host.session.model.parts.len == 1)
+
+    // Preview call returns base64 PNG image content.
+    prev_res := protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"model_preview","arguments":{}}}"""#,
+        agent.dispatch)
+    prev_doc := json.Doc::parse_text(prev_res)
+    content := prev_doc.field(prev_doc.field(prev_doc.root, "result"), "content")
+    assert(prev_doc.get_str(prev_doc.at(content, 0), "mimeType") == .Some("image/png"))
+}

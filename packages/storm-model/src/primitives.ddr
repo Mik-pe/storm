@@ -1,0 +1,620 @@
+// Clean indexed quad/poly primitive generators with outward CCW winding and semantic face tags.
+import .mesh as mesh
+import std.math as math
+import storm.math as core
+
+fn finite_pos(v: f32) -> bool { v.is_finite() && v > 0.0 }
+fn finite_nonneg(v: f32) -> bool { v.is_finite() && v >= 0.0 }
+
+fn grid_index(u: i32, v: i32, stride: i32) -> i32 { v * stride + u }
+
+fn add_box_face(
+    positions: &mut []core.Vec3,
+    uvs: &mut []core.Vec2,
+    faces: &mut []mesh.Face,
+    origin: core.Vec3,
+    u_axis: core.Vec3,
+    v_axis: core.Vec3,
+    su: i32,
+    sv: i32,
+    tag: string,
+) {
+    base := positions.len
+    for j in 0..(sv + 1) {
+        fv := f32(j) / f32(sv)
+        for i in 0..(su + 1) {
+            fu := f32(i) / f32(su)
+            p := core.add(origin, core.add(core.scale(u_axis, fu), core.scale(v_axis, fv)))
+            positions.push(p)
+            uvs.push(core.vec2(fu, 1.0 - fv))
+        }
+    }
+    stride := su + 1
+    for j in 0..sv {
+        for i in 0..su {
+            a := base + grid_index(i, j, stride)
+            b := base + grid_index(i + 1, j, stride)
+            c := base + grid_index(i + 1, j + 1, stride)
+            d := base + grid_index(i, j + 1, stride)
+            faces.push(mesh.Face { verts: [a, b, c, d], tag: tag.clone() })
+        }
+    }
+}
+
+pub fn box(size: core.Vec3, segments: [i32; 3]) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(size.x) || !finite_pos(size.y) || !finite_pos(size.z) {
+        return .Err("box size must be finite and positive")
+    }
+    sx := segments[0]
+    sy := segments[1]
+    sz := segments[2]
+    if sx < 1 || sy < 1 || sz < 1 || sx > 64 || sy > 64 || sz > 64 {
+        return .Err("box segments must be between 1 and 64")
+    }
+    hx := size.x * 0.5
+    hy := size.y * 0.5
+    hz := size.z * 0.5
+    mut positions: []core.Vec3 = []
+    mut uvs: []core.Vec2 = []
+    mut faces: []mesh.Face = []
+
+    // +Z front
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(-hx, -hy, hz), core.vec3(size.x, 0.0, 0.0), core.vec3(0.0, size.y, 0.0), sx, sy, "front")
+    // -Z back
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(hx, -hy, -hz), core.vec3(-size.x, 0.0, 0.0), core.vec3(0.0, size.y, 0.0), sx, sy, "back")
+    // -X left
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(-hx, -hy, -hz), core.vec3(0.0, 0.0, size.z), core.vec3(0.0, size.y, 0.0), sz, sy, "left")
+    // +X right
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(hx, -hy, hz), core.vec3(0.0, 0.0, -size.z), core.vec3(0.0, size.y, 0.0), sz, sy, "right")
+    // +Y top
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(-hx, hy, hz), core.vec3(size.x, 0.0, 0.0), core.vec3(0.0, 0.0, -size.z), sx, sz, "top")
+    // -Y bottom
+    add_box_face(&mut positions, &mut uvs, &mut faces, core.vec3(-hx, -hy, -hz), core.vec3(size.x, 0.0, 0.0), core.vec3(0.0, 0.0, size.z), sx, sz, "bottom")
+
+    // Weld corner/edge duplicates across the six faces into a watertight manifold.
+    mut welded := weld_exact(&mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces })
+    // Preserve clean box UVs only on non-welded path? Actually box_uv handles compiled UVs cleanly; clear UVs if welding merged corners with different UVs, or keep positions only so welded box compiles with crisp box projection!
+    welded.uvs = []
+    .Ok(move welded)
+}
+
+fn weld_exact(src: &mesh.PolyMesh) -> mesh.PolyMesh {
+    mut positions: []core.Vec3 = []
+    mut remap: []i32 = []
+    remap.reserve(src.positions.len)
+    for i in 0..src.positions.len {
+        p := src.positions[i]
+        mut found := -1
+        for k in 0..positions.len {
+            q := positions[k]
+            if (p.x - q.x).abs() <= 1.0e-6 && (p.y - q.y).abs() <= 1.0e-6 && (p.z - q.z).abs() <= 1.0e-6 {
+                found = k
+                break
+            }
+        }
+        if found >= 0 {
+            remap.push(found)
+        } else {
+            remap.push(positions.len)
+            positions.push(p)
+        }
+    }
+    mut faces: []mesh.Face = []
+    faces.reserve(src.faces.len)
+    for f in &src.faces {
+        mut verts: []i32 = []
+        verts.reserve(f.verts.len)
+        for v in &f.verts { verts.push(remap[v]) }
+        faces.push(mesh.Face { verts: move verts, tag: f.tag.clone() })
+    }
+    mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces }
+}
+
+pub fn sphere(radius: f32, segments: i32, rings: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(radius) { return .Err("sphere radius must be finite and positive") }
+    if segments < 3 || segments > 128 || rings < 2 || rings > 128 {
+        return .Err("sphere segments (3..128) and rings (2..128) out of range")
+    }
+    mut positions: []core.Vec3 = []
+    mut faces: []mesh.Face = []
+    // Bottom pole (0) and top pole (1), followed by (rings - 1) rings of `segments` vertices.
+    positions.push(core.vec3(0.0, -radius, 0.0))
+    positions.push(core.vec3(0.0, radius, 0.0))
+    for r in 1..rings {
+        phi := (f64(r) / f64(rings) - 0.5) * math.PI
+        y := radius * f32(phi.sin())
+        ring_r := radius * f32(phi.cos())
+        for s in 0..segments {
+            theta := f64(s) / f64(segments) * 2.0 * math.PI
+            // Counter-clockwise when viewed from above around +Y uses (cos, sin) or (sin, cos).
+            // With x = r*cos(t), z = -r*sin(t), increasing t goes CCW looking from +Y.
+            positions.push(core.vec3(ring_r * f32(theta.cos()), y, -ring_r * f32(theta.sin())))
+        }
+    }
+    ring_base := 2
+    // Bottom cap triangles
+    for s in 0..segments {
+        next := (s + 1) % segments
+        faces.push(mesh.Face { verts: [0, ring_base + next, ring_base + s], tag: "bottom" })
+    }
+    // Middle quads
+    for r in 0..(rings - 2) {
+        r0 := ring_base + r * segments
+        r1 := ring_base + (r + 1) * segments
+        for s in 0..segments {
+            next := (s + 1) % segments
+            faces.push(mesh.Face { verts: [r0 + s, r0 + next, r1 + next, r1 + s], tag: "body" })
+        }
+    }
+    // Top cap triangles
+    top_ring := ring_base + (rings - 2) * segments
+    for s in 0..segments {
+        next := (s + 1) % segments
+        faces.push(mesh.Face { verts: [top_ring + s, top_ring + next, 1], tag: "top" })
+    }
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+struct MidKey {
+    a: i32,
+    b: i32,
+    mid: i32,
+}
+
+fn midpoint_vertex(positions: &mut []core.Vec3, cache: &mut []MidKey, a: i32, b: i32, radius: f32) -> i32 {
+    lo := if a < b { a } else { b }
+    hi := if a < b { b } else { a }
+    for i in 0..cache.len {
+        if cache[i].a == lo && cache[i].b == hi { return cache[i].mid }
+    }
+    p := core.scale(core.normalize(core.add(positions[lo], positions[hi])), radius)
+    idx := positions.len
+    positions.push(p)
+    cache.push(MidKey { a: lo, b: hi, mid: idx })
+    idx
+}
+
+pub fn icosphere(radius: f32, subdivisions: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(radius) { return .Err("icosphere radius must be finite and positive") }
+    if subdivisions < 0 || subdivisions > 4 { return .Err("icosphere subdivisions must be between 0 and 4") }
+    t := (1.0 + f32(5.0.sqrt())) * 0.5
+    raw := [
+        core.vec3(-1.0, t, 0.0), core.vec3(1.0, t, 0.0), core.vec3(-1.0, -t, 0.0), core.vec3(1.0, -t, 0.0),
+        core.vec3(0.0, -1.0, t), core.vec3(0.0, 1.0, t), core.vec3(0.0, -1.0, -t), core.vec3(0.0, 1.0, -t),
+        core.vec3(t, 0.0, -1.0), core.vec3(t, 0.0, 1.0), core.vec3(-t, 0.0, -1.0), core.vec3(-t, 0.0, 1.0),
+    ]
+    mut positions: []core.Vec3 = []
+    for p in raw { positions.push(core.scale(core.normalize(p), radius)) }
+    mut tris: [][i32; 3] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ]
+    for _ in 0..subdivisions {
+        mut next_tris: [][i32; 3] = []
+        mut cache: []MidKey = []
+        next_tris.reserve(tris.len * 4)
+        for tri in tris {
+            a := midpoint_vertex(&mut positions, &mut cache, tri[0], tri[1], radius)
+            b := midpoint_vertex(&mut positions, &mut cache, tri[1], tri[2], radius)
+            c := midpoint_vertex(&mut positions, &mut cache, tri[2], tri[0], radius)
+            next_tris.push([tri[0], a, c])
+            next_tris.push([tri[1], b, a])
+            next_tris.push([tri[2], c, b])
+            next_tris.push([a, b, c])
+        }
+        tris = move next_tris
+    }
+    mut faces: []mesh.Face = []
+    faces.reserve(tris.len)
+    for tri in tris {
+        faces.push(mesh.Face { verts: [tri[0], tri[1], tri[2]], tag: "body" })
+    }
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+pub fn cylinder(radius_bottom: f32, radius_top: f32, height: f32, segments: i32, rings: i32, open_ended: bool) -> Result<mesh.PolyMesh, string> {
+    if !finite_nonneg(radius_bottom) || !finite_nonneg(radius_top) || !finite_pos(height) {
+        return .Err("cylinder dimensions must be finite and non-negative with positive height")
+    }
+    if radius_bottom == 0.0 && radius_top == 0.0 {
+        return .Err("cylinder cannot have zero radius at both ends")
+    }
+    if segments < 3 || segments > 128 || rings < 1 || rings > 64 {
+        return .Err("cylinder segments (3..128) and rings (1..64) out of range")
+    }
+    mut profile: [][f32; 2] = []
+    half_h := height * 0.5
+    for r in 0..(rings + 1) {
+        t := f32(r) / f32(rings)
+        rad := radius_bottom + (radius_top - radius_bottom) * t
+        y := -half_h + height * t
+        profile.push([rad, y])
+    }
+    lathe(&profile, segments, !open_ended && radius_bottom > 0.0, !open_ended && radius_top > 0.0)
+}
+
+pub fn cone(radius: f32, height: f32, segments: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(radius) || !finite_pos(height) {
+        return .Err("cone radius and height must be finite and positive")
+    }
+    if segments < 3 || segments > 128 { return .Err("cone segments must be between 3 and 128") }
+    cylinder(radius, 0.0, height, segments, 1, false)
+}
+
+pub fn torus(major_radius: f32, minor_radius: f32, major_segments: i32, minor_segments: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(major_radius) || !finite_pos(minor_radius) {
+        return .Err("torus radii must be finite and positive")
+    }
+    if major_segments < 3 || major_segments > 128 || minor_segments < 3 || minor_segments > 64 {
+        return .Err("torus segment counts out of range")
+    }
+    mut positions: []core.Vec3 = []
+    mut faces: []mesh.Face = []
+    for i in 0..major_segments {
+        u := f64(i) / f64(major_segments) * 2.0 * math.PI
+        cu := f32(u.cos())
+        su := f32(u.sin())
+        for j in 0..minor_segments {
+            v := f64(j) / f64(minor_segments) * 2.0 * math.PI
+            cv := f32(v.cos())
+            sv := f32(v.sin())
+            r := major_radius + minor_radius * cv
+            positions.push(core.vec3(r * cu, minor_radius * sv, -r * su))
+        }
+    }
+    for i in 0..major_segments {
+        inext := (i + 1) % major_segments
+        for j in 0..minor_segments {
+            jnext := (j + 1) % minor_segments
+            a := i * minor_segments + j
+            b := inext * minor_segments + j
+            c := inext * minor_segments + jnext
+            d := i * minor_segments + jnext
+            faces.push(mesh.Face { verts: [a, b, c, d], tag: "body" })
+        }
+    }
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+pub fn capsule(radius: f32, height: f32, segments: i32, hemi_rings: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(radius) || !finite_nonneg(height) {
+        return .Err("capsule radius must be positive and height non-negative")
+    }
+    if segments < 3 || segments > 128 || hemi_rings < 2 || hemi_rings > 32 {
+        return .Err("capsule segments (3..128) and rings (2..32) out of range")
+    }
+    half_cyl := height * 0.5
+    mut profile: [][f32; 2] = []
+    for i in 0..hemi_rings {
+        t := f64(i) / f64(hemi_rings) * (math.PI * 0.5) - math.PI * 0.5
+        profile.push([radius * f32(t.cos()), -half_cyl + radius * f32(t.sin())])
+    }
+    profile.push([radius, -half_cyl])
+    if height > 0.0 {
+        profile.push([radius, half_cyl])
+    }
+    for i in 1..(hemi_rings + 1) {
+        t := f64(i) / f64(hemi_rings) * (math.PI * 0.5)
+        profile.push([radius * f32(t.cos()), half_cyl + radius * f32(t.sin())])
+    }
+    lathe(&profile, segments, false, false)
+}
+
+pub fn plane(width: f32, depth: f32, segments_x: i32, segments_z: i32) -> Result<mesh.PolyMesh, string> {
+    if !finite_pos(width) || !finite_pos(depth) {
+        return .Err("plane width and depth must be finite and positive")
+    }
+    if segments_x < 1 || segments_x > 128 || segments_z < 1 || segments_z > 128 {
+        return .Err("plane segments must be between 1 and 128")
+    }
+    mut positions: []core.Vec3 = []
+    mut uvs: []core.Vec2 = []
+    mut faces: []mesh.Face = []
+    add_box_face(&mut positions, &mut uvs, &mut faces,
+        core.vec3(-width * 0.5, 0.0, depth * 0.5),
+        core.vec3(width, 0.0, 0.0),
+        core.vec3(0.0, 0.0, -depth),
+        segments_x, segments_z, "top")
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move faces })
+}
+
+// Revolve a 2D [radius, y] profile around the +Y axis. Endpoints with radius <= 1e-6 collapse to a pole.
+pub fn lathe(points: &[][f32; 2], segments: i32, cap_bottom: bool, cap_top: bool) -> Result<mesh.PolyMesh, string> {
+    if points.len < 2 { return .Err("lathe profile requires at least 2 points") }
+    if segments < 3 || segments > 128 { return .Err("lathe segments must be between 3 and 128") }
+    for p in points {
+        if !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0 {
+            return .Err("lathe profile points must be finite with non-negative radius")
+        }
+    }
+
+    mut positions: []core.Vec3 = []
+    mut faces: []mesh.Face = []
+    // Store per-profile-row base index, or -1*index-1 when collapsed to a single pole vertex.
+    mut row_start: []i32 = []
+    mut row_is_pole: []bool = []
+    for p in points {
+        if p[0] <= 1.0e-6 {
+            row_start.push(positions.len)
+            row_is_pole.push(true)
+            positions.push(core.vec3(0.0, p[1], 0.0))
+        } else {
+            row_start.push(positions.len)
+            row_is_pole.push(false)
+            for s in 0..segments {
+                theta := f64(s) / f64(segments) * 2.0 * math.PI
+                positions.push(core.vec3(p[0] * f32(theta.cos()), p[1], -p[0] * f32(theta.sin())))
+            }
+        }
+    }
+
+    for r in 0..(points.len - 1) {
+        p0 := row_start[r]
+        p1 := row_start[r + 1]
+        pole0 := row_is_pole[r]
+        pole1 := row_is_pole[r + 1]
+        if pole0 && pole1 { continue }
+        if pole0 {
+            for s in 0..segments {
+                next := (s + 1) % segments
+                faces.push(mesh.Face { verts: [p0, p1 + next, p1 + s], tag: "side" })
+            }
+        } else if pole1 {
+            for s in 0..segments {
+                next := (s + 1) % segments
+                faces.push(mesh.Face { verts: [p0 + s, p0 + next, p1], tag: "side" })
+            }
+        } else {
+            for s in 0..segments {
+                next := (s + 1) % segments
+                faces.push(mesh.Face { verts: [p0 + s, p0 + next, p1 + next, p1 + s], tag: "side" })
+            }
+        }
+    }
+
+    if cap_bottom && !row_is_pole[0] {
+        mut cap: []i32 = []
+        mut s := segments - 1
+        while s >= 0 {
+            cap.push(row_start[0] + s)
+            s -= 1
+        }
+        faces.push(mesh.Face { verts: move cap, tag: "bottom" })
+    }
+    last := points.len - 1
+    if cap_top && !row_is_pole[last] {
+        mut cap: []i32 = []
+        for s in 0..segments { cap.push(row_start[last] + s) }
+        faces.push(mesh.Face { verts: move cap, tag: "top" })
+    }
+
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+fn axis_point(u: f32, v: f32, w: f32, axis: string) -> core.Vec3 {
+    if axis == "y" { return core.vec3(u, w, -v) }
+    if axis == "x" { return core.vec3(w, v, -u) }
+    core.vec3(u, v, w)
+}
+
+// Extrude a 2D closed polygon [u, v] along the chosen axis ("x", "y", or "z") with optional chamfered bevel.
+pub fn extrude_profile(points: &[][f32; 2], depth: f32, axis: string, bevel: f32) -> Result<mesh.PolyMesh, string> {
+    n := points.len
+    if n < 3 { return .Err("extrude_profile requires at least 3 polygon points") }
+    if !finite_pos(depth) || !finite_nonneg(bevel) { return .Err("depth must be positive and bevel non-negative") }
+    if bevel * 2.0 >= depth { return .Err("bevel * 2 must be smaller than depth") }
+    if axis != "x" && axis != "y" && axis != "z" { return .Err("axis must be x, y, or z") }
+
+    // Ensure CCW 2D order so +w face points outward along +axis.
+    mut signed_area: f32 = 0.0
+    for i in 0..n {
+        a := points[i]
+        b := points[(i + 1) % n]
+        signed_area += a[0] * b[1] - b[0] * a[1]
+    }
+    if signed_area.abs() <= 1.0e-8 { return .Err("extrude_profile polygon has zero area") }
+    mut pts: [][f32; 2] = []
+    if signed_area > 0.0 {
+        pts = points.clone()
+    } else {
+        mut i := n - 1
+        while i >= 0 { pts.push(points[i]); i -= 1 }
+    }
+
+    // Compute inward 2D edge-miter normals for optional bevel inset.
+    mut normals2: [][f32; 2] = []
+    for i in 0..n {
+        prev := pts[(i + n - 1) % n]
+        curr := pts[i]
+        next := pts[(i + 1) % n]
+        e0x := curr[0] - prev[0]
+        e0y := curr[1] - prev[1]
+        l0 := (e0x * e0x + e0y * e0y).sqrt()
+        e1x := next[0] - curr[0]
+        e1y := next[1] - curr[1]
+        l1 := (e1x * e1x + e1y * e1y).sqrt()
+        if l0 <= 1.0e-8 || l1 <= 1.0e-8 { return .Err("extrude_profile has zero-length edge") }
+        // Inward normal for CCW polygon edge (dx, dy) is (-dy, dx).
+        n0x := -e0y / l0
+        n0y := e0x / l0
+        n1x := -e1y / l1
+        n1y := e1x / l1
+        bx := n0x + n1x
+        by := n0y + n1y
+        bl := (bx * bx + by * by).sqrt()
+        if bl <= 1.0e-4 {
+            normals2.push([n0x, n0y])
+        } else {
+            nx := bx / bl
+            ny := by / bl
+            proj := nx * n0x + ny * n0y
+            scale := if proj > 0.25 { 1.0 / proj } else { 4.0 }
+            normals2.push([nx * scale, ny * scale])
+        }
+    }
+
+    half := depth * 0.5
+    mut positions: []core.Vec3 = []
+    mut faces: []mesh.Face = []
+
+    if bevel <= 1.0e-6 {
+        // Two rings: back (-half) and front (+half).
+        for p in &pts { positions.push(axis_point(p[0], p[1], -half, axis)) }
+        for p in &pts { positions.push(axis_point(p[0], p[1], half, axis)) }
+        mut back: []i32 = []
+        mut front: []i32 = []
+        mut k := n - 1
+        while k >= 0 { back.push(k); k -= 1 }
+        for i in 0..n { front.push(n + i) }
+        faces.push(mesh.Face { verts: move back, tag: "back" })
+        faces.push(mesh.Face { verts: move front, tag: "front" })
+        for i in 0..n {
+            next := (i + 1) % n
+            faces.push(mesh.Face { verts: [i, next, n + next, n + i], tag: "side" })
+        }
+    } else {
+        // Four rings: back cap (-half, inset), back shoulder (-half + bevel, full), front shoulder (+half - bevel, full), front cap (+half, inset).
+        for i in 0..n {
+            positions.push(axis_point(pts[i][0] + normals2[i][0] * bevel, pts[i][1] + normals2[i][1] * bevel, -half, axis))
+        }
+        for i in 0..n {
+            positions.push(axis_point(pts[i][0], pts[i][1], -half + bevel, axis))
+        }
+        for i in 0..n {
+            positions.push(axis_point(pts[i][0], pts[i][1], half - bevel, axis))
+        }
+        for i in 0..n {
+            positions.push(axis_point(pts[i][0] + normals2[i][0] * bevel, pts[i][1] + normals2[i][1] * bevel, half, axis))
+        }
+        mut back: []i32 = []
+        mut front: []i32 = []
+        mut k := n - 1
+        while k >= 0 { back.push(k); k -= 1 }
+        for i in 0..n { front.push(3 * n + i) }
+        faces.push(mesh.Face { verts: move back, tag: "back" })
+        faces.push(mesh.Face { verts: move front, tag: "front" })
+        for r in 0..3 {
+            r0 := r * n
+            r1 := (r + 1) * n
+            tag := if r == 1 { "side" } else { "bevel" }
+            for i in 0..n {
+                next := (i + 1) % n
+                faces.push(mesh.Face { verts: [r0 + i, r0 + next, r1 + next, r1 + i], tag: tag.clone() })
+            }
+        }
+    }
+
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+// Sweep a circular cross-section along a 3D spine [[x, y, z, radius], ...] with parallel-transport frames.
+pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, closed: bool) -> Result<mesh.PolyMesh, string> {
+    n := points.len
+    if n < 2 || (closed && n < 3) { return .Err("tube requires at least 2 points (3 if closed)") }
+    if segments < 3 || segments > 64 { return .Err("tube segments must be between 3 and 64") }
+    for p in points {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || !finite_pos(p[3]) {
+            return .Err("tube points must have finite coordinates and positive radius")
+        }
+    }
+
+    mut centers: []core.Vec3 = []
+    mut radii: []f32 = []
+    for p in points {
+        centers.push(core.vec3(p[0], p[1], p[2]))
+        radii.push(p[3])
+    }
+
+    mut tangents: []core.Vec3 = []
+    for i in 0..n {
+        prev := if i == 0 { if closed { centers[n - 1] } else { centers[0] } } else { centers[i - 1] }
+        next := if i == n - 1 { if closed { centers[0] } else { centers[n - 1] } } else { centers[i + 1] }
+        diff := core.sub(next, prev)
+        if core.length(diff) <= 1.0e-7 { return .Err("tube spine has coincident consecutive points") }
+        tangents.push(core.normalize(diff))
+    }
+
+    // Build parallel-transported orthonormal frames along the spine.
+    mut normals: []core.Vec3 = []
+    mut binormals: []core.Vec3 = []
+    t0 := tangents[0]
+    ref_v := if t0.y.abs() < 0.9 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
+    n0 := core.normalize(core.cross(ref_v, t0))
+    b0 := core.cross(t0, n0)
+    normals.push(n0)
+    binormals.push(b0)
+
+    for i in 1..n {
+        ti := tangents[i]
+        prev_n := normals[i - 1]
+        // Project previous normal orthogonal to new tangent to minimize twist.
+        proj := core.sub(prev_n, core.scale(ti, core.dot(prev_n, ti)))
+        ni := if core.length(proj) > 1.0e-6 {
+            core.normalize(proj)
+        } else {
+            r := if ti.y.abs() < 0.9 { core.vec3(0.0, 1.0, 0.0) } else { core.vec3(1.0, 0.0, 0.0) }
+            core.normalize(core.cross(r, ti))
+        }
+        bi := core.cross(ti, ni)
+        normals.push(ni)
+        binormals.push(bi)
+    }
+
+    mut positions: []core.Vec3 = []
+    mut faces: []mesh.Face = []
+    for i in 0..n {
+        c := centers[i]
+        r := radii[i]
+        ni := normals[i]
+        bi := binormals[i]
+        for s in 0..segments {
+            angle := f64(s) / f64(segments) * 2.0 * math.PI
+            ca := f32(angle.cos())
+            sa := f32(angle.sin())
+            // Since bi = ti x ni, (ni, bi, ti) is right-handed (bi x ti = ni), so
+            // progressing CCW in (ni, bi) gives outward side faces ((+bi) x (+ti) = +ni)
+            // and outward end caps (+ti at end, -ti at start).
+            dir := core.add(core.scale(ni, ca), core.scale(bi, sa))
+            positions.push(core.add(c, core.scale(dir, r)))
+        }
+    }
+
+    ring_count := if closed { n } else { n - 1 }
+    for r in 0..ring_count {
+        r0 := r * segments
+        r1 := ((r + 1) % n) * segments
+        for s in 0..segments {
+            next := (s + 1) % segments
+            faces.push(mesh.Face { verts: [r0 + s, r0 + next, r1 + next, r1 + s], tag: "side" })
+        }
+    }
+
+    if !closed && cap_start {
+        mut cap: []i32 = []
+        mut s := segments - 1
+        while s >= 0 { cap.push(s); s -= 1 }
+        faces.push(mesh.Face { verts: move cap, tag: "start" })
+    }
+    if !closed && cap_end {
+        mut cap: []i32 = []
+        base := (n - 1) * segments
+        for s in 0..segments { cap.push(base + s) }
+        faces.push(mesh.Face { verts: move cap, tag: "end" })
+    }
+
+    .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+pub fn custom(move positions: []core.Vec3, faces: [][]i32, move uvs: []core.Vec2, tags: []string) -> Result<mesh.PolyMesh, string> {
+    mut poly_faces: []mesh.Face = []
+    poly_faces.reserve(faces.len)
+    for i in 0..faces.len {
+        tag := if i < tags.len { tags[i].clone() } else { "" }
+        poly_faces.push(mesh.Face { verts: faces[i].clone(), tag: tag })
+    }
+    out := mesh.PolyMesh { positions: move positions, uvs: move uvs, faces: move poly_faces }
+    mesh.validate(&out)?
+    .Ok(move out)
+}
