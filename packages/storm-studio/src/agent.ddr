@@ -1,5 +1,6 @@
-// The editor RPC adapter uses the same commands as the graphical inspector.
-capability filesystem, stdio
+// The editor RPC adapter uses the same commands as the graphical inspector
+// over loopback TCP NDJSON via server.transport.
+capability network, filesystem, stdio
 
 import storm.math as core
 import storm.ecs
@@ -8,12 +9,12 @@ import .editor.commands as commands
 import storm.assets.image
 import mcp as protocol
 import mcp.schema as schema
+import server.transport as transport
 import storm.scene
 import std.fs as fs
 import std.json as json
 import std.parse as parse
 import std.text as text
-import .mailbox
 import sys
 
 const VECTOR: string = r#"""{"type":"array","items":{"type":"number","minimum":-100000,"maximum":100000},"minItems":3,"maxItems":3}"""#
@@ -51,6 +52,7 @@ pub fn catalog() -> string {
 }
 
 const GENERATIONS: i64 = 2147483648
+const TIMEOUT_MS: i64 = 30000
 
 pub fn wire_id(entity: ecs.Entity, epoch: i64) -> string {
     entity.index.str() + ":" + (epoch * GENERATIONS + i64(entity.generation)).str()
@@ -165,12 +167,44 @@ fn snapshot(state: &editor.State, graph: &scene.Graph, epoch: i64) -> Result<str
     match w.finish() { .Ok(body) => .Ok(body), .Err(_) => .Err("Could not encode scene") }
 }
 
-pub struct Session { directory: string, specs: json.Doc, next_poll: i64, capture: string, epoch: i64 }
 pub enum FileAction { Save, Load, ImportGlb }
-pub struct FileRequest { directory: string, action: FileAction, path: string, position: core.Vec3, scale: f32 }
+pub struct FileRequest { action: FileAction, path: string, position: core.Vec3, scale: f32 }
 
-pub fn session(directory: string) -> Session {
-    Session { directory: directory.clone(), specs: json.Doc::parse_text(catalog()), next_poll: 0, capture: "", epoch: 0 }
+pub struct Session {
+    specs: json.Doc,
+    capture: string,
+    capture_result: Option<Result<string, string>>,
+    pending_file: Option<FileRequest>,
+    file_result: Option<Result<string, string>>,
+    epoch: i64,
+}
+
+pub fn session() -> Session {
+    Session {
+        specs: json.Doc::parse_text(catalog()),
+        capture: "",
+        capture_result: .None,
+        pending_file: .None,
+        file_result: .None,
+        epoch: 0,
+    }
+}
+
+pub fn empty_session() -> Session {
+    Session {
+        specs: json.Doc::parse_text("{}"),
+        capture: "",
+        capture_result: .None,
+        pending_file: .None,
+        file_result: .None,
+        epoch: 0,
+    }
+}
+
+pub struct PollBundle {
+    host: Session,
+    state: editor.State,
+    graph: scene.Graph,
 }
 
 fn dispatch(state: &mut editor.State, graph: &mut scene.Graph, epoch: i64, name: string, doc: &json.Doc, args: i32) -> Result<string, string> {
@@ -216,52 +250,152 @@ fn dispatch(state: &mut editor.State, graph: &mut scene.Graph, epoch: i64, name:
     .Ok("{\"id\":" + json.quote(wire_id(item, epoch)) + "}")
 }
 
-pub fn poll(host: &mut Session, state: &mut editor.State, graph: &mut scene.Graph, now: i64) -> Option<FileRequest> {
-    if host.directory.len == 0 || now < host.next_poll || host.capture.len > 0 { return .None }
-    host.next_poll = now + 40
-    match mailbox.next(host.directory) {
-        .None => .None,
-        .Some(request) => {
-            doc := json.Doc::parse_text(request.body)
-            name := doc.get_str(doc.root, "name").unwrap_or_default()
-            input := doc.field(doc.root, "arguments")
-            spec := schema.schema(&host.specs, name)
-            if !doc.ok || spec < 0 { mailbox.reply(request.directory, .Err("Unknown editor command. Use tools/list.")); return .None }
-            error := schema.validate(&host.specs, spec, &doc, input, "arguments")
-            if error.len > 0 { mailbox.reply(request.directory, .Err(error)); return .None }
-            if name == "editor_screenshot" { host.capture = request.directory; return .None }
-            if name == "editor_save" || name == "editor_load" || name == "editor_import_glb" {
-                pos := vector(&doc, doc.field(input, "position")).unwrap_or(core.vec3(0.0, 0.0, 0.0))
-                sc := f32(doc.get_f64(input, "scale").unwrap_or(1.0))
-                act := if name == "editor_save" { FileAction.Save } else if name == "editor_load" { FileAction.Load } else { FileAction.ImportGlb }
-                return .Some(FileRequest {
-                    directory: request.directory, path: doc.get_str(input, "path").unwrap(),
-                    action: act, position: pos, scale: sc,
-                })
-            }
-            mailbox.reply(request.directory, dispatch(&mut state, &mut graph, host.epoch, name, &doc, input))
-            .None
-        },
+fn reply_envelope(id_json: string, outcome: Result<string, string>) -> string {
+    match outcome {
+        .Ok(data) => "{\"id\":" + id_json + ",\"ok\":true,\"result\":" + data + "}",
+        .Err(reason) => "{\"id\":" + id_json + ",\"ok\":false,\"error\":" + json.quote(reason) + "}",
     }
 }
 
-fn wire(name: string, arguments: string) -> string {
-    "{\"name\":" + json.quote(name) + ",\"arguments\":" + arguments + "}"
+pub fn handle_tcp(bundle: &mut PollBundle, line: string) -> string {
+    doc := json.Doc::parse_text(line)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return reply_envelope("null", .Err("Invalid JSON editor request"))
+    }
+    id_node := doc.field(doc.root, "id")
+    id_json := if id_node >= 0 { doc.raw_json(id_node) } else { "null" }
+    name := doc.get_str(doc.root, "method").unwrap_or(doc.get_str(doc.root, "name").unwrap_or_default())
+    input := if doc.field(doc.root, "params") >= 0 { doc.field(doc.root, "params") } else { doc.field(doc.root, "arguments") }
+
+    if name == "editor_screenshot_poll" {
+        return match replace(&mut bundle.host.capture_result, .None) {
+            .Some(res) => reply_envelope(id_json, res),
+            .None => {
+                if bundle.host.capture.len > 0 {
+                    reply_envelope(id_json, .Ok("{\"pending\":true}"))
+                } else {
+                    reply_envelope(id_json, .Err("No screenshot capture in progress"))
+                }
+            },
+        }
+    }
+    if name == "editor_file_poll" {
+        return match replace(&mut bundle.host.file_result, .None) {
+            .Some(res) => reply_envelope(id_json, res),
+            .None => {
+                if bundle.host.pending_file.is_some() {
+                    reply_envelope(id_json, .Ok("{\"pending\":true}"))
+                } else {
+                    reply_envelope(id_json, .Err("No file operation in progress"))
+                }
+            },
+        }
+    }
+
+    spec := schema.schema(&bundle.host.specs, name)
+    if spec < 0 {
+        return reply_envelope(id_json, .Err("Unknown editor command. Use tools/list."))
+    }
+    error := schema.validate(&bundle.host.specs, spec, &doc, input, "arguments")
+    if error.len > 0 {
+        return reply_envelope(id_json, .Err(error))
+    }
+    if name == "editor_screenshot" {
+        if bundle.host.capture.len > 0 {
+            return reply_envelope(id_json, .Err("A screenshot capture is already in progress"))
+        }
+        dir := fs.temp_dir("storm-editor-shot-")
+        if !dir.ok {
+            return reply_envelope(id_json, .Err("Could not allocate screenshot directory"))
+        }
+        bundle.host.capture = dir.value
+        bundle.host.capture_result = .None
+        return reply_envelope(id_json, .Ok("{\"pending\":true}"))
+    }
+    if name == "editor_save" || name == "editor_load" || name == "editor_import_glb" {
+        if bundle.host.pending_file.is_some() {
+            return reply_envelope(id_json, .Err("Another file operation is already in progress"))
+        }
+        pos := vector(&doc, doc.field(input, "position")).unwrap_or(core.vec3(0.0, 0.0, 0.0))
+        sc := f32(doc.get_f64(input, "scale").unwrap_or(1.0))
+        act := if name == "editor_save" { FileAction.Save } else if name == "editor_load" { FileAction.Load } else { FileAction.ImportGlb }
+        bundle.host.pending_file = .Some(FileRequest {
+            path: doc.get_str(input, "path").unwrap(),
+            action: act,
+            position: pos,
+            scale: sc,
+        })
+        bundle.host.file_result = .None
+        return reply_envelope(id_json, .Ok("{\"pending\":true}"))
+    }
+    reply_envelope(id_json, dispatch(&mut bundle.state, &mut bundle.graph, bundle.host.epoch, name, &doc, input))
+}
+
+pub fn capture_finished(host: &mut Session, result: Result<(), string>) {
+    directory := replace(&mut host.capture, "")
+    if directory.len == 0 { return }
+    defer { _ := fs.remove_all(directory.clone()) }
+    encoded := match result {
+        .Ok => match image.capture_base64(directory + "/frame.ppm", 1600) {
+            .Ok(png) => Result < string, string > .Ok("{\"mimeType\":\"image/png\",\"data\":" + json.quote(png) + "}"),
+            .Err(msg) => .Err(msg),
+        },
+        .Err(message) => .Err(message.clone()),
+    }
+    host.capture_result = .Some(move encoded)
+}
+
+fn parse_reply(resp: string) -> Result<string, string> {
+    doc := json.Doc::parse_text(resp)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err("Invalid JSON response from Studio session")
+    }
+    if !doc.get_bool(doc.root, "ok").unwrap_or(false) {
+        err_node := doc.field(doc.root, "error")
+        if err_node >= 0 && doc.kind(err_node) == .Object {
+            return .Err(doc.get_str(err_node, "message").unwrap_or("Editor request failed"))
+        }
+        return .Err(doc.get_str(doc.root, "error").unwrap_or("Editor request failed"))
+    }
+    res_node := doc.field(doc.root, "result")
+    if res_node < 0 { return .Ok("{}") }
+    .Ok(doc.raw_json(res_node))
+}
+
+fn exchange_tcp(endpoint: string, method: string, params_json: string) -> Result<string, string> {
+    mut client := transport.Client::connect(endpoint)?
+    defer { client.close() }
+    first := client.request(method.clone(), params_json)?
+    result := parse_reply(first)?
+    rd := json.Doc::parse_text(result)
+    if rd.ok && rd.get_bool(rd.root, "pending").unwrap_or(false) {
+        poll_method := if method == "editor_screenshot" { "editor_screenshot_poll" } else { "editor_file_poll" }
+        deadline := sys.now_ms() + TIMEOUT_MS
+        while sys.now_ms() < deadline {
+            sys.sleep_ms(8)
+            polled := client.request(poll_method.clone(), "{}")?
+            pres := parse_reply(polled)?
+            pd := json.Doc::parse_text(pres)
+            if pd.ok && pd.get_bool(pd.root, "pending").unwrap_or(false) {
+                continue
+            }
+            return .Ok(pres)
+        }
+        return .Err("Studio did not finish the request in time. Inspect the scene before retrying a change.")
+    }
+    .Ok(result)
 }
 
 fn invoke(endpoint: &mut string, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
+    params_json := if args < 0 { "{}" } else { doc.raw_json(args) }
+    result := exchange_tcp(endpoint.clone(), name.clone(), params_json)?
     if name == "editor_screenshot" {
-        png := screenshot(endpoint)?
+        pd := json.Doc::parse_text(result)
+        png := pd.get_str(pd.root, "data").unwrap_or_default()
+        if png.len == 0 { return .Err("Studio returned an empty screenshot") }
         return .Ok(protocol.Content.Image(protocol.Image { mime_type: "image/png", data: png }))
     }
-    result := mailbox.call(endpoint.clone(), wire(name, if args < 0 { "{}" } else { doc.raw_json(args) }), false)?
-    .Ok(protocol.Content.Json(result.json))
-}
-
-fn screenshot(endpoint: &string) -> Result<string, string> {
-    response := mailbox.call(endpoint.clone(), wire("editor_screenshot", "{}"), true)?
-    defer { _ := fs.remove_all(response.directory) }
-    image.capture_base64(response.frame_path, 1600)
+    .Ok(protocol.Content.Json(result))
 }
 
 struct Connection { platform: protocol.Protocol, endpoint: string }
@@ -285,13 +419,12 @@ pub fn cli(endpoint: string, body: string) -> Result<string, string> {
     name := doc.get_str(doc.root, "name").unwrap_or_default()
     if name == "tools/list" { return .Ok(catalog()) }
     if endpoint.len == 0 { return .Err("Editor commands require --editor-session FILE") }
+    args_node := doc.field(doc.root, "arguments")
+    params_json := if args_node >= 0 { doc.raw_json(args_node) } else { "{}" }
     if name == "editor_screenshot" {
         specs := json.Doc::parse_text(catalog())
-        error := schema.validate(&specs, schema.schema(&specs, name), &doc, doc.field(doc.root, "arguments"), "arguments")
+        error := schema.validate(&specs, schema.schema(&specs, name), &doc, args_node, "arguments")
         if error.len > 0 { return .Err(error) }
-        png := screenshot(&endpoint)?
-        return .Ok("{\"mimeType\":\"image/png\",\"data\":" + json.quote(png) + "}")
     }
-    result := mailbox.call(endpoint, body, false)?
-    .Ok(result.json)
+    exchange_tcp(endpoint, name, params_json)
 }

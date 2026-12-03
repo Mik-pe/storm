@@ -1,4 +1,4 @@
-capability filesystem, stdio
+capability network, filesystem, stdio
 
 // The material study is an optional workspace hosted by storm.app.
 import .editor
@@ -13,8 +13,9 @@ import .editor.selection
 import .editor.picking
 import .editor.preferences
 import .agent
-import .mailbox
+import .live_client
 import .gallery
+import server.transport as transport
 import storm.assets
 import storm.math as core
 import storm.ecs
@@ -23,6 +24,7 @@ import storm.assets.gltf
 import storm.assets.image
 import std.fs as fs
 import std.json as json
+import std.text as strings
 // Aliased: `path` is the parameter every loader here takes, and a local or
 // parameter shadows a module alias.
 import std.path as filepath
@@ -198,6 +200,8 @@ pub fn flags() -> []args.Flag {
     list.push(args.Flag { name: "--editor-mcp", args: "", text: "serve the live editor tools via MCP stdio" })
     list.push(args.Flag { name: "--editor-command", args: "JSON", text: "invoke a live editor tool and print its JSON result" })
     list.push(args.Flag { name: "--editor-headless", args: "", text: "run the editor session on an offscreen surface" })
+    list.push(args.Flag { name: "--server", args: "FILE", text: "connect Studio live to a running storm-server endpoint" })
+    list.push(args.Flag { name: "--server-doc", args: "ID", text: "document ID on storm-server (default: active document)" })
     list
 }
 
@@ -208,7 +212,9 @@ pub fn launch_mode(argv: &[]string, fallback: runtime.Launch) -> runtime.Launch 
 }
 
 struct Workspace {
-    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, reference: core.Vec3, orbit: orbit.Orbit, glass_visible: bool, agent: agent.Session,
+    graph: scenegraph.Graph, study: gallery.Study, editor: editor.State, baseline: input.Camera, reference: core.Vec3, orbit: orbit.Orbit, glass_visible: bool,
+    agent: agent.Session, editor_socket: Option<transport.ServerSocket>,
+    live: Option<live_client.LiveClient>, live_bindings: []live_client.NodeBinding, live_synced_version: i64,
     packed_query: string, headless: bool, first_frame: bool, handles: []gfx.Texture, geometry: []gfx.GeometryHandle,
     authored_camera: Option<ecs.Entity>, lighting: Option<scenegraph.Lighting>, gallery_active: bool, title: string,
     settings: preferences.Storage, particle_clock: time.FixedClock, exact_particles: bool,
@@ -216,7 +222,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn empty(directory: string, headless: bool) -> Self {
+    fn empty(move editor_socket: Option<transport.ServerSocket>, move live: Option<live_client.LiveClient>, headless: bool) -> Self {
         missing := ecs.Entity { index: -1, generation: 0 }
         reference := core.vec3(0.0, 0.9, 0.0)
         baseline := input.Camera::new(core.vec3(0.0, 0.0, 0.0))
@@ -225,7 +231,9 @@ impl Workspace {
             study: gallery.Study { hub: missing, floor: missing, ring: missing, plinth: missing, left: missing, right: missing, pieces: [missing, missing, missing] },
             editor: editor.new(missing, true, true, false),
             baseline: baseline.clone(), reference: reference, orbit: orbit.Orbit::new(move baseline, reference), glass_visible: true,
-            agent: agent.session(directory), packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
+            agent: agent.session(), editor_socket: move editor_socket,
+            live: move live, live_bindings: [], live_synced_version: 0,
+            packed_query: "", headless: headless, first_frame: true, handles: [], geometry: [],
             authored_camera: .None, lighting: .None, gallery_active: true, title: "Material study",
             settings: preferences.Storage::transient(), particle_clock: time.FixedClock::new(), exact_particles: true,
             study_seconds: 0.0, marker: selection.Marker::new(), handles_ui: gizmo.Handles::new(),
@@ -270,10 +278,74 @@ impl Workspace {
         self.orbit = orbit.Orbit::new(self.initial_camera(), self.reference)
         self.title = title.clone()
         self.agent.epoch += 1
+        self.live_bindings = []
+        self.live_synced_version = -1
         editor.reset_document(&mut self.editor, &self.graph)
         if path.len == 0 { self.editor.document.suggested = title.clone() }
         else { self.editor.document.saved(path, self.editor.history.version()) }
         self.editor.music.directory = if path.len == 0 { "" } else { filepath.dirname(self.editor.document.current) }
+        .Ok
+    }
+
+    fn apply_remote_scene<B: gfx.Device>(&mut self, window: &mut B, move remote: live_client.RemoteScene) -> Result<(), string> {
+        prev_id := if self.graph.is_alive(self.editor.selected) {
+            live_client.lookup_bound_id(&self.live_bindings, self.editor.selected)
+        } else { "" }
+        prev_name := if self.graph.is_alive(self.editor.selected) {
+            self.graph.name(self.editor.selected)
+        } else { "" }
+        mut folded_names: []string = []
+        for fe in &self.editor.folded {
+            if self.graph.is_alive(fe) { folded_names.push(self.graph.name(fe)) }
+        }
+
+        mut document := codec.decode(remote.json)?
+        base_dir := if self.editor.document.current.len > 0 { filepath.dirname(self.editor.document.current) } else { "." }
+        handles := assets.hydrate(&mut window, &mut document.graph, base_dir)?
+        geometry := match assets.retain_scene_geometry(&mut window, &mut document.graph) {
+            .Ok(retained) => retained,
+            .Err(reason) => {
+                for handle in handles { window.free_texture(handle) }
+                return .Err(reason)
+            },
+        }
+        release(&mut self, &mut window)
+        self.handles = move handles
+        self.geometry = move geometry
+        self.gallery_active = false
+        self.editor.study_motion = .None
+        self.lighting = move document.sky
+        self.authored_camera = document.camera
+        self.graph = move document.graph
+        self.graph.propagate()
+        self.marker = selection.Marker::new()
+        self.handles_ui = gizmo.Handles::new()
+        self.particle_clock = time.FixedClock::new()
+        self.exact_particles = true
+        self.agent.epoch += 1
+        self.live_bindings = live_client.build_bindings(&self.graph, &remote.node_ids)
+        self.editor.folded = []
+        for row in self.graph.hierarchy() {
+            nm := self.graph.name(row.entity)
+            for fnm in &folded_names {
+                if fnm == nm {
+                    self.editor.folded.push(row.entity)
+                    break
+                }
+            }
+        }
+        match live_client.rematch_selected(&self.graph, &self.live_bindings, prev_id, prev_name) {
+            .Some(e) => { self.editor.selected = e },
+            .None => {
+                self.editor.selected = ecs.Entity { index: -1, generation: 0 }
+                editor.removed(&mut self.editor, &self.graph)
+            },
+        }
+        self.live_synced_version = self.editor.history.version()
+        self.editor.labels_changed = true
+        if self.title == "Material study" {
+            self.title = remote.doc_id
+        }
         .Ok
     }
 
@@ -365,6 +437,15 @@ fn setup<B: gfx.Device>(workspace: &mut Workspace, window: &mut B, argv: &[]stri
     workspace.editor.effects = !args.flag(argv, "--no-post")
     workspace.editor.antialias = !args.flag(argv, "--no-aa")
     if document.len > 0 { return workspace.open_document(&mut window, document) }
+    if workspace.live.is_some() && glb.len == 0 && args.value(argv, "--texture").len == 0 {
+        mut cli := replace(&mut workspace.live, .None).unwrap()
+        fetched := cli.fetch_scene()
+        workspace.live = .Some(move cli)
+        remote := fetched?
+        workspace.apply_remote_scene(&mut window, move remote)?
+        workspace.orbit = orbit.Orbit::new(workspace.initial_camera(), workspace.reference)
+        return .Ok
+    }
     build_gallery(&mut workspace)
     texture_path := args.value(argv, "--texture")
     if texture_path.len > 0 { load_ground(&mut window, &mut workspace, texture_path)? }
@@ -425,12 +506,40 @@ fn commit_settings(workspace: &mut Workspace) {
 
 fn release_workspace<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) {
     commit_settings(&mut workspace)
+    match &mut workspace.editor_socket {
+        .Some(sock) => sock.close(),
+        .None => {},
+    }
+    match &mut workspace.live {
+        .Some(cli) => cli.close(),
+        .None => {},
+    }
     release(&mut workspace, &mut window)
 }
 
 fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool {
-    match agent.poll(&mut workspace.agent, &mut workspace.editor, &mut workspace.graph, sys.now_ms()) {
-        .Some(request) => { mailbox.reply(request.directory, workspace.document_request(&mut window, &request)) },
+    match replace(&mut workspace.editor_socket, .None) {
+        .Some(s) => {
+            mut sock := move s
+            mut bundle := agent.PollBundle {
+                host: replace(&mut workspace.agent, agent.empty_session()),
+                state: replace(&mut workspace.editor, editor.new(ecs.Entity { index: -1, generation: 0 }, true, true, false)),
+                graph: replace(&mut workspace.graph, scenegraph.Graph::new()),
+            }
+            _ := sock.poll_once(0, &mut bundle, agent.handle_tcp)
+            workspace.agent = move bundle.host
+            workspace.editor = move bundle.state
+            workspace.graph = move bundle.graph
+            workspace.editor_socket = .Some(move sock)
+            match replace(&mut workspace.agent.pending_file, .None) {
+                .Some(req) => {
+                    res := workspace.document_request(&mut window, &req)
+                    if res.is_ok() { workspace.live_synced_version = -1 }
+                    workspace.agent.file_result = .Some(move res)
+                },
+                .None => {},
+            }
+        },
         .None => {},
     }
     workspace.editor.music.service()
@@ -448,6 +557,53 @@ fn poll_tools<B: gfx.Device>(workspace: &mut Workspace, window: &mut B) -> bool 
                 .Err(why) => why.clone(),
             }
             workspace.editor.labels_changed = true
+        },
+        .None => {},
+    }
+    match replace(&mut workspace.live, .None) {
+        .Some(c) => {
+            mut cli := move c
+            if workspace.editor.history.version() != workspace.live_synced_version &&
+            !editor.is_interacting(&workspace.editor) && !workspace.handles_ui.is_dragging() {
+                cam := match workspace.authored_camera {
+                    .Some(entity) => if workspace.graph.is_alive(entity) { .Some(entity) } else { .None },
+                    .None => Option < ecs.Entity > .None,
+                }
+                match cli.push_scene(&workspace.graph, &workspace.lighting, cam) {
+                    .Ok(_) => {
+                        workspace.live_synced_version = workspace.editor.history.version()
+                        if workspace.editor.settings_notice == "Live server disconnected" {
+                            workspace.editor.settings_notice = ""
+                        }
+                    },
+                    .Err(why) => {
+                        if !strings.contains(why, "waiting to reconnect") {
+                            workspace.editor.settings_notice = "Live server sync failed: " + why
+                        }
+                    },
+                }
+            }
+            match cli.poll_remote_changes(sys.now_ms()) {
+                .Ok(.Some(remote)) => {
+                    match workspace.apply_remote_scene(&mut window, move remote) {
+                        .Ok => {
+                            if workspace.editor.settings_notice == "Live server disconnected" {
+                                workspace.editor.settings_notice = ""
+                            }
+                        },
+                        .Err(why) => {
+                            workspace.editor.settings_notice = "Live scene reload failed: " + why
+                        },
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(why) => {
+                    if !strings.contains(why, "waiting to reconnect") {
+                        workspace.editor.settings_notice = "Live server disconnected"
+                    }
+                },
+            }
+            workspace.live = .Some(move cli)
         },
         .None => {},
     }
@@ -476,11 +632,7 @@ impl runtime.Workspace for Workspace {
         if self.agent.capture.len == 0 { "" } else { self.agent.capture + "/frame.ppm" }
     }
     fn captured(&mut self, result: Result<(), string>) {
-        directory := replace(&mut self.agent.capture, "")
-        match result {
-            .Ok => { mailbox.reply(directory, .Ok("{}")) },
-            .Err(message) => { mailbox.reply(directory, .Err(message.clone())) },
-        }
+        agent.capture_finished(&mut self.agent, result)
     }
 
     fn graph(&self) -> &scenegraph.Graph from self { &self.graph }
@@ -600,7 +752,12 @@ impl runtime.Workspace for Workspace {
     }
 }
 
-fn open_session(argv: &[]string, launch: runtime.Launch, shot: string) -> Result<Option<mailbox.Session>, string> {
+struct Sessions {
+    editor_socket: Option<transport.ServerSocket>,
+    live: Option<live_client.LiveClient>,
+}
+
+fn open_session(argv: &[]string, launch: runtime.Launch, shot: string) -> Result<Sessions, string> {
     if args.flag(argv, "--document") {
         if args.value(argv, "--document").len == 0 { return .Err("--document requires a file") }
         if launch != .Workspace { return .Err("--document needs Studio") }
@@ -611,18 +768,55 @@ fn open_session(argv: &[]string, launch: runtime.Launch, shot: string) -> Result
     if endpoint.len > 0 && (launch != .Workspace || shot.len > 0) {
         return .Err("Start an editor session in Studio without --capture")
     }
-    if endpoint.len == 0 { return .Ok(.None) }
-    .Ok(.Some(mailbox.open(endpoint)?))
+    server_ep := args.value(argv, "--server")
+    if args.flag(argv, "--server") && server_ep.len == 0 {
+        return .Err("--server requires an endpoint file")
+    }
+    if server_ep.len > 0 && (launch != .Workspace || shot.len > 0) {
+        return .Err("Connect Studio to --server without --capture")
+    }
+    server_doc := args.value(argv, "--server-doc")
+    if args.flag(argv, "--server-doc") && server_doc.len == 0 {
+        return .Err("--server-doc requires a document ID")
+    }
+    editor_socket := if endpoint.len > 0 {
+        Option < transport.ServerSocket > .Some(transport.ServerSocket::bind(endpoint, 0)?)
+    } else {
+        Option < transport.ServerSocket > .None
+    }
+    live := if server_ep.len > 0 {
+        match live_client.LiveClient::connect(server_ep, server_doc) {
+            .Ok(c) => Option < live_client.LiveClient > .Some(move c),
+            .Err(msg) => {
+                match editor_socket {
+                    .Some(s) => { mut sock := move s; sock.close() },
+                    .None => {},
+                }
+                return .Err(msg)
+            },
+        }
+    } else {
+        Option < live_client.LiveClient > .None
+    }
+    .Ok(Sessions { editor_socket: move editor_socket, live: move live })
 }
 
-fn close_session(session: &mut Option<mailbox.Session>) {
-    match &mut session { .Some(opened) => mailbox.close(&mut opened), .None => {} }
+fn close_session(sessions: &mut Sessions) {
+    match replace(&mut sessions.editor_socket, .None) {
+        .Some(s) => { mut sock := move s; sock.close() },
+        .None => {},
+    }
+    match replace(&mut sessions.live, .None) {
+        .Some(c) => { mut cli := move c; cli.close() },
+        .None => {},
+    }
 }
 
-fn workspace_for(session: &Option<mailbox.Session>, argv: &[]string, launch: runtime.Launch, shot: string) -> Result<Workspace, string> {
-    directory := match session { .Some(opened) => opened.directory.clone(), .None => "" }
+fn workspace_for(sessions: &mut Sessions, argv: &[]string, launch: runtime.Launch, shot: string) -> Result<Workspace, string> {
+    editor_socket := replace(&mut sessions.editor_socket, .None)
+    live := replace(&mut sessions.live, .None)
     headless := args.flag(argv, "--editor-headless")
-    mut workspace := Workspace::empty(directory, headless)
+    mut workspace := Workspace::empty(move editor_socket, move live, headless)
     explicit := args.flag(argv, "--studio-settings")
     capture := shot.len > 0 || args.flag(argv, "--capture")
     if launch == .Preview || (capture && launch != .Workspace) {
@@ -665,7 +859,7 @@ pub fn run_with_examples<B: gfx.Backend, P: runtime.Project>(open: fn(string, i3
     argv: &[]string, move initial: P, hooks: runtime.ProjectLifecycle<B, P>, launch: runtime.Launch, shot: string, move examples: []documents.Example) -> Result<(), string> {
     mut session := open_session(argv, launch, shot)?
     defer { close_session(&mut session) }
-    mut workspace := workspace_for(&session, argv, launch, shot)?
+    mut workspace := workspace_for(&mut session, argv, launch, shot)?
     workspace.editor.document.examples = move examples
     workspace_hooks := runtime.WorkspaceLifecycle<B, Workspace> { setup: .Some(setup < B >), poll: .Some(poll_tools < B >), release: .Some(release_workspace < B >) }
     runtime.drive < B, P, Workspace > (open, title, argv, move initial, move workspace, move hooks, move workspace_hooks, launch, shot)
@@ -684,7 +878,7 @@ pub fn run_on_with_examples<B: gfx.Device, H: gfx.FrameSource, P: runtime.Projec
         .Err(reason) => { window.close(); return .Err(reason) },
     }
     defer { close_session(&mut session) }
-    mut workspace := match workspace_for(&session, argv, launch, shot) {
+    mut workspace := match workspace_for(&mut session, argv, launch, shot) {
         .Ok(created) => move created,
         .Err(reason) => { window.close(); return .Err(reason) },
     }

@@ -1,91 +1,137 @@
-capability filesystem
+capability network, filesystem
 
 import ..src.agent
-import ..src.mailbox
-import storm.math as core
 import ..src.editor
-import storm.scene
+import ..src.live_client
+import server.transport as transport
+import storm.ecs as ecs
+import storm.math as core
+import storm.scene as scene
+import std.bytes as bytes
 import std.fs as fs
 import std.json as json
-import sys
+import std.net as net
+import std.text as text
 
-@test fn editor_commands_share_selection_and_validate_before_editing() {
-    root := fs.temp_dir("storm-editor-test-")
-    assert(root.ok)
-    defer { _ := fs.remove_all(root.value) }
-    endpoint := root.value + "/studio.json"
-    mut session := mailbox.open(endpoint).unwrap()
-    defer { mailbox.close(&mut session) }
-    assert(mailbox.open(endpoint).is_err())
-    queue := session.directory + "/request-test"
-    assert(sys.mkdir(queue).ok)
-    mut host := agent.session(session.directory)
-    mut graph := scene.Graph::new()
-    object := graph.create_root(core.vec3(0.0, 0.0, 0.0))
-    _ := graph.set_name(object, "Group")
-    mut state := editor.new(object, true, true, false)
-    change := "{\"name\":\"editor_edit\",\"arguments\":{\"id\":\"0:0\",\"name\":\"Changed\",\"material\":{\"red\":0.5}}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", change).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, 0).is_none())
-    reply := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
-    assert(reply.ok && !reply.get_bool(reply.root, "ok").unwrap())
-    assert(graph.name(object) == "Group")
-    create := "{\"name\":\"editor_create\",\"arguments\":{\"name\":\"Child\",\"shape\":\"cube\",\"parent\":\"0:0\"}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", create).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, 41).is_none())
-    created := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
-    assert(created.ok && created.get_bool(created.root, "ok").unwrap())
-    assert(graph.parent_of(state.selected).unwrap().index == object.index)
-    assert(graph.name(state.selected) == "Child")
-    child := state.selected
-    undo := "{\"name\":\"editor_undo\",\"arguments\":{}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", undo).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, 82).is_none())
-    assert(!graph.is_alive(child) && graph.is_alive(state.selected))
-    redo := "{\"name\":\"editor_redo\",\"arguments\":{}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", redo).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, 123).is_none())
-    assert(graph.is_alive(child) && graph.name(child) == "Child")
-
-    save := "{\"name\":\"editor_save\",\"arguments\":{\"path\":\"document.storm\"}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", save).is_ok())
-    request := agent.poll(&mut host, &mut state, &mut graph, 164).unwrap()
-    assert(request.action == .Save && request.path == "document.storm" && request.directory == queue)
-
-    host.epoch = 1
-    select := "{\"name\":\"editor_select\",\"arguments\":{\"id\":\"0:0\"}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", select).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, 205).is_none())
-    stale := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
-    assert(stale.ok && !stale.get_bool(stale.root, "ok").unwrap())
-}
-
-fn exchange(host: &mut agent.Session, state: &mut editor.State, graph: &mut scene.Graph, queue: string,
-    name: string, arguments: string) -> json.Doc {
-    body := "{\"name\":" + json.quote(name) + ",\"arguments\":" + arguments + "}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", body).is_ok())
-    assert(agent.poll(&mut host, &mut state, &mut graph, host.next_poll).is_none())
-    reply := json.Doc::parse_text(sys.read_text_limit(queue + "/reply.json", 4096).value)
+fn tcp_exchange(srv: &mut transport.ServerSocket, stream: &mut net.TcpStream, token: string,
+    bundle: &mut agent.PollBundle, req_id: i64, method: string, params_json: string) -> json.Doc {
+    line := "{\"id\":" + req_id.str() + ",\"token\":" + json.quote(token) +
+    ",\"method\":" + json.quote(method) + ",\"params\":" + params_json + "}\n"
+    raw := bytes.from_text(line)
+    assert(stream.write_all(&raw).ok)
+    assert(srv.poll_once(50, &mut bundle, agent.handle_tcp).unwrap() == 1)
+    mut rbuf: []u8 = []
+    mut tries := 0
+    while tries < 20 {
+        if bytes.find_byte(&rbuf, 0, rbuf.len, 10).is_some() { break }
+        match stream.read_append(&mut rbuf, 65536) {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(_) => {},
+        }
+        tries += 1
+    }
+    resp_text := text.trim(bytes.decode(&rbuf).unwrap())
+    reply := json.Doc::parse_text(resp_text)
     assert(reply.ok)
     reply
 }
 
 fn succeeded(reply: &json.Doc) -> bool { reply.get_bool(reply.root, "ok").unwrap() }
 
-@test fn editor_gameplay_patches_validate_atomically_and_round_trip_through_inspection() {
-    root := fs.temp_dir("storm-gameplay-test-")
+@test fn editor_commands_share_selection_and_validate_over_tcp() {
+    root := fs.temp_dir("storm-editor-test-")
     assert(root.ok)
     defer { _ := fs.remove_all(root.value) }
-    mut session := mailbox.open(root.value + "/studio.json").unwrap()
-    defer { mailbox.close(&mut session) }
-    queue := session.directory + "/request-test"
-    assert(sys.mkdir(queue).ok)
-    mut host := agent.session(session.directory)
+    endpoint := root.value + "/studio.json"
+    mut srv := transport.ServerSocket::bind(endpoint.clone(), 0).unwrap()
+    defer { srv.close() }
+    assert(transport.ServerSocket::bind(endpoint.clone(), 0).is_err())
+    ep := transport.read_endpoint(endpoint).unwrap()
+
+    mut stream := net.TcpStream::connect_timeout(net.SocketAddr::loopback_v4(ep.port), 2000).unwrap()
+    defer { _ := stream.close() }
+    _ := stream.set_nodelay(true)
+    _ := stream.set_read_timeout(2000)
+
     mut graph := scene.Graph::new()
     object := graph.create_root(core.vec3(0.0, 0.0, 0.0))
     _ := graph.set_name(object, "Group")
-    mut state := editor.new(object, true, true, false)
+    mut bundle := agent.PollBundle {
+        host: agent.session(),
+        state: editor.new(object, true, true, false),
+        graph: move graph,
+    }
+    // Accept the client before sending requests.
+    assert(srv.poll_once(10, &mut bundle, agent.handle_tcp).unwrap() == 0)
+    assert(srv.client_count() == 1)
 
+    // Unauthenticated request must be rejected before reaching handle_tcp.
+    bad := tcp_exchange(&mut srv, &mut stream, "wrong-token", &mut bundle, 1, "editor_inspect", "{}")
+    assert(!succeeded(&bad))
+
+    // Invalid material patch must fail atomically without modifying the graph.
+    invalid := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 2, "editor_edit",
+        "{\"id\":\"0:0\",\"name\":\"Changed\",\"material\":{\"red\":0.5}}")
+    assert(!succeeded(&invalid))
+    assert(bundle.graph.name(object) == "Group")
+
+    // Create child object, then undo and redo over the persistent TCP socket.
+    created := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 3, "editor_create",
+        "{\"name\":\"Child\",\"shape\":\"cube\",\"parent\":\"0:0\"}")
+    assert(succeeded(&created))
+    assert(bundle.graph.parent_of(bundle.state.selected).unwrap().index == object.index)
+    assert(bundle.graph.name(bundle.state.selected) == "Child")
+    child := bundle.state.selected
+
+    undone := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 4, "editor_undo", "{}")
+    assert(succeeded(&undone))
+    assert(!bundle.graph.is_alive(child) && bundle.graph.is_alive(bundle.state.selected))
+
+    redone := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 5, "editor_redo", "{}")
+    assert(succeeded(&redone))
+    assert(bundle.graph.is_alive(child) && bundle.graph.name(child) == "Child")
+
+    // editor_save queues a pending file request that studio.ddr executes immediately after poll_once.
+    save := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 6, "editor_save",
+        "{\"path\":\"document.storm\"}")
+    assert(succeeded(&save))
+    res_node := save.field(save.root, "result")
+    assert(save.get_bool(res_node, "pending").unwrap_or(false))
+    req := replace(&mut bundle.host.pending_file, .None).unwrap()
+    assert(req.action == .Save && req.path == "document.storm")
+
+    // Stale epoch IDs must be rejected.
+    bundle.host.epoch = 1
+    stale := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, 7, "editor_select",
+        "{\"id\":\"0:0\"}")
+    assert(!succeeded(&stale))
+}
+
+@test fn editor_gameplay_patches_validate_atomically_and_round_trip_over_tcp() {
+    root := fs.temp_dir("storm-gameplay-test-")
+    assert(root.ok)
+    defer { _ := fs.remove_all(root.value) }
+    endpoint := root.value + "/studio.json"
+    mut srv := transport.ServerSocket::bind(endpoint.clone(), 0).unwrap()
+    defer { srv.close() }
+    ep := transport.read_endpoint(endpoint).unwrap()
+
+    mut stream := net.TcpStream::connect_timeout(net.SocketAddr::loopback_v4(ep.port), 2000).unwrap()
+    defer { _ := stream.close() }
+    _ := stream.set_nodelay(true)
+    _ := stream.set_read_timeout(2000)
+
+    mut graph := scene.Graph::new()
+    object := graph.create_root(core.vec3(0.0, 0.0, 0.0))
+    _ := graph.set_name(object, "Group")
+    mut bundle := agent.PollBundle {
+        host: agent.session(),
+        state: editor.new(object, true, true, false),
+        graph: move graph,
+    }
+    assert(srv.poll_once(10, &mut bundle, agent.handle_tcp).unwrap() == 0)
+
+    mut seq: i64 = 1
     for invalid in [
         r#"""{"id":"0:0","name":"Changed","role":"actor player","collider":{"shape":"sphere","radius":1}}"""#,
         r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"sphere","radius":1e100}}"""#,
@@ -93,15 +139,21 @@ fn succeeded(reply: &json.Doc) -> bool { reply.get_bool(reply.root, "ok").unwrap
         r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"sphere","radius":1,"halfExtents":[1,2,3]}}"""#,
         r#"""{"id":"0:0","name":"Changed","role":"actor.player","collider":{"shape":"box"}}"""#,
     ] {
-        assert(!succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", invalid)))
-        assert(graph.name(object) == "Group" && graph.role(object).is_none() && graph.collider(object).is_none())
-        assert(!state.history.can_undo())
+        r := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_edit", invalid)
+        seq += 1
+        assert(!succeeded(&r))
+        assert(bundle.graph.name(object) == "Group" && bundle.graph.role(object).is_none() && bundle.graph.collider(object).is_none())
+        assert(!bundle.state.history.can_undo())
     }
+
     edit := r#"""{"id":"0:0","role":"actor.player","collider":{"shape":"box","halfExtents":[1,2,3]}}"""#
-    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", edit)))
+    assert(succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_edit", edit)))
+    seq += 1
     name_only := r#"""{"id":"0:0","name":"Actor"}"""#
-    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", name_only)))
-    inspected := exchange(&mut host, &mut state, &mut graph, queue, "editor_inspect", "{}")
+    assert(succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_edit", name_only)))
+    seq += 1
+    inspected := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_inspect", "{}")
+    seq += 1
     row := inspected.at(inspected.field(inspected.field(inspected.root, "result"), "nodes"), 0)
     assert(inspected.get_str(row, "name") == .Some("Actor") && inspected.get_str(row, "role") == .Some("actor.player"))
     collider := inspected.field(row, "collider")
@@ -109,21 +161,65 @@ fn succeeded(reply: &json.Doc) -> bool { reply.get_bool(reply.root, "ok").unwrap
     assert(inspected.get_str(collider, "shape") == .Some("box") && inspected.as_f64(inspected.at(half, 2)) == .Some(3.0))
 
     clear := r#"""{"id":"0:0","role":null,"collider":null}"""#
-    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", clear)))
-    assert(graph.role(object).is_none() && graph.collider(object).is_none())
-    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_undo", "{}")))
-    assert(graph.role(object) == .Some("actor.player") && graph.collider(object).is_some())
+    assert(succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_edit", clear)))
+    seq += 1
+    assert(bundle.graph.role(object).is_none() && bundle.graph.collider(object).is_none())
+    assert(succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_undo", "{}")))
+    seq += 1
+    assert(bundle.graph.role(object) == .Some("actor.player") && bundle.graph.collider(object).is_some())
     sphere := r#"""{"id":"0:0","collider":{"shape":"sphere","radius":0}}"""#
-    assert(!succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_edit", sphere)))
-    assert(succeeded(&exchange(&mut host, &mut state, &mut graph, queue, "editor_redo", "{}")))
-    inspected_clear := exchange(&mut host, &mut state, &mut graph, queue, "editor_inspect", "{}")
+    assert(!succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_edit", sphere)))
+    seq += 1
+    assert(succeeded(&tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_redo", "{}")))
+    seq += 1
+    inspected_clear := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_inspect", "{}")
+    seq += 1
     cleared := inspected_clear.at(inspected_clear.field(inspected_clear.field(inspected_clear.root, "result"), "nodes"), 0)
     assert(inspected_clear.kind(inspected_clear.field(cleared, "role")) == .Null)
     assert(inspected_clear.kind(inspected_clear.field(cleared, "collider")) == .Null)
 
-    import_req := "{\"name\":\"editor_import_glb\",\"arguments\":{\"path\":\"prop.glb\",\"position\":[1,2,3],\"scale\":0.5}}"
-    assert(fs.write_private_text_atomic(queue + "/request.json", import_req).is_ok())
-    parsed_req := agent.poll(&mut host, &mut state, &mut graph, host.next_poll).unwrap()
+    import_req := "{\"path\":\"prop.glb\",\"position\":[1,2,3],\"scale\":0.5}"
+    imp := tcp_exchange(&mut srv, &mut stream, ep.token.clone(), &mut bundle, seq, "editor_import_glb", import_req)
+    assert(succeeded(&imp))
+    parsed_req := replace(&mut bundle.host.pending_file, .None).unwrap()
     assert(parsed_req.action == .ImportGlb && parsed_req.path == "prop.glb")
     assert((parsed_req.position.x - 1.0).abs() < 1.0e-5 && (parsed_req.scale - 0.5).abs() < 1.0e-5)
+}
+
+@test fn live_client_rematches_selection_by_stable_id_or_name() {
+    mut g1 := scene.Graph::new()
+    a1 := g1.create_root(core.vec3(0.0, 0.0, 0.0))
+    _ := g1.set_name(a1, "Floor")
+    b1 := g1.create_root(core.vec3(1.0, 1.0, 0.0))
+    _ := g1.set_name(b1, "Beacon")
+    ids1: []live_client.NodeIdEntry = [
+        live_client.NodeIdEntry { id: "n1", name: "Floor" },
+        live_client.NodeIdEntry { id: "n2", name: "Beacon" },
+    ]
+    bindings1 := live_client.build_bindings(&g1, &ids1)
+    assert(live_client.lookup_bound_id(&bindings1, b1) == "n2")
+
+    // Remote agent renames n2 to "Beacon Renamed" and inserts a new root before it.
+    mut g2 := scene.Graph::new()
+    x2 := g2.create_root(core.vec3(-1.0, 0.0, 0.0))
+    _ := g2.set_name(x2, "Wall")
+    a2 := g2.create_root(core.vec3(0.0, 0.0, 0.0))
+    _ := g2.set_name(a2, "Floor")
+    b2 := g2.create_root(core.vec3(1.0, 1.0, 0.0))
+    _ := g2.set_name(b2, "Beacon Renamed")
+    ids2: []live_client.NodeIdEntry = [
+        live_client.NodeIdEntry { id: "n3", name: "Wall" },
+        live_client.NodeIdEntry { id: "n1", name: "Floor" },
+        live_client.NodeIdEntry { id: "n2", name: "Beacon Renamed" },
+    ]
+    bindings2 := live_client.build_bindings(&g2, &ids2)
+    // Rematch by stable node ID succeeds even though both name and hierarchy index changed.
+    matched_by_id := live_client.rematch_selected(&g2, &bindings2, "n2", "Beacon").unwrap()
+    assert(matched_by_id.index == b2.index && matched_by_id.generation == b2.generation)
+
+    // Fallback rematch by name succeeds when no stable node ID is present.
+    matched_by_name := live_client.rematch_selected(&g2, &bindings2, "", "Floor").unwrap()
+    assert(matched_by_name.index == a2.index && matched_by_name.generation == a2.generation)
+    assert(live_client.rematch_selected(&g2, &bindings2, "n999", "Missing").is_none())
+    _ := ecs.Entity { index: -1, generation: 0 }
 }

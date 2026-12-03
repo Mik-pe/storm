@@ -1,0 +1,275 @@
+// Live sync client connecting Storm Studio GUI to an external storm-server daemon.
+capability network, filesystem
+
+import server.transport as transport
+import std.json as json
+import storm.ecs as ecs
+import storm.scene as scene
+import storm.scene.codec as codec
+import sys
+
+const POLL_INTERVAL_MS: i64 = 40
+const RECONNECT_BACKOFF_MS: i64 = 500
+
+pub struct NodeIdEntry {
+    id: string,
+    name: string,
+}
+
+pub struct NodeBinding {
+    entity: ecs.Entity,
+    id: string,
+}
+
+pub struct RemoteScene {
+    doc_id: string,
+    revision: i64,
+    head_seq: i64,
+    json: string,
+    node_ids: []NodeIdEntry,
+}
+
+pub opaque struct LiveClient {
+    endpoint: string,
+    doc_id: string,
+    client: Option<transport.Client>,
+    last_seq: i64,
+    server_revision: i64,
+    next_poll_ms: i64,
+    reconnect_at_ms: i64,
+}
+
+fn unwrap_result(resp: string, context: string) -> Result<(json.Doc, i32), string> {
+    doc := json.Doc::parse_text(resp)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err(context + ": invalid JSON response from storm-server")
+    }
+    if !doc.get_bool(doc.root, "ok").unwrap_or(false) {
+        err_node := doc.field(doc.root, "error")
+        code := doc.get_str(err_node, "code").unwrap_or("server_error")
+        msg := doc.get_str(err_node, "message").unwrap_or("request failed")
+        return .Err(context + " (" + code + "): " + msg)
+    }
+    res_node := doc.field(doc.root, "result")
+    .Ok((move doc, res_node))
+}
+
+fn is_remote_scene_event(kind: string, actor: string) -> bool {
+    if actor == "studio" { return false }
+    kind == "scene.committed" || kind == "scene.undone" || kind == "scene.redone" ||
+    kind == "snapshot.restored" || kind == "doc.opened"
+}
+
+pub fn lookup_bound_id(bindings: &[]NodeBinding, entity: ecs.Entity) -> string {
+    for b in bindings {
+        if b.entity.index == entity.index && b.entity.generation == entity.generation {
+            return b.id.clone()
+        }
+    }
+    ""
+}
+
+pub fn build_bindings(graph: &scene.Graph, node_ids: &[]NodeIdEntry) -> []NodeBinding {
+    rows := graph.hierarchy()
+    mut out: []NodeBinding = []
+    limit := if rows.len < node_ids.len { rows.len } else { node_ids.len }
+    for i in 0..limit {
+        if node_ids[i].id.len > 0 {
+            out.push(NodeBinding { entity: rows[i].entity, id: node_ids[i].id.clone() })
+        }
+    }
+    out
+}
+
+pub fn rematch_selected(graph: &scene.Graph, bindings: &[]NodeBinding, prev_id: string, prev_name: string) -> Option<ecs.Entity> {
+    if prev_id.len > 0 {
+        for b in bindings {
+            if b.id == prev_id && graph.is_alive(b.entity) {
+                return .Some(b.entity)
+            }
+        }
+    }
+    if prev_name.len > 0 {
+        for row in graph.hierarchy() {
+            if graph.name(row.entity) == prev_name {
+                return .Some(row.entity)
+            }
+        }
+    }
+    .None
+}
+
+impl LiveClient {
+    pub fn connect(endpoint: string, requested_doc: string) -> Result<Self, string> {
+        mut client := transport.Client::connect(endpoint.clone())?
+        ping_resp := match client.request("server.ping", "{}") {
+            .Ok(r) => r,
+            .Err(msg) => {
+                client.close()
+                return .Err(msg)
+            },
+        }
+        (doc, res) := match unwrap_result(ping_resp, "server.ping") {
+            .Ok(pair) => pair,
+            .Err(msg) => {
+                client.close()
+                return .Err(msg)
+            },
+        }
+        active := doc.get_str(res, "activeDoc").unwrap_or("default")
+        doc_id := if requested_doc.len > 0 { requested_doc.clone() } else if active.len > 0 { active } else { "default" }
+        .Ok(Self {
+            endpoint: endpoint.clone(),
+            doc_id: doc_id,
+            client: .Some(move client),
+            last_seq: 0,
+            server_revision: -1,
+            next_poll_ms: 0,
+            reconnect_at_ms: 0,
+        })
+    }
+
+    pub fn doc_id(&self) -> string { self.doc_id.clone() }
+
+    fn request(&mut self, method: string, params_json: string) -> Result<string, string> {
+        now := sys.now_ms()
+        mut cli := match replace(&mut self.client, .None) {
+            .Some(c) => move c,
+            .None => {
+                if now < self.reconnect_at_ms {
+                    return .Err("waiting to reconnect to storm-server")
+                }
+                match transport.Client::connect(self.endpoint.clone()) {
+                    .Ok(c) => move c,
+                    .Err(msg) => {
+                        self.reconnect_at_ms = now + RECONNECT_BACKOFF_MS
+                        return .Err(msg)
+                    },
+                }
+            },
+        }
+        res := cli.request(method, params_json)
+        match res {
+            .Ok(body) => {
+                self.client = .Some(move cli)
+                .Ok(body)
+            },
+            .Err(msg) => {
+                cli.close()
+                self.reconnect_at_ms = now + RECONNECT_BACKOFF_MS
+                .Err(msg)
+            },
+        }
+    }
+
+    pub fn fetch_scene(&mut self) -> Result<RemoteScene, string> {
+        params := "{\"doc\":" + json.quote(self.doc_id.clone()) + "}"
+        resp := self.request("scene.export_json", params)?
+        (doc, res) := unwrap_result(resp, "scene.export_json")?
+        doc_id := doc.get_str(res, "docId").unwrap_or(self.doc_id.clone())
+        rev := doc.get_i64(res, "revision").unwrap_or(0)
+        head_seq := doc.get_i64(res, "headSeq").unwrap_or(0)
+        scene_json := doc.get_str(res, "json").unwrap_or_default()
+        if scene_json.len == 0 {
+            return .Err("scene.export_json returned empty scene JSON")
+        }
+        mut node_ids: []NodeIdEntry = []
+        ids_node := doc.field(res, "nodeIds")
+        if ids_node >= 0 && doc.kind(ids_node) == .Array {
+            for item in doc.children(ids_node) {
+                nid := doc.get_str(item, "id").unwrap_or_default()
+                nm := doc.get_str(item, "name").unwrap_or_default()
+                node_ids.push(NodeIdEntry { id: nid, name: nm })
+            }
+        }
+        if head_seq > self.last_seq { self.last_seq = head_seq }
+        self.server_revision = rev
+        .Ok(RemoteScene {
+            doc_id: doc_id,
+            revision: rev,
+            head_seq: head_seq,
+            json: scene_json,
+            node_ids: move node_ids,
+        })
+    }
+
+    pub fn push_scene(&mut self, graph: &scene.Graph, sky: &Option<scene.Lighting>, camera: Option<ecs.Entity>) -> Result<i64, string> {
+        encoded := codec.encode(&codec.Document {
+            graph: graph.clone(),
+            sky: sky.clone(),
+            camera: camera,
+        })?
+        mut w := json.Writer::new()
+        w.object()
+        w.key("doc"); w.string(self.doc_id.clone())
+        w.key("actor"); w.string("studio")
+        w.key("createIfMissing"); w.boolean(true)
+        w.key("json"); w.string(encoded)
+        w.end()
+        params := match w.finish() {
+            .Ok(s) => s,
+            .Err(_) => { return .Err("failed to encode scene.import_json request") },
+        }
+        resp := self.request("scene.import_json", params)?
+        (doc, res) := unwrap_result(resp, "scene.import_json")?
+        rev := doc.get_i64(res, "revision").unwrap_or(self.server_revision)
+        head_seq := doc.get_i64(res, "headSeq").unwrap_or(self.last_seq)
+        self.server_revision = rev
+        if head_seq > self.last_seq { self.last_seq = head_seq }
+        .Ok(head_seq)
+    }
+
+    pub fn poll_remote_changes(&mut self, now_ms: i64) -> Result<Option<RemoteScene>, string> {
+        if now_ms < self.next_poll_ms { return .Ok(.None) }
+        self.next_poll_ms = now_ms + POLL_INTERVAL_MS
+        if self.client.is_none() && now_ms < self.reconnect_at_ms {
+            return .Ok(.None)
+        }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("since"); w.integer(self.last_seq)
+        w.key("doc"); w.string(self.doc_id.clone())
+        w.key("limit"); w.integer(128)
+        w.end()
+        params := match w.finish() {
+            .Ok(s) => s,
+            .Err(_) => "{}",
+        }
+        resp := match self.request("events.poll", params) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                self.reconnect_at_ms = now_ms + RECONNECT_BACKOFF_MS
+                return .Err(msg)
+            },
+        }
+        (doc, res) := unwrap_result(resp, "events.poll")?
+        head_seq := doc.get_i64(res, "headSeq").unwrap_or(self.last_seq)
+        truncated := doc.get_bool(res, "truncated").unwrap_or(false)
+        mut needs_reload := truncated
+        ev_node := doc.field(res, "events")
+        if ev_node >= 0 && doc.kind(ev_node) == .Array {
+            for ev in doc.children(ev_node) {
+                kind := doc.get_str(ev, "kind").unwrap_or_default()
+                actor := doc.get_str(ev, "actor").unwrap_or_default()
+                if is_remote_scene_event(kind, actor) {
+                    needs_reload = true
+                    break
+                }
+            }
+        }
+        if head_seq > self.last_seq { self.last_seq = head_seq }
+        if !needs_reload { return .Ok(.None) }
+        remote := self.fetch_scene()?
+        .Ok(.Some(move remote))
+    }
+
+    pub fn close(&mut self) {
+        match replace(&mut self.client, .None) {
+            .Some(c) => {
+                mut cli := move c
+                cli.close()
+            },
+            .None => {},
+        }
+    }
+}
