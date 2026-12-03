@@ -58,7 +58,7 @@ When coordinating subagents or a `/swarm`, assign disjoint scopes:
 
 ### 1. Level Agent (`STORM_ACTOR=level-agent`)
 - Run `--ctl brief` first; acquire `lease.acquire scope=domain:geometry ttlMs=60000` (or `subtree:<id>`).
-- Author geometry, layout, materials, and `.glb` placements using `scene.batch` with `ifRevision=<rev>`.
+- Author geometry, layout, materials, and `.glb` placements using `scene.batch` with `ifRevision=<rev>`. Note that Storm's `cube` primitive has half-extent `0.6` (`[-0.6, +0.6]` at `scale: [1,1,1]`), so matching box colliders use `halfExtents: [0.6, 0.6, 0.6]`.
 - Verify clearances, sightlines, and bounds using `spatial.bounds`, `spatial.raycast`, `spatial.sightline`, and `spatial.overlaps`.
 - Render visually with `scene.render view=overview_2x2 debugColliders=true savePath=/tmp/level.png` and inspect the PNG before handing off.
 - Persist with `doc.save` and release the lease.
@@ -71,7 +71,7 @@ When coordinating subagents or a `/swarm`, assign disjoint scopes:
 
 ### 3. 3D Model Agent (`STORM_ACTOR=model-agent`)
 - Works directly in the warm `storm-model` host inside `storm-server` (`model.open`, `model.call tool=...`).
-- Builds anatomical bind-pose `.glb` assets with SDF/primitives, QEM simplify, 3D paint, Dual Quaternion skinning, and constrained IK.
+- Builds anatomical bind-pose `.glb` assets with SDF/primitives, QEM simplify, 3D paint, Dual Quaternion skinning, and constrained IK. (Note: `model_paint` resets base PBR albedo `[red, green, blue]` to `[1,1,1]`; on emissive parts, follow up with `model_edit_part` if you want a colored `emissiveFactor`.)
 - Checks topology and poses with `model_check`, inspects renders with `model_preview`, and saves `.glb` before notifying the Level Agent to `import_glb`.
 
 ### 4. Audio Agent (`STORM_ACTOR=audio-agent`)
