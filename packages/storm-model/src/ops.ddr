@@ -591,6 +591,34 @@ fn noise3(p: core.Vec3, seed: u32) -> f32 {
     (base * 0.65 + jitter * 0.35)
 }
 
+fn build_neighbors(m: &mesh.PolyMesh) -> [][]i32 {
+    mut neighbors: [][]i32 = []
+    for _ in 0..m.positions.len { neighbors.push([]) }
+    for f in &m.faces {
+        verts := &f.verts
+        for k in 0..verts.len {
+            u := verts[k]
+            v := verts[(k + 1) % verts.len]
+            neighbors[u].push(v)
+            neighbors[v].push(u)
+        }
+    }
+    neighbors
+}
+
+fn vertex_normals(m: &mesh.PolyMesh) -> []core.Vec3 {
+    mut vnorm: []core.Vec3 = []
+    for _ in 0..m.positions.len { vnorm.push(core.vec3(0.0, 0.0, 0.0)) }
+    for f in 0..m.faces.len {
+        fnorm := mesh.face_normal(m, f)
+        for v in &m.faces[f].verts { vnorm[v] = core.add(vnorm[v], fnorm) }
+    }
+    for v in 0..vnorm.len {
+        vnorm[v] = if core.length(vnorm[v]) > 1.0e-8 { core.normalize(vnorm[v]) } else { core.vec3(0.0, 1.0, 0.0) }
+    }
+    vnorm
+}
+
 pub fn deform(
     m: &mut mesh.PolyMesh,
     vert_indices: &[]i32,
@@ -628,17 +656,7 @@ pub fn deform(
 
     if kind == "smooth" {
         if iterations < 1 || iterations > 20 { return .Err("smooth iterations must be between 1 and 20") }
-        mut neighbors: [][]i32 = []
-        for _ in 0..m.positions.len { neighbors.push([]) }
-        for f in &m.faces {
-            verts := &f.verts
-            for k in 0..verts.len {
-                u := verts[k]
-                v := verts[(k + 1) % verts.len]
-                neighbors[u].push(v)
-                neighbors[v].push(u)
-            }
-        }
+        neighbors := build_neighbors(m)
         fac: f32 = if amount < 0.0 { f32(0.0) } else if amount > 1.0 { f32(1.0) } else { amount }
         for _ in 0..iterations {
             prev := m.positions.clone()
@@ -655,17 +673,11 @@ pub fn deform(
 
     if kind == "noise" {
         // Compute smooth vertex normals for displacement along normal.
-        mut vnorm: []core.Vec3 = []
-        for _ in 0..m.positions.len { vnorm.push(core.vec3(0.0, 0.0, 0.0)) }
-        for f in 0..m.faces.len {
-            fnorm := mesh.face_normal(m, f)
-            for v in &m.faces[f].verts { vnorm[v] = core.add(vnorm[v], fnorm) }
-        }
+        vnorm := vertex_normals(m)
         for v in 0..m.positions.len {
             if !is_sel[v] { continue }
-            n := if core.length(vnorm[v]) > 1.0e-8 { core.normalize(vnorm[v]) } else { core.vec3(0.0, 1.0, 0.0) }
             d := noise3(core.scale(m.positions[v], frequency), seed) * amount
-            m.positions[v] = core.add(m.positions[v], core.scale(n, d))
+            m.positions[v] = core.add(m.positions[v], core.scale(vnorm[v], d))
         }
         return .Ok(empty_summary(0, vert_indices.len))
     }
@@ -933,7 +945,18 @@ pub fn recompute_uvs(m: &mut mesh.PolyMesh, projection: string, scale: f32) -> R
     .Ok(empty_summary(0, m.positions.len))
 }
 
-pub fn duplicate_part(m: &mut model.Model, source_name: string, new_name: string) -> Result<(), string> {
+fn mirror_vec3(v: core.Vec3, axis: string) -> core.Vec3 {
+    if axis == "x" { core.vec3(-v.x, v.y, v.z) }
+    else if axis == "y" { core.vec3(v.x, -v.y, v.z) }
+    else { core.vec3(v.x, v.y, -v.z) }
+}
+
+pub fn duplicate_part_mirrored(
+    m: &mut model.Model,
+    source_name: string,
+    new_name: string,
+    mirror_axis: Option<string>,
+) -> Result<(), string> {
     if !model.valid_part_name(new_name) { return .Err("invalid part name") }
     if m.find_part(new_name.clone()).is_some() { return .Err("part '" + new_name + "' already exists") }
     idx := match m.find_part(source_name.clone()) {
@@ -942,8 +965,39 @@ pub fn duplicate_part(m: &mut model.Model, source_name: string, new_name: string
     }
     mut copy := m.parts[idx].clone()
     copy.name = new_name.clone()
+    match mirror_axis {
+        .Some(axis) => {
+            if axis != "x" && axis != "y" && axis != "z" {
+                return .Err("mirror_axis must be x, y, or z")
+            }
+            copy.transform.position = mirror_vec3(copy.transform.position, axis)
+            r := copy.transform.rotation
+            copy.transform.rotation = if axis == "x" {
+                core.vec3(r.x, -r.y, -r.z)
+            } else if axis == "y" {
+                core.vec3(-r.x, r.y, -r.z)
+            } else {
+                core.vec3(-r.x, -r.y, r.z)
+            }
+            for i in 0..copy.mesh.positions.len {
+                copy.mesh.positions[i] = mirror_vec3(copy.mesh.positions[i], axis)
+            }
+            for f in 0..copy.mesh.faces.len {
+                orig := copy.mesh.faces[f].verts.clone()
+                mut rev: []i32 = []
+                mut k := orig.len - 1
+                while k >= 0 { rev.push(orig[k]); k -= 1 }
+                copy.mesh.faces[f].verts = move rev
+            }
+        },
+        .None => {},
+    }
     m.parts.push(move copy)
     .Ok(())
+}
+
+pub fn duplicate_part(m: &mut model.Model, source_name: string, new_name: string) -> Result<(), string> {
+    duplicate_part_mirrored(m, source_name, new_name, .None)
 }
 
 pub fn merge_parts(m: &mut model.Model, source_names: &[]string, target_name: string) -> Result<(), string> {
@@ -1087,4 +1141,142 @@ pub fn recenter(m: &mut model.Model, target_height: Option<f32>) -> Result<(), s
         }
     }
     .Ok(())
+}
+
+fn brush_falloff(dist: f32, radius: f32) -> f32 {
+    if dist >= radius { return 0.0 }
+    u := f32(1.0) - dist / radius
+    u * u * (f32(3.0) - f32(2.0) * u)
+}
+
+// Local-space 3D sculpt brush (grab, inflate, flatten, smooth) with cubic falloff and optional symmetry.
+pub fn sculpt(
+    m: &mut mesh.PolyMesh,
+    brush: string,
+    center: core.Vec3,
+    radius: f32,
+    strength: f32,
+    delta: Option<core.Vec3>,
+    normal: Option<core.Vec3>,
+    symmetry: Option<string>,
+) -> Result<OpSummary, string> {
+    if !radius.is_finite() || radius <= 0.0 { return .Err("sculpt radius must be positive") }
+    if !strength.is_finite() { return .Err("sculpt strength must be finite") }
+    if brush != "grab" && brush != "inflate" && brush != "flatten" && brush != "smooth" {
+        return .Err("sculpt brush must be grab, inflate, flatten, or smooth")
+    }
+    match &symmetry {
+        .Some(ax) => {
+            if ax != "x" && ax != "y" && ax != "z" { return .Err("sculpt symmetry must be x, y, or z") }
+        },
+        .None => {},
+    }
+    if brush == "grab" && delta.is_none() {
+        return .Err("grab brush requires a delta vector")
+    }
+
+    orig := m.positions.clone()
+    vnorm := if brush == "inflate" || (brush == "flatten" && normal.is_none()) { vertex_normals(m) } else { [] }
+    neighbors := if brush == "smooth" { build_neighbors(m) } else { [] }
+
+    mut centers: []core.Vec3 = [center]
+    mut deltas: []core.Vec3 = [delta.unwrap_or(core.vec3(0.0, 0.0, 0.0))]
+    mut has_sym := false
+    mut sym_axis := ""
+    match symmetry {
+        .Some(ax) => {
+            has_sym = true
+            sym_axis = ax.clone()
+            centers.push(mirror_vec3(center, ax))
+            deltas.push(mirror_vec3(deltas[0], ax))
+        },
+        .None => {},
+    }
+
+    mut explicit_norm: Option<core.Vec3> = .None
+    match normal {
+        .Some(n) => {
+            if core.length(n) <= 1.0e-7 { return .Err("sculpt normal must be non-zero") }
+            explicit_norm = .Some(core.normalize(n))
+        },
+        .None => {},
+    }
+
+    mut disp: []core.Vec3 = []
+    mut best_w: []f32 = []
+    for _ in 0..orig.len {
+        disp.push(core.vec3(0.0, 0.0, 0.0))
+        best_w.push(0.0)
+    }
+
+    mut pass_count := centers.len
+    if has_sym && core.length(core.sub(centers[0], centers[1])) <= 1.0e-5 {
+        // Center is already on the symmetry plane; avoid double-sampling.
+        pass_count = 1
+        if deltas[0].x != deltas[1].x || deltas[0].y != deltas[1].y || deltas[0].z != deltas[1].z {
+            // Keep only in-plane component of delta on the symmetry plane.
+            deltas[0] = core.scale(core.add(deltas[0], deltas[1]), 0.5)
+        }
+    }
+
+    for pass in 0..pass_count {
+        c := centers[pass]
+        d_vec := deltas[pass]
+        flat_n := match explicit_norm {
+            .Some(en) => if pass == 0 { en } else { mirror_vec3(en, sym_axis.clone()) },
+            .None => {
+                if brush == "flatten" {
+                    mut avg_n := core.vec3(0.0, 0.0, 0.0)
+                    for v in 0..orig.len {
+                        dist := core.length(core.sub(orig[v], c))
+                        w := brush_falloff(dist, radius)
+                        if w > 0.0 { avg_n = core.add(avg_n, core.scale(vnorm[v], w)) }
+                    }
+                    if core.length(avg_n) > 1.0e-6 { core.normalize(avg_n) } else { core.vec3(0.0, 1.0, 0.0) }
+                } else {
+                    core.vec3(0.0, 1.0, 0.0)
+                }
+            },
+        }
+
+        for v in 0..orig.len {
+            p := orig[v]
+            dist := core.length(core.sub(p, c))
+            w := brush_falloff(dist, radius)
+            if w <= 1.0e-6 { continue }
+
+            mut move_vec := core.vec3(0.0, 0.0, 0.0)
+            if brush == "grab" {
+                move_vec = core.scale(d_vec, w * strength)
+            } else if brush == "inflate" {
+                move_vec = core.scale(vnorm[v], w * strength)
+            } else if brush == "flatten" {
+                signed_d := core.dot(core.sub(p, c), flat_n)
+                fac: f32 = if w * strength < 0.0 { f32(0.0) } else if w * strength > 1.0 { f32(1.0) } else { w * strength }
+                move_vec = core.scale(flat_n, -signed_d * fac)
+            } else {
+                // Smooth brush: pull toward neighbor centroid.
+                if neighbors[v].len == 0 { continue }
+                mut avg := core.vec3(0.0, 0.0, 0.0)
+                for nb in &neighbors[v] { avg = core.add(avg, orig[nb]) }
+                avg = core.scale(avg, 1.0 / f32(neighbors[v].len))
+                fac: f32 = if w * strength < 0.0 { f32(0.0) } else if w * strength > 1.0 { f32(1.0) } else { w * strength }
+                move_vec = core.scale(core.sub(avg, p), fac)
+            }
+
+            if w > best_w[v] {
+                best_w[v] = w
+                disp[v] = move_vec
+            }
+        }
+    }
+
+    mut touched := 0
+    for v in 0..orig.len {
+        if best_w[v] > 0.0 {
+            m.positions[v] = core.add(orig[v], disp[v])
+            touched += 1
+        }
+    }
+    .Ok(empty_summary(0, touched))
 }

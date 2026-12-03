@@ -100,3 +100,56 @@ fn dummy_render(_m: &model.Model, _req: &preview.PreviewRequest) -> Result<strin
     content := prev_doc.field(prev_doc.field(prev_doc.root, "result"), "content")
     assert(prev_doc.get_str(prev_doc.at(content, 0), "mimeType") == .Some("image/png"))
 }
+
+@test fn batch_sculpt_mirrored_dup_and_reference_compose() {
+    mut rpc := protocol.new("storm-model", agent.catalog(), "test").unwrap()
+    mut host := agent.Host::new(dummy_render)
+    init_params := r#"""{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}"""#
+    _ := protocol.handle(&mut rpc, &mut host,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" + init_params + "}",
+        agent.dispatch)
+    _ := protocol.handle(&mut rpc, &mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", agent.dispatch)
+
+    batch := r#"""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"model_batch","arguments":{"operations":[
+        {"tool":"model_create_part","arguments":{"name":"EarL","position":[0.2,0.5,0.0],"primitive":{"type":"tube","points":[[0,0,0,0.08],[0.08,-0.25,0.02,0.11],[0.12,-0.5,0.05,0.06]],"segments":12,"smoothSteps":2,"aspect":[1.8,0.5]}}},
+        {"tool":"model_sculpt","arguments":{"part":"EarL","brush":"grab","center":[0.12,-0.5,0.05],"radius":0.18,"delta":[0.04,0.0,0.05]}},
+        {"tool":"model_duplicate_part","arguments":{"part":"EarL","newName":"EarR","mirrorAxis":"x"}}
+    ]}}}"""#
+    res := json.Doc::parse_text(protocol.handle(&mut rpc, &mut host, batch, agent.dispatch))
+    assert(res.field(res.root, "error") < 0)
+    assert(host.session.model.parts.len == 2)
+    assert((host.session.model.parts[1].transform.position.x + 0.2).abs() < 1.0e-5)
+
+    // Preview parser accepts reference comparison and zoom parameters.
+    prev := protocol.handle(&mut rpc, &mut host,
+        r#"""{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"model_preview","arguments":{"view":"custom","yaw":0.55,"pitch":-0.18,"zoom":1.25,"referencePath":"/tmp/ref.png","compareMode":"overlay","referenceOpacity":0.4}}}"""#,
+        agent.dispatch)
+    assert(json.Doc::parse_text(prev).field(json.Doc::parse_text(prev).root, "error") < 0)
+
+    // Reference composition math works cleanly in both side_by_side and overlay modes.
+    mut render_px: []u8 = []
+    mut ref_px: []u8 = []
+    for _ in 0..16 {
+        render_px.push(20); render_px.push(40); render_px.push(60); render_px.push(255)
+        ref_px.push(220); ref_px.push(140); ref_px.push(40); ref_px.push(255)
+    }
+    sbs := preview.apply_reference_pixels(4, 4, &render_px, 4, 4, &ref_px, "side_by_side", 0.5).unwrap()
+    assert(sbs.width == 8 && sbs.height == 4)
+    assert(sbs.rgba[0] == 220 && sbs.rgba[16] == 36)
+
+    ov := preview.apply_reference_pixels(4, 4, &render_px, 4, 4, &ref_px, "overlay", 0.5).unwrap()
+    assert(ov.width == 4 && ov.height == 4)
+    assert(ov.rgba[0] >= 119 && ov.rgba[0] <= 121)
+
+    // Cone supports radiusBottom/radiusTop and material.hex converts sRGB to linear PBR.
+    cone_batch := r#"""{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"model_batch","arguments":{"operations":[
+        {"tool":"model_create_part","arguments":{"name":"Tuft","material":{"hex":"#DE8B3A"},"primitive":{"type":"cone","radiusBottom":0.05,"radiusTop":0.01,"height":0.1,"segments":12}}}
+    ]}}}"""#
+    cres := json.Doc::parse_text(protocol.handle(&mut rpc, &mut host, cone_batch, agent.dispatch))
+    assert(cres.field(cres.root, "error") < 0)
+    t_idx := host.session.model.find_part("Tuft").unwrap()
+    tb := host.session.model.part_world_bounds(t_idx)
+    assert(tb.size().x < 0.12 && tb.size().y < 0.12)
+    tmat := &host.session.model.parts[t_idx].material
+    assert(tmat.red > 0.65 && tmat.green < 0.35 && tmat.blue < 0.08)
+}

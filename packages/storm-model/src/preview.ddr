@@ -20,6 +20,7 @@ pub struct PreviewRequest {
     yaw: Option<f32>,
     pitch: Option<f32>,
     distance: Option<f32>,
+    zoom: f32,
     target: Option<core.Vec3>,
     width: i32,
     height: i32,
@@ -27,6 +28,9 @@ pub struct PreviewRequest {
     axes: bool,
     highlight_part: Option<string>,
     highlight_faces: Option<select.Selector>,
+    reference_path: Option<string>,
+    compare_mode: string,
+    reference_opacity: f32,
     save_path: Option<string>,
 }
 
@@ -37,6 +41,7 @@ impl PreviewRequest {
             yaw: .None,
             pitch: .None,
             distance: .None,
+            zoom: 1.0,
             target: .None,
             width: 768,
             height: 768,
@@ -44,6 +49,9 @@ impl PreviewRequest {
             axes: true,
             highlight_part: .None,
             highlight_faces: .None,
+            reference_path: .None,
+            compare_mode: "side_by_side",
+            reference_opacity: 0.38,
             save_path: .None,
         }
     }
@@ -264,6 +272,133 @@ fn draw_divider(dst: &mut []u8, w: i32, h: i32) {
     }
 }
 
+fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 { return 0 }
+    if v >= 255.0 { return 255 }
+    u8(i32(v + 0.5))
+}
+
+// Letterbox-fit an RGBA8 image into dst_w x dst_h with bilinear resampling.
+pub fn scale_letterbox(src_w: i32, src_h: i32, src_rgba: &[]u8, dst_w: i32, dst_h: i32) -> []u8 {
+    mut out: []u8 = []
+    if dst_w > 0 && dst_h > 0 {
+        out.reserve(dst_w * dst_h * 4)
+        for _ in 0..(dst_w * dst_h) {
+            out.push(28); out.push(32); out.push(40); out.push(255)
+        }
+    }
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || src_rgba.len < src_w * src_h * 4 {
+        return out
+    }
+
+    sx := f64(dst_w) / f64(src_w)
+    sy := f64(dst_h) / f64(src_h)
+    fit := if sx < sy { sx } else { sy }
+    raw_w := i32(f64(src_w) * fit + 0.5)
+    raw_h := i32(f64(src_h) * fit + 0.5)
+    draw_w := if raw_w < 1 { 1 } else if raw_w > dst_w { dst_w } else { raw_w }
+    draw_h := if raw_h < 1 { 1 } else if raw_h > dst_h { dst_h } else { raw_h }
+    ox := (dst_w - draw_w) / 2
+    oy := (dst_h - draw_h) / 2
+
+    for dy in 0..draw_h {
+        fy := ((f64(dy) + 0.5) / f64(draw_h)) * f64(src_h) - 0.5
+        clamped_y := if fy < 0.0 { 0.0 } else if fy > f64(src_h - 1) { f64(src_h - 1) } else { fy }
+        y0 := i32(clamped_y)
+        y1 := if y0 + 1 < src_h { y0 + 1 } else { y0 }
+        ty := f32(clamped_y - f64(y0))
+        for dx in 0..draw_w {
+            fx := ((f64(dx) + 0.5) / f64(draw_w)) * f64(src_w) - 0.5
+            clamped_x := if fx < 0.0 { 0.0 } else if fx > f64(src_w - 1) { f64(src_w - 1) } else { fx }
+            x0 := i32(clamped_x)
+            x1 := if x0 + 1 < src_w { x0 + 1 } else { x0 }
+            tx := f32(clamped_x - f64(x0))
+
+            i00 := (y0 * src_w + x0) * 4
+            i10 := (y0 * src_w + x1) * 4
+            i01 := (y1 * src_w + x0) * 4
+            i11 := (y1 * src_w + x1) * 4
+            dst_idx := ((oy + dy) * dst_w + (ox + dx)) * 4
+            for c in 0..4 {
+                c00 := f32(src_rgba[i00 + c])
+                c10 := f32(src_rgba[i10 + c])
+                c01 := f32(src_rgba[i01 + c])
+                c11 := f32(src_rgba[i11 + c])
+                top := c00 + (c10 - c00) * tx
+                bot := c01 + (c11 - c01) * tx
+                out[dst_idx + c] = clamp_u8(top + (bot - top) * ty)
+            }
+        }
+    }
+    out
+}
+
+// Compose a rendered preview with a reference image either side-by-side or overlaid.
+pub fn apply_reference_pixels(
+    render_w: i32,
+    render_h: i32,
+    render_rgba: &[]u8,
+    ref_w: i32,
+    ref_h: i32,
+    ref_rgba: &[]u8,
+    compare_mode: string,
+    opacity: f32,
+) -> Result<gfx.Readback, string> {
+    if compare_mode != "side_by_side" && compare_mode != "overlay" {
+        return .Err("compareMode must be side_by_side or overlay")
+    }
+    if !opacity.is_finite() || opacity < 0.0 || opacity > 1.0 {
+        return .Err("referenceOpacity must be between 0.0 and 1.0")
+    }
+    if render_rgba.len < render_w * render_h * 4 {
+        return .Err("rendered preview buffer size mismatch")
+    }
+
+    fitted := scale_letterbox(ref_w, ref_h, ref_rgba, render_w, render_h)
+
+    if compare_mode == "overlay" {
+        mut out := render_rgba.clone()
+        for p in 0..(render_w * render_h) {
+            idx := p * 4
+            a := opacity * (f32(fitted[idx + 3]) / 255.0)
+            inv := f32(1.0) - a
+            for c in 0..3 {
+                out[idx + c] = clamp_u8(f32(render_rgba[idx + c]) * inv + f32(fitted[idx + c]) * a)
+            }
+            out[idx + 3] = 255
+        }
+        return .Ok(gfx.Readback { width: render_w, height: render_h, rgba: move out })
+    }
+
+    out_w := render_w * 2
+    mut out: []u8 = []
+    out.reserve(out_w * render_h * 4)
+    for _ in 0..(out_w * render_h * 4) { out.push(0) }
+    for y in 0..render_h {
+        for x in 0..render_w {
+            s_idx := (y * render_w + x) * 4
+            l_idx := (y * out_w + x) * 4
+            r_idx := (y * out_w + (render_w + x)) * 4
+            for c in 0..3 {
+                out[l_idx + c] = fitted[s_idx + c]
+                out[r_idx + c] = render_rgba[s_idx + c]
+            }
+            out[l_idx + 3] = 255
+            out[r_idx + 3] = 255
+        }
+    }
+    for y in 0..render_h {
+        for dx in -1..1 {
+            x := render_w + dx
+            if x >= 0 && x < out_w {
+                idx := (y * out_w + x) * 4
+                out[idx] = 36; out[idx + 1] = 40; out[idx + 2] = 48; out[idx + 3] = 255
+            }
+        }
+    }
+    .Ok(gfx.Readback { width: out_w, height: render_h, rgba: move out })
+}
+
 fn render_turnaround<B: gfx.Backend>(
     device: &mut B,
     renderer: &mut frame_render.Renderer,
@@ -273,7 +408,7 @@ fn render_turnaround<B: gfx.Backend>(
     dist: f32,
     tile_w: i32,
     tile_h: i32,
-) -> Result<[]u8, string> {
+) -> Result<gfx.Readback, string> {
     out_w := tile_w * 2
     out_h := tile_h * 2
     if device.features().irradiance { _ := device.build_environment(sky) }
@@ -294,9 +429,7 @@ fn render_turnaround<B: gfx.Backend>(
     blit_tile(&mut composite, out_w, &t_hero, tile_w, tile_h)
     draw_divider(&mut composite, out_w, out_h)
 
-    rb := gfx.Readback { width: out_w, height: out_h, rgba: move composite }
-    ppm := readback.ppm(&rb)
-    image.png(&ppm)
+    .Ok(gfx.Readback { width: out_w, height: out_h, rgba: move composite })
 }
 
 fn render_single<B: gfx.Backend>(
@@ -310,12 +443,10 @@ fn render_single<B: gfx.Backend>(
     dist: f32,
     width: i32,
     height: i32,
-) -> Result<[]u8, string> {
+) -> Result<gfx.Readback, string> {
     if device.features().irradiance { _ := device.build_environment(sky) }
     size := gfx.FrameSize { width: width, height: height, scale: 1.0 }
-    rb := render_angle(&mut device, &mut renderer, graph, sky, &size, target, yaw, pitch, dist)?
-    ppm := readback.ppm(&rb)
-    image.png(&ppm)
+    render_angle(&mut device, &mut renderer, graph, sky, &size, target, yaw, pitch, dist)
 }
 
 pub fn render_png_bytes<B: gfx.Backend>(
@@ -326,9 +457,26 @@ pub fn render_png_bytes<B: gfx.Backend>(
     if req.width < 128 || req.width > 1600 || req.height < 128 || req.height > 1600 {
         return .Err("preview width and height must be between 128 and 1600")
     }
+    if !req.zoom.is_finite() || req.zoom < 0.1 || req.zoom > 10.0 {
+        return .Err("preview zoom must be between 0.1 and 10.0")
+    }
+    if req.compare_mode != "side_by_side" && req.compare_mode != "overlay" {
+        return .Err("compareMode must be side_by_side or overlay")
+    }
+    if !req.reference_opacity.is_finite() || req.reference_opacity < 0.0 || req.reference_opacity > 1.0 {
+        return .Err("referenceOpacity must be between 0.0 and 1.0")
+    }
+    ref_img: Option<image.Image> = match &req.reference_path {
+        .Some(path) => {
+            if path.len == 0 { return .Err("referencePath cannot be empty") }
+            .Some(image.read_rgba(path.clone())?)
+        },
+        .None => .None,
+    }
+
     (graph, auto_center, radius) := build_preview_scene(m, req)?
     target := req.target.unwrap_or(auto_center)
-    dist: f32 = match req.distance {
+    base_dist: f32 = match req.distance {
         .Some(d) => {
             if !d.is_finite() || d <= 0.05 { return .Err("camera distance must be positive") }
             d
@@ -338,9 +486,11 @@ pub fn render_png_bytes<B: gfx.Backend>(
             if fit > 1.2 { fit } else { f32(1.2) }
         },
     }
+    zoomed := base_dist / req.zoom
+    dist: f32 = if zoomed < 0.08 { f32(0.08) } else { zoomed }
     sky := preview_sky(target, radius)
 
-    if req.view == "turnaround" {
+    rendered := if req.view == "turnaround" {
         tile_w := req.width / 2
         tile_h := req.height / 2
         mut device := open_preview("Storm Model Preview", tile_w, tile_h)?
@@ -348,26 +498,36 @@ pub fn render_png_bytes<B: gfx.Backend>(
         outcome := render_turnaround(&mut device, &mut renderer, &graph, &sky, target, dist, tile_w, tile_h)
         renderer.release_geometry(&mut device)
         device.close()
-        return outcome
-    }
-
-    (def_yaw, def_pitch) := if req.view == "custom" {
-        (f32(0.68), f32(-0.34))
+        outcome?
     } else {
-        camera_angles(req.view)?
-    }
-    yaw := req.yaw.unwrap_or(def_yaw)
-    pitch := req.pitch.unwrap_or(def_pitch)
-    if !yaw.is_finite() || !pitch.is_finite() || pitch < -1.55 || pitch > 1.55 {
-        return .Err("camera yaw/pitch out of range")
+        (def_yaw, def_pitch) := if req.view == "custom" {
+            (f32(0.68), f32(-0.34))
+        } else {
+            camera_angles(req.view)?
+        }
+        yaw := req.yaw.unwrap_or(def_yaw)
+        pitch := req.pitch.unwrap_or(def_pitch)
+        if !yaw.is_finite() || !pitch.is_finite() || pitch < -1.55 || pitch > 1.55 {
+            return .Err("camera yaw/pitch out of range")
+        }
+
+        mut device := open_preview("Storm Model Preview", req.width, req.height)?
+        mut renderer := frame_render.Renderer::new()
+        outcome := render_single(&mut device, &mut renderer, &graph, &sky, target, yaw, pitch, dist, req.width, req.height)
+        renderer.release_geometry(&mut device)
+        device.close()
+        outcome?
     }
 
-    mut device := open_preview("Storm Model Preview", req.width, req.height)?
-    mut renderer := frame_render.Renderer::new()
-    outcome := render_single(&mut device, &mut renderer, &graph, &sky, target, yaw, pitch, dist, req.width, req.height)
-    renderer.release_geometry(&mut device)
-    device.close()
-    outcome
+    final_rb := match &ref_img {
+        .Some(ri) => apply_reference_pixels(
+            rendered.width, rendered.height, &rendered.rgba,
+            ri.width, ri.height, &ri.pixels,
+            req.compare_mode.clone(), req.reference_opacity)?,
+        .None => rendered,
+    }
+    ppm := readback.ppm(&final_rb)
+    image.png_with_limit(&ppm, 1600)
 }
 
 pub fn render_base64<B: gfx.Backend>(

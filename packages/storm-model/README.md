@@ -40,24 +40,35 @@ Samma verktygskatalog och schemavalidering finns direkt från kommandoraden:
 1. **Skapa delar och former** med `model_create_part` (`box`, `sphere`,
    `icosphere`, `cylinder`, `cone`, `torus`, `capsule`, `plane`, `lathe`,
    `extrude_profile`, `tube`, `custom`, `empty`).
-2. **Välj ytor och punkter semantiskt** med `select`:
+   - `tube` stöder Catmull-Rom-utjämning (`smoothSteps` 0–12) och elliptiskt
+     tvärsnitt (`aspect: [sx, sy]`) för mjuka öron, ben och svansar.
+   - `cone` tar `radiusBottom`, valfri `radiusTop` (stympad kon) eller `radius`.
+   - `material.hex` (`#RRGGBB`) konverterar sRGB automatiskt till linjär PBR-RGB.
+2. **Spegla par och skulptera organiskt**:
+   - `model_duplicate_part` med `mirrorAxis` (`"x"`, `"y"`, `"z"`) speglar både
+     transform, lokal mesh och ytorientering (lindning) för vänster/höger-par.
+   - `model_sculpt` tillämpar lokala 3D-penslar (`grab`, `inflate`, `flatten`,
+     `smooth`) med kubisk avklingning runt `center`/`radius` och valfri
+     `symmetry`.
+3. **Välj ytor och punkter semantiskt** med `select`:
    - `facing`: riktning som `[0, 1, 0]` eller `"top"`, `"bottom"`, `"left"`,
      `"right"`, `"front"`, `"back"`.
    - `tag`: namn på ytgrupper (primitiver taggar automatiskt t.ex. `"top"`,
      `"bottom"`, `"side"`, `"front"`, `"back"`, `"left"`, `"right"`).
    - `box` (`min`/`max`), `axis` (`"x"`/`"y"`/`"z"` med `min`/`max`),
      `indices`, `all` och `invert`.
-3. **Kedja redigeringar via taggar**: ge nya ytor från `model_extrude` eller
+4. **Kedja redigeringar via taggar**: ge nya ytor från `model_extrude` eller
    `model_inset` egna `tag`/`sideTag`/`borderTag` så att efterföljande steg i
    samma `model_batch` direkt kan bearbeta dem vidare med `model_bevel`,
    `model_subdivide`, `model_transform_mesh` (med mjuk `falloff`),
    `model_deform` (`taper`, `twist`, `bend`, `bulge`, `smooth`, `noise`) eller
    `model_mirror`.
-4. **Kontrollera topologi och bild**: kör `model_check` (öppna kanter,
-   icke-mangfalds-kanter, degenererade ytor) och `model_preview` (som
-   standard en 2×2-turnaround med fram, höger, bak och 3/4-vy samt
-   färgkodade axlar: +X röd, +Y grön, +Z blå).
-5. **Spara och exportera**: spara källmodellen med `model_save`
+5. **Kontrollera topologi och jämför mot referensbild**: kör `model_check`
+   (öppna kanter, icke-mångfalds-kanter, degenererade ytor) och `model_preview`
+   (som standard en 2×2-turnaround med +X röd, +Y grön, +Z blå). Ange `zoom`
+   samt `referencePath`, `compareMode` (`"side_by_side"` eller `"overlay"`) och
+   `referenceOpacity` för att iterera direkt mot en referensbild.
+6. **Spara och exportera**: spara källmodellen med `model_save`
    (`.stormmodel.json`, bevarar fyrhörningar och taggar), exportera `.glb` med
    `model_export_glb` och importera direkt till Studio med `editor_import_glb`.
 
@@ -68,5 +79,5 @@ Samma verktygskatalog och schemavalidering finns direkt från kommandoraden:
 | Inspektion | `model_inspect`, `model_query_mesh`, `model_check`, `model_preview` |
 | Dokument & I/O | `model_new`, `model_load`, `model_save`, `model_import_glb`, `model_export_glb`, `model_export_scene` |
 | Delar | `model_create_part`, `model_edit_part`, `model_delete_part`, `model_duplicate_part`, `model_merge_parts`, `model_recenter` |
-| Meshredigering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_edit_topology` |
+| Meshredigering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt`, `model_edit_topology` |
 | Transaktion & historik | `model_batch`, `model_undo`, `model_redo` |

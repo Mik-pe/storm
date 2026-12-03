@@ -456,10 +456,14 @@ eller direkt via CLI:t med samma JSON-verktyg.
 ./build/storm --model modell.stormmodel.json --model-command '{"name":"model_export_glb","arguments":{"path":"kanna.glb"}}'
 ```
 
-`model_batch` kör multipla steg atomärt som en ångerbar transaktion, och
+`model_batch` kör multipla steg atomärt som en ångerbar transaktion (inklusive
+`model_sculpt` för organisk skulptering och `model_duplicate_part` med
+`mirrorAxis`), `material.hex` översätter sRGB-färgkoder till linjär PBR, och
 semantiska selektorer (`facing`, `tag`, `box`, `axis`) kan kedjas mellan steg
-via yttaggar. Exporterade `.glb`-filer kan sedan laddas direkt med
-`--glb kanna.glb` eller importeras i Studio med `editor_import_glb`.
+via yttaggar. Med `referencePath` och `compareMode` (`"side_by_side"` eller
+`"overlay"`) i `model_preview` kan agenter iterera direkt mot referensbilder.
+Exporterade `.glb`-filer kan sedan laddas direkt med `--glb kanna.glb` eller
+importeras i Studio med `editor_import_glb`.
 [Dokumentationen för storm-model](packages/storm-model/README.md) · [MCP-konfigurationen](.mcp.json)
 
 ## Provspela First light med en agent

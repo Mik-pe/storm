@@ -509,11 +509,30 @@ pub fn extrude_profile(points: &[][f32; 2], depth: f32, axis: string, bevel: f32
     .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
 }
 
-// Sweep a circular cross-section along a 3D spine [[x, y, z, radius], ...] with parallel-transport frames.
-pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, closed: bool) -> Result<mesh.PolyMesh, string> {
-    n := points.len
-    if n < 2 || (closed && n < 3) { return .Err("tube requires at least 2 points (3 if closed)") }
+fn catmull_rom(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    t2 := t * t
+    t3 := t2 * t
+    0.5 * ((2.0 * b) + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3)
+}
+
+// Sweep a circular or elliptical cross-section along a 3D spine [[x, y, z, radius], ...],
+// optionally subdivided smoothly via Catmull-Rom interpolation.
+pub fn tube_shaped(
+    points: &[][f32; 4],
+    segments: i32,
+    cap_start: bool,
+    cap_end: bool,
+    closed: bool,
+    smooth_steps: i32,
+    aspect: [f32; 2],
+) -> Result<mesh.PolyMesh, string> {
+    raw_n := points.len
+    if raw_n < 2 || (closed && raw_n < 3) { return .Err("tube requires at least 2 points (3 if closed)") }
     if segments < 3 || segments > 64 { return .Err("tube segments must be between 3 and 64") }
+    if smooth_steps < 0 || smooth_steps > 12 { return .Err("tube smoothSteps must be between 0 and 12") }
+    if !aspect[0].is_finite() || !aspect[1].is_finite() || aspect[0] < 0.05 || aspect[1] < 0.05 {
+        return .Err("tube aspect ratios must be finite and >= 0.05")
+    }
     for p in points {
         if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() || !finite_pos(p[3]) {
             return .Err("tube points must have finite coordinates and positive radius")
@@ -522,11 +541,48 @@ pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, 
 
     mut centers: []core.Vec3 = []
     mut radii: []f32 = []
-    for p in points {
-        centers.push(core.vec3(p[0], p[1], p[2]))
-        radii.push(p[3])
+    if smooth_steps > 0 {
+        sub := smooth_steps + 1
+        span := if closed { raw_n } else { raw_n - 1 }
+        for i in 0..span {
+            p0 := if i == 0 {
+                if closed { points[raw_n - 1] } else {
+                    [2.0 * points[0][0] - points[1][0], 2.0 * points[0][1] - points[1][1],
+                        2.0 * points[0][2] - points[1][2], points[0][3]]
+                }
+            } else { points[i - 1] }
+            p1 := points[i]
+            p2 := points[(i + 1) % raw_n]
+            p3 := if i + 2 >= raw_n {
+                if closed { points[(i + 2) % raw_n] } else {
+                    [2.0 * points[raw_n - 1][0] - points[raw_n - 2][0],
+                        2.0 * points[raw_n - 1][1] - points[raw_n - 2][1],
+                        2.0 * points[raw_n - 1][2] - points[raw_n - 2][2], points[raw_n - 1][3]]
+                }
+            } else { points[i + 2] }
+            for k in 0..sub {
+                t := f32(k) / f32(sub)
+                centers.push(core.vec3(
+                    catmull_rom(p0[0], p1[0], p2[0], p3[0], t),
+                    catmull_rom(p0[1], p1[1], p2[1], p3[1], t),
+                    catmull_rom(p0[2], p1[2], p2[2], p3[2], t)))
+                raw_r := catmull_rom(p0[3], p1[3], p2[3], p3[3], t)
+                radii.push(if raw_r < 1.0e-4 { f32(1.0e-4) } else { raw_r })
+            }
+        }
+        if !closed {
+            last := points[raw_n - 1]
+            centers.push(core.vec3(last[0], last[1], last[2]))
+            radii.push(last[3])
+        }
+    } else {
+        for p in points {
+            centers.push(core.vec3(p[0], p[1], p[2]))
+            radii.push(p[3])
+        }
     }
 
+    n := centers.len
     mut tangents: []core.Vec3 = []
     for i in 0..n {
         prev := if i == 0 { if closed { centers[n - 1] } else { centers[0] } } else { centers[i - 1] }
@@ -576,7 +632,7 @@ pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, 
             // Since bi = ti x ni, (ni, bi, ti) is right-handed (bi x ti = ni), so
             // progressing CCW in (ni, bi) gives outward side faces ((+bi) x (+ti) = +ni)
             // and outward end caps (+ti at end, -ti at start).
-            dir := core.add(core.scale(ni, ca), core.scale(bi, sa))
+            dir := core.add(core.scale(ni, ca * aspect[0]), core.scale(bi, sa * aspect[1]))
             positions.push(core.add(c, core.scale(dir, r)))
         }
     }
@@ -605,6 +661,11 @@ pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, 
     }
 
     .Ok(mesh.PolyMesh { positions: move positions, uvs: [], faces: move faces })
+}
+
+// Sweep a circular cross-section along a 3D spine [[x, y, z, radius], ...] with parallel-transport frames.
+pub fn tube(points: &[][f32; 4], segments: i32, cap_start: bool, cap_end: bool, closed: bool) -> Result<mesh.PolyMesh, string> {
+    tube_shaped(points, segments, cap_start, cap_end, closed, 0, [1.0, 1.0])
 }
 
 pub fn custom(move positions: []core.Vec3, faces: [][]i32, move uvs: []core.Vec2, tags: []string) -> Result<mesh.PolyMesh, string> {
