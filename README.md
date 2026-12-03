@@ -433,9 +433,34 @@ Knapptrycken **Undo** och **Redo** använder samma historik som kommandona.
 
 MCP-servern `storm-editor` kopplar till den öppna sessionen och erbjuder
 samma verktyg, inklusive sökning, objektval, skapande, transform,
-material, synlighet, radering och PNG-bild. CLI:t listar verktygen med
+material, synlighet, radering, `.glb`-import (`editor_import_glb`) och
+PNG-bild. CLI:t listar verktygen med
 `./build/storm --editor-command '{"name":"tools/list"}'`.
 [MCP-konfigurationen](.mcp.json) · [Scendokumentets format](docs/design.md#31-scenfiler-och-redigeringskommandon)
+
+## Skapa och redigera 3D-modeller med en agent
+
+Paketet `storm-model` låter agenter skapa och redigera 3D-modeller och
+polygonmeshar via MCP-servern `storm-model` (`./build/storm --model-mcp`)
+eller direkt via CLI:t med samma JSON-verktyg.
+
+```sh
+./build/storm --model-command '{"name":"tools/list"}'
+./build/storm --model modell.stormmodel.json --model-command '{"name":"model_batch","arguments":{"operations":[
+  {"tool":"model_new","arguments":{"name":"Kanna"}},
+  {"tool":"model_create_part","arguments":{"name":"Kropp","primitive":{"type":"lathe","points":[[0.0,0.0],[0.35,0.0],[0.42,0.5],[0.26,0.9],[0.30,1.05]]}}},
+  {"tool":"model_subdivide","arguments":{"part":"Kropp","mode":"catmull_clark","iterations":1}},
+  {"tool":"model_recenter","arguments":{}}
+]}}'
+./build/storm --model modell.stormmodel.json --model-command '{"name":"model_preview","arguments":{"view":"turnaround","savePath":"kanna.png"}}'
+./build/storm --model modell.stormmodel.json --model-command '{"name":"model_export_glb","arguments":{"path":"kanna.glb"}}'
+```
+
+`model_batch` kör multipla steg atomärt som en ångerbar transaktion, och
+semantiska selektorer (`facing`, `tag`, `box`, `axis`) kan kedjas mellan steg
+via yttaggar. Exporterade `.glb`-filer kan sedan laddas direkt med
+`--glb kanna.glb` eller importeras i Studio med `editor_import_glb`.
+[Dokumentationen för storm-model](packages/storm-model/README.md) · [MCP-konfigurationen](.mcp.json)
 
 ## Provspela First light med en agent
 

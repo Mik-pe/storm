@@ -17,6 +17,7 @@ editorns lokala värd.
 | [storm-vulkan](../packages/storm-vulkan) | Vulkan med SDL på Linux, NativeActivity på Android och stöd för värdägda ritytor | `storm-gfx`, `storm-vk` |
 | [storm-vk](../packages/storm-vk) | Vulkan-bindningar genererade ur Khronos register | — |
 | [storm-studio](../packages/storm-studio) | Arbetsyta, editor, materialstudie och lokal redigeringssession | `storm`, `storm-gfx`, `storm-mcp` |
+| [storm-model](../packages/storm-model) | Agentanpassad 3D-modell- och mesh-editor, `.stormmodel.json`, glTF-export och turnaround-preview | `storm`, `storm-gfx`, `storm-mcp` |
 | [storm-mcp](../packages/storm-mcp) | MCP över stdio, verktygskatalog och validering av argument | — |
 
 Programmet i reporoten komponerar paketen. Det innehåller också First light
@@ -301,8 +302,19 @@ inspektören, CLI och MCP. `editor_undo` och `editor_redo` arbetar
 med sessionens kommandon. En ny redigering efter ångring ersätter
 framåthistoriken. `editor_save` skriver scenens aktuella graf.
 `editor_load` ersätter den aktiva grafen och tömmer historiken efter en
-lyckad laddning. First lights scenformat innehåller
+lyckad laddning. `editor_import_glb` lägger till en exporterad `.glb`-modell i
+den aktiva scenen. First lights scenformat innehåller
 banregler och simuleringskroppar och öppnas genom spelets egen ingång.
+
+För att skapa och redigera själva 3D-mesharna finns paketet
+[storm-model](../packages/storm-model). Det håller delar i ett
+polygonformat (trianglar, fyrhörningar och n-hörningar med semantiska
+yttaggar) i `.stormmodel.json`, kompilerar normaler (`flat`, `smooth` eller
+`auto` med veckvinkel) och MikkTSpace-tangenter till Storms vertexformat och
+glTF 2.0 `.glb`, samt renderar förhandsvisningar via `gfx.Backend` utan att
+känna till Metal eller Vulkan. MCP-servern `storm-model` och CLI:t delar
+samma validerade verktygskatalog med atomära `model_batch`-transaktioner,
+ångring/omgörning och en 2×2-turnaroundbild. [Användning av storm-model](../packages/storm-model/README.md)
 
 ## 4. Rendering
 
