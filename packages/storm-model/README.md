@@ -4,11 +4,12 @@ Agentanpassad 3D-modell- och mesh-editor för Storm, byggd utan direkta
 backend-beroenden. Redigerar glTF 2.0-filer (`.glb`) direkt med organiska
 SDF-volymer (Surface Nets), quadric mesh-förenkling (`model_simplify`),
 3D-texturmålning med normal- och AO-inbakning (`model_paint`), skelett-riggning
-(`model_set_skeleton`), automatisk skinning (`model_auto_skin`), posering och
-glTF-animationer (`model_pose`, `model_set_animation`), semantiska selektorer,
-atomära flerstegsbatchar (`model_batch`), ångring/omgörning, GPU-renderad
-förhandsvisning (`turnaround` med `pose` och `showSkeleton`) samt kvantitativ
-referensjämförelse (`model_compare`).
+med anatomiska ledgränser (`model_set_skeleton`), automatisk volymbevarande
+Dual Quaternion-skinning (`model_auto_skin`), begränsad invers kinematik
+(`model_pose_ik`), posering och glTF-animationer (`model_pose`,
+`model_set_animation`), semantiska selektorer, atomära flerstegsbatchar
+(`model_batch`), ångring/omgörning, GPU-renderad förhandsvisning (`turnaround`
+med `pose` och `showSkeleton`) samt kvantitativ referensjämförelse (`model_compare`).
 
 ## Snabbstart
 
@@ -66,18 +67,28 @@ arbetar direkt mot `.glb`-filer:
 4. **Rigga skelett, skinna och animera i bind-pose**:
    - Skapa alltid artikulerade figurer i en ren anatomisk bind-pose (t.ex.
      stående med fyra väl åtskilda ben) så att lemmar aldrig växer ihop.
-   - `model_set_skeleton` skapar ledhierarkin i världsrymden (`mirrorX: true`
-     speglar automatiskt vänster-/högerben `_l`/`_r`).
+   - `model_set_skeleton` skapar ledhierarkin i världsrymden med anatomiska
+     rotationsgränser (`hingeX` eller `minAngles`/`maxAngles`, som sparas
+     förlustfritt i `.glb`) samt `mirrorX: true` som speglar vänster-/högerben
+     inklusive ledgränser.
    - `model_auto_skin` bakar delarnas vilotransformer och beräknar mjuka
-     normaliserade 4-bensvikter längs kapselavstånd (eller `rigidJoint` för
-     ögon/nos), och `model_set_animation` / `model_pose` lägger in riktiga
-     glTF 2.0-animationsklipp (`skins` + `animations` direkt i `.glb`).
-5. **Kontrollera topologi och jämför iterativt mot referensbild**:
+     normaliserade 4-bensvikter för Dual Quaternion Skinning längs kapselavstånd
+     (eller `rigidJoint` för ögon/nos) så att skarpa böjningar behåller sin
+     volym utan ihopsnörpning.
+   - `model_pose_ik` löser en eller flera begränsade IK-kedjor mot målpositioner
+     i världsrymden (med `pole`-vektor för knä-/armbågsriktning och
+     `keepEndFlat: true` så tassar/fötter hålls plana mot marken) och kan spara
+     resultatet direkt i `saveClip`/`saveTime`. `model_set_animation` och
+     `model_pose` hanterar klipp och FK-justeringar (`skins` + `animations`
+     direkt i `.glb`).
+5. **Kontrollera topologi, poser och jämför iterativt mot referensbild**:
    - `model_check` verifierar öppna kanter, icke-mångfalds-kanter, degenererade
-     ytor och skelett-/skinninghälsa (`skeletonHealthy`, `skinnedParts`);
-     `model_inspect` visar verklig filstorlek (`estimatedGlbBytes`) och textur-
-     samt animationsstatus.
+     ytor och skelett-/skinninghälsa (`skeletonHealthy`, `skinnedParts`), samt
+     med `pose`/`poseTime` även `poseBounds`, `jointLimitViolations` och
+     tassavstånd (`limbClearance`/`clippingWarning`); `model_inspect` visar
+     verklig filstorlek (`estimatedGlbBytes`), ledgränser och animationsstatus.
    - `model_compare` (eller `model_preview` med `compareMode: "diff"`) stöder
+     både enskild vinkel (`view`) och flervinkel (`view: "turnaround"`) med
      `pose`, `poseTime` och `showSkeleton: true` för att inspektera både
      bind-pose med röntgenskelett och poserade bildrutor mot en referensbild.
      Returnerar både en 2×2-diagnosbild (Referens | Rendering | Silhuett-diff |
@@ -96,5 +107,5 @@ arbetar direkt mot `.glb`-filer:
 | Dokument & I/O | `model_new`, `model_load`, `model_save`, `model_export_scene` |
 | Delar | `model_create_part`, `model_edit_part`, `model_delete_part`, `model_duplicate_part`, `model_merge_parts`, `model_recenter` |
 | Mesh & texturering | `model_extrude`, `model_inset`, `model_bevel`, `model_subdivide`, `model_simplify`, `model_paint`, `model_transform_mesh`, `model_deform`, `model_mirror`, `model_sculpt`, `model_edit_topology` |
-| Skelett & animation | `model_set_skeleton`, `model_auto_skin`, `model_pose`, `model_set_animation` |
+| Skelett & animation | `model_set_skeleton`, `model_auto_skin`, `model_pose`, `model_pose_ik`, `model_set_animation` |
 | Transaktion & historik | `model_batch`, `model_undo`, `model_redo` |

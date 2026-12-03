@@ -1,9 +1,11 @@
-// Skeletal rigging, Linear Blend Skinning, automatic capsule weight painting, and animation sampling.
+// Skeletal rigging, Dual Quaternion Skinning, constrained IK, automatic capsule weight painting, and animation sampling.
 import .mesh as mesh
 import std.array as array
 import std.math as math
 import storm.math as core
+import storm.math.dual_quat as dual_quat
 import storm.math.quat as quat
+import storm.scene.ik as ik
 import gfx
 
 pub struct Joint {
@@ -13,6 +15,7 @@ pub struct Joint {
     tail_pos: core.Vec3,
     rest_rot: core.Vec3,
     radius: f32,
+    limits: ik.JointLimits,
 }
 
 pub struct JointPose {
@@ -284,7 +287,8 @@ pub fn posed_world_matrices(joints: &[]Joint, poses: &[]JointPose) -> []core.Mat
             if pr.has_translation {
                 pos = core.add(pos, pr.translation)
             }
-            q_delta := quat.from_euler(pr.rotation.x, pr.rotation.y, pr.rotation.z)
+            clamped := ik.clamp(&j.limits, pr.rotation)
+            q_delta := quat.from_euler(clamped.x, clamped.y, clamped.z)
             q_rot = quat.multiply(q_rest, q_delta)
         }
         local_mat := core.multiply(core.translation(pos.x, pos.y, pos.z), quat_to_mat4(q_rot))
@@ -418,36 +422,24 @@ pub fn joint_posed_tip(joints: &[]Joint, posed_worlds: &[]core.Mat4, idx: i32) -
     }
 }
 
-fn influence_matrix(palette: &[]core.Mat4, inf: &core.Influence) -> core.Mat4 {
-    mut m := core.Mat4 { m: [0.0; 16] }
-    for i in 0..4 {
-        w := inf.weights[i]
-        if w == 0.0 { continue }
-        ji := inf.joints[i]
-        if ji < 0 || ji >= palette.len { continue }
-        bone := &palette[ji]
-        if w == 1.0 { return bone.clone() }
-        for c in 0..4 {
-            for r in 0..3 {
-                m.m[4 * c + r] += w * bone.m[4 * c + r]
-            }
-        }
-    }
-    m.m[15] = 1.0
-    m
-}
-
 pub fn deform_point(p: core.Vec3, inf: &core.Influence, palette: &[]core.Mat4) -> core.Vec3 {
-    m := influence_matrix(palette, inf)
-    core.transform_point(&m, p)
+    mut dq_palette: []dual_quat.DualQuat = []
+    dq_palette.reserve(palette.len)
+    for m in palette { dq_palette.push(dual_quat.from_mat4(m)) }
+    dq := dual_quat.blend4(&dq_palette, inf)
+    dual_quat.transform_point(&dq, p)
 }
 
-// Deform a compiled mesh with Linear Blend Skinning into an expanded world-space gfx.Vertex stream.
+// Deform a compiled mesh with volume-preserving Dual Quaternion Skinning into a world-space gfx.Vertex stream.
 pub fn deform_compiled(compiled: &mesh.CompiledMesh, palette: &[]core.Mat4) -> []f32 {
     vcount := compiled.positions.len / 3
     if vcount == 0 || compiled.influences.len != vcount || palette.len == 0 {
         return compiled.stream.clone()
     }
+    mut dq_palette: []dual_quat.DualQuat = []
+    dq_palette.reserve(palette.len)
+    for m in palette { dq_palette.push(dual_quat.from_mat4(m)) }
+
     mut def_pos: []f32 = []
     mut def_norm: []f32 = []
     mut def_tan: []f32 = []
@@ -457,27 +449,16 @@ pub fn deform_compiled(compiled: &mesh.CompiledMesh, palette: &[]core.Mat4) -> [
     has_tan := compiled.tangents.len == vcount * 4
 
     for i in 0..vcount {
-        m := influence_matrix(palette, &compiled.influences[i])
-        a := core.vec3(m.m[0], m.m[1], m.m[2])
-        b := core.vec3(m.m[4], m.m[5], m.m[6])
-        c := core.vec3(m.m[8], m.m[9], m.m[10])
-        co_a := core.cross(b, c)
-        co_b := core.cross(c, a)
-        co_c := core.cross(a, b)
-        reflected := core.dot(a, co_a) < 0.0
-
-        p := core.transform_point(&m, core.vec3(compiled.positions[i * 3], compiled.positions[i * 3 + 1], compiled.positions[i * 3 + 2]))
+        dq := dual_quat.blend4(&dq_palette, &compiled.influences[i])
+        p := dual_quat.transform_point(&dq, core.vec3(compiled.positions[i * 3], compiled.positions[i * 3 + 1], compiled.positions[i * 3 + 2]))
         def_pos.push(p.x); def_pos.push(p.y); def_pos.push(p.z)
 
-        mut n := core.add(core.scale(co_a, compiled.normals[i * 3]),
-            core.add(core.scale(co_b, compiled.normals[i * 3 + 1]), core.scale(co_c, compiled.normals[i * 3 + 2])))
+        mut n := dual_quat.transform_dir(&dq, core.vec3(compiled.normals[i * 3], compiled.normals[i * 3 + 1], compiled.normals[i * 3 + 2]))
         if core.length(n) > 1.0e-12 { n = core.normalize(n) } else { n = core.vec3(0.0, 1.0, 0.0) }
-        if reflected { n = core.scale(n, -1.0) }
         def_norm.push(n.x); def_norm.push(n.y); def_norm.push(n.z)
 
         if has_tan {
-            mut t := core.add(core.scale(co_a, compiled.tangents[i * 4]),
-                core.add(core.scale(co_b, compiled.tangents[i * 4 + 1]), core.scale(co_c, compiled.tangents[i * 4 + 2])))
+            mut t := dual_quat.transform_dir(&dq, core.vec3(compiled.tangents[i * 4], compiled.tangents[i * 4 + 1], compiled.tangents[i * 4 + 2]))
             if core.length(t) > 1.0e-12 { t = core.normalize(t) } else { t = core.vec3(1.0, 0.0, 0.0) }
             def_tan.push(t.x); def_tan.push(t.y); def_tan.push(t.z); def_tan.push(compiled.tangents[i * 4 + 3])
         }
@@ -499,6 +480,147 @@ pub fn deform_compiled(compiled: &mesh.CompiledMesh, palette: &[]core.Mat4) -> [
         gfx.push_vertex(&mut stream, vx)
     }
     stream
+}
+
+fn upsert_joint_rot(poses: &mut []JointPose, name: string, rot: core.Vec3) {
+    for i in 0..poses.len {
+        if poses[i].joint == name {
+            poses[i].rotation = rot
+            return
+        }
+    }
+    poses.push(JointPose {
+        joint: name.clone(),
+        rotation: rot,
+        has_translation: false,
+        translation: core.vec3(0.0, 0.0, 0.0),
+    })
+}
+
+fn current_joint_rot(poses: &[]JointPose, name: string) -> core.Vec3 {
+    for p in poses {
+        if p.joint == name { return p.rotation }
+    }
+    core.vec3(0.0, 0.0, 0.0)
+}
+
+// Solve constrained Inverse Kinematics for an explicit bone chain inside `joints` and update `poses`.
+pub fn solve_ik_chain(
+    joints: &[]Joint,
+    poses: &mut []JointPose,
+    chain_names: &[]string,
+    end_joint: Option<string>,
+    target: core.Vec3,
+    pole: Option<core.Vec3>,
+    keep_end_flat: bool,
+    max_iterations: i32,
+) -> Result<ik.SolveResult, string> {
+    if chain_names.len == 0 { return .Err("IK chain requires at least one joint name") }
+    mut chain_idx: []i32 = []
+    for k in 0..chain_names.len {
+        ji := match find_joint(joints, chain_names[k].clone()) {
+            .Some(i) => i,
+            .None => { return .Err("IK chain references unknown joint '" + chain_names[k] + "'") },
+        }
+        if k > 0 {
+            if joints[ji].parent != joints[chain_idx[k - 1]].name {
+                return .Err("IK chain joint '" + joints[ji].name + "' is not a direct child of '" + joints[chain_idx[k - 1]].name + "'")
+            }
+        }
+        chain_idx.push(ji)
+    }
+
+    last_ji := chain_idx[chain_idx.len - 1]
+    end_ji_opt: Option<i32> = match &end_joint {
+        .Some(en) => match find_joint(joints, en.clone()) {
+            .Some(ei) => {
+                if joints[ei].parent != joints[last_ji].name {
+                    return .Err("IK endJoint '" + en + "' must be a direct child of '" + joints[last_ji].name + "'")
+                }
+                .Some(ei)
+            },
+            .None => { return .Err("IK endJoint '" + en + "' not found") },
+        },
+        .None => .None,
+    }
+
+    rest_w := rest_world_matrices(joints)
+    posed_w := posed_world_matrices(joints, poses)
+    first_ji := chain_idx[0]
+    mut parent_world := core.identity()
+    if joints[first_ji].parent.len > 0 {
+        match find_joint(joints, joints[first_ji].parent.clone()) {
+            .Some(pi) => { parent_world = posed_w[pi].clone() },
+            .None => {},
+        }
+    }
+
+    mut nodes: []ik.ChainNode = []
+    for ci in chain_idx {
+        j := &joints[ci]
+        mut local_pos := local_rest_translation(joints, ci)
+        if ci == first_ji {
+            for pi in 0..poses.len {
+                pr := &poses[pi]
+                if pr.joint == j.name && pr.has_translation {
+                    local_pos = core.add(local_pos, pr.translation)
+                    break
+                }
+            }
+        }
+        nodes.push(ik.ChainNode {
+            local_pos: local_pos,
+            rest_rot: j.rest_rot,
+            rotation: current_joint_rot(poses, j.name.clone()),
+            limits: j.limits,
+        })
+    }
+
+    tip_local := match end_ji_opt {
+        .Some(ei) => {
+            match invert_affine(&rest_w[last_ji]) {
+                .Ok(inv_l) => core.transform_point(&inv_l, joints[ei].rest_pos),
+                .Err(_) => core.sub(joints[ei].rest_pos, joints[last_ji].rest_pos),
+            }
+        },
+        .None => {
+            match invert_affine(&rest_w[last_ji]) {
+                .Ok(inv_l) => core.transform_point(&inv_l, joints[last_ji].tail_pos),
+                .Err(_) => core.sub(joints[last_ji].tail_pos, joints[last_ji].rest_pos),
+            }
+        },
+    }
+
+    res := ik.solve_chain(&parent_world, &nodes, tip_local, target, pole, max_iterations)
+    for k in 0..chain_idx.len {
+        upsert_joint_rot(&mut poses, joints[chain_idx[k]].name.clone(), res.rotations[k])
+    }
+    if keep_end_flat {
+        match end_ji_opt {
+            .Some(ei) => {
+                updated_w := posed_world_matrices(joints, poses)
+                flat_r := ik.flat_end_rotation(&updated_w[last_ji], joints[ei].rest_rot, &joints[ei].limits)
+                upsert_joint_rot(&mut poses, joints[ei].name.clone(), flat_r)
+            },
+            .None => {},
+        }
+    }
+    .Ok(move res)
+}
+
+pub fn joint_limit_violations(joints: &[]Joint, poses: &[]JointPose) -> []string {
+    mut bad: []string = []
+    for pr in poses {
+        match find_joint(joints, pr.joint.clone()) {
+            .Some(ji) => {
+                if !ik.within_limits(&joints[ji].limits, pr.rotation, 1.0e-3) {
+                    bad.push(pr.joint.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    bad
 }
 
 fn seg_distance(p: core.Vec3, a: core.Vec3, b: core.Vec3) -> f32 {

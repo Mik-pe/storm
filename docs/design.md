@@ -17,7 +17,7 @@ editorns lokala värd.
 | [storm-vulkan](../packages/storm-vulkan) | Vulkan med SDL på Linux, NativeActivity på Android och stöd för värdägda ritytor | `storm-gfx`, `storm-vk` |
 | [storm-vk](../packages/storm-vk) | Vulkan-bindningar genererade ur Khronos register | — |
 | [storm-studio](../packages/storm-studio) | Arbetsyta, editor, materialstudie och lokal redigeringssession | `storm`, `storm-gfx`, `storm-mcp` |
-| [storm-model](../packages/storm-model) | Agentanpassad 3D-modell- och mesh-editor, `.stormmodel.json`, glTF-export och turnaround-preview | `storm`, `storm-gfx`, `storm-mcp` |
+| [storm-model](../packages/storm-model) | Agentanpassad 3D-modell- och mesh-editor direkt i `.glb`, Dual Quaternion Skinning, begränsad IK, turnaround- och referensjämförelse | `storm`, `storm-gfx`, `storm-mcp` |
 | [storm-mcp](../packages/storm-mcp) | MCP över stdio, verktygskatalog och validering av argument | — |
 
 Programmet i reporoten komponerar paketen. Det innehåller också First light
@@ -28,8 +28,7 @@ Motorns publika moduler nås under beroendets alias. Med `storm` som alias
 heter de `storm.math`, `storm.ecs`, `storm.time`, `storm.physics`,
 `storm.input`, `storm.scene`, `storm.render`, `storm.assets`, `storm.text`,
 `storm.ui` och `storm.app`. `storm.draw2d` ritar i världens koordinater och
-`storm.content.grid` läser rutnätsbanor ur text. Scenens animation, skinning och codec ligger
-under `storm.scene`. Filläsning och skrivning finns i `storm.scene.file`.
+`storm.content.grid` läser rutnätsbanor ur text. Scenens animation, skinning (`SkinMode::Linear` och `SkinMode::DualQuaternion`), begränsad invers kinematik (`storm.scene.ik`) samt codec ligger under `storm.scene`, med duala kvaternioner i `storm.math.dual_quat`. Filläsning och skrivning finns i `storm.scene.file`.
 glTF-läsaren och bildkodningen ligger under `storm.assets`. Med
 `studio` som alias för `storm-studio` nås editorn som `studio.editor`
 och kommandona som `studio.editor.commands`.

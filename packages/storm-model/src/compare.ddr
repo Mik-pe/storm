@@ -498,3 +498,113 @@ pub fn analyze(
     out_json := jw.finish().unwrap_or("{}")
     .Ok(CompareOutput { sheet: gfx.Readback { width: out_w, height: out_h, rgba: move sheet }, json: out_json })
 }
+
+fn crop_quad(src: &[]u8, src_w: i32, ox: i32, oy: i32, tw: i32, th: i32) -> []u8 {
+    mut out: []u8 = []
+    out.reserve(tw * th * 4)
+    for y in 0..th {
+        for x in 0..tw {
+            idx := ((oy + y) * src_w + (ox + x)) * 4
+            out.push(src[idx]); out.push(src[idx + 1]); out.push(src[idx + 2]); out.push(src[idx + 3])
+        }
+    }
+    out
+}
+
+pub fn analyze_turnaround(
+    w: i32,
+    h: i32,
+    render_rgba: &[]u8,
+    ref_rgba: &[]u8,
+    bases: &[]CameraBasis,
+    budget: &MeshBudget,
+) -> Result<CompareOutput, string> {
+    if w < 16 || h < 16 || render_rgba.len != w * h * 4 || ref_rgba.len != w * h * 4 {
+        return .Err("invalid dimensions for turnaround compare")
+    }
+    if bases.len < 4 { return .Err("analyze_turnaround expects 4 camera bases") }
+    tw := w / 2
+    th := h / 2
+    out_w := w * 2
+    out_h := h * 2
+    mut sheet: []u8 = []
+    sheet.reserve(out_w * out_h * 4)
+    for _ in 0..(out_w * out_h * 4) { sheet.push(0) }
+    tile_blit(&mut sheet, out_w, ref_rgba, w, h, 0, 0)
+    tile_blit(&mut sheet, out_w, render_rgba, w, h, w, 0)
+
+    offsets := [[0, 0], [tw, 0], [0, th], [tw, th]]
+    names := ["front", "right", "back", "threeQuarter"]
+    mut sum_aiou: f32 = 0.0
+    mut sum_riou: f32 = 0.0
+    mut sum_col: f32 = 0.0
+    mut sum_cerr: f32 = 0.0
+
+    mut jw := json.Writer::new()
+    jw.object()
+    jw.key("mode"); jw.string("turnaround")
+    jw.key("views")
+    jw.array()
+    for qi in 0..4 {
+        ox := offsets[qi][0]
+        oy := offsets[qi][1]
+        q_ren := crop_quad(render_rgba, w, ox, oy, tw, th)
+        q_ref := crop_quad(ref_rgba, w, ox, oy, tw, th)
+        sub := analyze(tw, th, &q_ren, &q_ref, &bases[qi], budget)?
+        sil := crop_quad(&sub.sheet.rgba, sub.sheet.width, 0, th, tw, th)
+        err := crop_quad(&sub.sheet.rgba, sub.sheet.width, tw, th, tw, th)
+        tile_blit(&mut sheet, out_w, &sil, tw, th, ox, h + oy)
+        tile_blit(&mut sheet, out_w, &err, tw, th, w + ox, h + oy)
+
+        sdoc := json.Doc::parse_text(sub.json)
+        ai := f32(sdoc.get_f64(sdoc.root, "alignedIoU").unwrap_or(0.0))
+        ri := f32(sdoc.get_f64(sdoc.root, "rawIoU").unwrap_or(0.0))
+        cs := f32(sdoc.get_f64(sdoc.root, "colorScore").unwrap_or(0.0))
+        ce := f32(sdoc.get_f64(sdoc.root, "meanColorError").unwrap_or(0.0))
+        sum_aiou += ai; sum_riou += ri; sum_col += cs; sum_cerr += ce
+
+        jw.object()
+        jw.key("view"); jw.string(names[qi])
+        jw.key("alignedIoU"); jw.decimal(round3(ai))
+        jw.key("rawIoU"); jw.decimal(round3(ri))
+        jw.key("colorScore"); jw.decimal(round3(cs))
+        jw.end()
+    }
+    jw.end()
+
+    for y in 0..out_h {
+        for dx in -1..1 {
+            x := w + dx
+            if x >= 0 && x < out_w {
+                idx := (y * out_w + x) * 4
+                sheet[idx] = 44; sheet[idx + 1] = 50; sheet[idx + 2] = 62; sheet[idx + 3] = 255
+            }
+        }
+    }
+    for x in 0..out_w {
+        for dy in -1..1 {
+            y := h + dy
+            if y >= 0 && y < out_h {
+                idx := (y * out_w + x) * 4
+                sheet[idx] = 44; sheet[idx + 1] = 50; sheet[idx + 2] = 62; sheet[idx + 3] = 255
+            }
+        }
+    }
+
+    jw.key("alignedIoU"); jw.decimal(round3(sum_aiou * 0.25))
+    jw.key("rawIoU"); jw.decimal(round3(sum_riou * 0.25))
+    jw.key("colorScore"); jw.decimal(round3(sum_col * 0.25))
+    jw.key("meanColorError"); jw.decimal(round3(sum_cerr * 0.25))
+    jw.key("quadrants"); jw.string("topLeft=reference(2x2), topRight=render(2x2), bottomLeft=silhouetteDiff(2x2), bottomRight=colorShadingError(2x2)")
+    jw.key("meshBudget")
+    jw.object()
+    jw.key("parts"); jw.integer(i64(budget.parts))
+    jw.key("vertices"); jw.integer(i64(budget.vertices))
+    jw.key("triangles"); jw.integer(i64(budget.triangles))
+    jw.key("estimatedGlbBytes"); jw.integer(i64(budget.estimated_glb_bytes))
+    jw.end()
+    jw.end()
+
+    out_json := jw.finish().unwrap_or("{}")
+    .Ok(CompareOutput { sheet: gfx.Readback { width: out_w, height: out_h, rgba: move sheet }, json: out_json })
+}

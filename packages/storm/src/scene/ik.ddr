@@ -1,0 +1,284 @@
+// Constrained multi-joint Inverse Kinematics (CCD + pole-vector twist + anatomical joint limits).
+import std.math as math
+import ..math as core
+import ..math.quat as quat
+
+pub struct JointLimits {
+    enabled: bool,
+    min_angles: core.Vec3,
+    max_angles: core.Vec3,
+}
+
+pub fn unconstrained() -> JointLimits {
+    JointLimits {
+        enabled: false,
+        min_angles: core.vec3(-3.1415927, -3.1415927, -3.1415927),
+        max_angles: core.vec3(3.1415927, 3.1415927, 3.1415927),
+    }
+}
+
+pub fn hinge_x(min_pitch: f32, max_pitch: f32) -> JointLimits {
+    lo := if min_pitch <= max_pitch { min_pitch } else { max_pitch }
+    hi := if min_pitch <= max_pitch { max_pitch } else { min_pitch }
+    JointLimits {
+        enabled: true,
+        min_angles: core.vec3(lo, 0.0, 0.0),
+        max_angles: core.vec3(hi, 0.0, 0.0),
+    }
+}
+
+pub fn ball(min_angles: core.Vec3, max_angles: core.Vec3) -> JointLimits {
+    JointLimits {
+        enabled: true,
+        min_angles: core.vec3(
+            if min_angles.x <= max_angles.x { min_angles.x } else { max_angles.x },
+            if min_angles.y <= max_angles.y { min_angles.y } else { max_angles.y },
+            if min_angles.z <= max_angles.z { min_angles.z } else { max_angles.z },
+        ),
+        max_angles: core.vec3(
+            if min_angles.x <= max_angles.x { max_angles.x } else { min_angles.x },
+            if min_angles.y <= max_angles.y { max_angles.y } else { min_angles.y },
+            if min_angles.z <= max_angles.z { max_angles.z } else { min_angles.z },
+        ),
+    }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp(limits: &JointLimits, rot: core.Vec3) -> core.Vec3 {
+    if !limits.enabled { return rot }
+    core.vec3(
+        clamp_f32(rot.x, limits.min_angles.x, limits.max_angles.x),
+        clamp_f32(rot.y, limits.min_angles.y, limits.max_angles.y),
+        clamp_f32(rot.z, limits.min_angles.z, limits.max_angles.z),
+    )
+}
+
+pub fn within_limits(limits: &JointLimits, rot: core.Vec3, eps: f32) -> bool {
+    if !limits.enabled { return true }
+    rot.x >= limits.min_angles.x - eps && rot.x <= limits.max_angles.x + eps &&
+    rot.y >= limits.min_angles.y - eps && rot.y <= limits.max_angles.y + eps &&
+    rot.z >= limits.min_angles.z - eps && rot.z <= limits.max_angles.z + eps
+}
+
+pub fn is_hinge_x(limits: &JointLimits) -> bool {
+    limits.enabled &&
+    limits.min_angles.y.abs() <= 1.0e-5 && limits.max_angles.y.abs() <= 1.0e-5 &&
+    limits.min_angles.z.abs() <= 1.0e-5 && limits.max_angles.z.abs() <= 1.0e-5
+}
+
+pub struct ChainNode {
+    local_pos: core.Vec3,
+    rest_rot: core.Vec3,
+    rotation: core.Vec3,
+    limits: JointLimits,
+}
+
+pub struct SolveResult {
+    rotations: []core.Vec3,
+    achieved: core.Vec3,
+    error: f32,
+    clamped: bool,
+    iterations: i32,
+}
+
+fn quat_conj(q: quat.Quat) -> quat.Quat {
+    quat.make(-q.x, -q.y, -q.z, q.w)
+}
+
+fn mat4_rotation(m: &core.Mat4) -> quat.Quat {
+    mut ax := core.vec3(m.m[0], m.m[1], m.m[2])
+    mut ay := core.vec3(m.m[4], m.m[5], m.m[6])
+    mut az := core.vec3(m.m[8], m.m[9], m.m[10])
+    lx := core.length(ax); ly := core.length(ay); lz := core.length(az)
+    if lx > 1.0e-8 { ax = core.scale(ax, 1.0 / lx) } else { ax = core.vec3(1.0, 0.0, 0.0) }
+    if ly > 1.0e-8 { ay = core.scale(ay, 1.0 / ly) } else { ay = core.vec3(0.0, 1.0, 0.0) }
+    if lz > 1.0e-8 { az = core.scale(az, 1.0 / lz) } else { az = core.vec3(0.0, 0.0, 1.0) }
+    rot_m := core.Mat4 {
+        m: [
+            ax.x, ax.y, ax.z, 0.0,
+            ay.x, ay.y, ay.z, 0.0,
+            az.x, az.y, az.z, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+    quat.from_matrix(&rot_m)
+}
+
+fn shortest_arc(a: core.Vec3, b: core.Vec3) -> quat.Quat {
+    na := core.normalize(a)
+    nb := core.normalize(b)
+    d := core.dot(na, nb)
+    if d > 0.99999 { return quat.identity() }
+    if d < -0.99999 {
+        mut ortho := core.cross(na, core.vec3(1.0, 0.0, 0.0))
+        if core.length(ortho) < 1.0e-4 { ortho = core.cross(na, core.vec3(0.0, 1.0, 0.0)) }
+        return quat.from_axis(core.normalize(ortho), 3.1415927)
+    }
+    axis := core.cross(na, nb)
+    quat.normalize(quat.make(axis.x, axis.y, axis.z, 1.0 + d))
+}
+
+fn eval_chain(
+    root_pos: core.Vec3,
+    root_rot: quat.Quat,
+    nodes: &[]ChainNode,
+    tip_local: core.Vec3,
+    pos_out: &mut []core.Vec3,
+    rot_out: &mut []quat.Quat,
+) -> core.Vec3 {
+    mut p := root_pos
+    mut q := root_rot
+    for i in 0..nodes.len {
+        nd := &nodes[i]
+        p = core.add(p, quat.rotate(q, nd.local_pos))
+        q_local := quat.multiply(quat.from_euler(nd.rest_rot.x, nd.rest_rot.y, nd.rest_rot.z),
+            quat.from_euler(nd.rotation.x, nd.rotation.y, nd.rotation.z))
+        q = quat.normalize(quat.multiply(q, q_local))
+        pos_out[i] = p
+        rot_out[i] = q
+    }
+    core.add(p, quat.rotate(q, tip_local))
+}
+
+// Solve a 1..N joint chain toward `target` with optional `pole` knee/elbow target and anatomical joint limits.
+pub fn solve_chain(
+    parent_world: &core.Mat4,
+    in_nodes: &[]ChainNode,
+    tip_local: core.Vec3,
+    target: core.Vec3,
+    pole: Option<core.Vec3>,
+    max_iterations: i32,
+) -> SolveResult {
+    n := in_nodes.len
+    if n == 0 {
+        return SolveResult { rotations: [], achieved: target, error: 0.0, clamped: false, iterations: 0 }
+    }
+    mut nodes: []ChainNode = []
+    mut pos_w: []core.Vec3 = []
+    mut rot_w: []quat.Quat = []
+    for i in 0..n {
+        mut nd := in_nodes[i]
+        nd.rotation = clamp(&nd.limits, nd.rotation)
+        nodes.push(move nd)
+        pos_w.push(core.vec3(0.0, 0.0, 0.0))
+        rot_w.push(quat.identity())
+    }
+
+    root_pos := core.vec3(parent_world.m[12], parent_world.m[13], parent_world.m[14])
+    root_rot := mat4_rotation(parent_world)
+    iters := if max_iterations < 1 { 1 } else if max_iterations > 128 { 128 } else { max_iterations }
+
+    mut achieved := eval_chain(root_pos, root_rot, &nodes, tip_local, &mut pos_w, &mut rot_w)
+    mut used_iters := 0
+    mut was_clamped := false
+
+    for it in 0..iters {
+        used_iters = it + 1
+        if core.length(core.sub(achieved, target)) <= 1.0e-4 { break }
+
+        // Apply pole-vector alignment twist on the root joint so knees/elbows track `pole`.
+        match &pole {
+            .Some(pv) => {
+                if n >= 2 && it < (iters * 3) / 4 {
+                    achieved = eval_chain(root_pos, root_rot, &nodes, tip_local, &mut pos_w, &mut rot_w)
+                    o := pos_w[0]
+                    mid_idx := if n == 2 { 1 } else { 1 }
+                    m := pos_w[mid_idx]
+                    axis_raw := core.sub(achieved, o)
+                    if core.length(axis_raw) > 1.0e-4 {
+                        axis := core.normalize(axis_raw)
+                        vm_raw := core.sub(m, o)
+                        vp_raw := core.sub(pv, o)
+                        vm := core.sub(vm_raw, core.scale(axis, core.dot(vm_raw, axis)))
+                        vp := core.sub(vp_raw, core.scale(axis, core.dot(vp_raw, axis)))
+                        if core.length(vm) > 1.0e-4 && core.length(vp) > 1.0e-4 {
+                            inv_q0 := quat_conj(rot_w[0])
+                            cm := quat.rotate(inv_q0, vm)
+                            cp := quat.rotate(inv_q0, vp)
+                            dq_full := shortest_arc(cm, cp)
+                            dq_damped := quat.slerp(quat.identity(), dq_full, 0.55)
+                            cur_q := quat.from_euler(nodes[0].rotation.x, nodes[0].rotation.y, nodes[0].rotation.z)
+                            raw_e := quat.to_euler(quat.normalize(quat.multiply(cur_q, dq_damped)))
+                            clamped_e := clamp(&nodes[0].limits, raw_e)
+                            if (clamped_e.x - raw_e.x).abs() > 1.0e-4 ||
+                            (clamped_e.y - raw_e.y).abs() > 1.0e-4 ||
+                            (clamped_e.z - raw_e.z).abs() > 1.0e-4 {
+                                was_clamped = true
+                            }
+                            nodes[0].rotation = clamped_e
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        // Backward Cyclic Coordinate Descent (distal joint to proximal root joint).
+        mut j := n - 1
+        while j >= 0 {
+            achieved = eval_chain(root_pos, root_rot, &nodes, tip_local, &mut pos_w, &mut rot_w)
+            origin := pos_w[j]
+            v_cur := core.sub(achieved, origin)
+            v_tar := core.sub(target, origin)
+            if core.length(v_cur) > 1.0e-6 && core.length(v_tar) > 1.0e-6 {
+                inv_q := quat_conj(rot_w[j])
+                c := quat.rotate(inv_q, v_cur)
+                d := quat.rotate(inv_q, v_tar)
+                if is_hinge_x(&nodes[j].limits) {
+                    yz_len2 := c.y * c.y + c.z * c.z
+                    if yz_len2 > 1.0e-8 && (d.y * d.y + d.z * d.z) > 1.0e-8 {
+                        // +Rx rotates +Y -> +Z: signed angle in YZ plane.
+                        cross_x := c.y * d.z - c.z * d.y
+                        dot_yz := c.y * d.y + c.z * d.z
+                        d_angle := f32(math.atan2(f64(cross_x), f64(dot_yz)))
+                        raw_x := nodes[j].rotation.x + d_angle
+                        clamped_e := clamp(&nodes[j].limits, core.vec3(raw_x, 0.0, 0.0))
+                        if (clamped_e.x - raw_x).abs() > 1.0e-4 { was_clamped = true }
+                        nodes[j].rotation = clamped_e
+                    }
+                } else {
+                    dq := shortest_arc(c, d)
+                    cur_q := quat.from_euler(nodes[j].rotation.x, nodes[j].rotation.y, nodes[j].rotation.z)
+                    raw_e := quat.to_euler(quat.normalize(quat.multiply(cur_q, dq)))
+                    clamped_e := clamp(&nodes[j].limits, raw_e)
+                    if (clamped_e.x - raw_e.x).abs() > 1.0e-4 ||
+                    (clamped_e.y - raw_e.y).abs() > 1.0e-4 ||
+                    (clamped_e.z - raw_e.z).abs() > 1.0e-4 {
+                        was_clamped = true
+                    }
+                    nodes[j].rotation = clamped_e
+                }
+            }
+            j -= 1
+        }
+        achieved = eval_chain(root_pos, root_rot, &nodes, tip_local, &mut pos_w, &mut rot_w)
+    }
+
+    mut out_rots: []core.Vec3 = []
+    out_rots.reserve(n)
+    for nd in &nodes { out_rots.push(nd.rotation) }
+    SolveResult {
+        rotations: move out_rots,
+        achieved: achieved,
+        error: core.length(core.sub(achieved, target)),
+        clamped: was_clamped,
+        iterations: used_iters,
+    }
+}
+
+// Compute local delta rotation keeping an end joint (such as a paw/foot) level with Y-up ground.
+pub fn flat_end_rotation(parent_world: &core.Mat4, rest_rot: core.Vec3, limits: &JointLimits) -> core.Vec3 {
+    q_parent := mat4_rotation(parent_world)
+    q_rest := quat.from_euler(rest_rot.x, rest_rot.y, rest_rot.z)
+    q_base := quat.normalize(quat.multiply(q_parent, q_rest))
+    // Preserve current forward heading in XZ while zeroing world pitch & roll.
+    fwd := quat.rotate(q_base, core.vec3(0.0, 0.0, 1.0))
+    horiz_len2 := fwd.x * fwd.x + fwd.z * fwd.z
+    yaw: f32 = if horiz_len2 > 1.0e-8 { f32(math.atan2(f64(fwd.x), f64(fwd.z))) } else { f32(0.0) }
+    q_world_flat := quat.from_euler(0.0, yaw, 0.0)
+    q_delta := quat.normalize(quat.multiply(quat_conj(q_base), q_world_flat))
+    clamp(limits, quat.to_euler(q_delta))
+}

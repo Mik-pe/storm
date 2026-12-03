@@ -459,11 +459,13 @@ CLI:t med samma JSON-verktyg.
 `model_batch` kör multipla steg atomärt som en ångerbar transaktion (inklusive
 `sdf`-primitiver med Surface Nets, `model_simplify` med quadric edge collapse,
 `model_paint` med 3D-penslar, procedurmönster och normal-/AO-inbakning, samt
-`model_set_skeleton`, `model_auto_skin`, `model_set_animation` och `model_pose`
-för skinning och glTF-animationer från en ren bind-pose). Med `model_compare`
-(och `pose`/`poseTime`/`showSkeleton` i förhandsvisningen) får agenten
-tillbaka både en 2×2-diagnosbild och strukturerad JSON med silhuett-IoU,
-färgpoäng och världskoordinater för största avvikelserna. Redigerade
+`model_set_skeleton` med `hingeX`/`minAngles`/`maxAngles`, `model_auto_skin` med
+Dual Quaternion Skinning, `model_pose_ik` för begränsad IK med `pole` och
+`keepEndFlat`, `model_set_animation` och `model_pose` från en ren bind-pose).
+Med `model_check` (`pose`/`poseTime`) verifieras ledgränser och tasskollisioner,
+och med `model_compare` (inklusive `view: "turnaround"`, `pose`/`poseTime` och
+`showSkeleton`) får agenten tillbaka både en 2×2-diagnosbild och strukturerad
+JSON med silhuett-IoU, färgpoäng och världskoordinater för största avvikelserna. Redigerade
 `.glb`-filer laddas direkt med `--glb kanna.glb` eller importeras i Studio med
 `editor_import_glb`.
 [Dokumentationen för storm-model](packages/storm-model/README.md) · [MCP-konfigurationen](.mcp.json)

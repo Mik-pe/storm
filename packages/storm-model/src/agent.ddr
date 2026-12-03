@@ -18,8 +18,10 @@ import std.array as array
 import std.bytes as bytes
 import std.json as json
 import storm.math as core
+import storm.math.dual_quat as dual_quat
 import storm.scene as scene
 import storm.scene.file as scene_file
+import storm.scene.ik as ik
 import std.text as text
 import sys
 
@@ -33,9 +35,9 @@ const TOOLS_RAW: string = r#"""
 {"tools":[
   {"name":"model_inspect","description":"Inspect the active 3D model: name, part hierarchy, transforms, PBR materials, shading, bounds, vertex/face/triangle counts, and mesh health.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
   {"name":"model_query_mesh","description":"Query faces or vertices of a part using a semantic selector, or inspect face tags, normals, and centroids.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"target":{"type":"string","enum":["faces","vertices"]},"select":SELECTOR,"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["part"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
-  {"name":"model_check","description":"Run geometry diagnostics on one part or the entire model: boundary edges, non-manifold edges, degenerate faces, and bounding boxes.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_check","description":"Run geometry, skin, and optional posed bounds / joint limit / paw clearance diagnostics on one part or the entire model.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"pose":{"type":"string","minLength":1},"poseTime":{"type":"number","minimum":0}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
   {"name":"model_preview","description":"Render a studio-lit PNG preview of the model. Defaults to a 2x2 turnaround sheet (front, right, back, 3/4) with XYZ axes (+X red, +Y green, +Z blue). Supports zoom, skeletal posing (pose/poseTime/showSkeleton), highlighting parts/faces, or comparing against a reference image (side_by_side, overlay, or diff).","inputSchema":{"type":"object","properties":{"view":{"type":"string","enum":["turnaround","three_quarter","front","back","left","right","top","bottom","custom"]},"yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":1.55},"distance":{"type":"number","exclusiveMinimum":0},"zoom":{"type":"number","minimum":0.1,"maximum":10},"target":VECTOR3,"width":{"type":"integer","minimum":128,"maximum":1600},"height":{"type":"integer","minimum":128,"maximum":1600},"ground":{"type":"boolean"},"axes":{"type":"boolean"},"pose":{"type":"string","minLength":1},"poseTime":{"type":"number","minimum":0},"showSkeleton":{"type":"boolean"},"highlightPart":{"type":"string","minLength":1},"highlightFaces":SELECTOR,"referencePath":{"type":"string","minLength":1},"compareMode":{"type":"string","enum":["side_by_side","overlay","diff"]},"referenceOpacity":{"type":"number","minimum":0,"maximum":1},"savePath":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
-  {"name":"model_compare","description":"Render the model and perform a visual + quantitative diff against a reference image, returning BOTH a 2x2 diagnostic diff sheet (reference, render, silhouette diff, color/shading error) and structured JSON zone/IoU/color/world-hotspot metrics.","inputSchema":{"type":"object","properties":{"referencePath":{"type":"string","minLength":1},"view":{"type":"string","enum":["three_quarter","front","back","left","right","top","bottom","custom"]},"yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":1.55},"distance":{"type":"number","exclusiveMinimum":0},"zoom":{"type":"number","minimum":0.1,"maximum":10},"target":VECTOR3,"width":{"type":"integer","minimum":128,"maximum":1600},"height":{"type":"integer","minimum":128,"maximum":1600},"ground":{"type":"boolean"},"axes":{"type":"boolean"},"pose":{"type":"string","minLength":1},"poseTime":{"type":"number","minimum":0},"showSkeleton":{"type":"boolean"},"savePath":{"type":"string","minLength":1}},"required":["referencePath"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_compare","description":"Render the model and perform a visual + quantitative diff against a reference image, returning BOTH a 2x2 diagnostic diff sheet (reference, render, silhouette diff, color/shading error) and structured JSON zone/IoU/color/world-hotspot metrics (or a 2x2 turnaround silhouette+pose comparison with view:\"turnaround\").","inputSchema":{"type":"object","properties":{"referencePath":{"type":"string","minLength":1},"view":{"type":"string","enum":["turnaround","three_quarter","front","back","left","right","top","bottom","custom"]},"yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":1.55},"distance":{"type":"number","exclusiveMinimum":0},"zoom":{"type":"number","minimum":0.1,"maximum":10},"target":VECTOR3,"width":{"type":"integer","minimum":128,"maximum":1600},"height":{"type":"integer","minimum":128,"maximum":1600},"ground":{"type":"boolean"},"axes":{"type":"boolean"},"pose":{"type":"string","minLength":1},"poseTime":{"type":"number","minimum":0},"showSkeleton":{"type":"boolean"},"savePath":{"type":"string","minLength":1}},"required":["referencePath"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
   {"name":"model_new","description":"Start a fresh empty 3D model in the current session.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}},
   {"name":"model_load","description":"Load a glTF 2.0 binary (.glb) model file (including hierarchy, materials, and embedded textures), replacing the current session model.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
   {"name":"model_save","description":"Compile and save the active model as a compact game-ready glTF 2.0 binary (.glb) file with embedded textures.","inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}},
@@ -56,9 +58,10 @@ const TOOLS_RAW: string = r#"""
   {"name":"model_sculpt","description":"Apply a local-space 3D sculpt brush (grab, inflate, flatten, smooth) around center within radius with cubic falloff and optional mirror symmetry.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"brush":{"type":"string","enum":["grab","inflate","flatten","smooth"]},"center":VECTOR3,"radius":{"type":"number","exclusiveMinimum":0},"strength":{"type":"number"},"delta":VECTOR3,"normal":VECTOR3,"symmetry":{"type":"string","enum":["x","y","z"]}},"required":["part","brush","center","radius"],"additionalProperties":false}},
   {"name":"model_simplify","description":"Decimate a part mesh to targetFaces triangles using manifold-preserving QEM edge collapse.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"targetFaces":{"type":"integer","minimum":4,"maximum":100000}},"required":["part","targetFaces"],"additionalProperties":false}},
   {"name":"model_paint","description":"Unwrap non-overlapping UVs and bake 3D-space albedo markings, grooved curves, procedural fur/knit patterns, tangent-space normal maps, and world-space ambient occlusion onto a part.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"size":{"type":"integer","enum":[128,256,512]},"unwrap":{"type":"boolean"},"bakeAo":{"type":"boolean"},"aoStrength":{"type":"number","minimum":0,"maximum":1},"aoRadius":{"type":"number","exclusiveMinimum":0},"aoWarmth":{"type":"number","minimum":0,"maximum":1},"layers":{"type":"array","minItems":1,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["fill","ellipsoid","curve","pattern"]},"hex":{"type":"string","minLength":7,"maxLength":7},"topHex":{"type":"string","minLength":7,"maxLength":7},"bottomHex":{"type":"string","minLength":7,"maxLength":7},"axis":{"type":"string","enum":["x","y","z"]},"center":VECTOR3,"radii":VECTOR3,"softness":{"type":"number","minimum":0,"maximum":1},"symmetry":{"type":"string","enum":["x","y","z"]},"noise":{"type":"number","minimum":0},"points":{"type":"array","minItems":1,"items":VECTOR3},"radius":{"type":"number","exclusiveMinimum":0},"groove":{"type":"number"},"pattern":{"type":"string","enum":["knit","fur"]},"scale":{"type":"number","exclusiveMinimum":0},"bump":{"type":"number"}},"required":["kind"],"additionalProperties":false}}},"required":["part","layers"],"additionalProperties":false}},
-  {"name":"model_set_skeleton","description":"Define or replace the model's skeletal joint hierarchy in world-space bind pose (optional mirrorX duplicates left/right limbs cleanly).","inputSchema":{"type":"object","properties":{"joints":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":128},"parent":{"type":"string","minLength":1},"position":VECTOR3,"tail":VECTOR3,"rotation":VECTOR3,"radius":{"type":"number","exclusiveMinimum":0},"mirrorX":{"type":"boolean"}},"required":["name","position"],"additionalProperties":false}}},"required":["joints"],"additionalProperties":false}},
-  {"name":"model_auto_skin","description":"Bake part bind transforms to world space and automatically compute smooth normalized 4-bone Linear Blend Skinning weights from the skeleton (or rigidJoint for solid attachments).","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"joints":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"rigidJoint":{"type":"string","minLength":1},"falloff":{"type":"number","exclusiveMinimum":0},"smoothIterations":{"type":"integer","minimum":0,"maximum":12}},"additionalProperties":false}},
+  {"name":"model_set_skeleton","description":"Define or replace the model's skeletal joint hierarchy in world-space bind pose with optional joint rotation limits (hingeX or minAngles/maxAngles; mirrorX duplicates left/right limbs cleanly).","inputSchema":{"type":"object","properties":{"joints":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":128},"parent":{"type":"string","minLength":1},"position":VECTOR3,"tail":VECTOR3,"rotation":VECTOR3,"radius":{"type":"number","exclusiveMinimum":0},"mirrorX":{"type":"boolean"},"minAngles":VECTOR3,"maxAngles":VECTOR3,"hingeX":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"required":["name","position"],"additionalProperties":false}}},"required":["joints"],"additionalProperties":false}},
+  {"name":"model_auto_skin","description":"Bake part bind transforms to world space and automatically compute smooth normalized 4-bone Dual Quaternion Skinning weights from the skeleton (or rigidJoint for solid attachments).","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"joints":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"rigidJoint":{"type":"string","minLength":1},"falloff":{"type":"number","exclusiveMinimum":0},"smoothIterations":{"type":"integer","minimum":0,"maximum":12}},"additionalProperties":false}},
   {"name":"model_pose","description":"Set or reset the active preview pose from an animation clip/time or explicit joint rotation/translation deltas relative to bind pose.","inputSchema":{"type":"object","properties":{"reset":{"type":"boolean"},"clip":{"type":"string","minLength":1},"time":{"type":"number","minimum":0},"joints":{"type":"array","items":{"type":"object","properties":{"joint":{"type":"string","minLength":1},"rotation":VECTOR3,"translation":VECTOR3},"required":["joint"],"additionalProperties":false}}},"additionalProperties":false}},
+  {"name":"model_pose_ik","description":"Solve one or more constrained multi-joint Inverse Kinematics chains to target world positions (with optional pole vectors and flat end-effector alignment), optionally saving directly to an animation clip keyframe.","inputSchema":{"type":"object","properties":{"reset":{"type":"boolean"},"targets":{"type":"array","minItems":1,"items":{"type":"object","properties":{"chain":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"endJoint":{"type":"string","minLength":1},"target":VECTOR3,"pole":VECTOR3,"keepEndFlat":{"type":"boolean"},"maxIterations":{"type":"integer","minimum":1,"maximum":128}},"required":["chain","target"],"additionalProperties":false}},"saveClip":{"type":"string","minLength":1},"saveTime":{"type":"number","minimum":0}},"required":["targets"],"additionalProperties":false}},
   {"name":"model_set_animation","description":"Create, replace, or delete a named skeletal animation clip (exported directly as glTF 2.0 animation channels).","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"delete":{"type":"boolean"},"duration":{"type":"number","exclusiveMinimum":0},"keyframes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"time":{"type":"number","minimum":0},"joints":{"type":"array","items":{"type":"object","properties":{"joint":{"type":"string","minLength":1},"rotation":VECTOR3,"translation":VECTOR3},"required":["joint"],"additionalProperties":false}}},"required":["time","joints"],"additionalProperties":false}}},"required":["name"],"additionalProperties":false}},
   {"name":"model_edit_topology","description":"Modify face tags, flip normals, delete faces, weld vertices, recompute UVs, or separate selected faces into a new part.","inputSchema":{"type":"object","properties":{"part":{"type":"string","minLength":1},"action":{"type":"string","enum":["tag_faces","flip_normals","delete_faces","weld_vertices","recompute_uvs","separate_faces"]},"select":SELECTOR,"tag":{"type":"string"},"newName":{"type":"string","minLength":1,"maxLength":128},"pruneUnused":{"type":"boolean"},"epsilon":{"type":"number","minimum":0},"projection":{"type":"string","enum":["box","planar_y","planar_z","cylindrical","spherical","clear"]},"scale":{"type":"number","exclusiveMinimum":0}},"required":["part","action"],"additionalProperties":false}},
   {"name":"model_batch","description":"Execute multiple model creation and mesh editing operations atomically in one turn as a single undoable transaction. Rolls back completely if any step fails.","inputSchema":{"type":"object","properties":{"operations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"tool":{"type":"string","minLength":1},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}}},"required":["operations"],"additionalProperties":false}},
@@ -67,7 +70,7 @@ const TOOLS_RAW: string = r#"""
 ]}
 """#
 
-const INSTRUCTIONS: string = "Build and edit compact game-ready .glb 3D models directly by parts in a clean anatomical bind pose. Use sdf primitives with model_simplify for unified organic forms, model_paint for 3D-space markings, knit/fur normal maps and baked ambient occlusion, mirrorAxis on model_duplicate_part for symmetry, model_set_skeleton + model_auto_skin for skeletal rigging, model_set_animation + model_pose for keyframed poses/animations, and model_batch to run multi-step edits atomically. Iteratively verify bind topology, skeleton placement (showSkeleton: true), posed renders (pose/poseTime), and reference matching (model_compare returning both a 2x2 diagnostic diff sheet and structured IoU/color/world-hotspot JSON) and save/load directly with model_save/model_load (.glb)."
+const INSTRUCTIONS: string = "Build and edit compact game-ready .glb 3D models directly by parts in an anatomical standing bind pose with separated limbs. Use sdf primitives with model_simplify for unified organic forms, model_paint for 3D-space markings, knit/fur normal maps and baked ambient occlusion, mirrorAxis on model_duplicate_part for symmetry, model_set_skeleton (with anatomical hingeX or minAngles/maxAngles joint limits) + model_auto_skin for Dual Quaternion skeletal rigging, model_pose_ik (constrained IK with pole vectors and keepEndFlat) + model_pose + model_set_animation for realistic poses/animations without guessing nested Euler angles, and model_batch to run multi-step edits atomically. Iteratively verify bind topology, joint limits and clearance (model_check with pose), skeleton placement (showSkeleton: true), posed renders (pose/poseTime), and reference matching (model_compare single view or view:\"turnaround\"), and save/load directly with model_save/model_load (.glb)."
 
 pub fn catalog() -> string {
     with_sel := text.replace(TOOLS_RAW, "SELECTOR", SELECTOR_SCHEMA)
@@ -227,6 +230,13 @@ fn inspect_json(s: &session.Session) -> Result<string, string> {
         write_vec3(&mut w, "tail", j.tail_pos)
         write_vec3(&mut w, "rotation", j.rest_rot)
         w.key("radius"); w.decimal(f64(j.radius))
+        if j.limits.enabled {
+            w.key("limits")
+            w.object()
+            write_vec3(&mut w, "minAngles", j.limits.min_angles)
+            write_vec3(&mut w, "maxAngles", j.limits.max_angles)
+            w.end()
+        }
         w.end()
     }
     w.end()
@@ -261,7 +271,29 @@ fn check_part_skin(part: &model.Part, joint_count: i32) -> (bool, bool) {
     (true, true)
 }
 
-fn check_json(m: &model.Model, part_filter: Option<string>) -> Result<string, string> {
+fn resolve_check_poses(m: &model.Model, pose_name: &Option<string>, pose_time: f32) -> Result<(string, []rig.JointPose, bool), string> {
+    match pose_name {
+        .Some(pn) => {
+            if pn == "bind" { return .Ok(("bind", [], true)) }
+            if pn == "active" { return .Ok(("active", m.active_pose.clone(), true)) }
+            for c in &m.clips {
+                if c.name == pn {
+                    return .Ok((pn.clone(), rig.sample_clip(c, pose_time), true))
+                }
+            }
+            .Err("animation clip '" + pn + "' not found")
+        },
+        .None => {
+            if m.active_pose.len > 0 {
+                .Ok(("active", m.active_pose.clone(), true))
+            } else {
+                .Ok(("bind", [], false))
+            }
+        },
+    }
+}
+
+fn check_json(m: &model.Model, part_filter: Option<string>, pose_name: Option<string>, pose_time: f32) -> Result<string, string> {
     mut w := json.Writer::new()
     w.object()
     w.key("parts")
@@ -304,6 +336,75 @@ fn check_json(m: &model.Model, part_filter: Option<string>) -> Result<string, st
     w.key("jointCount"); w.integer(i64(m.joints.len))
     w.key("skinnedParts"); w.integer(i64(skinned_parts))
     w.key("skeletonHealthy"); w.boolean(skel_ok)
+
+    (eval_name, eval_poses, has_pose_req) := resolve_check_poses(m, &pose_name, pose_time)?
+    if m.joints.len > 0 || has_pose_req {
+        violations := rig.joint_limit_violations(&m.joints, &eval_poses)
+        if violations.len > 0 { clean = false }
+        w.key("evaluatedPose"); w.string(eval_name)
+        w.key("jointLimitViolations")
+        w.array()
+        for v in &violations { w.string(v) }
+        w.end()
+
+        mut pbounds := mesh.Bounds::empty()
+        palette := rig.skin_palette(&m.joints, &eval_poses)
+        mut dq_palette: []dual_quat.DualQuat = []
+        dq_palette.reserve(palette.len)
+        for mat in &palette { dq_palette.push(dual_quat.from_mat4(mat)) }
+        for pidx in 0..m.parts.len {
+            part := &m.parts[pidx]
+            if !part.visible { continue }
+            match &part_filter {
+                .Some(fnm) => { if part.name != fnm { continue } },
+                .None => {},
+            }
+            use_skin := m.joints.len > 0 && part.mesh.influences.len == part.mesh.positions.len
+            if use_skin {
+                for vi in 0..part.mesh.positions.len {
+                    dq := dual_quat.blend4(&dq_palette, &part.mesh.influences[vi])
+                    pbounds.include_point(dual_quat.transform_point(&dq, part.mesh.positions[vi]))
+                }
+            } else {
+                wm := m.world_matrix(pidx)
+                for p in &part.mesh.positions {
+                    pbounds.include_point(core.transform_point(&wm, p))
+                }
+            }
+        }
+        write_bounds(&mut w, "poseBounds", &pbounds)
+
+        mut paw_idx: []i32 = []
+        for ji in 0..m.joints.len {
+            if text.contains(m.joints[ji].name.clone(), "paw") { paw_idx.push(ji) }
+        }
+        if paw_idx.len >= 2 {
+            worlds := rig.posed_world_matrices(&m.joints, &eval_poses)
+            mut min_dist: f32 = 1.0e9
+            mut pair_a := ""
+            mut pair_b := ""
+            for a in 0..paw_idx.len {
+                ta := rig.joint_posed_tip(&m.joints, &worlds, paw_idx[a])
+                for b in (a + 1)..paw_idx.len {
+                    tb := rig.joint_posed_tip(&m.joints, &worlds, paw_idx[b])
+                    d := core.length(core.sub(ta, tb))
+                    if d < min_dist {
+                        min_dist = d
+                        pair_a = m.joints[paw_idx[a]].name.clone()
+                        pair_b = m.joints[paw_idx[b]].name.clone()
+                    }
+                }
+            }
+            w.key("limbClearance")
+            w.object()
+            w.key("minPawDistance"); w.decimal(f64(min_dist))
+            w.key("closestPair")
+            w.array(); w.string(pair_a); w.string(pair_b); w.end()
+            w.key("clippingWarning"); w.boolean(min_dist < 0.04)
+            w.end()
+        }
+    }
+
     w.key("healthy"); w.boolean(clean)
     w.end()
     match w.finish() { .Ok(out) => .Ok(out), .Err(_) => .Err("failed to encode check JSON") }
@@ -685,12 +786,39 @@ fn apply_model_edit(m: &mut model.Model, name: string, doc: &json.Doc, args: i32
             tail := vec3_field(doc, entry, "tail").unwrap_or(core.add(pos, core.vec3(0.0, 0.08, 0.0)))
             rot := vec3_field(doc, entry, "rotation").unwrap_or(core.vec3(0.0, 0.0, 0.0))
             rad := f32(doc.get_f64(entry, "radius").unwrap_or(0.08))
+            mut limits := ik.unconstrained()
+            hx_node := doc.field(entry, "hingeX")
+            if hx_node >= 0 {
+                lo := f32(doc.as_f64(doc.at(hx_node, 0)).unwrap_or(0.0))
+                hi := f32(doc.as_f64(doc.at(hx_node, 1)).unwrap_or(0.0))
+                if lo > hi { return .Err("hingeX min must be <= max on joint '" + jn + "'") }
+                limits = ik.hinge_x(lo, hi)
+            } else {
+                min_opt := vec3_field(doc, entry, "minAngles")
+                max_opt := vec3_field(doc, entry, "maxAngles")
+                if min_opt.is_some() || max_opt.is_some() {
+                    lo := min_opt.unwrap_or(core.vec3(-3.1415926, -3.1415926, -3.1415926))
+                    hi := max_opt.unwrap_or(core.vec3(3.1415926, 3.1415926, 3.1415926))
+                    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+                        return .Err("minAngles must be <= maxAngles on joint '" + jn + "'")
+                    }
+                    limits = ik.ball(lo, hi)
+                }
+            }
             joints.push(rig.Joint {
-                name: jn.clone(), parent: jp.clone(), rest_pos: pos, tail_pos: tail, rest_rot: rot, radius: rad,
+                name: jn.clone(), parent: jp.clone(), rest_pos: pos, tail_pos: tail, rest_rot: rot, radius: rad, limits: limits,
             })
             if doc.get_bool(entry, "mirrorX").unwrap_or(false) {
                 mn := mirror_side_name(jn, true)
                 mp := if jp.len > 0 { mirror_side_name(jp, false) } else { "" }
+                mirror_limits := if limits.enabled {
+                    ik.ball(
+                        core.vec3(limits.min_angles.x, -limits.max_angles.y, -limits.max_angles.z),
+                        core.vec3(limits.max_angles.x, -limits.min_angles.y, -limits.min_angles.z),
+                    )
+                } else {
+                    ik.unconstrained()
+                }
                 joints.push(rig.Joint {
                     name: mn,
                     parent: mp,
@@ -698,6 +826,7 @@ fn apply_model_edit(m: &mut model.Model, name: string, doc: &json.Doc, args: i32
                     tail_pos: core.vec3(-tail.x, tail.y, tail.z),
                     rest_rot: core.vec3(rot.x, -rot.y, -rot.z),
                     radius: rad,
+                    limits: mirror_limits,
                 })
             }
         }
@@ -792,6 +921,69 @@ fn apply_model_edit(m: &mut model.Model, name: string, doc: &json.Doc, args: i32
             }
         }
         return .Ok("{\"activePoseJoints\":" + m.active_pose.len.str() + "}")
+    }
+    if name == "model_pose_ik" {
+        if m.joints.len == 0 { return .Err("model has no skeleton joints") }
+        if doc.get_bool(args, "reset").unwrap_or(false) {
+            m.active_pose = []
+        }
+        tarr := doc.field(args, "targets")
+        mut solved := 0
+        mut reached := 0
+        mut max_err: f32 = 0.0
+        for tnode in doc.children(tarr) {
+            cnode := doc.field(tnode, "chain")
+            mut chain: []string = []
+            for cn in doc.children(cnode) { chain.push(doc.as_str(cn).unwrap_or_default()) }
+            end_joint := doc.get_str(tnode, "endJoint")
+            target := vec3_field(doc, tnode, "target").unwrap()
+            pole := vec3_field(doc, tnode, "pole")
+            keep_flat := doc.get_bool(tnode, "keepEndFlat").unwrap_or(false)
+            max_iters := i32(doc.get_i64(tnode, "maxIterations").unwrap_or(24))
+            res := rig.solve_ik_chain(&m.joints, &mut m.active_pose, &chain, end_joint, target, pole, keep_flat, max_iters)?
+            solved += 1
+            if res.error <= 0.015 { reached += 1 }
+            if res.error > max_err { max_err = res.error }
+        }
+        mut extra := ""
+        match doc.get_str(args, "saveClip") {
+            .Some(cname) => {
+                kt := f32(doc.get_f64(args, "saveTime").unwrap_or(0.0))
+                if kt < 0.0 { return .Err("saveTime must be non-negative") }
+                mut kf_joints: []rig.JointPose = []
+                for jp in &m.active_pose { kf_joints.push(jp.clone()) }
+                kf := rig.PoseKeyframe { time: kt, joints: move kf_joints }
+                mut found_clip := false
+                for ci in 0..m.clips.len {
+                    if m.clips[ci].name == cname {
+                        found_clip = true
+                        mut replaced_kf := false
+                        for ki in 0..m.clips[ci].keyframes.len {
+                            if (m.clips[ci].keyframes[ki].time - kt).abs() <= 1.0e-4 {
+                                m.clips[ci].keyframes[ki] = kf.clone()
+                                replaced_kf = true
+                                break
+                            }
+                        }
+                        if !replaced_kf {
+                            m.clips[ci].keyframes.push(kf.clone())
+                            array.sort_by(&mut m.clips[ci].keyframes, by_keyframe_time)
+                        }
+                        if kt > m.clips[ci].duration { m.clips[ci].duration = kt }
+                        break
+                    }
+                }
+                if !found_clip {
+                    dur := if kt > 0.0 { kt } else { f32(1.0) }
+                    mut kfs: []rig.PoseKeyframe = []
+                    kfs.push(move kf)
+                    m.clips.push(rig.AnimationClip { name: cname.clone(), duration: dur, keyframes: move kfs })
+                }
+                extra = ",\"savedClip\":" + json.quote(cname) + ",\"saveTime\":" + kt.str()
+            },
+            .None => {},
+        }
+        return .Ok("{\"solved\":" + solved.str() + ",\"reached\":" + reached.str() + ",\"maxError\":" + max_err.str() + ",\"activePoseJoints\":" + m.active_pose.len.str() + extra + "}")
     }
     if name == "model_set_animation" {
         cname := doc.get_str(args, "name").unwrap()
@@ -1108,7 +1300,7 @@ fn is_batch_allowed(name: string) -> bool {
         "model_inset" | "model_bevel" | "model_subdivide" | "model_transform_mesh" |
         "model_deform" | "model_mirror" | "model_sculpt" | "model_simplify" |
         "model_paint" | "model_edit_topology" | "model_set_skeleton" | "model_auto_skin" |
-        "model_pose" | "model_set_animation" => true,
+        "model_pose" | "model_pose_ik" | "model_set_animation" => true,
         _ => false,
     }
 }
@@ -1160,7 +1352,10 @@ impl Host {
 pub fn dispatch(host: &mut Host, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
     if name == "model_inspect" { return .Ok(.Json(inspect_json(&host.session)?)) }
     if name == "model_query_mesh" { return .Ok(.Json(query_mesh_json(&host.session.model, doc, args)?)) }
-    if name == "model_check" { return .Ok(.Json(check_json(&host.session.model, doc.get_str(args, "part"))?)) }
+    if name == "model_check" {
+        pt := f32(doc.get_f64(args, "poseTime").unwrap_or(0.0))
+        return .Ok(.Json(check_json(&host.session.model, doc.get_str(args, "part"), doc.get_str(args, "pose"), pt)?))
+    }
     if name == "model_preview" || name == "model_compare" {
         mut req := parse_preview(doc, args)?
         if name == "model_compare" {
