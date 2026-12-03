@@ -52,24 +52,28 @@ till kopian i samma steg.
 dunder run tools/upgrade-beacon.ddr -- gammal.storm.json redigerbar.storm.json
 ```
 
-Öppna den medföljande banan i en Studio-session från reporoten.
+Starta `storm-server` med den medföljande banan från reporoten (vill du
+dessutom se och redigera banan live i Studio kan du ansluta med
+`dunder run --locked -- --server /tmp/beacon-server.json`).
 
 ```sh
-dunder run --locked -- --editor-headless --editor-session /tmp/beacon-session.json \
-  --document examples/arcade/levels/beacon.storm.json
+dunder run --locked -- --serve --endpoint /tmp/beacon-server.json \
+  --scene examples/arcade/levels/beacon.storm.json
 ```
 
 Kör sedan följande från reporoten i en annan terminal. Kopiera id för
 `Relay Cyan` från första kommandots svar och sätt in det i stället för `ID`.
 
 ```sh
-dunder run --locked -- --editor-session /tmp/beacon-session.json \
-  --editor-command '{"name":"editor_inspect","arguments":{}}'
-dunder run --locked -- --editor-session /tmp/beacon-session.json \
-  --editor-command '{"name":"editor_edit","arguments":{"id":"ID","position":[-2.2,1.58,-2.2]}}'
-dunder run --locked -- --editor-session /tmp/beacon-session.json \
-  --editor-command '{"name":"editor_save","arguments":{"path":"/tmp/beacon-egen.storm.json"}}'
+dunder run --locked -- --ctl --endpoint /tmp/beacon-server.json scene.inspect
+dunder run --locked -- --ctl --endpoint /tmp/beacon-server.json --actor level-agent \
+  scene.batch '{"operations":[{"op":"patch","id":"ID","position":[-2.2,1.58,-2.2]}]}'
+dunder run --locked -- --ctl --endpoint /tmp/beacon-server.json \
+  doc.save '{"path":"/tmp/beacon-egen.storm.json"}'
 ```
+
+Samma redigering går även att göra direkt mot en öppen Studio-instans över TCP
+med `--editor-session /tmp/beacon-session.json` och `--editor-command`.
 
 Prova den sparade banan från `examples/arcade`. Den första demopulsen går
 rakt fram och träffar skölden när reläet har flyttats åt vänster.

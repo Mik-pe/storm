@@ -16,7 +16,8 @@ editorns lokala värd.
 | [storm-metal](../packages/storm-metal) | Metal med AppKit på macOS, UIKit på iOS och stöd för värdägda ritytor | `storm-gfx` |
 | [storm-vulkan](../packages/storm-vulkan) | Vulkan med SDL på Linux, NativeActivity på Android och stöd för värdägda ritytor | `storm-gfx`, `storm-vk` |
 | [storm-vk](../packages/storm-vk) | Vulkan-bindningar genererade ur Khronos register | — |
-| [storm-studio](../packages/storm-studio) | Arbetsyta, editor, materialstudie och lokal redigeringssession | `storm`, `storm-gfx`, `storm-mcp` |
+| [storm-studio](../packages/storm-studio) | Arbetsyta, editor, materialstudie, lokal TCP-redigeringssession och livesynk | `storm`, `storm-gfx`, `storm-mcp`, `storm-server` |
+| [storm-server](../packages/storm-server) | Fleragentsserver över loopback-TCP med lås, fältsammanslagning, kontrakt, rumsliga förfrågningar, fysiksandlådor och offscreen-rendering | `storm`, `storm-model`, `storm-mcp`, `storm-gfx` |
 | [storm-model](../packages/storm-model) | Agentanpassad 3D-modell- och mesh-editor direkt i `.glb`, Dual Quaternion Skinning, begränsad IK, turnaround- och referensjämförelse | `storm`, `storm-gfx`, `storm-mcp` |
 | [storm-mcp](../packages/storm-mcp) | MCP över stdio, verktygskatalog och validering av argument | — |
 
@@ -297,13 +298,26 @@ att kunna sparas.
 Lästa dokument valideras innan en ny graf förses med GPU-resurser.
 
 Studio använder samma typade redigeringskommandon för den grafiska
-inspektören, CLI och MCP. `editor_undo` och `editor_redo` arbetar
-med sessionens kommandon. En ny redigering efter ångring ersätter
+inspektören, CLI och MCP över loopback-TCP (`--editor-session`,
+`--editor-mcp`, `--editor-command`). `editor_undo` och `editor_redo`
+arbetar med sessionens kommandon. En ny redigering efter ångring ersätter
 framåthistoriken. `editor_save` skriver scenens aktuella graf.
 `editor_load` ersätter den aktiva grafen och tömmer historiken efter en
 lyckad laddning. `editor_import_glb` lägger till en exporterad `.glb`-modell i
-den aktiva scenen. First lights scenformat innehåller
-banregler och simuleringskroppar och öppnas genom spelets egen ingång.
+den aktiva scenen. Med `--server` och `--server-doc` kan Studio dessutom
+ansluta direkt till en delad `storm-server`-instans för livesynkronisering med
+andra agenter. First lights scenformat innehåller banregler och
+simuleringskroppar och öppnas genom spelets egen ingång.
+
+För samordnat fleragentsarbete finns paketet
+[storm-server](../packages/storm-server). Servern (`--serve`, `--ctl`,
+`--server-mcp`) håller flera scendokument och 3D-modeller i minnet med
+kooperativa TTL-lås (`lease_*`), optimistisk samtidighetskontroll och
+trefaldig fältsammanslagning (`scene_batch` med `ifRevision`), händelselogg
+(`events_poll`), roll- och kollisionskontrakt (`contract_*`), rumsliga
+förfrågningar (`spatial_*`), isolerade 60 Hz-fysiksandlådor (`sandbox_*`)
+och varm offscreen-rendering (`scene_render` / `sandbox_render`).
+[Användning av storm-server](../packages/storm-server/README.md)
 
 För att skapa och redigera själva 3D-mesharna finns paketet
 [storm-model](../packages/storm-model). Det håller delar i ett
@@ -497,15 +511,26 @@ och validering mot verktygens JSON-scheman. `protocol.new` får namn,
 katalog och instruktioner och ger ett fel om katalogen är ogiltig.
 `protocol.handle` tar en funktion som utför det validerade anropet.
 Värden äger sessionens spel- eller editortillstånd och returnerar ett
-JSON-objekt, text eller en bild genom `protocol.Content`. First light
-och Studio registrerar egna kataloger och delegerar renderingen till
-den sammansatta värden. [MCP-protokollet](../packages/storm-mcp/src/protocol.ddr)
+JSON-objekt, text eller en bild genom `protocol.Content`. First light,
+`storm-model`, Studio och `storm-server` registrerar egna kataloger och
+delegerar renderingen till den sammansatta värden.
+[MCP-protokollet](../packages/storm-mcp/src/protocol.ddr)
+
+Både `storm-server` (`--serve` / `--ctl` / `--server-mcp`) och Studios
+redigeringssession (`--editor-session` / `--editor-mcp` / `--editor-command`)
+kommunicerar över lokal loopback-TCP NDJSON (`server.transport`) med en
+64-teckens hex-token, atomär privat slutpunktsfil och rådgivande POSIX
+`flock`-låsning. Studio pollar anslutna editor-klienter icke-blockerande
+varje bildruta och kan dessutom kopplas live mot en delad `storm-server`
+via `--server` och `--server-doc`.
 
 Ett manifest ger Dunder-kapabiliteter vid beroendet. `storm.math`,
 `storm.ecs`, `storm.time`, `storm.physics` och `storm.scene` är rena moduler.
 `storm.scene.codec` kodar scener i minnet utan kapabiliteter.
 `storm.scene.file` behöver `filesystem` och `storm.app` använder även
-`stdio`. De inbyggda backendpaketen får sina FFI-grants vid
+`stdio`. `storm-server` och `storm-studio` deklarerar `network` för
+loopback-TCP-transporten samt `filesystem`, `stdio` och `unsafe` (för
+POSIX `flock`). De inbyggda backendpaketen får sina FFI-grants vid
 programmets sammansättning. MCP-protokollet behöver `stdio`.
 Verktygens filanrop och grafikresurser ägs av appen som registrerar
 verktygen.
