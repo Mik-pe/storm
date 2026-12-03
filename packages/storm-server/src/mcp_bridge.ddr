@@ -1,0 +1,198 @@
+// MCP stdio-to-TCP bridge forwarding storm-mcp tool calls to a running storm-server.
+capability network, filesystem, stdio, unsafe
+
+import .transport as transport
+import mcp as protocol
+import std.json as json
+import std.text as text
+import sys
+
+const VECTOR3_SCHEMA: string = r#"""{"type":"array","items":{"type":"number","minimum":-100000,"maximum":100000},"minItems":3,"maxItems":3}"""#
+const FOUR_SCHEMA: string = r#"""{"type":"array","items":{"type":"number","minimum":-100000,"maximum":100000},"minItems":4,"maxItems":4}"""#
+const CHANNEL_SCHEMA: string = r#"""{"type":"number","minimum":0,"maximum":1}"""#
+
+const TOOLS_RAW: string = r#"""
+{"tools":[
+  {"name":"server_ping","description":"Check server liveness, active document/model, and current event head sequence.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"doc_list","description":"List all open scene documents and the active document ID.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"doc_open","description":"Open a .storm.json scene file or create a new named scene document.","inputSchema":{"type":"object","properties":{"docId":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"create":{"type":"boolean"},"activate":{"type":"boolean"},"actor":{"type":"string","minLength":1}},"additionalProperties":false}},
+  {"name":"doc_use","description":"Switch the active scene document.","inputSchema":{"type":"object","properties":{"docId":{"type":"string","minLength":1}},"required":["docId"],"additionalProperties":false}},
+  {"name":"doc_save","description":"Save a scene document to disk (.storm.json).","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1}},"additionalProperties":false}},
+  {"name":"doc_close","description":"Close an open scene document.","inputSchema":{"type":"object","properties":{"docId":{"type":"string","minLength":1}},"required":["docId"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"scene_inspect","description":"Inspect the full scene hierarchy, stable node IDs, transforms, materials, roles, colliders, and sky.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"scene_batch","description":"Atomically execute create, patch, delete, import_glb, and set_sky operations with optional optimistic concurrency (ifRevision) and 3-way field-level auto-merge.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"ifRevision":{"type":"integer","minimum":0},"operations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["create","patch","delete","import_glb","set_sky"]},"tempId":{"type":"string","minLength":1},"id":{"type":"string","minLength":1},"name":{"type":"string"},"parent":{"oneOf":[{"type":"string"},{"type":"null"}]},"shape":{"type":"string","enum":["cube","sphere","plane","group"]},"position":VECTOR3,"rotation":VECTOR3,"scale":VECTOR3,"visible":{"type":"boolean"},"sightlineOccluder":{"type":"boolean"},"material":{"type":"object","properties":{"red":CHANNEL,"green":CHANNEL,"blue":CHANNEL,"opacity":CHANNEL,"metallic":CHANNEL,"roughness":CHANNEL,"emission":{"type":"number","minimum":0,"maximum":16}},"additionalProperties":false},"role":{"oneOf":[{"type":"string","minLength":1,"maxLength":128},{"type":"null"}]},"collider":{"oneOf":[{"type":"null"},{"type":"object","properties":{"shape":{"type":"string","enum":["sphere","box"]},"radius":{"type":"number","exclusiveMinimum":0},"halfExtents":VECTOR3},"required":["shape"],"additionalProperties":false}]},"camera":{"type":"object","properties":{"fov":{"type":"number","exclusiveMinimum":0,"maximum":3.14},"nearClip":{"type":"number","exclusiveMinimum":0},"farClip":{"type":"number","exclusiveMinimum":0},"active":{"type":"boolean"}},"additionalProperties":false},"recursive":{"type":"boolean"},"path":{"type":"string","minLength":1},"sun":FOUR4,"sunColor":FOUR4,"diffuseFill":{"type":"number","minimum":0},"zenith":FOUR4,"horizon":FOUR4,"clear":{"type":"boolean"}},"required":["op"],"additionalProperties":false}}},"required":["operations"],"additionalProperties":false}},
+  {"name":"scene_undo","description":"Undo the latest batch commit by the given actor (conflicts if another actor edited overlapping fields unless force:true).","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"force":{"type":"boolean"}},"additionalProperties":false}},
+  {"name":"scene_redo","description":"Redo the last undone commit by the given actor (conflicts if another actor edited overlapping fields unless force:true).","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"force":{"type":"boolean"}},"additionalProperties":false}},
+  {"name":"scene_render","description":"Render an offscreen PNG preview of the scene (with optional debug colliders, axes, highlights, or overview_2x2).","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"view":{"type":"string","enum":["three_quarter","front","back","left","right","top","custom","authored","overview_2x2"]},"eye":VECTOR3,"at":VECTOR3,"fov":{"type":"number","exclusiveMinimum":0.05,"maximum":3.1},"width":{"type":"integer","minimum":64,"maximum":2048},"height":{"type":"integer","minimum":64,"maximum":2048},"shadows":{"type":"boolean"},"debugColliders":{"type":"boolean"},"debugAxes":{"type":"boolean"},"highlightIds":{"type":"array","items":{"type":"string","minLength":1}},"savePath":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"scene_export_json","description":"Export the scene document in storm.scene JSON format along with revision, headSeq, and stable nodeIds.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"scene_import_json","description":"Import/replace a scene document from storm.scene JSON with optional ifRevision check and actor attribution.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"ifRevision":{"type":"integer","minimum":0},"createIfMissing":{"type":"boolean"},"json":{"type":"string","minLength":1}},"required":["json"],"additionalProperties":false}},
+  {"name":"snapshot_create","description":"Create or overwrite a named snapshot of the current scene revision.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false}},
+  {"name":"snapshot_list","description":"List named snapshots for a scene document.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"snapshot_restore","description":"Restore a named scene snapshot.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false}},
+  {"name":"spatial_bounds","description":"Compute world-space AABB bounds for a node (and descendants) or the whole scene.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"id":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"spatial_query","description":"Query scene nodes by name substring, role, collider presence, shape, parent, AABB, or proximity sphere.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"nameContains":{"type":"string"},"role":{"type":"string"},"hasCollider":{"type":"boolean"},"shape":{"type":"string"},"parentId":{"type":"string","minLength":1},"inBox":{"type":"object","properties":{"min":VECTOR3,"max":VECTOR3},"additionalProperties":false},"near":{"type":"object","properties":{"point":VECTOR3,"radius":{"type":"number","minimum":0}},"required":["point"],"additionalProperties":false},"limit":{"type":"integer","minimum":0}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"spatial_raycast","description":"Cast a ray against scene geometry, colliders, or both.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"origin":VECTOR3,"direction":VECTOR3,"maxDistance":{"type":"number","exclusiveMinimum":0},"mode":{"type":"string","enum":["geometry","colliders","both"]},"ignoreIds":{"type":"array","items":{"type":"string","minLength":1}}},"required":["origin","direction"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"spatial_sightline","description":"Check line-of-sight between two world points.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"from":VECTOR3,"to":VECTOR3,"mode":{"type":"string","enum":["geometry","colliders","both"]},"ignoreIds":{"type":"array","items":{"type":"string","minLength":1}}},"required":["from","to"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"spatial_overlaps","description":"Check collider overlaps for a probe shape, an existing node, or all colliding pairs.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"probe":{"type":"object","properties":{"shape":{"type":"string","enum":["sphere","box"]},"radius":{"type":"number","exclusiveMinimum":0},"halfExtents":VECTOR3,"position":VECTOR3},"required":["shape","position"],"additionalProperties":false},"nodeId":{"type":"string","minLength":1},"allPairs":{"type":"boolean"},"ignoreIds":{"type":"array","items":{"type":"string","minLength":1}}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"lease_acquire","description":"Acquire a TTL cooperative lease (*, node:<id>, subtree:<id>, domain:geometry|material|roles|colliders).","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"scope":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"ttlMs":{"type":"integer","minimum":1}},"required":["scope","actor"],"additionalProperties":false}},
+  {"name":"lease_renew","description":"Renew an existing lease TTL.","inputSchema":{"type":"object","properties":{"leaseId":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"ttlMs":{"type":"integer","minimum":1}},"required":["leaseId","actor"],"additionalProperties":false}},
+  {"name":"lease_release","description":"Release an active lease.","inputSchema":{"type":"object","properties":{"leaseId":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"force":{"type":"boolean"}},"required":["leaseId","actor"],"additionalProperties":false}},
+  {"name":"lease_list","description":"List active non-expired leases.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"events_poll","description":"Poll monotonic workspace events since a sequence number.","inputSchema":{"type":"object","properties":{"since":{"type":"integer","minimum":0},"doc":{"type":"string","minLength":1},"excludeActor":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":2048}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"contract_set","description":"Set the role/collider validation contract on a scene document.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1},"actor":{"type":"string","minLength":1},"contract":{"type":"object","properties":{"name":{"type":"string"},"requireValidColliders":{"type":"boolean"},"allowUnknownRoles":{"type":"boolean"},"allowedRoles":{"type":"array","items":{"type":"string","minLength":1}},"roles":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string","minLength":1},"minCount":{"type":"integer","minimum":0},"maxCount":{"type":"integer","minimum":0},"requireCollider":{"type":"boolean"},"allowedShapes":{"type":"array","items":{"type":"string","enum":["sphere","box"]}}},"required":["role"],"additionalProperties":false}}},"additionalProperties":false}},"required":["contract"],"additionalProperties":false}},
+  {"name":"contract_get","description":"Inspect the active contract on a scene document.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"contract_validate","description":"Validate scene roles, counts, and world colliders against the active contract.","inputSchema":{"type":"object","properties":{"doc":{"type":"string","minLength":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"sandbox_create","description":"Create an isolated 60 Hz physics sandbox cloned from a scene document.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"doc":{"type":"string","minLength":1},"gravity":VECTOR3,"actors":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"shape":{"type":"string","enum":["sphere","box"]},"radius":{"type":"number","exclusiveMinimum":0},"halfExtents":VECTOR3,"position":VECTOR3,"mass":{"type":"number","exclusiveMinimum":0},"color":FOUR4},"required":["name","shape"],"additionalProperties":false}}},"required":["name"],"additionalProperties":false}},
+  {"name":"sandbox_step","description":"Step a physics sandbox at 60 Hz with optional per-actor move, impulse, and jumpSpeed inputs.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"steps":{"type":"integer","minimum":0},"traceEvery":{"type":"integer","minimum":0},"inputs":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"move":VECTOR3,"impulse":VECTOR3,"jumpSpeed":{"type":"number"}},"required":["name"],"additionalProperties":false}}},"required":["name"],"additionalProperties":false}},
+  {"name":"sandbox_assert","description":"Evaluate spatial/physics/role-contact assertions against a sandbox.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"checks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["actorNear","actorAboveY","actorBelowY","touchedRole","neverTouchedRole","actorResting","actorCount"]},"actor":{"type":"string"},"target":VECTOR3,"radius":{"type":"number","minimum":0},"y":{"type":"number"},"role":{"type":"string"},"count":{"type":"integer","minimum":0}},"required":["kind"],"additionalProperties":false}}},"required":["name","checks"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"sandbox_inspect","description":"Inspect sandbox state and actor positions/velocities/touched roles.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"sandbox_list","description":"List all active physics sandboxes.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"sandbox_reset","description":"Reset a physics sandbox back to its scene revision and initial actors.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"doc":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false}},
+  {"name":"sandbox_destroy","description":"Destroy a physics sandbox.","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"sandbox_render","description":"Render an offscreen PNG of a sandbox (including dynamic actor proxies).","inputSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"view":{"type":"string","enum":["three_quarter","front","back","left","right","top","custom","authored","overview_2x2"]},"eye":VECTOR3,"at":VECTOR3,"fov":{"type":"number","exclusiveMinimum":0.05,"maximum":3.1},"width":{"type":"integer","minimum":64,"maximum":2048},"height":{"type":"integer","minimum":64,"maximum":2048},"shadows":{"type":"boolean"},"debugColliders":{"type":"boolean"},"debugAxes":{"type":"boolean"},"savePath":{"type":"string","minLength":1}},"required":["name"],"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_list","description":"List hosted 3D models and the active model ID.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+  {"name":"model_open","description":"Create or load a hosted 3D model (.glb).","inputSchema":{"type":"object","properties":{"modelId":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"activate":{"type":"boolean"}},"additionalProperties":false}},
+  {"name":"model_use","description":"Switch the active hosted 3D model.","inputSchema":{"type":"object","properties":{"modelId":{"type":"string","minLength":1}},"required":["modelId"],"additionalProperties":false}},
+  {"name":"model_close","description":"Close a hosted 3D model.","inputSchema":{"type":"object","properties":{"modelId":{"type":"string","minLength":1}},"required":["modelId"],"additionalProperties":false},"annotations":{"destructiveHint":true}},
+  {"name":"model_call","description":"Invoke any storm-model tool (model_create_part, model_paint, model_preview, model_save, etc.) on a hosted model.","inputSchema":{"type":"object","properties":{"modelId":{"type":"string","minLength":1},"tool":{"type":"string","minLength":1},"arguments":{"type":"object"},"actor":{"type":"string","minLength":1}},"required":["tool"],"additionalProperties":false}}
+]}
+"""#
+
+const INSTRUCTIONS: string = "Coordinate multi-agent Storm scene and 3D model editing via the shared storm-server workspace. Use lease_acquire before editing shared nodes/domains, scene_batch with ifRevision for optimistic concurrency + 3-way auto-merge, events_poll to observe other agents' commits, contract_validate to verify scene roles and colliders, sandbox_* to playtest physics at 60 Hz, and scene_render/sandbox_render for visual inspection."
+
+pub fn catalog() -> string {
+    with_four := text.replace(TOOLS_RAW, "FOUR4", FOUR_SCHEMA)
+    with_vec := text.replace(with_four, "VECTOR3", VECTOR3_SCHEMA)
+    text.replace(with_vec, "CHANNEL", CHANNEL_SCHEMA)
+}
+
+pub fn tool_to_method(name: string) -> string {
+    match name {
+        "server_ping" => "server.ping",
+        "doc_list" => "doc.list",
+        "doc_open" => "doc.open",
+        "doc_use" => "doc.use",
+        "doc_save" => "doc.save",
+        "doc_close" => "doc.close",
+        "scene_inspect" => "scene.inspect",
+        "scene_batch" => "scene.batch",
+        "scene_undo" => "scene.undo",
+        "scene_redo" => "scene.redo",
+        "scene_render" => "scene.render",
+        "scene_export_json" => "scene.export_json",
+        "scene_import_json" => "scene.import_json",
+        "snapshot_create" => "snapshot.create",
+        "snapshot_list" => "snapshot.list",
+        "snapshot_restore" => "snapshot.restore",
+        "spatial_bounds" => "spatial.bounds",
+        "spatial_query" => "spatial.query",
+        "spatial_raycast" => "spatial.raycast",
+        "spatial_sightline" => "spatial.sightline",
+        "spatial_overlaps" => "spatial.overlaps",
+        "lease_acquire" => "lease.acquire",
+        "lease_renew" => "lease.renew",
+        "lease_release" => "lease.release",
+        "lease_list" => "lease.list",
+        "events_poll" => "events.poll",
+        "contract_set" => "contract.set",
+        "contract_get" => "contract.get",
+        "contract_validate" => "contract.validate",
+        "sandbox_create" => "sandbox.create",
+        "sandbox_step" => "sandbox.step",
+        "sandbox_assert" => "sandbox.assert",
+        "sandbox_inspect" => "sandbox.inspect",
+        "sandbox_list" => "sandbox.list",
+        "sandbox_reset" => "sandbox.reset",
+        "sandbox_destroy" => "sandbox.destroy",
+        "sandbox_render" => "sandbox.render",
+        "model_list" => "model.list",
+        "model_open" => "model.open",
+        "model_use" => "model.use",
+        "model_close" => "model.close",
+        "model_call" => "model.call",
+        _ => name.clone(),
+    }
+}
+
+pub fn describe_json() -> string {
+    cat := json.Doc::parse_text(catalog())
+    tools := cat.field(cat.root, "tools")
+    mut w := json.Writer::new()
+    w.object()
+    w.key("format"); w.string("storm-server-describe-1")
+    w.key("methods")
+    w.array()
+    for t in cat.children(tools) {
+        tname := cat.get_str(t, "name").unwrap_or_default()
+        desc := cat.get_str(t, "description").unwrap_or_default()
+        schema_node := cat.field(t, "inputSchema")
+        w.object()
+        w.key("method"); w.string(tool_to_method(tname.clone()))
+        w.key("mcpTool"); w.string(tname)
+        w.key("description"); w.string(desc)
+        w.key("inputSchemaJson"); w.string(cat.raw_json(schema_node))
+        w.end()
+    }
+    w.end()
+    w.end()
+    match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+}
+
+struct BridgeState {
+    endpoint: string,
+}
+
+fn dispatch_mcp(state: &mut BridgeState, name: string, doc: &json.Doc, args: i32) -> Result<protocol.Content, string> {
+    method := tool_to_method(name.clone())
+    params_json := if args >= 0 { doc.raw_json(args) } else { "{}" }
+    resp := transport.call(state.endpoint.clone(), method, params_json)?
+    rdoc := json.Doc::parse_text(resp)
+    if !rdoc.ok || rdoc.kind(rdoc.root) != .Object {
+        return .Err("Invalid JSON response from storm-server")
+    }
+    if !rdoc.get_bool(rdoc.root, "ok").unwrap_or(false) {
+        err_node := rdoc.field(rdoc.root, "error")
+        code := rdoc.get_str(err_node, "code").unwrap_or("server_error")
+        msg := rdoc.get_str(err_node, "message").unwrap_or("Request failed")
+        det := rdoc.field(err_node, "details")
+        if det >= 0 {
+            return .Err(code + ": " + msg + " " + rdoc.raw_json(det))
+        }
+        return .Err(code + ": " + msg)
+    }
+    res_node := rdoc.field(rdoc.root, "result")
+    if name == "scene_render" || name == "sandbox_render" {
+        b64 := rdoc.get_str(res_node, "base64Png").unwrap_or_default()
+        saved := rdoc.get_str(res_node, "savedPath")
+        w_px := rdoc.get_i64(res_node, "width").unwrap_or(0)
+        h_px := rdoc.get_i64(res_node, "height").unwrap_or(0)
+        match &saved {
+            .Some(sp) => {
+                return .Ok(.Json("{\"width\":" + w_px.str() + ",\"height\":" + h_px.str() +
+                    ",\"savedPath\":" + json.quote(sp.clone()) + "}"))
+            },
+            .None => {
+                if b64.len > 0 {
+                    meta := "{\"width\":" + w_px.str() + ",\"height\":" + h_px.str() + "}"
+                    return .Ok(.JsonWithImage(meta, protocol.Image { mime_type: "image/png", data: b64 }))
+                }
+            },
+        }
+    }
+    .Ok(.Json(rdoc.raw_json(res_node)))
+}
+
+fn handle_mcp(server: &mut(protocol.Protocol, BridgeState), line: string) -> string {
+    protocol.handle(&mut server.0, &mut server.1, line, dispatch_mcp)
+}
+
+pub fn serve(endpoint_path: string) -> i32 {
+    rpc := match protocol.new("storm-server", catalog(), INSTRUCTIONS) {
+        .Ok(r) => r,
+        .Err(message) => {
+            _ := sys.eprint("storm-server-mcp: " + message + "\n")
+            return 1
+        },
+    }
+    protocol.serve((rpc, BridgeState { endpoint: endpoint_path.clone() }), handle_mcp)
+}

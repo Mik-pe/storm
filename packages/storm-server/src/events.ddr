@@ -1,0 +1,134 @@
+// Monotonic sequence event ring buffer (capacity 2048) for multi-agent polling.
+import std.json as json
+import sys
+
+pub const RING_CAPACITY: i32 = 2048
+
+pub struct EventRecord {
+    seq: i64,
+    ts_ms: i64,
+    kind: string,
+    doc: string,
+    actor: string,
+    revision: i64,
+    data_json: string,
+}
+
+pub struct PollResult {
+    head_seq: i64,
+    oldest_seq: i64,
+    truncated: bool,
+    events: []EventRecord,
+}
+
+pub opaque struct EventLog {
+    ring: []EventRecord,
+    head: i32,
+    count: i32,
+    next_seq: i64,
+}
+
+impl EventLog {
+    pub fn new() -> Self {
+        Self {
+            ring: [],
+            head: 0,
+            count: 0,
+            next_seq: 1,
+        }
+    }
+
+    pub fn head_seq(&self) -> i64 {
+        self.next_seq - 1
+    }
+
+    pub fn oldest_seq(&self) -> i64 {
+        if self.count == 0 { return 0 }
+        self.ring[self.head].seq
+    }
+
+    pub fn emit(&mut self, kind: string, doc: string, actor: string, revision: i64, data_json: string) -> i64 {
+        seq := self.next_seq
+        self.next_seq += 1
+        rec := EventRecord {
+            seq: seq,
+            ts_ms: sys.now_ms(),
+            kind: kind.clone(),
+            doc: doc.clone(),
+            actor: actor.clone(),
+            revision: revision,
+            data_json: if data_json.len > 0 { data_json.clone() } else { "{}" },
+        }
+        if self.ring.len < RING_CAPACITY {
+            self.ring.push(move rec)
+            self.count = self.ring.len
+            self.head = 0
+        } else {
+            self.ring[self.head] = move rec
+            self.head = (self.head + 1) % RING_CAPACITY
+            self.count = RING_CAPACITY
+        }
+        seq
+    }
+
+    pub fn poll(&self, since: i64, doc_filter: Option<string>, exclude_actor: Option<string>, limit: i32) -> PollResult {
+        max_items := if limit <= 0 { 128 } else if limit > RING_CAPACITY { RING_CAPACITY } else { limit }
+        oldest := self.oldest_seq()
+        mut truncated := false
+        if self.count == RING_CAPACITY && since > 0 && oldest > since + 1 {
+            truncated = true
+        }
+        mut out: []EventRecord = []
+        cap := self.ring.len
+        for i in 0..self.count {
+            idx := (self.head + i) % cap
+            ev := &self.ring[idx]
+            if ev.seq <= since { continue }
+            match &doc_filter {
+                .Some(d) => {
+                    if d.len > 0 && ev.doc != d { continue }
+                },
+                .None => {},
+            }
+            match &exclude_actor {
+                .Some(a) => {
+                    if a.len > 0 && ev.actor == a { continue }
+                },
+                .None => {},
+            }
+            if out.len >= max_items {
+                truncated = true
+                break
+            }
+            out.push(ev.clone())
+        }
+        PollResult {
+            head_seq: self.head_seq(),
+            oldest_seq: oldest,
+            truncated: truncated,
+            events: move out,
+        }
+    }
+}
+
+pub fn write_poll_json(w: &mut json.Writer, res: &PollResult) {
+    w.object()
+    w.key("headSeq"); w.integer(res.head_seq)
+    w.key("oldestSeq"); w.integer(res.oldest_seq)
+    w.key("truncated"); w.boolean(res.truncated)
+    w.key("events")
+    w.array()
+    for ev in &res.events {
+        w.object()
+        w.key("seq"); w.integer(ev.seq)
+        w.key("tsMs"); w.integer(ev.ts_ms)
+        w.key("kind"); w.string(ev.kind.clone())
+        w.key("doc"); w.string(ev.doc.clone())
+        w.key("actor"); w.string(ev.actor.clone())
+        w.key("revision"); w.integer(ev.revision)
+        w.key("data"); w.string(ev.data_json.clone())
+        w.end()
+    }
+    w.end()
+    w.end()
+}

@@ -1,0 +1,440 @@
+// Core tests for storm-server: events, leases, contracts, 3-way auto-merge,
+// per-actor undo/redo, snapshots, multi-doc/multi-model workspace, and MCP bridge.
+capability filesystem
+
+import ..src.cli as cli
+import ..src.events as events
+import ..src.leases as leases
+import ..src.mcp_bridge as mcp_bridge
+import ..src.scene_doc as scene_doc
+import ..src.workspace as workspace
+import gfx
+import mcp.schema as schema
+import model.model as model_data
+import model.preview as model_preview
+import std.fs as fs
+import std.json as json
+import std.path as path
+
+struct MockBackend {
+    width: i32,
+    height: i32,
+    recording: bool,
+    capture_armed: bool,
+    captured: Option<gfx.Readback>,
+}
+
+fn open_mock(_title: string, width: i32, height: i32) -> Result<MockBackend, string> {
+    .Ok(MockBackend {
+        width: width,
+        height: height,
+        recording: false,
+        capture_armed: false,
+        captured: .None,
+    })
+}
+
+fn mock_model_render(_m: &model_data.Model, _req: &model_preview.PreviewRequest) -> Result<model_preview.PreviewOutput, string> {
+    .Ok(model_preview.PreviewOutput { base64_png: "iVBORw0KGgo=", diff_json: .None })
+}
+
+impl gfx.Device for MockBackend {
+    fn features(&self) -> gfx.Features {
+        gfx.Features { shadows: true, environment: false, post_process: true, irradiance: false }
+    }
+    fn device_name(&self) -> string { "mock-backend" }
+    fn capture_next(&mut self) -> Result<(), string> {
+        self.capture_armed = true
+        .Ok
+    }
+    fn read_capture(&mut self) -> Result<gfx.Readback, string> {
+        match &self.captured {
+            .Some(rb) => .Ok(rb.clone()),
+            .None => .Err("no capture"),
+        }
+    }
+    fn upload_texture(&mut self, _pixels: []u8, _w: i32, _h: i32, _enc: gfx.Encoding, _s: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        .Ok(gfx.Texture { id: 1 })
+    }
+    fn free_texture(&mut self, _t: gfx.Texture) {}
+    fn start_frame(&mut self, _req: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
+        self.recording = true
+        .Ok(.Ready)
+    }
+    fn shadow_begin(&mut self) -> Result<(), string> { .Ok }
+    fn shadow_mesh(&mut self, _v: &[]f32, _m: &[f32; 16]) -> Result<(), string> { .Ok }
+    fn shadow_end(&mut self) -> Result<(), string> { .Ok }
+    fn begin_scene(&mut self, _f: bool) -> Result<(), string> { .Ok }
+    fn sky(&mut self, _inv: &[f32; 16]) -> Result<(), string> { .Ok }
+    fn draw_mesh(&mut self, _v: &[]f32, _d: &gfx.MeshDraw) -> Result<(), string> { .Ok }
+    fn post_process(&mut self, _p: &gfx.PostProcess) -> Result<(), string> { .Ok }
+    fn ui_atlas(&mut self, _p: []u8, _w: i32, _h: i32) -> Result<(), string> { .Ok }
+    fn ui_draw(&mut self, _v: []f32, _s: [f32; 2]) -> Result<(), string> { .Ok }
+    fn end(&mut self) -> Result<i64, string> {
+        self.recording = false
+        if self.capture_armed {
+            self.capture_armed = false
+            mut rgba: []u8 = []
+            count := self.width * self.height
+            rgba.reserve(count * 4)
+            for _ in 0..count {
+                rgba.push(40); rgba.push(90); rgba.push(180); rgba.push(255)
+            }
+            self.captured = .Some(gfx.Readback { width: self.width, height: self.height, rgba: move rgba })
+        }
+        .Ok(1)
+    }
+    fn cancel_frame(&mut self) -> Result<(), string> { self.recording = false; .Ok }
+    fn close(move self) {}
+}
+
+impl gfx.FrameSource for MockBackend {
+    fn poll(&mut self) -> gfx.Frame {
+        gfx.Frame {
+            closed: false,
+            width: self.width,
+            height: self.height,
+            scale: 1.0,
+            time: 0.0,
+            resized: false,
+            input: gfx.Input::empty(),
+        }
+    }
+}
+
+impl gfx.Backend for MockBackend {
+    fn save_capture(&mut self, _path: string) -> Result<(), string> { .Ok }
+}
+
+fn call_ws(ws: &mut workspace.Workspace<MockBackend>, id: i64, method: string, params_json: string) -> json.Doc {
+    req := "{\"id\":" + id.str() + ",\"method\":" + json.quote(method) + ",\"params\":" + params_json + "}"
+    resp := ws.handle_line(req)
+    d := json.Doc::parse_text(resp)
+    assert(d.ok)
+    d
+}
+
+@test fn events_ring_buffer_wraps_at_2048_and_filters() {
+    mut log := events.EventLog::new()
+    for i in 0..2060 {
+        actor := if i % 2 == 0 { "alice" } else { "bob" }
+        doc := if i % 3 == 0 { "sceneA" } else { "sceneB" }
+        seq := log.emit("scene.committed", doc, actor, i64(i + 1), "{}")
+        assert(seq == i64(i + 1))
+    }
+    assert(log.head_seq() == 2060)
+    assert(log.oldest_seq() == 13)
+
+    // Poll before oldest_seq flags truncated = true.
+    r_trunc := log.poll(5, .None, .None, 10)
+    assert(r_trunc.truncated)
+    assert(r_trunc.events.len == 10)
+    assert(r_trunc.events[0].seq == 13)
+
+    // Filter by doc and excludeActor.
+    r_filt := log.poll(2040, .Some("sceneA"), .Some("alice"), 50)
+    assert(!r_filt.truncated)
+    for ev in &r_filt.events {
+        assert(ev.seq > 2040)
+        assert(ev.doc == "sceneA")
+        assert(ev.actor != "alice")
+    }
+}
+
+@test fn leases_enforce_star_node_subtree_domain_and_ttl() {
+    mut tbl := leases.LeaseTable::new()
+    pairs := ["root", "", "child", "root", "grandchild", "child", "other", ""]
+
+    // 1. Subtree lease on "root" blocks "grandchild" for bob, allows "other" and "domain:material".
+    l_sub := tbl.acquire("doc1", "subtree:root", "alice", 5000, 1000, scene_doc.pair_subtree_overlaps, &pairs).unwrap()
+    assert(tbl.acquire("doc1", "node:grandchild", "bob", 5000, 1100, scene_doc.pair_subtree_overlaps, &pairs).is_err())
+    assert(tbl.acquire("doc1", "node:other", "bob", 5000, 1100, scene_doc.pair_subtree_overlaps, &pairs).is_ok())
+    assert(tbl.acquire("doc1", "domain:material", "bob", 5000, 1100, scene_doc.pair_subtree_overlaps, &pairs).is_ok())
+
+    // 2. Mutation check detects subtree lease for grandchild, allows other.
+    mut t_grand := [leases.MutationTarget { node_id: "grandchild", scope_ids: ["grandchild", "child", "root"] }]
+    assert(tbl.check_mutation("doc1", "bob", &t_grand, &["geometry"], 1200).is_err())
+    mut t_other := [leases.MutationTarget { node_id: "other", scope_ids: ["other"] }]
+    assert(tbl.check_mutation("doc1", "bob", &t_other, &["geometry"], 1200).is_ok())
+    assert(tbl.check_mutation("doc1", "alice", &t_other, &["material"], 1200).is_err())
+
+    // 3. TTL expiry automatically clears lease.
+    assert(tbl.check_mutation("doc1", "bob", &t_grand, &["geometry"], 7000).is_ok())
+    assert(tbl.list(.Some("doc1"), 7000).len == 0)
+    assert(l_sub.id.len > 0)
+}
+
+@test fn contract_validates_roles_counts_and_static_body_colliders() {
+    mut ws := workspace.Workspace<MockBackend>::new(open_mock, mock_model_render)
+    defer { ws.dispose() }
+
+    // Build ground (box collider) + orb (sphere collider with non-uniform scale -> invalid!).
+    b1 := call_ws(&mut ws, 1, "scene.batch", r#"""
+    {"actor":"alice","operations":[
+      {"op":"create","tempId":"g","name":"Ground","shape":"plane","role":"ground","collider":{"shape":"box","halfExtents":[10,0.5,10]}},
+      {"op":"create","tempId":"orb","name":"GoalOrb","shape":"sphere","role":"goal","position":[0,1,0],"scale":[2,1,1],"collider":{"shape":"sphere","radius":0.5}}
+    ]}"""#)
+    assert(b1.get_bool(b1.root, "ok").unwrap())
+    cids := b1.field(b1.field(b1.root, "result"), "createdIds")
+    orb_id := b1.as_str(b1.at(cids, 1)).unwrap()
+
+    cset := call_ws(&mut ws, 2, "contract.set", r#"""
+    {"actor":"alice","contract":{
+      "name":"level-rules",
+      "requireValidColliders":true,
+      "allowUnknownRoles":false,
+      "roles":[
+        {"role":"ground","minCount":1,"maxCount":1,"requireCollider":true,"allowedShapes":["box"]},
+        {"role":"goal","minCount":1,"maxCount":2,"requireCollider":true,"allowedShapes":["sphere"]},
+        {"role":"spawn","minCount":1}
+      ]
+    }}"""#)
+    assert(cset.get_bool(cset.root, "ok").unwrap())
+
+    v1 := call_ws(&mut ws, 3, "contract.validate", "{}")
+    r1 := v1.field(v1.root, "result")
+    assert(!v1.get_bool(r1, "valid").unwrap())
+    assert(v1.field(r1, "issues") >= 0)
+
+    // Fix orb scale to uniform and add spawn.
+    b2 := call_ws(&mut ws, 4, "scene.batch", "{\"actor\":\"alice\",\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(orb_id) + ",\"scale\":[1,1,1]},{\"op\":\"create\",\"name\":\"PlayerSpawn\",\"role\":\"spawn\",\"position\":[0,0.5,3]}]}")
+    assert(b2.get_bool(b2.root, "ok").unwrap())
+
+    v2 := call_ws(&mut ws, 5, "contract.validate", "{}")
+    assert(v2.get_bool(v2.field(v2.root, "result"), "valid").unwrap())
+}
+
+@test fn scene_batch_3way_merge_and_conflict_detection() {
+    mut ws := workspace.Workspace<MockBackend>::new(open_mock, mock_model_render)
+    defer { ws.dispose() }
+
+    // Rev 1: create n1.
+    r1 := call_ws(&mut ws, 1, "scene.batch", r#"""
+    {"actor":"alice","operations":[
+      {"op":"create","name":"Crate","shape":"cube","position":[0,0,0],"material":{"red":0.2,"roughness":0.8}}
+    ]}"""#)
+    assert(r1.get_bool(r1.root, "ok").unwrap())
+    nid := r1.as_str(r1.at(r1.field(r1.field(r1.root, "result"), "createdIds"), 0)).unwrap()
+
+    // Rev 2: alice moves n1.position to [5, 0, 0].
+    r2 := call_ws(&mut ws, 2, "scene.batch", "{\"actor\":\"alice\",\"ifRevision\":1,\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid.clone()) + ",\"position\":[5,0,0]}]}")
+    assert(r2.get_bool(r2.root, "ok").unwrap())
+    assert(r2.get_i64(r2.field(r2.root, "result"), "revision").unwrap() == 2)
+
+    // Rev 3: bob submits stale ifRevision=1 editing DISJOINT field material.red -> auto-merge!
+    r3 := call_ws(&mut ws, 3, "scene.batch", "{\"actor\":\"bob\",\"ifRevision\":1,\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid.clone()) + ",\"material\":{\"red\":0.9}}]}")
+    assert(r3.get_bool(r3.root, "ok").unwrap())
+    res3 := r3.field(r3.root, "result")
+    assert(r3.get_i64(res3, "revision").unwrap() == 3)
+    assert(r3.get_i64(res3, "mergedFromRevision").unwrap() == 1)
+
+    // Verify both alice's position and bob's red survived.
+    insp := call_ws(&mut ws, 4, "scene.inspect", "{}")
+    n0 := insp.at(insp.field(insp.field(insp.root, "result"), "nodes"), 0)
+    pos0 := insp.field(n0, "position")
+    mat0 := insp.field(n0, "material")
+    assert(insp.as_f64(insp.at(pos0, 0)).unwrap() > 4.9)
+    assert(insp.get_f64(mat0, "red").unwrap() > 0.89)
+
+    // Overlapping edit at ifRevision=1 on position -> conflict!
+    r4 := call_ws(&mut ws, 5, "scene.batch", "{\"actor\":\"carol\",\"ifRevision\":1,\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid) + ",\"position\":[9,0,0]}]}")
+    assert(!r4.get_bool(r4.root, "ok").unwrap())
+    err4 := r4.field(r4.root, "error")
+    assert(r4.get_str(err4, "code").unwrap() == "conflict")
+    assert(r4.get_i64(r4.field(err4, "details"), "currentRevision").unwrap() == 3)
+}
+
+@test fn per_actor_undo_redo_and_snapshots() {
+    mut ws := workspace.Workspace<MockBackend>::new(open_mock, mock_model_render)
+    defer { ws.dispose() }
+
+    // Rev 1 (alice): create Crate.
+    r1 := call_ws(&mut ws, 1, "scene.batch", "{\"actor\":\"alice\",\"operations\":[{\"op\":\"create\",\"name\":\"Crate\",\"shape\":\"cube\"}]}")
+    nid := r1.as_str(r1.at(r1.field(r1.field(r1.root, "result"), "createdIds"), 0)).unwrap()
+
+    // Snapshot before edits.
+    sc := call_ws(&mut ws, 2, "snapshot.create", "{\"actor\":\"alice\",\"name\":\"clean\"}")
+    assert(sc.get_bool(sc.root, "ok").unwrap())
+
+    // Rev 2 (alice): patch material.red = 0.9.
+    _ := call_ws(&mut ws, 3, "scene.batch", "{\"actor\":\"alice\",\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid.clone()) + ",\"material\":{\"red\":0.9}}]}")
+
+    // Rev 3 (bob): patch disjoint position = [3, 4, 5].
+    _ := call_ws(&mut ws, 4, "scene.batch", "{\"actor\":\"bob\",\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid.clone()) + ",\"position\":[3,4,5]}]}")
+
+    // Alice undoes Rev 2 cleanly -> material.red reverts to 0.5 while bob's position [3,4,5] stays!
+    u1 := call_ws(&mut ws, 5, "scene.undo", "{\"actor\":\"alice\"}")
+    assert(u1.get_bool(u1.root, "ok").unwrap())
+    insp1 := call_ws(&mut ws, 6, "scene.inspect", "{}")
+    n0 := insp1.at(insp1.field(insp1.field(insp1.root, "result"), "nodes"), 0)
+    assert(insp1.as_f64(insp1.at(insp1.field(n0, "position"), 0)).unwrap() > 2.9)
+    assert(insp1.get_f64(insp1.field(n0, "material"), "red").unwrap() < 0.6)
+
+    // Alice redoes cleanly.
+    rd1 := call_ws(&mut ws, 7, "scene.redo", "{\"actor\":\"alice\"}")
+    assert(rd1.get_bool(rd1.root, "ok").unwrap())
+
+    // Bob now overlaps on material.red = 0.1.
+    _ := call_ws(&mut ws, 8, "scene.batch", "{\"actor\":\"bob\",\"operations\":[{\"op\":\"patch\",\"id\":" +
+        json.quote(nid) + ",\"material\":{\"red\":0.1}}]}")
+
+    // Alice's undo without force -> conflict!
+    u2 := call_ws(&mut ws, 9, "scene.undo", "{\"actor\":\"alice\"}")
+    assert(!u2.get_bool(u2.root, "ok").unwrap())
+    assert(u2.get_str(u2.field(u2.root, "error"), "code").unwrap() == "conflict")
+
+    // Alice's undo with force:true -> succeeds!
+    u3 := call_ws(&mut ws, 10, "scene.undo", "{\"actor\":\"alice\",\"force\":true}")
+    assert(u3.get_bool(u3.root, "ok").unwrap())
+
+    // Restore snapshot "clean".
+    sl := call_ws(&mut ws, 11, "snapshot.list", "{}")
+    assert(sl.count(sl.field(sl.field(sl.root, "result"), "snapshots")) == 1)
+    sr := call_ws(&mut ws, 12, "snapshot.restore", "{\"actor\":\"alice\",\"name\":\"clean\"}")
+    assert(sr.get_bool(sr.root, "ok").unwrap())
+    insp2 := call_ws(&mut ws, 13, "scene.inspect", "{}")
+    n0b := insp2.at(insp2.field(insp2.field(insp2.root, "result"), "nodes"), 0)
+    assert(insp2.as_f64(insp2.at(insp2.field(n0b, "position"), 0)).unwrap() < 0.01)
+
+    // Recursive delete -> undo must preserve parent-child hierarchy.
+    sub_b := call_ws(&mut ws, 14, "scene.batch", r#"""
+    {"actor":"carol","operations":[
+      {"op":"create","tempId":"p","name":"ParentGroup"},
+      {"op":"create","name":"ChildBox","shape":"cube","parent":"$p","position":[1,2,3]}
+    ]}"""#)
+    assert(sub_b.get_bool(sub_b.root, "ok").unwrap())
+    sub_ids := sub_b.field(sub_b.field(sub_b.root, "result"), "createdIds")
+    parent_id := sub_b.as_str(sub_b.at(sub_ids, 0)).unwrap()
+    child_id := sub_b.as_str(sub_b.at(sub_ids, 1)).unwrap()
+
+    del_b := call_ws(&mut ws, 15, "scene.batch", "{\"actor\":\"carol\",\"operations\":[{\"op\":\"delete\",\"id\":" + json.quote(parent_id.clone()) + ",\"recursive\":true}]}")
+    assert(del_b.get_bool(del_b.root, "ok").unwrap())
+    insp_del := call_ws(&mut ws, 16, "scene.inspect", "{}")
+    assert(insp_del.get_i64(insp_del.field(insp_del.root, "result"), "nodeCount").unwrap() == 1)
+
+    undo_del := call_ws(&mut ws, 17, "scene.undo", "{\"actor\":\"carol\"}")
+    assert(undo_del.get_bool(undo_del.root, "ok").unwrap())
+    insp_undone := call_ws(&mut ws, 18, "scene.inspect", "{}")
+    assert(insp_undone.get_i64(insp_undone.field(insp_undone.root, "result"), "nodeCount").unwrap() == 3)
+    mut found_child_parent := ""
+    for n in insp_undone.children(insp_undone.field(insp_undone.field(insp_undone.root, "result"), "nodes")) {
+        if insp_undone.get_str(n, "id").unwrap_or_default() == child_id {
+            found_child_parent = insp_undone.get_str(n, "parent").unwrap_or_default()
+        }
+    }
+    assert(found_child_parent == parent_id)
+
+    redo_del := call_ws(&mut ws, 19, "scene.redo", "{\"actor\":\"carol\"}")
+    assert(redo_del.get_bool(redo_del.root, "ok").unwrap())
+    insp_redone := call_ws(&mut ws, 20, "scene.inspect", "{}")
+    assert(insp_redone.get_i64(insp_redone.field(insp_redone.root, "result"), "nodeCount").unwrap() == 1)
+}
+
+@test fn workspace_multi_doc_multi_model_lease_guard_and_mcp_catalog() {
+    mut ws := workspace.Workspace<MockBackend>::new(open_mock, mock_model_render)
+    defer { ws.dispose() }
+
+    ping := call_ws(&mut ws, 1, "server.ping", "{}")
+    assert(ping.get_bool(ping.root, "ok").unwrap())
+
+    // Multi-doc.
+    o2 := call_ws(&mut ws, 2, "doc.open", "{\"docId\":\"arena\",\"create\":true,\"activate\":true}")
+    assert(o2.get_bool(o2.root, "ok").unwrap())
+    dl := call_ws(&mut ws, 3, "doc.list", "{}")
+    assert(dl.count(dl.field(dl.field(dl.root, "result"), "docs")) == 2)
+
+    // Lease enforcement on scene.batch.
+    la := call_ws(&mut ws, 4, "lease.acquire", "{\"scope\":\"*\",\"actor\":\"alice\",\"ttlMs\":5000}")
+    assert(la.get_bool(la.root, "ok").unwrap())
+    lid := la.get_str(la.field(la.root, "result"), "leaseId").unwrap()
+    blocked := call_ws(&mut ws, 5, "scene.batch", "{\"actor\":\"bob\",\"operations\":[{\"op\":\"create\",\"name\":\"Blocked\"}]}")
+    assert(!blocked.get_bool(blocked.root, "ok").unwrap())
+    assert(blocked.get_str(blocked.field(blocked.root, "error"), "code").unwrap() == "lease_held")
+    rel := call_ws(&mut ws, 6, "lease.release", "{\"leaseId\":" + json.quote(lid) + ",\"actor\":\"alice\"}")
+    assert(rel.get_bool(rel.root, "ok").unwrap())
+
+    // Allowed now after release, and render scene.
+    ok_b := call_ws(&mut ws, 7, "scene.batch", "{\"actor\":\"bob\",\"operations\":[{\"op\":\"create\",\"name\":\"Floor\",\"shape\":\"plane\",\"role\":\"ground\",\"collider\":{\"shape\":\"box\",\"halfExtents\":[10,0.5,10]}},{\"op\":\"set_sky\",\"diffuseFill\":0.5}]}")
+    assert(ok_b.get_bool(ok_b.root, "ok").unwrap())
+    rend := call_ws(&mut ws, 8, "scene.render", "{\"width\":128,\"height\":128}")
+    assert(rend.get_bool(rend.root, "ok").unwrap())
+    assert(rend.get_str(rend.field(rend.root, "result"), "base64Png").unwrap().len > 16)
+
+    // Spatial + events.poll + sandbox through Workspace.
+    sq := call_ws(&mut ws, 12, "spatial.query", "{\"role\":\"ground\"}")
+    assert(sq.get_i64(sq.field(sq.root, "result"), "count").unwrap() == 1)
+    sr := call_ws(&mut ws, 13, "spatial.raycast", "{\"origin\":[0,5,0],\"direction\":[0,-1,0],\"mode\":\"colliders\"}")
+    assert(sr.get_bool(sr.field(sr.root, "result"), "hit").unwrap())
+
+    ev_poll := call_ws(&mut ws, 14, "events.poll", "{\"since\":0,\"excludeActor\":\"alice\"}")
+    assert(ev_poll.get_bool(ev_poll.root, "ok").unwrap())
+    for ev in ev_poll.children(ev_poll.field(ev_poll.field(ev_poll.root, "result"), "events")) {
+        assert(ev_poll.get_str(ev, "actor").unwrap() != "alice")
+    }
+
+    sb_c := call_ws(&mut ws, 15, "sandbox.create", "{\"name\":\"run1\",\"actors\":[{\"name\":\"hero\",\"shape\":\"sphere\",\"radius\":0.5,\"position\":[0,2,0]}]}")
+    assert(sb_c.get_bool(sb_c.root, "ok").unwrap())
+    sb_s := call_ws(&mut ws, 16, "sandbox.step", "{\"name\":\"run1\",\"steps\":60}")
+    assert(sb_s.get_bool(sb_s.root, "ok").unwrap())
+    sb_a := call_ws(&mut ws, 17, "sandbox.assert", "{\"name\":\"run1\",\"checks\":[{\"kind\":\"touchedRole\",\"actor\":\"hero\",\"role\":\"ground\"}]}")
+    assert(sb_a.get_bool(sb_a.field(sb_a.root, "result"), "passed").unwrap())
+    sb_r := call_ws(&mut ws, 18, "sandbox.render", "{\"name\":\"run1\",\"width\":128,\"height\":128}")
+    assert(sb_r.get_bool(sb_r.root, "ok").unwrap())
+    sb_d := call_ws(&mut ws, 19, "sandbox.destroy", "{\"name\":\"run1\"}")
+    assert(sb_d.get_bool(sb_d.root, "ok").unwrap())
+
+    // Multi-model hosting + GLB export -> scene.batch import_glb.
+    td := fs.temp_dir("storm-srv-glb-")
+    assert(td.ok)
+    dir := td.value
+    defer { _ := fs.remove_all(dir) }
+    glb_path := path.join(dir, "fox.glb")
+
+    m_open := call_ws(&mut ws, 9, "model.open", "{\"modelId\":\"fox\",\"name\":\"Fox\"}")
+    assert(m_open.get_bool(m_open.root, "ok").unwrap())
+    m_part := call_ws(&mut ws, 10, "model.call", "{\"modelId\":\"fox\",\"tool\":\"model_create_part\",\"arguments\":{\"name\":\"Torso\",\"primitive\":{\"type\":\"box\",\"size\":[1,1,1]}}}")
+    assert(m_part.get_bool(m_part.root, "ok").unwrap())
+    m_save := call_ws(&mut ws, 20, "model.call", "{\"modelId\":\"fox\",\"tool\":\"model_save\",\"arguments\":{\"path\":" + json.quote(glb_path.clone()) + "}}")
+    assert(m_save.get_bool(m_save.root, "ok").unwrap())
+    m_insp := call_ws(&mut ws, 11, "model_inspect", "{}")
+    assert(m_insp.get_bool(m_insp.root, "ok").unwrap())
+    assert(m_insp.get_i64(m_insp.field(m_insp.root, "result"), "partCount").unwrap() == 1)
+
+    imp := call_ws(&mut ws, 21, "scene.batch", "{\"actor\":\"bob\",\"operations\":[{\"op\":\"import_glb\",\"path\":" + json.quote(glb_path) + ",\"position\":[2,0,0],\"scale\":1.0}]}")
+    assert(imp.get_bool(imp.root, "ok").unwrap())
+
+    // scene.export_json + scene.import_json roundtrip, conflict, and headSeq.
+    exp := call_ws(&mut ws, 22, "scene.export_json", "{}")
+    assert(exp.get_bool(exp.root, "ok").unwrap())
+    exp_res := exp.field(exp.root, "result")
+    exp_rev := exp.get_i64(exp_res, "revision").unwrap()
+    exp_json := exp.get_str(exp_res, "json").unwrap()
+    assert(exp.count(exp.field(exp_res, "nodeIds")) >= 2)
+
+    // Wrong ifRevision -> conflict.
+    imp_bad := call_ws(&mut ws, 23, "scene.import_json", "{\"actor\":\"studio\",\"ifRevision\":0,\"json\":" + json.quote(exp_json.clone()) + "}")
+    assert(!imp_bad.get_bool(imp_bad.root, "ok").unwrap())
+    assert(imp_bad.get_str(imp_bad.field(imp_bad.root, "error"), "code").unwrap() == "conflict")
+
+    // Matching ifRevision -> succeeds and emits event with actor "studio".
+    imp_ok := call_ws(&mut ws, 24, "scene.import_json", "{\"actor\":\"studio\",\"ifRevision\":" + exp_rev.str() + ",\"json\":" + json.quote(exp_json) + "}")
+    assert(imp_ok.get_bool(imp_ok.root, "ok").unwrap())
+    imp_res := imp_ok.field(imp_ok.root, "result")
+    assert(imp_ok.get_i64(imp_res, "revision").unwrap() == exp_rev + 1)
+    assert(imp_ok.get_i64(imp_res, "headSeq").unwrap() > 0)
+    assert(cli.flags().len == 10)
+
+    // Verify MCP catalog & describe JSON pass storm-mcp schema validation.
+    cat_doc := json.Doc::parse_text(mcp_bridge.catalog())
+    assert(cat_doc.ok)
+    assert(schema.check_catalog(&cat_doc).is_ok())
+    desc_doc := json.Doc::parse_text(mcp_bridge.describe_json())
+    assert(desc_doc.ok)
+    assert(desc_doc.get_str(desc_doc.root, "format").unwrap() == "storm-server-describe-1")
+}

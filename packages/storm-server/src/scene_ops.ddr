@@ -1,0 +1,1008 @@
+// Atomic scene batch mutations, 3-way field-level auto-merge,
+// per-actor undo/redo, and named snapshot restoration.
+capability filesystem
+
+import .leases as leases
+import .scene_doc as scene_doc
+import std.json as json
+import storm.assets as assets
+import storm.assets.gltf as gltf
+import storm.ecs as ecs
+import storm.math as core
+import storm.scene as scene
+import storm.scene.codec as scene_codec
+
+pub struct OpError {
+    code: string,
+    message: string,
+    details_json: string,
+}
+
+pub struct BatchOutcome {
+    revision: i64,
+    merged_from_revision: Option<i64>,
+    created_ids: []string,
+    touches: []scene_doc.FieldTouch,
+    results_json: string,
+}
+
+pub struct UndoRedoOutcome {
+    revision: i64,
+    target_revision: i64,
+    touches: []scene_doc.FieldTouch,
+}
+
+struct TempIdBinding {
+    temp_id: string,
+    real_id: string,
+}
+
+fn err_simple(code: string, msg: string) -> OpError {
+    OpError { code: code.clone(), message: msg.clone(), details_json: "{}" }
+}
+
+fn conflict_details_json(base_rev: i64, current_rev: i64, conflicts: &[]scene_doc.ConflictItem) -> string {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("baseRevision"); w.integer(base_rev)
+    w.key("currentRevision"); w.integer(current_rev)
+    w.key("conflicts")
+    w.array()
+    for c in conflicts {
+        w.object()
+        w.key("target"); w.string(c.target.clone())
+        w.key("field"); w.string(c.field.clone())
+        w.key("committedBy"); w.string(c.committed_by.clone())
+        w.key("committedAtRevision"); w.integer(c.committed_at_revision)
+        w.end()
+    }
+    w.end()
+    w.end()
+    match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+}
+
+fn add_unique_str(list: &mut []string, val: string) {
+    for i in 0..list.len {
+        if list[i] == val { return }
+    }
+    list.push(val.clone())
+}
+
+fn add_touch(touches: &mut []scene_doc.FieldTouch, target: string, field: string) {
+    for i in 0..touches.len {
+        if touches[i].target == target && touches[i].field == field { return }
+    }
+    touches.push(scene_doc.FieldTouch { target: target.clone(), field: field.clone() })
+}
+
+fn resolve_ref(temp_map: &[]TempIdBinding, raw: string) -> string {
+    if raw.len > 1 && raw[0] == 36 {
+        key := raw[1..raw.len]
+        for b in temp_map {
+            if b.temp_id == key { return b.real_id.clone() }
+        }
+    }
+    for b in temp_map {
+        if b.temp_id == raw { return b.real_id.clone() }
+    }
+    raw.clone()
+}
+
+fn is_temp_ref(temp_map: &[]TempIdBinding, raw: string) -> bool {
+    if raw.len > 1 && raw[0] == 36 {
+        key := raw[1..raw.len]
+        for b in temp_map {
+            if b.temp_id == key { return true }
+        }
+    }
+    for b in temp_map {
+        if b.temp_id == raw { return true }
+    }
+    false
+}
+
+fn parse_vec3(doc: &json.Doc, node: i32, label: string) -> Result<core.Vec3, OpError> {
+    if doc.kind(node) != .Array || doc.count(node) != 3 {
+        return .Err(err_simple("invalid_argument", label + " must be a 3-number array"))
+    }
+    mut vals: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        v := f32(doc.as_f64(doc.at(node, i)).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+        if !v.is_finite() {
+            return .Err(err_simple("invalid_argument", label + " must contain finite numbers"))
+        }
+        vals[i] = v
+    }
+    .Ok(core.vec3(vals[0], vals[1], vals[2]))
+}
+
+fn parse_four(doc: &json.Doc, node: i32, label: string) -> Result < [f32; 4], OpError > {
+    if doc.kind(node) != .Array || doc.count(node) != 4 {
+        return .Err(err_simple("invalid_argument", label + " must be a 4-number array"))
+    }
+    mut vals: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        v := f32(doc.as_f64(doc.at(node, i)).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+        if !v.is_finite() {
+            return .Err(err_simple("invalid_argument", label + " must contain finite numbers"))
+        }
+        vals[i] = v
+    }
+    .Ok(vals)
+}
+
+fn parse_shape(s: string) -> Result<Option<scene.Shape>, OpError> {
+    match s {
+        "cube" => .Ok(.Some(.Cube)),
+        "sphere" => .Ok(.Some(.Sphere)),
+        "plane" => .Ok(.Some(.Plane)),
+        "group" => .Ok(.None),
+        _ => .Err(err_simple("invalid_argument", "shape must be cube, sphere, plane, or group")),
+    }
+}
+
+fn apply_material_patch(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, mat_node: i32,
+    node_id: string, touches: &mut []scene_doc.FieldTouch, record_touches: bool) -> Result<(), OpError> {
+    if mat_node < 0 { return .Ok }
+    if doc.kind(mat_node) != .Object {
+        return .Err(err_simple("invalid_argument", "material must be an object"))
+    }
+    if !graph.has_material(entity) {
+        _ := graph.set_material(entity, scene.material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8))
+    }
+    fields := ["red", "green", "blue", "opacity", "metallic", "roughness", "emission"]
+    for key in fields {
+        fn_node := doc.field(mat_node, key.clone())
+        if fn_node < 0 { continue }
+        v := f32(doc.as_f64(fn_node).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+        if !v.is_finite() {
+            return .Err(err_simple("invalid_argument", "material." + key + " must be finite"))
+        }
+        if key == "emission" {
+            if v < 0.0 || v > 16.0 {
+                return .Err(err_simple("invalid_argument", "material.emission must be in [0, 16]"))
+            }
+        } else if v < 0.0 || v > 1.0 {
+            return .Err(err_simple("invalid_argument", "material." + key + " must be in [0, 1]"))
+        }
+        mf: scene.MaterialField = if key == "red" { .BaseR }
+        else if key == "green" { .BaseG }
+        else if key == "blue" { .BaseB }
+        else if key == "opacity" { .BaseA }
+        else if key == "metallic" { .Metallic }
+        else if key == "roughness" { .Roughness }
+        else { .Emissive }
+        _ := graph.set_material_value(entity, mf, v)
+        if record_touches {
+            add_touch(&mut touches, node_id.clone(), "material." + key)
+        }
+    }
+    .Ok
+}
+
+fn apply_collider_patch(graph: &mut scene.Graph, entity: ecs.Entity, doc: &json.Doc, col_node: i32) -> Result<(), OpError> {
+    if col_node < 0 { return .Ok }
+    if doc.kind(col_node) == .Null {
+        _ := graph.set_collider(entity, .None)
+        return .Ok
+    }
+    if doc.kind(col_node) != .Object {
+        return .Err(err_simple("invalid_argument", "collider must be null or an object"))
+    }
+    shape := doc.get_str(col_node, "shape").unwrap_or_default()
+    if shape == "sphere" {
+        r := f32(doc.get_f64(col_node, "radius").unwrap_or(-1.0))
+        if !r.is_finite() || r <= 0.0 {
+            return .Err(err_simple("invalid_argument", "sphere collider requires positive finite radius"))
+        }
+        _ := graph.set_collider(entity, .Some(.Sphere(r)))
+        return .Ok
+    }
+    if shape == "box" {
+        he_node := doc.field(col_node, "halfExtents")
+        he := parse_vec3(doc, he_node, "halfExtents")?
+        if he.x <= 0.0 || he.y <= 0.0 || he.z <= 0.0 {
+            return .Err(err_simple("invalid_argument", "box collider halfExtents must be positive"))
+        }
+        _ := graph.set_collider(entity, .Some(.Box(he)))
+        return .Ok
+    }
+    .Err(err_simple("invalid_argument", "collider shape must be 'sphere' or 'box'"))
+}
+
+fn apply_camera_patch(state: &mut scene_doc.SceneState, entity: ecs.Entity, doc: &json.Doc, cam_node: i32) -> Result<(), OpError> {
+    if cam_node < 0 { return .Ok }
+    if doc.kind(cam_node) != .Object {
+        return .Err(err_simple("invalid_argument", "camera must be an object"))
+    }
+    fov := f32(doc.get_f64(cam_node, "fov").unwrap_or(0.85))
+    near_clip := f32(doc.get_f64(cam_node, "nearClip").unwrap_or(0.1))
+    far_clip := f32(doc.get_f64(cam_node, "farClip").unwrap_or(200.0))
+    if !state.graph.set_camera(entity, scene.Camera { fov: fov, near_clip: near_clip, far_clip: far_clip }) {
+        return .Err(err_simple("invalid_argument", "invalid camera parameters (fov in (0, pi), 0 < nearClip < farClip)"))
+    }
+    if doc.get_bool(cam_node, "active").unwrap_or(false) {
+        state.camera = .Some(entity)
+    }
+    .Ok
+}
+
+fn execute_ops_on_state(state: &mut scene_doc.SceneState, json_doc: &json.Doc, ops_node: i32,
+    referenced_ids: &mut []string, created_ids: &mut []string,
+    touches: &mut []scene_doc.FieldTouch) -> Result<string, OpError> {
+    if ops_node < 0 || json_doc.kind(ops_node) != .Array || json_doc.count(ops_node) == 0 {
+        return .Err(err_simple("invalid_argument", "scene.batch requires a non-empty operations array"))
+    }
+    mut temp_map: []TempIdBinding = []
+    mut w := json.Writer::new()
+    w.array()
+
+    for op in json_doc.children(ops_node) {
+        if json_doc.kind(op) != .Object {
+            return .Err(err_simple("invalid_argument", "each batch operation must be an object"))
+        }
+        kind := json_doc.get_str(op, "op").unwrap_or_default()
+        if kind == "create" {
+            temp_id := json_doc.get_str(op, "tempId").unwrap_or_default()
+            preferred_id := json_doc.get_str(op, "id")
+            mut parent_e: Option<ecs.Entity> = .None
+            pnode := json_doc.field(op, "parent")
+            if pnode >= 0 && json_doc.kind(pnode) != .Null {
+                raw_p := json_doc.as_str(pnode).unwrap_or_default()
+                resolved_p := resolve_ref(&temp_map, raw_p.clone())
+                if !is_temp_ref(&temp_map, raw_p) {
+                    add_unique_str(&mut referenced_ids, resolved_p.clone())
+                }
+                match state.find_entity(resolved_p.clone()) {
+                    .Some(pe) => { parent_e = .Some(pe) },
+                    .None => { return .Err(err_simple("not_found", "parent node '" + resolved_p + "' not found")) },
+                }
+            }
+            pos := if json_doc.field(op, "position") >= 0 {
+                parse_vec3(json_doc, json_doc.field(op, "position"), "position")?
+            } else {
+                core.vec3(0.0, 0.0, 0.0)
+            }
+            e := match parent_e {
+                .Some(pe) => state.graph.create_child(pe, pos),
+                .None => state.graph.create_root(pos),
+            }
+            nid := state.bind_node(e, preferred_id)
+            if temp_id.len > 0 {
+                temp_map.push(TempIdBinding { temp_id: temp_id, real_id: nid.clone() })
+            }
+            created_ids.push(nid.clone())
+            add_touch(&mut touches, nid.clone(), "exists")
+
+            match json_doc.get_str(op, "name") {
+                .Some(nm) => { _ := state.graph.set_name(e, nm) },
+                .None => {},
+            }
+            match json_doc.get_str(op, "shape") {
+                .Some(sh) => {
+                    match parse_shape(sh)? {
+                        .Some(s) => { _ := state.graph.set_shape(e, s) },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if json_doc.field(op, "rotation") >= 0 {
+                rot := parse_vec3(json_doc, json_doc.field(op, "rotation"), "rotation")?
+                state.graph.set_angles(e, rot.x, rot.y, rot.z)
+            }
+            if json_doc.field(op, "scale") >= 0 {
+                sc := parse_vec3(json_doc, json_doc.field(op, "scale"), "scale")?
+                if sc.x <= 0.0 || sc.y <= 0.0 || sc.z <= 0.0 {
+                    return .Err(err_simple("invalid_argument", "scale components must be positive"))
+                }
+                state.graph.set_scale(e, sc)
+            }
+            match json_doc.get_bool(op, "visible") {
+                .Some(v) => state.graph.set_visible(e, v),
+                .None => {},
+            }
+            match json_doc.get_bool(op, "sightlineOccluder") {
+                .Some(v) => state.graph.set_sightline_occluder(e, v),
+                .None => {},
+            }
+            apply_material_patch(&mut state.graph, e, json_doc, json_doc.field(op, "material"), nid.clone(), &mut touches, false)?
+            rnode := json_doc.field(op, "role")
+            if rnode >= 0 && json_doc.kind(rnode) != .Null {
+                role := json_doc.as_str(rnode).unwrap_or_default()
+                if !state.graph.set_role(e, .Some(role.clone())) {
+                    return .Err(err_simple("invalid_argument", "invalid role '" + role + "'"))
+                }
+            }
+            apply_collider_patch(&mut state.graph, e, json_doc, json_doc.field(op, "collider"))?
+            apply_camera_patch(&mut state, e, json_doc, json_doc.field(op, "camera"))?
+
+            w.object()
+            w.key("op"); w.string("create")
+            w.key("id"); w.string(nid)
+            w.end()
+        } else if kind == "patch" {
+            raw_id := json_doc.get_str(op, "id").unwrap_or_default()
+            if raw_id.len == 0 {
+                return .Err(err_simple("invalid_argument", "patch requires id"))
+            }
+            nid := resolve_ref(&temp_map, raw_id.clone())
+            if !is_temp_ref(&temp_map, raw_id) {
+                add_unique_str(&mut referenced_ids, nid.clone())
+            }
+            mut e := match state.find_entity(nid.clone()) {
+                .Some(ent) => ent,
+                .None => { return .Err(err_simple("not_found", "node '" + nid + "' not found")) },
+            }
+
+            // Handle parent change first (recreates subtree entity handle while keeping node ID).
+            pnode := json_doc.field(op, "parent")
+            if pnode >= 0 {
+                new_parent: Option<string> = if json_doc.kind(pnode) == .Null {
+                    .None
+                } else {
+                    raw_p := json_doc.as_str(pnode).unwrap_or_default()
+                    rp := resolve_ref(&temp_map, raw_p.clone())
+                    if !is_temp_ref(&temp_map, raw_p) && rp.len > 0 {
+                        add_unique_str(&mut referenced_ids, rp.clone())
+                    }
+                    if rp.len == 0 { .None } else { .Some(rp) }
+                }
+                match state.reparent_node(nid.clone(), new_parent) {
+                    .Ok => {},
+                    .Err(msg) => { return .Err(err_simple("invalid_argument", msg)) },
+                }
+                e = state.find_entity(nid.clone()).unwrap()
+                add_touch(&mut touches, nid.clone(), "parent")
+            }
+
+            match json_doc.get_str(op, "name") {
+                .Some(nm) => {
+                    _ := state.graph.set_name(e, nm)
+                    add_touch(&mut touches, nid.clone(), "name")
+                },
+                .None => {},
+            }
+            match json_doc.get_str(op, "shape") {
+                .Some(sh) => {
+                    match parse_shape(sh)? {
+                        .Some(s) => { _ := state.graph.set_shape(e, s) },
+                        .None => { _ := state.graph.remove_shape(e) },
+                    }
+                    add_touch(&mut touches, nid.clone(), "shape")
+                },
+                .None => {},
+            }
+            if json_doc.field(op, "position") >= 0 {
+                pos := parse_vec3(json_doc, json_doc.field(op, "position"), "position")?
+                state.graph.set_position(e, pos)
+                add_touch(&mut touches, nid.clone(), "position")
+            }
+            if json_doc.field(op, "rotation") >= 0 {
+                rot := parse_vec3(json_doc, json_doc.field(op, "rotation"), "rotation")?
+                state.graph.set_angles(e, rot.x, rot.y, rot.z)
+                add_touch(&mut touches, nid.clone(), "rotation")
+            }
+            if json_doc.field(op, "scale") >= 0 {
+                sc := parse_vec3(json_doc, json_doc.field(op, "scale"), "scale")?
+                if sc.x <= 0.0 || sc.y <= 0.0 || sc.z <= 0.0 {
+                    return .Err(err_simple("invalid_argument", "scale components must be positive"))
+                }
+                state.graph.set_scale(e, sc)
+                add_touch(&mut touches, nid.clone(), "scale")
+            }
+            match json_doc.get_bool(op, "visible") {
+                .Some(v) => {
+                    state.graph.set_visible(e, v)
+                    add_touch(&mut touches, nid.clone(), "visible")
+                },
+                .None => {},
+            }
+            match json_doc.get_bool(op, "sightlineOccluder") {
+                .Some(v) => {
+                    state.graph.set_sightline_occluder(e, v)
+                    add_touch(&mut touches, nid.clone(), "sightline_occluder")
+                },
+                .None => {},
+            }
+            apply_material_patch(&mut state.graph, e, json_doc, json_doc.field(op, "material"), nid.clone(), &mut touches, true)?
+            rnode := json_doc.field(op, "role")
+            if rnode >= 0 {
+                if json_doc.kind(rnode) == .Null {
+                    _ := state.graph.set_role(e, .None)
+                } else {
+                    role := json_doc.as_str(rnode).unwrap_or_default()
+                    if !state.graph.set_role(e, .Some(role.clone())) {
+                        return .Err(err_simple("invalid_argument", "invalid role '" + role + "'"))
+                    }
+                }
+                add_touch(&mut touches, nid.clone(), "role")
+            }
+            cnode := json_doc.field(op, "collider")
+            if cnode >= 0 {
+                apply_collider_patch(&mut state.graph, e, json_doc, cnode)?
+                add_touch(&mut touches, nid.clone(), "collider")
+            }
+            cam_node := json_doc.field(op, "camera")
+            if cam_node >= 0 {
+                apply_camera_patch(&mut state, e, json_doc, cam_node)?
+                add_touch(&mut touches, nid.clone(), "camera")
+                if json_doc.get_bool(cam_node, "active").unwrap_or(false) {
+                    add_touch(&mut touches, "__scene__", "camera")
+                }
+            }
+
+            w.object()
+            w.key("op"); w.string("patch")
+            w.key("id"); w.string(nid)
+            w.end()
+        } else if kind == "delete" {
+            raw_id := json_doc.get_str(op, "id").unwrap_or_default()
+            if raw_id.len == 0 {
+                return .Err(err_simple("invalid_argument", "delete requires id"))
+            }
+            nid := resolve_ref(&temp_map, raw_id.clone())
+            if !is_temp_ref(&temp_map, raw_id) {
+                add_unique_str(&mut referenced_ids, nid.clone())
+            }
+            recursive := json_doc.get_bool(op, "recursive").unwrap_or(false)
+            if recursive {
+                desc := state.descendants_of(nid.clone())
+                if desc.len == 0 {
+                    return .Err(err_simple("not_found", "node '" + nid + "' not found"))
+                }
+                // Record touches top-down so undo restores parents before children.
+                for did in &desc {
+                    add_touch(&mut touches, did.clone(), "exists")
+                }
+                mut di := desc.len - 1
+                while di >= 0 {
+                    did := desc[di].clone()
+                    match state.find_entity(did.clone()) {
+                        .Some(de) => {
+                            match state.camera {
+                                .Some(ce) => {
+                                    if ce.index == de.index && ce.generation == de.generation {
+                                        state.camera = .None
+                                        add_touch(&mut touches, "__scene__", "camera")
+                                    }
+                                },
+                                .None => {},
+                            }
+                            _ := state.graph.destroy(de)
+                        },
+                        .None => {},
+                    }
+                    state.remove_id(did.clone())
+                    di -= 1
+                }
+            } else {
+                e := match state.find_entity(nid.clone()) {
+                    .Some(ent) => ent,
+                    .None => { return .Err(err_simple("not_found", "node '" + nid + "' not found")) },
+                }
+                match state.camera {
+                    .Some(ce) => {
+                        if ce.index == e.index && ce.generation == e.generation {
+                            state.camera = .None
+                            add_touch(&mut touches, "__scene__", "camera")
+                        }
+                    },
+                    .None => {},
+                }
+                _ := state.graph.destroy(e)
+                state.remove_id(nid.clone())
+                add_touch(&mut touches, nid.clone(), "exists")
+            }
+
+            w.object()
+            w.key("op"); w.string("delete")
+            w.key("id"); w.string(nid)
+            w.end()
+        } else if kind == "import_glb" {
+            glb_path := json_doc.get_str(op, "path").unwrap_or_default()
+            if glb_path.len == 0 {
+                return .Err(err_simple("invalid_argument", "import_glb requires path"))
+            }
+            gdoc := gltf.load(glb_path.clone())
+            if !gdoc.ok {
+                return .Err(err_simple("io_error", "failed to load GLB '" + glb_path + "': " + gdoc.error))
+            }
+            asset := match gltf.asset(&gdoc) {
+                .Ok(a) => a,
+                .Err(msg) => { return .Err(err_simple("invalid_argument", msg)) },
+            }
+            mut parent_e := ecs.Entity { index: -1, generation: 0 }
+            pnode := json_doc.field(op, "parent")
+            if pnode >= 0 && json_doc.kind(pnode) != .Null {
+                raw_p := json_doc.as_str(pnode).unwrap_or_default()
+                rp := resolve_ref(&temp_map, raw_p.clone())
+                if !is_temp_ref(&temp_map, raw_p) {
+                    add_unique_str(&mut referenced_ids, rp.clone())
+                }
+                parent_e = match state.find_entity(rp.clone()) {
+                    .Some(pe) => pe,
+                    .None => { return .Err(err_simple("not_found", "parent node '" + rp + "' not found")) },
+                }
+            }
+            pos := if json_doc.field(op, "position") >= 0 {
+                parse_vec3(json_doc, json_doc.field(op, "position"), "position")?
+            } else {
+                core.vec3(0.0, 0.0, 0.0)
+            }
+            scale := f32(json_doc.get_f64(op, "scale").unwrap_or(1.0))
+            if !scale.is_finite() || scale <= 0.0 {
+                return .Err(err_simple("invalid_argument", "import_glb scale must be positive"))
+            }
+            name := json_doc.get_str(op, "name").unwrap_or(scene_doc.glb_stem(glb_path.clone()))
+            temp_id := json_doc.get_str(op, "tempId").unwrap_or_default()
+            base := assets.place_model_with_source(&mut state.graph, &asset, name, parent_e, pos, scale, &[], glb_path)
+            root_id := state.bind_node(base, json_doc.get_str(op, "id"))
+            if temp_id.len > 0 {
+                temp_map.push(TempIdBinding { temp_id: temp_id, real_id: root_id.clone() })
+            }
+            created_ids.push(root_id.clone())
+            add_touch(&mut touches, root_id.clone(), "exists")
+            state.sync_missing_ids()
+            for desc_id in state.descendants_of(root_id.clone()) {
+                if desc_id != root_id {
+                    created_ids.push(desc_id.clone())
+                    add_touch(&mut touches, desc_id, "exists")
+                }
+            }
+
+            w.object()
+            w.key("op"); w.string("import_glb")
+            w.key("id"); w.string(root_id)
+            w.end()
+        } else if kind == "set_sky" {
+            if json_doc.get_bool(op, "clear").unwrap_or(false) {
+                state.sky = .None
+            } else {
+                mut cur := match &state.sky {
+                    .Some(s) => s.clone(),
+                    .None => scene.Lighting {
+                        sun: [0.3, 0.8, 0.5, 1.0],
+                        sun_color: [1.0, 0.96, 0.90, 1.0],
+                        diffuse_fill: 0.45,
+                        zenith: [0.12, 0.22, 0.45, 1.0],
+                        horizon: [0.55, 0.65, 0.78, 1.0],
+                    },
+                }
+                if json_doc.field(op, "sun") >= 0 {
+                    cur.sun = parse_four(json_doc, json_doc.field(op, "sun"), "sun")?
+                }
+                if json_doc.field(op, "sunColor") >= 0 {
+                    cur.sun_color = parse_four(json_doc, json_doc.field(op, "sunColor"), "sunColor")?
+                }
+                match json_doc.get_f64(op, "diffuseFill") {
+                    .Some(df) => {
+                        v := f32(df)
+                        if !v.is_finite() || v < 0.0 {
+                            return .Err(err_simple("invalid_argument", "diffuseFill must be non-negative finite"))
+                        }
+                        cur.diffuse_fill = v
+                    },
+                    .None => {},
+                }
+                if json_doc.field(op, "zenith") >= 0 {
+                    cur.zenith = parse_four(json_doc, json_doc.field(op, "zenith"), "zenith")?
+                }
+                if json_doc.field(op, "horizon") >= 0 {
+                    cur.horizon = parse_four(json_doc, json_doc.field(op, "horizon"), "horizon")?
+                }
+                state.sky = .Some(move cur)
+            }
+            add_touch(&mut touches, "__scene__", "sky")
+
+            w.object()
+            w.key("op"); w.string("set_sky")
+            w.end()
+        } else {
+            return .Err(err_simple("invalid_argument", "unknown scene.batch op '" + kind + "'"))
+        }
+    }
+
+    w.end()
+    res_json := match w.finish() { .Ok(s) => s, .Err(_) => "[]" }
+    .Ok(res_json)
+}
+
+fn touches_overlap(a_target: string, a_field: string, b_target: string, b_field: string) -> bool {
+    if a_target != b_target { return false }
+    a_field == b_field || a_field == "exists" || b_field == "exists"
+}
+
+fn touch_domain(field: string) -> string {
+    if field == "role" { return "roles" }
+    if field == "collider" { return "colliders" }
+    if field == "sky" || field == "material.red" || field == "material.green" ||
+    field == "material.blue" || field == "material.opacity" || field == "material.metallic" ||
+    field == "material.roughness" || field == "material.emission" {
+        return "material"
+    }
+    "geometry"
+}
+
+pub fn batch_lease_scope(doc: &scene_doc.SceneDoc, json_doc: &json.Doc, ops_node: i32,
+    targets: &mut []leases.MutationTarget, domains: &mut []string) {
+    if ops_node < 0 || json_doc.kind(ops_node) != .Array { return }
+    for op in json_doc.children(ops_node) {
+        kind := json_doc.get_str(op, "op").unwrap_or_default()
+        if kind == "create" || kind == "import_glb" {
+            add_unique_str(&mut domains, "geometry")
+            if json_doc.field(op, "material") >= 0 || kind == "import_glb" { add_unique_str(&mut domains, "material") }
+            if json_doc.field(op, "role") >= 0 { add_unique_str(&mut domains, "roles") }
+            if json_doc.field(op, "collider") >= 0 { add_unique_str(&mut domains, "colliders") }
+            match json_doc.get_str(op, "parent") {
+                .Some(pid) => {
+                    if pid.len > 0 && doc.state.find_entity(pid.clone()).is_some() {
+                        targets.push(leases.MutationTarget {
+                            node_id: pid.clone(),
+                            scope_ids: doc.state.ancestors_of(pid),
+                        })
+                    }
+                },
+                .None => {},
+            }
+        } else if kind == "patch" {
+            nid := json_doc.get_str(op, "id").unwrap_or_default()
+            if nid.len > 0 && doc.state.find_entity(nid.clone()).is_some() {
+                targets.push(leases.MutationTarget {
+                    node_id: nid.clone(),
+                    scope_ids: doc.state.ancestors_of(nid),
+                })
+            }
+            match json_doc.get_str(op, "parent") {
+                .Some(pid) => {
+                    if pid.len > 0 && doc.state.find_entity(pid.clone()).is_some() {
+                        targets.push(leases.MutationTarget {
+                            node_id: pid.clone(),
+                            scope_ids: doc.state.ancestors_of(pid),
+                        })
+                    }
+                },
+                .None => {},
+            }
+            if json_doc.field(op, "name") >= 0 || json_doc.field(op, "parent") >= 0 ||
+            json_doc.field(op, "shape") >= 0 || json_doc.field(op, "position") >= 0 ||
+            json_doc.field(op, "rotation") >= 0 || json_doc.field(op, "scale") >= 0 ||
+            json_doc.field(op, "visible") >= 0 || json_doc.field(op, "sightlineOccluder") >= 0 ||
+            json_doc.field(op, "camera") >= 0 {
+                add_unique_str(&mut domains, "geometry")
+            }
+            if json_doc.field(op, "material") >= 0 { add_unique_str(&mut domains, "material") }
+            if json_doc.field(op, "role") >= 0 { add_unique_str(&mut domains, "roles") }
+            if json_doc.field(op, "collider") >= 0 { add_unique_str(&mut domains, "colliders") }
+        } else if kind == "delete" {
+            nid := json_doc.get_str(op, "id").unwrap_or_default()
+            if nid.len > 0 && doc.state.find_entity(nid.clone()).is_some() {
+                for did in doc.state.descendants_of(nid) {
+                    targets.push(leases.MutationTarget {
+                        node_id: did.clone(),
+                        scope_ids: doc.state.ancestors_of(did),
+                    })
+                }
+            }
+            add_unique_str(&mut domains, "geometry")
+        } else if kind == "set_sky" {
+            targets.push(leases.MutationTarget {
+                node_id: "__scene__",
+                scope_ids: ["__scene__"],
+            })
+            add_unique_str(&mut domains, "material")
+        }
+    }
+}
+
+pub fn touches_lease_scope(doc: &scene_doc.SceneDoc, touches: &[]scene_doc.FieldTouch,
+    targets: &mut []leases.MutationTarget, domains: &mut []string) {
+    for t in touches {
+        add_unique_str(&mut domains, touch_domain(t.field.clone()))
+        if t.target == "__scene__" {
+            targets.push(leases.MutationTarget { node_id: "__scene__", scope_ids: ["__scene__"] })
+        } else if doc.state.find_entity(t.target.clone()).is_some() {
+            targets.push(leases.MutationTarget {
+                node_id: t.target.clone(),
+                scope_ids: doc.state.ancestors_of(t.target.clone()),
+            })
+        } else {
+            targets.push(leases.MutationTarget {
+                node_id: t.target.clone(),
+                scope_ids: [t.target.clone()],
+            })
+        }
+    }
+}
+
+pub fn snapshot_restore_lease_scope(doc: &scene_doc.SceneDoc, targets: &mut []leases.MutationTarget, domains: &mut []string) {
+    targets.push(leases.MutationTarget { node_id: "__scene__", scope_ids: ["__scene__"] })
+    for e in &doc.state.id_entries {
+        if doc.state.graph.is_alive(e.entity) {
+            targets.push(leases.MutationTarget {
+                node_id: e.id.clone(),
+                scope_ids: doc.state.ancestors_of(e.id.clone()),
+            })
+        }
+    }
+    add_unique_str(&mut domains, "geometry")
+    add_unique_str(&mut domains, "material")
+    add_unique_str(&mut domains, "roles")
+    add_unique_str(&mut domains, "colliders")
+}
+
+pub fn apply_batch(doc: &mut scene_doc.SceneDoc, actor: string, if_revision: Option<i64>,
+    json_doc: &json.Doc, ops_node: i32) -> Result<BatchOutcome, OpError> {
+    mut merged_from: Option<i64> = .None
+    match if_revision {
+        .Some(base_rev) => {
+            if base_rev < 0 {
+                return .Err(err_simple("invalid_argument", "ifRevision must be >= 0"))
+            }
+            if base_rev > doc.revision {
+                return .Err(OpError {
+                    code: "conflict",
+                    message: "ifRevision " + base_rev.str() + " exceeds current revision " + doc.revision.str(),
+                    details_json: conflict_details_json(base_rev, doc.revision, &[]),
+                })
+            }
+            if base_rev < doc.revision {
+                base_state := match doc.state_at_revision(base_rev) {
+                    .Some(s) => s.clone(),
+                    .None => {
+                        return .Err(OpError {
+                            code: "conflict",
+                            message: "base revision " + base_rev.str() + " is outside merge history",
+                            details_json: conflict_details_json(base_rev, doc.revision, &[]),
+                        })
+                    },
+                }
+                mut base_draft := move base_state
+                mut refs: []string = []
+                mut dummy_created: []string = []
+                mut theirs: []scene_doc.FieldTouch = []
+                _ := execute_ops_on_state(&mut base_draft, json_doc, ops_node, &mut refs, &mut dummy_created, &mut theirs)?
+
+                mut conflicts: []scene_doc.ConflictItem = []
+                for c in &doc.commits {
+                    if c.revision <= base_rev || c.revision > doc.revision { continue }
+                    for ot in &c.touches {
+                        for tt in &theirs {
+                            if touches_overlap(ot.target.clone(), ot.field.clone(), tt.target.clone(), tt.field.clone()) {
+                                conflicts.push(scene_doc.ConflictItem {
+                                    target: tt.target.clone(),
+                                    field: tt.field.clone(),
+                                    committed_by: c.actor.clone(),
+                                    committed_at_revision: c.revision,
+                                })
+                            }
+                        }
+                        if ot.field == "exists" {
+                            for rid in &refs {
+                                if rid == ot.target && doc.state.find_entity(rid.clone()).is_none() {
+                                    conflicts.push(scene_doc.ConflictItem {
+                                        target: rid.clone(),
+                                        field: "exists",
+                                        committed_by: c.actor.clone(),
+                                        committed_at_revision: c.revision,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                if conflicts.len > 0 {
+                    return .Err(OpError {
+                        code: "conflict",
+                        message: "batch conflicts with concurrent edits since revision " + base_rev.str(),
+                        details_json: conflict_details_json(base_rev, doc.revision, &conflicts),
+                    })
+                }
+                merged_from = .Some(base_rev)
+            }
+        },
+        .None => {},
+    }
+
+    before := doc.state.clone()
+    mut draft := doc.state.clone()
+    mut refs: []string = []
+    mut created_ids: []string = []
+    mut touches: []scene_doc.FieldTouch = []
+    res_json := execute_ops_on_state(&mut draft, json_doc, ops_node, &mut refs, &mut created_ids, &mut touches)?
+    draft.graph.propagate()
+
+    new_rev := doc.record_commit(actor.clone(), "batch", 0, touches.clone(), move before, move draft)
+    doc.clear_actor_redo(actor)
+    .Ok(BatchOutcome {
+        revision: new_rev,
+        merged_from_revision: merged_from,
+        created_ids: move created_ids,
+        touches: move touches,
+        results_json: res_json,
+    })
+}
+
+pub fn undo(doc: &mut scene_doc.SceneDoc, actor: string, force: bool) -> Result<UndoRedoOutcome, OpError> {
+    idx := match doc.find_undo_candidate(actor.clone()) {
+        .Some(i) => i,
+        .None => { return .Err(err_simple("nothing_to_undo", "no undoable commits for actor '" + actor + "'")) },
+    }
+    target_rev := doc.commits[idx].revision
+    touches := doc.commits[idx].touches.clone()
+    before_state := doc.commits[idx].before.clone()
+
+    if !force {
+        mut conflicts: []scene_doc.ConflictItem = []
+        for c in &doc.commits {
+            if c.revision <= target_rev || c.actor == actor { continue }
+            for lt in &c.touches {
+                for ut in &touches {
+                    if touches_overlap(lt.target.clone(), lt.field.clone(), ut.target.clone(), ut.field.clone()) {
+                        conflicts.push(scene_doc.ConflictItem {
+                            target: ut.target.clone(),
+                            field: ut.field.clone(),
+                            committed_by: c.actor.clone(),
+                            committed_at_revision: c.revision,
+                        })
+                    }
+                }
+            }
+        }
+        if conflicts.len > 0 {
+            return .Err(OpError {
+                code: "conflict",
+                message: "cannot undo revision " + target_rev.str() + " due to later overlapping edits by another actor (pass force:true to override)",
+                details_json: conflict_details_json(target_rev, doc.revision, &conflicts),
+            })
+        }
+    }
+
+    prev := doc.state.clone()
+    mut draft := doc.state.clone()
+    for t in &touches {
+        match draft.copy_field(&before_state, t.target.clone(), t.field.clone()) {
+            .Ok => {},
+            .Err(msg) => { return .Err(err_simple("conflict", msg)) },
+        }
+    }
+    draft.graph.propagate()
+
+    doc.commits[idx].undone = true
+    doc.push_redo(actor.clone(), target_rev)
+    new_rev := doc.record_commit(actor, "undo", target_rev, touches.clone(), move prev, move draft)
+    .Ok(UndoRedoOutcome {
+        revision: new_rev,
+        target_revision: target_rev,
+        touches: move touches,
+    })
+}
+
+pub fn redo(doc: &mut scene_doc.SceneDoc, actor: string, force: bool) -> Result<UndoRedoOutcome, OpError> {
+    target_rev := match doc.pop_redo(actor.clone()) {
+        .Some(r) => r,
+        .None => { return .Err(err_simple("nothing_to_redo", "no redoable commits for actor '" + actor + "'")) },
+    }
+    idx := match doc.find_commit_index(target_rev) {
+        .Some(i) => i,
+        .None => { return .Err(err_simple("not_found", "commit revision " + target_rev.str() + " no longer in history")) },
+    }
+    touches := doc.commits[idx].touches.clone()
+    after_state := doc.commits[idx].after.clone()
+
+    mut undo_rev := target_rev
+    for c in &doc.commits {
+        if c.kind == "undo" && c.target_revision == target_rev && c.actor == actor {
+            undo_rev = c.revision
+        }
+    }
+
+    if !force {
+        mut conflicts: []scene_doc.ConflictItem = []
+        for c in &doc.commits {
+            if c.revision <= undo_rev || c.actor == actor { continue }
+            for lt in &c.touches {
+                for rt in &touches {
+                    if touches_overlap(lt.target.clone(), lt.field.clone(), rt.target.clone(), rt.field.clone()) {
+                        conflicts.push(scene_doc.ConflictItem {
+                            target: rt.target.clone(),
+                            field: rt.field.clone(),
+                            committed_by: c.actor.clone(),
+                            committed_at_revision: c.revision,
+                        })
+                    }
+                }
+            }
+        }
+        if conflicts.len > 0 {
+            doc.push_redo(actor, target_rev)
+            return .Err(OpError {
+                code: "conflict",
+                message: "cannot redo revision " + target_rev.str() + " due to later overlapping edits by another actor (pass force:true to override)",
+                details_json: conflict_details_json(target_rev, doc.revision, &conflicts),
+            })
+        }
+    }
+
+    prev := doc.state.clone()
+    mut draft := doc.state.clone()
+    for t in &touches {
+        match draft.copy_field(&after_state, t.target.clone(), t.field.clone()) {
+            .Ok => {},
+            .Err(msg) => {
+                doc.push_redo(actor, target_rev)
+                return .Err(err_simple("conflict", msg))
+            },
+        }
+    }
+    draft.graph.propagate()
+
+    doc.commits[idx].undone = false
+    new_rev := doc.record_commit(actor, "redo", target_rev, touches.clone(), move prev, move draft)
+    .Ok(UndoRedoOutcome {
+        revision: new_rev,
+        target_revision: target_rev,
+        touches: move touches,
+    })
+}
+
+pub fn restore_snapshot(doc: &mut scene_doc.SceneDoc, actor: string, name: string) -> Result<i64, OpError> {
+    snap_state := match doc.find_snapshot(name.clone()) {
+        .Some(s) => s.state.clone(),
+        .None => { return .Err(err_simple("not_found", "snapshot '" + name + "' not found")) },
+    }
+    prev := doc.state.clone()
+    mut touches: []scene_doc.FieldTouch = []
+    add_touch(&mut touches, "__scene__", "sky")
+    add_touch(&mut touches, "__scene__", "camera")
+    for e in &prev.id_entries {
+        add_touch(&mut touches, e.id.clone(), "exists")
+    }
+    for e in &snap_state.id_entries {
+        add_touch(&mut touches, e.id.clone(), "exists")
+    }
+    mut draft := move snap_state
+    draft.graph.propagate()
+    new_rev := doc.record_commit(actor.clone(), "snapshot_restore", 0, move touches, move prev, move draft)
+    doc.clear_actor_redo(actor)
+    .Ok(new_rev)
+}
+
+pub fn import_scene_json(doc: &mut scene_doc.SceneDoc, actor: string, if_revision: Option<i64>, source_json: string) -> Result<i64, OpError> {
+    match if_revision {
+        .Some(expected) => {
+            if expected < 0 {
+                return .Err(err_simple("invalid_argument", "ifRevision must be >= 0"))
+            }
+            if expected != doc.revision {
+                return .Err(OpError {
+                    code: "conflict",
+                    message: "ifRevision " + expected.str() + " does not match current revision " + doc.revision.str(),
+                    details_json: conflict_details_json(expected, doc.revision, &[]),
+                })
+            }
+        },
+        .None => {},
+    }
+    decoded := match scene_codec.decode(source_json) {
+        .Ok(d) => move d,
+        .Err(msg) => { return .Err(err_simple("invalid_argument", "invalid scene JSON: " + msg)) },
+    }
+    prev := doc.state.clone()
+    mut next_state := scene_doc.SceneState::from_document(move decoded)
+    next_state.graph.propagate()
+
+    mut touches: []scene_doc.FieldTouch = []
+    add_touch(&mut touches, "__scene__", "sky")
+    add_touch(&mut touches, "__scene__", "camera")
+    for e in &prev.id_entries {
+        add_touch(&mut touches, e.id.clone(), "exists")
+    }
+    for e in &next_state.id_entries {
+        add_touch(&mut touches, e.id.clone(), "exists")
+    }
+
+    new_rev := doc.record_commit(actor.clone(), "import_json", 0, move touches, move prev, move next_state)
+    doc.clear_actor_redo(actor)
+    .Ok(new_rev)
+}

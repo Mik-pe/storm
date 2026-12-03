@@ -1,0 +1,640 @@
+// Headless 60 Hz physics sandbox manager for agent-driven playtesting.
+
+import std.math as _
+import storm.ecs as ecs
+import storm.math as core
+import storm.math.quat as quat
+import storm.physics as physics
+import storm.physics.world as phys_world
+import storm.scene as scene
+import storm.scene.collision as collision
+
+const FIXED_DT: f32 = 1.0 / 60.0
+const CONTACT_PROBE_PAD: f32 = 0.02
+const CUBE_HALF_EXTENT: f32 = 0.6
+
+pub struct ActorSpec {
+    name: string,
+    shape: scene.Collider,
+    position: core.Vec3,
+    mass: f32,
+    color: Option<core.Color>,
+}
+
+pub struct ActorInput {
+    name: string,
+    move_dir: Option<core.Vec3>,
+    impulse: Option<core.Vec3>,
+    jump_speed: Option<f32>,
+}
+
+pub enum AssertionKind {
+    ActorNear(string, core.Vec3, f32),
+    ActorAboveY(string, f32),
+    ActorBelowY(string, f32),
+    TouchedRole(string, string),
+    NeverTouchedRole(string, string),
+    ActorResting(string),
+    ActorCount(i32),
+}
+
+pub struct AssertionResult {
+    passed: bool,
+    message: string,
+}
+
+pub struct ActorSnapshot {
+    name: string,
+    position: core.Vec3,
+    velocity: core.Vec3,
+    sleeping: bool,
+    touched_roles: []string,
+}
+
+pub struct TraceSample {
+    step: i32,
+    time: f32,
+    actors: []ActorSnapshot,
+}
+
+pub struct StepResult {
+    steps: i32,
+    sim_time: f32,
+    contacts: i32,
+    actors: []ActorSnapshot,
+    trace: []TraceSample,
+}
+
+pub struct SandboxInfo {
+    name: string,
+    doc_id: string,
+    base_revision: i64,
+    sim_time: f32,
+    step_count: i64,
+    actor_count: i32,
+}
+
+struct ActorState {
+    spec: ActorSpec,
+    body_id: phys_world.BodyId,
+    node: ecs.Entity,
+    touched_roles: []string,
+}
+
+struct StaticRole {
+    body_id: phys_world.BodyId,
+    role: string,
+}
+
+struct Sandbox {
+    name: string,
+    doc_id: string,
+    base_revision: i64,
+    sky: Option<scene.Lighting>,
+    gravity: core.Vec3,
+    initial_actors: []ActorSpec,
+    graph: scene.Graph,
+    phys: phys_world.World,
+    actors: []ActorState,
+    static_roles: []StaticRole,
+    sim_time: f32,
+    step_count: i64,
+}
+
+pub opaque struct SandboxManager {
+    sandboxes: []Sandbox,
+}
+
+fn finite_vec3(v: core.Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn zero_vec3() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+
+fn validate_actors(actors: &[]ActorSpec) -> Result<(), string> {
+    mut seen: []string = []
+    for actor in actors {
+        if actor.name.len == 0 { return .Err("actor name cannot be empty") }
+        for prev in &seen {
+            if prev == actor.name { return .Err("duplicate actor name '" + actor.name + "'") }
+        }
+        seen.push(actor.name.clone())
+        if !scene.valid_collider(actor.shape) {
+            return .Err("actor '" + actor.name + "' has invalid collider")
+        }
+        if !finite_vec3(actor.position) {
+            return .Err("actor '" + actor.name + "' has non-finite position")
+        }
+        if !actor.mass.is_finite() || actor.mass <= 0.0 {
+            return .Err("actor '" + actor.name + "' mass must be finite and positive")
+        }
+    }
+    .Ok
+}
+
+fn build_sandbox(
+    move name: string,
+    move doc_id: string,
+    base_revision: i64,
+    source_graph: &scene.Graph,
+    move sky: Option<scene.Lighting>,
+    gravity: core.Vec3,
+    actor_specs: &[]ActorSpec,
+) -> Result<Sandbox, string> {
+    mut graph := source_graph.clone()
+    graph.propagate()
+
+    mut phys := phys_world.World::new(gravity)
+    mut static_roles: []StaticRole = []
+
+    for entity in graph.nodes() {
+        col := match graph.collider(entity) {
+            .Some(c) => c,
+            .None => { continue },
+        }
+        wt := match graph.world_transform(entity) {
+            .Some(w) => w,
+            .None => { continue },
+        }
+        sb := collision.static_body(col, &wt.matrix)?
+        bid := phys.spawn_rigid(sb.body, sb.orientation)
+        if !phys.contains(bid) {
+            return .Err("failed to spawn static collider for '" + graph.name(entity) + "'")
+        }
+        match graph.role(entity) {
+            .Some(r) => { static_roles.push(StaticRole { body_id: bid, role: r }) },
+            .None => {},
+        }
+    }
+
+    mut actors: []ActorState = []
+    for spec in actor_specs {
+        body := match spec.shape {
+            .Sphere(r) => physics.sphere(spec.position, r, spec.mass),
+            .Box(h) => physics.box_body(spec.position, h, spec.mass),
+        }
+        bid := phys.spawn(move body)
+        if !phys.contains(bid) {
+            return .Err("failed to spawn actor '" + spec.name + "'")
+        }
+        node := graph.create_root(spec.position)
+        _ := graph.set_name(node, "__sandbox_actor_" + spec.name.clone())
+        match spec.shape {
+            .Sphere(r) => {
+                _ := graph.set_shape(node, .Sphere)
+                graph.set_scale(node, core.vec3(r, r, r))
+            },
+            .Box(h) => {
+                _ := graph.set_shape(node, .Cube)
+                graph.set_scale(node, core.vec3(h.x / CUBE_HALF_EXTENT, h.y / CUBE_HALF_EXTENT, h.z / CUBE_HALF_EXTENT))
+            },
+        }
+        _ := graph.set_collider(node, .Some(spec.shape))
+        c := spec.color.unwrap_or(core.rgba(0.2, 0.72, 0.96, 1.0))
+        _ := graph.set_material(node, scene.material(c.r, c.g, c.b, c.a, 0.1, 0.45))
+        actors.push(ActorState {
+            spec: spec.clone(),
+            body_id: bid,
+            node: node,
+            touched_roles: [],
+        })
+    }
+    graph.propagate()
+
+    .Ok(Sandbox {
+        name: name,
+        doc_id: doc_id,
+        base_revision: base_revision,
+        sky: sky,
+        gravity: gravity,
+        initial_actors: actor_specs.clone(),
+        graph: move graph,
+        phys: move phys,
+        actors: move actors,
+        static_roles: move static_roles,
+        sim_time: 0.0,
+        step_count: 0,
+    })
+}
+
+fn sandbox_info(sb: &Sandbox) -> SandboxInfo {
+    SandboxInfo {
+        name: sb.name.clone(),
+        doc_id: sb.doc_id.clone(),
+        base_revision: sb.base_revision,
+        sim_time: sb.sim_time,
+        step_count: sb.step_count,
+        actor_count: sb.actors.len,
+    }
+}
+
+fn actor_snapshot(sb: &Sandbox, actor: &ActorState) -> ActorSnapshot {
+    body := sb.phys.body(actor.body_id).unwrap_or(physics.static_sphere(actor.spec.position, 0.1))
+    ActorSnapshot {
+        name: actor.spec.name.clone(),
+        position: body.position,
+        velocity: body.velocity,
+        sleeping: sb.phys.sleeping(actor.body_id),
+        touched_roles: actor.touched_roles.clone(),
+    }
+}
+
+fn all_snapshots(sb: &Sandbox) -> []ActorSnapshot {
+    mut out: []ActorSnapshot = []
+    for actor in &sb.actors {
+        out.push(actor_snapshot(sb, actor))
+    }
+    out
+}
+
+fn find_actor_index(sb: &Sandbox, name: string) -> Option<i32> {
+    for i in 0..sb.actors.len {
+        if sb.actors[i].spec.name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn record_touched_role(touched: &mut []string, move role: string) {
+    for i in 0..touched.len {
+        if touched[i] == role { return }
+    }
+    touched.push(move role)
+}
+
+fn lookup_static_role(roles: &[]StaticRole, bid: phys_world.BodyId) -> Option<string> {
+    for entry in roles {
+        if entry.body_id.index == bid.index && entry.body_id.generation == bid.generation {
+            return .Some(entry.role.clone())
+        }
+    }
+    .None
+}
+
+fn detect_role_contacts(sb: &mut Sandbox) {
+    mut hits: []phys_world.BodyId = []
+    for i in 0..sb.actors.len {
+        bid := sb.actors[i].body_id
+        body := match sb.phys.body(bid) {
+            .Some(b) => b,
+            .None => { continue },
+        }
+        ori := sb.phys.orientation(bid).unwrap_or(quat.identity())
+        probe := match sb.actors[i].spec.shape {
+            .Sphere(r) => physics.static_sphere(body.position, r + CONTACT_PROBE_PAD),
+            .Box(h) => physics.static_box(body.position, core.vec3(h.x + CONTACT_PROBE_PAD, h.y + CONTACT_PROBE_PAD, h.z + CONTACT_PROBE_PAD)),
+        }
+        sb.phys.overlaps(&probe, ori, &mut hits)
+        for hit_bid in &hits {
+            if hit_bid.index == bid.index && hit_bid.generation == bid.generation { continue }
+            match lookup_static_role(&sb.static_roles, hit_bid) {
+                .Some(role) => { record_touched_role(&mut sb.actors[i].touched_roles, role) },
+                .None => {},
+            }
+        }
+    }
+}
+
+fn sync_graph_actors(sb: &mut Sandbox) {
+    for actor in &sb.actors {
+        match sb.phys.body(actor.body_id) {
+            .Some(b) => { sb.graph.set_position(actor.node, b.position) },
+            .None => {},
+        }
+    }
+    sb.graph.propagate()
+}
+
+impl SandboxManager {
+    pub fn new() -> Self {
+        Self { sandboxes: [] }
+    }
+
+    fn find_index(&self, name: string) -> Option<i32> {
+        for i in 0..self.sandboxes.len {
+            if self.sandboxes[i].name == name { return .Some(i) }
+        }
+        .None
+    }
+
+    pub fn create(
+        &mut self,
+        name: string,
+        doc_id: string,
+        base_revision: i64,
+        source_graph: &scene.Graph,
+        sky: Option<scene.Lighting>,
+        gravity: core.Vec3,
+        actors: &[]ActorSpec,
+    ) -> Result<SandboxInfo, string> {
+        if name.len == 0 { return .Err("sandbox name cannot be empty") }
+        if self.find_index(name.clone()).is_some() {
+            return .Err("sandbox '" + name + "' already exists")
+        }
+        if !finite_vec3(gravity) { return .Err("gravity must be finite") }
+        validate_actors(actors)?
+        sb := build_sandbox(name.clone(), doc_id.clone(), base_revision, source_graph, sky.clone(), gravity, actors)?
+        info := sandbox_info(&sb)
+        self.sandboxes.push(move sb)
+        .Ok(info)
+    }
+
+    pub fn step(
+        &mut self,
+        name: string,
+        steps: i32,
+        inputs: &[]ActorInput,
+        trace_every: i32,
+    ) -> Result<StepResult, string> {
+        idx := match self.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("sandbox '" + name + "' not found") },
+        }
+        if steps < 0 { return .Err("steps must be non-negative") }
+        if trace_every < 0 { return .Err("trace_every must be non-negative") }
+
+        sb := &mut self.sandboxes[idx]
+        for inp in inputs {
+            if find_actor_index(sb, inp.name.clone()).is_none() {
+                return .Err("unknown actor '" + inp.name + "' in sandbox '" + name + "'")
+            }
+        }
+
+        mut total_contacts: i32 = 0
+        mut trace: []TraceSample = []
+
+        for s in 0..steps {
+            for inp in inputs {
+                ai := match find_actor_index(sb, inp.name.clone()) {
+                    .Some(i) => i,
+                    .None => { continue },
+                }
+                bid := sb.actors[ai].body_id
+                if s == 0 {
+                    match inp.impulse {
+                        .Some(imp) => {
+                            if !finite_vec3(imp) { return .Err("impulse for '" + inp.name + "' must be finite") }
+                            _ := sb.phys.impulse(bid, imp)
+                        },
+                        .None => {},
+                    }
+                }
+                match inp.move_dir {
+                    .Some(dir) => {
+                        if !finite_vec3(dir) { return .Err("move_dir for '" + inp.name + "' must be finite") }
+                        cur := sb.phys.body(bid).unwrap().velocity
+                        vy := if dir.y != 0.0 { dir.y } else { cur.y }
+                        _ := sb.phys.set_velocity(bid, core.vec3(dir.x, vy, dir.z))
+                    },
+                    .None => {},
+                }
+                match inp.jump_speed {
+                    .Some(js) => {
+                        if !js.is_finite() { return .Err("jump_speed for '" + inp.name + "' must be finite") }
+                        body := sb.phys.body(bid).unwrap()
+                        if body.grounded && js > 0.0 {
+                            cur := body.velocity
+                            _ := sb.phys.set_velocity(bid, core.vec3(cur.x, js, cur.z))
+                        }
+                    },
+                    .None => {},
+                }
+            }
+
+            stats := sb.phys.step(FIXED_DT)
+            total_contacts = stats.contacts
+            sb.sim_time = sb.sim_time + FIXED_DT
+            sb.step_count = sb.step_count + 1
+            detect_role_contacts(&mut sb)
+
+            if trace_every > 0 && (s + 1) % trace_every == 0 {
+                trace.push(TraceSample {
+                    step: s + 1,
+                    time: sb.sim_time,
+                    actors: all_snapshots(sb),
+                })
+            }
+        }
+
+        sync_graph_actors(&mut sb)
+        .Ok(StepResult {
+            steps: steps,
+            sim_time: sb.sim_time,
+            contacts: total_contacts,
+            actors: all_snapshots(sb),
+            trace: move trace,
+        })
+    }
+
+    pub fn assert_checks(&self, name: string, checks: &[]AssertionKind) -> Result<[]AssertionResult, string> {
+        idx := match self.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("sandbox '" + name + "' not found") },
+        }
+        sb := &self.sandboxes[idx]
+        mut results: []AssertionResult = []
+        for check in checks {
+            res := match check {
+                .ActorNear(actor_name, target, radius) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            pos := sb.phys.body(sb.actors[ai].body_id).unwrap().position
+                            dist := core.length(core.sub(pos, target))
+                            ok := dist <= radius
+                            AssertionResult {
+                                passed: ok,
+                                message: if ok {
+                                    "actor '" + actor_name + "' is within " + radius.str() + " of target"
+                                } else {
+                                    "actor '" + actor_name + "' distance " + dist.str() + " exceeds radius " + radius.str()
+                                },
+                            }
+                        },
+                    }
+                },
+                .ActorAboveY(actor_name, y) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            pos := sb.phys.body(sb.actors[ai].body_id).unwrap().position
+                            ok := pos.y > y
+                            AssertionResult {
+                                passed: ok,
+                                message: if ok {
+                                    "actor '" + actor_name + "' y=" + pos.y.str() + " > " + y.str()
+                                } else {
+                                    "actor '" + actor_name + "' y=" + pos.y.str() + " is not above " + y.str()
+                                },
+                            }
+                        },
+                    }
+                },
+                .ActorBelowY(actor_name, y) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            pos := sb.phys.body(sb.actors[ai].body_id).unwrap().position
+                            ok := pos.y < y
+                            AssertionResult {
+                                passed: ok,
+                                message: if ok {
+                                    "actor '" + actor_name + "' y=" + pos.y.str() + " < " + y.str()
+                                } else {
+                                    "actor '" + actor_name + "' y=" + pos.y.str() + " is not below " + y.str()
+                                },
+                            }
+                        },
+                    }
+                },
+                .TouchedRole(actor_name, role) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            mut found := false
+                            for r in &sb.actors[ai].touched_roles {
+                                if r == role { found = true; break }
+                            }
+                            AssertionResult {
+                                passed: found,
+                                message: if found {
+                                    "actor '" + actor_name + "' touched role '" + role + "'"
+                                } else {
+                                    "actor '" + actor_name + "' never touched role '" + role + "'"
+                                },
+                            }
+                        },
+                    }
+                },
+                .NeverTouchedRole(actor_name, role) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            mut found := false
+                            for r in &sb.actors[ai].touched_roles {
+                                if r == role { found = true; break }
+                            }
+                            AssertionResult {
+                                passed: !found,
+                                message: if !found {
+                                    "actor '" + actor_name + "' never touched role '" + role + "'"
+                                } else {
+                                    "actor '" + actor_name + "' touched forbidden role '" + role + "'"
+                                },
+                            }
+                        },
+                    }
+                },
+                .ActorResting(actor_name) => {
+                    match find_actor_index(sb, actor_name.clone()) {
+                        .None => AssertionResult { passed: false, message: "actor '" + actor_name + "' not found" },
+                        .Some(ai) => {
+                            bid := sb.actors[ai].body_id
+                            body := sb.phys.body(bid).unwrap()
+                            speed := core.length(body.velocity)
+                            ok := sb.phys.sleeping(bid) || (body.grounded && speed < 0.05)
+                            AssertionResult {
+                                passed: ok,
+                                message: if ok {
+                                    "actor '" + actor_name + "' is resting"
+                                } else {
+                                    "actor '" + actor_name + "' is not resting (grounded=" + body.grounded.str() + ", speed=" + speed.str() + ")"
+                                },
+                            }
+                        },
+                    }
+                },
+                .ActorCount(expected) => {
+                    ok := sb.actors.len == expected
+                    AssertionResult {
+                        passed: ok,
+                        message: if ok {
+                            "actor count is " + expected.str()
+                        } else {
+                            "expected " + expected.str() + " actors, found " + sb.actors.len.str()
+                        },
+                    }
+                },
+            }
+            results.push(move res)
+        }
+        .Ok(move results)
+    }
+
+    pub fn inspect(&self, name: string) -> Result<(SandboxInfo, []ActorSnapshot), string> {
+        idx := match self.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("sandbox '" + name + "' not found") },
+        }
+        sb := &self.sandboxes[idx]
+        .Ok((sandbox_info(sb), all_snapshots(sb)))
+    }
+
+    pub fn list(&self) -> []SandboxInfo {
+        mut out: []SandboxInfo = []
+        for sb in &self.sandboxes {
+            out.push(sandbox_info(sb))
+        }
+        out
+    }
+
+    pub fn reset(
+        &mut self,
+        name: string,
+        base_revision: i64,
+        source_graph: &scene.Graph,
+        sky: Option<scene.Lighting>,
+    ) -> Result<SandboxInfo, string> {
+        idx := match self.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("sandbox '" + name + "' not found") },
+        }
+        doc_id := self.sandboxes[idx].doc_id.clone()
+        gravity := self.sandboxes[idx].gravity
+        actors := self.sandboxes[idx].initial_actors.clone()
+        rebuilt := build_sandbox(name.clone(), doc_id, base_revision, source_graph, sky.clone(), gravity, &actors)?
+        info := sandbox_info(&rebuilt)
+        self.sandboxes[idx] = move rebuilt
+        .Ok(info)
+    }
+
+    pub fn destroy(&mut self, name: string) -> Result<(), string> {
+        idx := match self.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => { return .Err("sandbox '" + name + "' not found") },
+        }
+        last := self.sandboxes.len - 1
+        if idx < last {
+            moved := replace(&mut self.sandboxes[last], Sandbox {
+                name: "",
+                doc_id: "",
+                base_revision: 0,
+                sky: .None,
+                gravity: zero_vec3(),
+                initial_actors: [],
+                graph: scene.Graph::new(),
+                phys: phys_world.World::new(zero_vec3()),
+                actors: [],
+                static_roles: [],
+                sim_time: 0.0,
+                step_count: 0,
+            })
+            self.sandboxes[idx] = move moved
+        }
+        _ := self.sandboxes.pop()
+        .Ok
+    }
+
+    pub fn graph_ref(&self, name: string) -> Option < &scene.Graph > from self {
+        match self.find_index(name) {
+            .Some(i) => .Some(&self.sandboxes[i].graph),
+            .None => .None,
+        }
+    }
+
+    pub fn sky_ref(&self, name: string) -> Option<scene.Lighting> {
+        match self.find_index(name) {
+            .Some(i) => self.sandboxes[i].sky.clone(),
+            .None => .None,
+        }
+    }
+}

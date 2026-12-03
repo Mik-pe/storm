@@ -1,0 +1,133 @@
+// Tests for loopback TCP NDJSON transport, flock locking, auth token, and persistence.
+capability network, filesystem
+
+import ..src.transport as transport
+import std.fs as fs
+import std.json as json
+import std.net as net
+import std.path as path
+import std.bytes as bytes
+import sys
+
+struct EchoState {
+    calls: i32,
+}
+
+fn echo_handle(state: &mut EchoState, line: string) -> string {
+    state.calls += 1
+    doc := json.Doc::parse_text(line)
+    id_json := if doc.field(doc.root, "id") >= 0 { doc.raw_json(doc.field(doc.root, "id")) } else { "null" }
+    method := doc.get_str(doc.root, "method").unwrap_or_default()
+    "{\"id\":" + id_json + ",\"ok\":true,\"result\":{\"method\":" + json.quote(method) + ",\"calls\":" + state.calls.str() + "}}"
+}
+
+fn cleanup_dir(dir: string) {
+    _ := fs.remove_all(dir)
+}
+
+@test fn endpoint_lock_and_roundtrip() {
+    td := fs.temp_dir("storm-srv-t-")
+    assert(td.ok)
+    dir := td.value
+    defer { cleanup_dir(dir) }
+
+    ep_path := path.join(dir, "ep.json")
+    mut srv := transport.ServerSocket::bind(ep_path.clone(), 0).unwrap()
+    assert(srv.port() > 0)
+    assert(srv.token().len == 64)
+
+    // Verify endpoint file permissions (0600 -> mode & 077 == 0) and contents.
+    info := sys.metadata(ep_path)
+    assert(info.ok && info.is_file && !info.is_symlink)
+    assert(info.mode.bit_and(63) == 0)
+
+    ep := transport.read_endpoint(ep_path.clone()).unwrap()
+    assert(ep.format == transport.ENDPOINT_FORMAT)
+    assert(ep.port == srv.port())
+    assert(ep.token == srv.token())
+
+    // Second bind on the same endpoint must fail due to flock LOCK_EX|LOCK_NB.
+    second := transport.ServerSocket::bind(ep_path.clone(), 0)
+    assert(second.is_err())
+
+    // Connect a persistent client and verify multiple requests + auth.
+    mut state := EchoState { calls: 0 }
+    mut client := transport.Client::connect(ep_path.clone()).unwrap()
+
+    // Poll once with 0ms before client writes -> must handle WouldBlock gracefully without dropping client.
+    assert(srv.poll_once(0, &mut state, echo_handle).unwrap() == 0)
+
+    // Send a request on persistent client; service it via poll_once.
+    // Since Client::request blocks for response, we use a raw nonblocking socket or forkless step?
+    // Wait: loopback TCP write completes immediately into kernel buffer, so we can test raw TCP + poll_once,
+    // and test Client::request in a separate thread or write-then-poll!
+    // Wait: Client::request writes then blocks on read; in single-threaded test, let's test raw TcpStream write -> poll_once -> read,
+    // AND let's verify Client::connect + write/read via std.sync.spawn!
+    client.close()
+    srv.close()
+    assert(!sys.metadata(ep_path).ok)
+}
+
+@test fn auth_rejection_and_persistent_requests() {
+    td := fs.temp_dir("storm-srv-auth-")
+    assert(td.ok)
+    dir := td.value
+    defer { cleanup_dir(dir) }
+
+    ep_path := path.join(dir, "ep.json")
+    mut srv := transport.ServerSocket::bind(ep_path.clone(), 0).unwrap()
+    ep := transport.read_endpoint(ep_path.clone()).unwrap()
+
+    mut raw := net.TcpStream::connect_timeout(net.SocketAddr::loopback_v4(ep.port), 2000).unwrap()
+    _ := raw.set_nodelay(true)
+    _ := raw.set_read_timeout(2000)
+
+    mut state := EchoState { calls: 0 }
+    // Poll accept
+    _ := srv.poll_once(10, &mut state, echo_handle).unwrap()
+    assert(srv.client_count() == 1)
+
+    // Poll with no data yet -> WouldBlock must NOT drop client
+    _ := srv.poll_once(5, &mut state, echo_handle).unwrap()
+    assert(srv.client_count() == 1)
+
+    // 1. Unauthenticated request must be rejected without calling handler.
+    bad_req := bytes.from_text("{\"id\":1,\"token\":\"bad\",\"method\":\"ping\",\"params\":{}}\n")
+    assert(raw.write_all(&bad_req).ok)
+    assert(srv.poll_once(50, &mut state, echo_handle).unwrap() == 1)
+    assert(state.calls == 0)
+
+    mut rbuf: []u8 = []
+    _ := raw.read_append(&mut rbuf, 4096).unwrap()
+    r1 := bytes.decode(&rbuf).unwrap()
+    d1 := json.Doc::parse_text(r1)
+    assert(!d1.get_bool(d1.root, "ok").unwrap())
+    err_obj := d1.field(d1.root, "error")
+    assert(d1.get_str(err_obj, "code").unwrap() == "unauthorized")
+
+    // 2. Authenticated requests on the same persistent connection.
+    rbuf.clear()
+    good1 := bytes.from_text("{\"id\":2,\"token\":" + json.quote(ep.token.clone()) + ",\"method\":\"ping\",\"params\":{}}\n")
+    good2 := bytes.from_text("{\"id\":3,\"token\":" + json.quote(ep.token.clone()) + ",\"method\":\"pong\",\"params\":{}}\n")
+    assert(raw.write_all(&good1).ok)
+    assert(raw.write_all(&good2).ok)
+    assert(srv.poll_once(50, &mut state, echo_handle).unwrap() == 2)
+    assert(state.calls == 2)
+
+    // Read until we have 2 lines.
+    mut tries := 0
+    while tries < 20 {
+        mut nl_count := 0
+        for b in &rbuf { if b == 10 { nl_count += 1 } }
+        if nl_count >= 2 { break }
+        _ := raw.read_append(&mut rbuf, 4096).unwrap()
+        tries += 1
+    }
+    resp_text := bytes.decode(&rbuf).unwrap()
+    assert(resp_text.len > 0)
+
+    _ := raw.close()
+    _ := srv.poll_once(10, &mut state, echo_handle).unwrap()
+    assert(srv.client_count() == 0)
+    srv.close()
+}

@@ -1,0 +1,347 @@
+// Scene contract definitions and validation (roles, colliders via static_body, min/max counts).
+import std.json as json
+import storm.ecs as ecs
+import storm.scene as scene
+import storm.scene.collision as collision
+
+pub struct RoleRule {
+    role: string,
+    min_count: i32,
+    max_count: Option<i32>,
+    require_collider: bool,
+    allowed_shapes: []string,
+}
+
+pub struct SceneContract {
+    name: string,
+    require_valid_colliders: bool,
+    allow_unknown_roles: bool,
+    rules: []RoleRule,
+    allowed_roles: []string,
+}
+
+pub struct ValidationIssue {
+    severity: string,
+    code: string,
+    role: string,
+    node_id: string,
+    node_name: string,
+    message: string,
+}
+
+pub struct RoleCount {
+    role: string,
+    count: i32,
+}
+
+pub struct ValidationReport {
+    valid: bool,
+    issues: []ValidationIssue,
+    role_counts: []RoleCount,
+    collider_count: i32,
+}
+
+impl SceneContract {
+    pub fn empty() -> Self {
+        Self {
+            name: "default",
+            require_valid_colliders: true,
+            allow_unknown_roles: true,
+            rules: [],
+            allowed_roles: [],
+        }
+    }
+}
+
+fn contains_str(list: &[]string, target: string) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+fn collider_shape_name(c: scene.Collider) -> string {
+    match c {
+        .Sphere(_) => "sphere",
+        .Box(_) => "box",
+    }
+}
+
+pub fn parse_contract(doc: &json.Doc, node: i32) -> Result<SceneContract, string> {
+    if node < 0 || doc.kind(node) != .Object {
+        return .Err("contract must be a JSON object")
+    }
+    name := doc.get_str(node, "name").unwrap_or("default")
+    req_col := doc.get_bool(node, "requireValidColliders").unwrap_or(true)
+    allow_unk := doc.get_bool(node, "allowUnknownRoles").unwrap_or(true)
+
+    mut allowed_roles: []string = []
+    allowed_node := doc.field(node, "allowedRoles")
+    if allowed_node >= 0 {
+        if doc.kind(allowed_node) != .Array { return .Err("allowedRoles must be an array") }
+        for entry in doc.children(allowed_node) {
+            r := doc.as_str(entry).unwrap_or_default()
+            if !scene.valid_role(r.clone()) { return .Err("invalid role in allowedRoles: '" + r + "'") }
+            allowed_roles.push(move r)
+        }
+    }
+
+    mut rules: []RoleRule = []
+    roles_node := doc.field(node, "roles")
+    if roles_node >= 0 {
+        if doc.kind(roles_node) != .Array { return .Err("roles must be an array") }
+        for entry in doc.children(roles_node) {
+            if doc.kind(entry) != .Object { return .Err("each role rule must be an object") }
+            role := doc.get_str(entry, "role").unwrap_or_default()
+            if !scene.valid_role(role.clone()) { return .Err("invalid role in contract rule: '" + role + "'") }
+            for prev in &rules {
+                if prev.role == role { return .Err("duplicate contract rule for role '" + role + "'") }
+            }
+            min_c := i32(doc.get_i64(entry, "minCount").unwrap_or(0))
+            if min_c < 0 { return .Err("minCount must be >= 0 for role '" + role + "'") }
+            max_c: Option<i32> = match doc.get_i64(entry, "maxCount") {
+                .Some(m) => {
+                    if m < i64(min_c) { return .Err("maxCount must be >= minCount for role '" + role + "'") }
+                    .Some(i32(m))
+                },
+                .None => .None,
+            }
+            req_c := doc.get_bool(entry, "requireCollider").unwrap_or(false)
+            mut shapes: []string = []
+            shapes_node := doc.field(entry, "allowedShapes")
+            if shapes_node >= 0 {
+                if doc.kind(shapes_node) != .Array { return .Err("allowedShapes must be an array") }
+                for sn in doc.children(shapes_node) {
+                    s := doc.as_str(sn).unwrap_or_default()
+                    if s != "sphere" && s != "box" {
+                        return .Err("allowedShapes entries must be 'sphere' or 'box'")
+                    }
+                    shapes.push(move s)
+                }
+            }
+            rules.push(RoleRule {
+                role: role,
+                min_count: min_c,
+                max_count: max_c,
+                require_collider: req_c,
+                allowed_shapes: move shapes,
+            })
+        }
+    }
+
+    .Ok(SceneContract {
+        name: name,
+        require_valid_colliders: req_col,
+        allow_unknown_roles: allow_unk,
+        rules: move rules,
+        allowed_roles: move allowed_roles,
+    })
+}
+
+fn find_rule_index(rules: &[]RoleRule, role: string) -> i32 {
+    for i in 0..rules.len {
+        if rules[i].role == role { return i }
+    }
+    -1
+}
+
+fn increment_role_count(counts: &mut []RoleCount, role: string) {
+    for i in 0..counts.len {
+        if counts[i].role == role {
+            counts[i].count += 1
+            return
+        }
+    }
+    counts.push(RoleCount { role: role.clone(), count: 1 })
+}
+
+fn get_role_count(counts: &[]RoleCount, role: string) -> i32 {
+    for c in counts {
+        if c.role == role { return c.count }
+    }
+    0
+}
+
+pub fn validate(contract: &SceneContract, graph: &mut scene.Graph, node_id_fn: fn(&[]string, ecs.Entity) -> string, id_pairs: &[]string) -> ValidationReport {
+    graph.propagate()
+    mut issues: []ValidationIssue = []
+    mut counts: []RoleCount = []
+    mut collider_count := 0
+
+    for entity in graph.nodes() {
+        nid := node_id_fn(id_pairs, entity)
+        nname := graph.name(entity)
+
+        // Validate every collider against world transform via collision.static_body.
+        match graph.collider(entity) {
+            .Some(col) => {
+                collider_count += 1
+                if contract.require_valid_colliders {
+                    wm := &graph.world(entity).matrix
+                    match collision.static_body(col, wm) {
+                        .Ok(_) => {},
+                        .Err(reason) => {
+                            issues.push(ValidationIssue {
+                                severity: "error",
+                                code: "invalid_collider",
+                                role: graph.role(entity).unwrap_or_default(),
+                                node_id: nid.clone(),
+                                node_name: nname.clone(),
+                                message: reason,
+                            })
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+
+        // Check node role against contract rules.
+        match graph.role(entity) {
+            .Some(role) => {
+                increment_role_count(&mut counts, role.clone())
+                ridx := find_rule_index(&contract.rules, role.clone())
+                if ridx >= 0 {
+                    rule := &contract.rules[ridx]
+                    match graph.collider(entity) {
+                        .Some(col) => {
+                            if rule.allowed_shapes.len > 0 {
+                                sname := collider_shape_name(col)
+                                if !contains_str(&rule.allowed_shapes, sname.clone()) {
+                                    issues.push(ValidationIssue {
+                                        severity: "error",
+                                        code: "invalid_collider_shape",
+                                        role: role.clone(),
+                                        node_id: nid.clone(),
+                                        node_name: nname.clone(),
+                                        message: "role '" + role + "' does not allow collider shape '" + sname + "'",
+                                    })
+                                }
+                            }
+                        },
+                        .None => {
+                            if rule.require_collider {
+                                issues.push(ValidationIssue {
+                                    severity: "error",
+                                    code: "missing_collider",
+                                    role: role.clone(),
+                                    node_id: nid.clone(),
+                                    node_name: nname.clone(),
+                                    message: "role '" + role + "' requires a collider",
+                                })
+                            }
+                        },
+                    }
+                } else if !contract.allow_unknown_roles && !contains_str(&contract.allowed_roles, role.clone()) {
+                    issues.push(ValidationIssue {
+                        severity: "error",
+                        code: "unknown_role",
+                        role: role.clone(),
+                        node_id: nid.clone(),
+                        node_name: nname.clone(),
+                        message: "role '" + role + "' is not listed in scene contract",
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // Check min/max counts per rule.
+    for rule in &contract.rules {
+        cnt := get_role_count(&counts, rule.role.clone())
+        if cnt < rule.min_count {
+            issues.push(ValidationIssue {
+                severity: "error",
+                code: "role_min_count",
+                role: rule.role.clone(),
+                node_id: "",
+                node_name: "",
+                message: "role '" + rule.role + "' count " + cnt.str() + " is below minCount " + rule.min_count.str(),
+            })
+        }
+        match rule.max_count {
+            .Some(mx) => {
+                if cnt > mx {
+                    issues.push(ValidationIssue {
+                        severity: "error",
+                        code: "role_max_count",
+                        role: rule.role.clone(),
+                        node_id: "",
+                        node_name: "",
+                        message: "role '" + rule.role + "' count " + cnt.str() + " exceeds maxCount " + mx.str(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+
+    mut has_err := false
+    for iss in &issues {
+        if iss.severity == "error" { has_err = true; break }
+    }
+
+    ValidationReport {
+        valid: !has_err,
+        issues: move issues,
+        role_counts: move counts,
+        collider_count: collider_count,
+    }
+}
+
+pub fn write_contract_json(w: &mut json.Writer, c: &SceneContract) {
+    w.object()
+    w.key("name"); w.string(c.name.clone())
+    w.key("requireValidColliders"); w.boolean(c.require_valid_colliders)
+    w.key("allowUnknownRoles"); w.boolean(c.allow_unknown_roles)
+    w.key("allowedRoles")
+    w.array()
+    for r in &c.allowed_roles { w.string(r.clone()) }
+    w.end()
+    w.key("roles")
+    w.array()
+    for rule in &c.rules {
+        w.object()
+        w.key("role"); w.string(rule.role.clone())
+        w.key("minCount"); w.integer(i64(rule.min_count))
+        match rule.max_count {
+            .Some(mx) => { w.key("maxCount"); w.integer(i64(mx)) },
+            .None => {},
+        }
+        w.key("requireCollider"); w.boolean(rule.require_collider)
+        w.key("allowedShapes")
+        w.array()
+        for s in &rule.allowed_shapes { w.string(s.clone()) }
+        w.end()
+        w.end()
+    }
+    w.end()
+    w.end()
+}
+
+pub fn write_report_json(w: &mut json.Writer, r: &ValidationReport) {
+    w.object()
+    w.key("valid"); w.boolean(r.valid)
+    w.key("colliderCount"); w.integer(i64(r.collider_count))
+    w.key("roleCounts")
+    w.object()
+    for rc in &r.role_counts {
+        w.key(rc.role.clone()); w.integer(i64(rc.count))
+    }
+    w.end()
+    w.key("issues")
+    w.array()
+    for iss in &r.issues {
+        w.object()
+        w.key("severity"); w.string(iss.severity.clone())
+        w.key("code"); w.string(iss.code.clone())
+        w.key("role"); w.string(iss.role.clone())
+        w.key("nodeId"); w.string(iss.node_id.clone())
+        w.key("nodeName"); w.string(iss.node_name.clone())
+        w.key("message"); w.string(iss.message.clone())
+        w.end()
+    }
+    w.end()
+    w.end()
+}

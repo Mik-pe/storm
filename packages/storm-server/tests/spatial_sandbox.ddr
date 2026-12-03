@@ -1,0 +1,557 @@
+// Comprehensive tests for spatial queries, 60 Hz physics sandbox, and
+// backend-agnostic SceneRenderer.
+capability filesystem
+
+import ..src.render as render
+import ..src.sandbox as sandbox
+import ..src.spatial as spatial
+import gfx
+import std.base64 as base64
+import std.fs as fs
+import std.math as _
+import storm.ecs as ecs
+import storm.math as core
+import storm.scene as scene
+import sys
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn contains_entity(list: &[]ecs.Entity, target: ecs.Entity) -> bool {
+    for item in list {
+        if item.index == target.index && item.generation == target.generation { return true }
+    }
+    false
+}
+
+struct TestBackend {
+    width: i32,
+    height: i32,
+    recording: bool,
+    capture_armed: bool,
+    captured: Option<gfx.Readback>,
+    meshes_drawn: i32,
+    shadows_drawn: i32,
+    frames_ended: i64,
+}
+
+fn open_test_backend(_title: string, width: i32, height: i32) -> Result<TestBackend, string> {
+    .Ok(TestBackend {
+        width: width,
+        height: height,
+        recording: false,
+        capture_armed: false,
+        captured: .None,
+        meshes_drawn: 0,
+        shadows_drawn: 0,
+        frames_ended: 0,
+    })
+}
+
+impl gfx.Device for TestBackend {
+    fn features(&self) -> gfx.Features {
+        gfx.Features { shadows: true, environment: false, post_process: true, irradiance: false }
+    }
+    fn device_name(&self) -> string { "test-backend" }
+    fn capture_next(&mut self) -> Result<(), string> {
+        if self.recording { return .Err("cannot arm capture mid-frame") }
+        self.capture_armed = true
+        .Ok
+    }
+    fn read_capture(&mut self) -> Result<gfx.Readback, string> {
+        match &self.captured {
+            .Some(rb) => .Ok(rb.clone()),
+            .None => .Err("no captured frame available"),
+        }
+    }
+    fn upload_texture(&mut self, _pixels: []u8, _width: i32, _height: i32, _encoding: gfx.Encoding, _sampler: &gfx.Sampler) -> Result<gfx.Texture, string> {
+        .Ok(gfx.Texture { id: 1 })
+    }
+    fn free_texture(&mut self, _texture: gfx.Texture) {}
+    fn start_frame(&mut self, _request: &gfx.FrameRequest) -> Result<gfx.FrameStart, string> {
+        if self.recording { return .Err("frame already open") }
+        self.recording = true
+        .Ok(.Ready)
+    }
+    fn shadow_begin(&mut self) -> Result<(), string> { .Ok }
+    fn shadow_mesh(&mut self, _vertices: &[]f32, _model: &[f32; 16]) -> Result<(), string> {
+        self.shadows_drawn += 1
+        .Ok
+    }
+    fn shadow_end(&mut self) -> Result<(), string> { .Ok }
+    fn begin_scene(&mut self, _filtered: bool) -> Result<(), string> { .Ok }
+    fn sky(&mut self, _inv_view_projection: &[f32; 16]) -> Result<(), string> { .Ok }
+    fn draw_mesh(&mut self, _vertices: &[]f32, _draw: &gfx.MeshDraw) -> Result<(), string> {
+        self.meshes_drawn += 1
+        .Ok
+    }
+    fn post_process(&mut self, _settings: &gfx.PostProcess) -> Result<(), string> { .Ok }
+    fn ui_atlas(&mut self, _pixels: []u8, _width: i32, _height: i32) -> Result<(), string> { .Ok }
+    fn ui_draw(&mut self, _vertices: []f32, _screen: [f32; 2]) -> Result<(), string> { .Ok }
+    fn end(&mut self) -> Result<i64, string> {
+        self.recording = false
+        self.frames_ended += 1
+        if self.capture_armed {
+            self.capture_armed = false
+            mut rgba: []u8 = []
+            count := self.width * self.height
+            rgba.reserve(count * 4)
+            for p in 0..count {
+                rgba.push(u8((p + self.meshes_drawn * 17) % 256))
+                rgba.push(u8(120))
+                rgba.push(u8(200))
+                rgba.push(u8(255))
+            }
+            self.captured = .Some(gfx.Readback { width: self.width, height: self.height, rgba: move rgba })
+        }
+        .Ok(self.frames_ended)
+    }
+    fn cancel_frame(&mut self) -> Result<(), string> {
+        self.recording = false
+        self.capture_armed = false
+        .Ok
+    }
+    fn close(move self) {}
+}
+
+impl gfx.FrameSource for TestBackend {
+    fn poll(&mut self) -> gfx.Frame {
+        gfx.Frame {
+            closed: false,
+            width: self.width,
+            height: self.height,
+            scale: 1.0,
+            time: 0.0,
+            resized: false,
+            input: gfx.Input::empty(),
+        }
+    }
+}
+
+impl gfx.Backend for TestBackend {
+    fn save_capture(&mut self, _path: string) -> Result<(), string> { .Ok }
+}
+
+@test fn spatial_node_and_scene_bounds_cover_primitives_colliders_and_groups() {
+    mut g := scene.Graph::new()
+    assert(spatial.scene_bounds(&g).empty)
+
+    group := g.create_root(core.vec3(10.0, 0.0, 0.0))
+    _ := g.set_name(group, "Cluster")
+
+    cube := g.create_child(group, core.vec3(0.0, 0.0, 0.0))
+    _ := g.set_name(cube, "BlockA")
+    _ := g.set_shape(cube, .Cube)
+
+    col_only := g.create_child(group, core.vec3(4.0, 2.0, 0.0))
+    _ := g.set_name(col_only, "TriggerZone")
+    _ := g.set_collider(col_only, .Some(.Box(core.vec3(1.0, 0.5, 2.0))))
+
+    g.propagate()
+
+    cb := spatial.node_bounds(&g, cube)
+    assert(!cb.empty)
+    assert(near(cb.min.x, 9.4, 0.01) && near(cb.max.x, 10.6, 0.01))
+    assert(near(cb.center.x, 10.0, 0.01))
+
+    tb := spatial.node_bounds(&g, col_only)
+    assert(!tb.empty)
+    assert(near(tb.min.x, 13.0, 0.01) && near(tb.max.x, 15.0, 0.01))
+    assert(near(tb.min.y, 1.5, 0.01) && near(tb.max.y, 2.5, 0.01))
+
+    gb := spatial.node_bounds(&g, group)
+    assert(!gb.empty)
+    assert(near(gb.min.x, 9.4, 0.01) && near(gb.max.x, 15.0, 0.01))
+    assert(near(gb.min.y, -0.6, 0.01) && near(gb.max.y, 2.5, 0.01))
+
+    sb := spatial.scene_bounds(&g)
+    assert(!sb.empty)
+    assert(near(sb.min.x, gb.min.x, 0.01) && near(sb.max.x, gb.max.x, 0.01))
+}
+
+@test fn spatial_query_nodes_filters_all_criteria() {
+    mut g := scene.Graph::new()
+    parent := g.create_root(core.vec3(0.0, 0.0, 0.0))
+    _ := g.set_name(parent, "Arena")
+
+    floor := g.create_child(parent, core.vec3(0.0, -0.5, 0.0))
+    _ := g.set_name(floor, "FloorSlab")
+    _ := g.set_shape(floor, .Cube)
+    _ := g.set_role(floor, .Some("floor"))
+    _ := g.set_collider(floor, .Some(.Box(core.vec3(5.0, 0.5, 5.0))))
+
+    orb := g.create_child(parent, core.vec3(3.0, 1.0, 0.0))
+    _ := g.set_name(orb, "GoalOrb")
+    _ := g.set_shape(orb, .Sphere)
+    _ := g.set_role(orb, .Some("goal"))
+    _ := g.set_collider(orb, .Some(.Sphere(0.5)))
+
+    deco := g.create_root(core.vec3(-8.0, 1.0, 0.0))
+    _ := g.set_name(deco, "DecoCube")
+    _ := g.set_shape(deco, .Cube)
+
+    g.propagate()
+
+    mut q1 := spatial.NodeQuery::empty()
+    q1.name_contains = .Some("orb")
+    r1 := spatial.query_nodes(&g, &q1)
+    assert(r1.len == 1 && contains_entity(&r1, orb))
+
+    mut q2 := spatial.NodeQuery::empty()
+    q2.role = .Some("floor")
+    q2.has_collider = .Some(true)
+    r2 := spatial.query_nodes(&g, &q2)
+    assert(r2.len == 1 && contains_entity(&r2, floor))
+
+    mut q3 := spatial.NodeQuery::empty()
+    q3.shape = .Some("cube")
+    q3.parent = .Some(parent)
+    r3 := spatial.query_nodes(&g, &q3)
+    assert(r3.len == 1 && contains_entity(&r3, floor))
+
+    mut q4 := spatial.NodeQuery::empty()
+    q4.near_point = .Some(core.vec3(3.2, 1.0, 0.0))
+    q4.near_radius = 1.0
+    r4 := spatial.query_nodes(&g, &q4)
+    assert(contains_entity(&r4, orb) && !contains_entity(&r4, deco))
+
+    mut q5 := spatial.NodeQuery::empty()
+    q5.box_min = .Some(core.vec3(-10.0, 0.0, -2.0))
+    q5.box_max = .Some(core.vec3(-6.0, 3.0, 2.0))
+    r5 := spatial.query_nodes(&g, &q5)
+    assert(r5.len == 1 && contains_entity(&r5, deco))
+
+    mut q6 := spatial.NodeQuery::empty()
+    q6.limit = 2
+    r6 := spatial.query_nodes(&g, &q6)
+    assert(r6.len == 2)
+}
+
+@test fn spatial_raycast_sightline_and_overlaps() {
+    mut g := scene.Graph::new()
+
+    wall := g.create_root(core.vec3(0.0, 1.0, 0.0))
+    _ := g.set_name(wall, "Wall")
+    _ := g.set_shape(wall, .Cube)
+    _ := g.set_role(wall, .Some("cover"))
+    _ := g.set_collider(wall, .Some(.Box(core.vec3(0.5, 1.0, 1.0))))
+
+    trigger := g.create_root(core.vec3(0.3, 1.0, 0.0))
+    _ := g.set_name(trigger, "Sensor")
+    _ := g.set_role(trigger, .Some("sensor"))
+    _ := g.set_collider(trigger, .Some(.Sphere(0.4)))
+
+    far_box := g.create_root(core.vec3(5.0, 1.0, 0.0))
+    _ := g.set_name(far_box, "Target")
+    _ := g.set_shape(far_box, .Cube)
+    _ := g.set_collider(far_box, .Some(.Box(core.vec3(0.6, 0.6, 0.6))))
+
+    g.propagate()
+
+    no_ignore: []ecs.Entity = []
+    geom_hit := spatial.raycast(&g, core.vec3(-3.0, 1.0, 0.0), core.vec3(1.0, 0.0, 0.0), 10.0, .Geometry, &no_ignore)
+    assert(geom_hit.hit && geom_hit.entity.index == wall.index)
+    assert(near(geom_hit.distance, 2.4, 0.02))
+    assert(near(geom_hit.normal.x, -1.0, 0.02))
+
+    col_hit := spatial.raycast(&g, core.vec3(-3.0, 1.0, 0.0), core.vec3(1.0, 0.0, 0.0), 10.0, .Colliders, &no_ignore)
+    assert(col_hit.hit && col_hit.entity.index == wall.index)
+    assert(near(col_hit.distance, 2.5, 0.02))
+
+    skip_wall := [wall, trigger]
+    through_hit := spatial.raycast(&g, core.vec3(-3.0, 1.0, 0.0), core.vec3(1.0, 0.0, 0.0), 10.0, .Both, &skip_wall)
+    assert(through_hit.hit && through_hit.entity.index == far_box.index)
+
+    blocked := spatial.sightline(&g, core.vec3(-3.0, 1.0, 0.0), core.vec3(4.0, 1.0, 0.0), .Both, &no_ignore)
+    assert(!blocked.clear && blocked.blocker.is_some())
+
+    clear := spatial.sightline(&g, core.vec3(-3.0, 1.0, 0.0), core.vec3(4.0, 1.0, 0.0), .Both, &skip_wall)
+    assert(clear.clear && clear.blocker.is_none())
+
+    probe_hits := spatial.overlaps_probe(&g, .Sphere(0.35), core.vec3(0.2, 1.0, 0.0), &no_ignore)
+    assert(contains_entity(&probe_hits, wall) && contains_entity(&probe_hits, trigger))
+    assert(!contains_entity(&probe_hits, far_box))
+
+    node_hits := spatial.overlaps_node(&g, wall, &no_ignore)
+    assert(node_hits.len == 1 && contains_entity(&node_hits, trigger))
+
+    pairs := spatial.overlap_pairs(&g)
+    assert(pairs.len == 1)
+}
+
+@test fn sandbox_simulates_gravity_movement_role_contacts_assertions_and_reset() {
+    mut g := scene.Graph::new()
+
+    floor := g.create_root(core.vec3(0.0, -0.5, 0.0))
+    _ := g.set_name(floor, "Floor")
+    _ := g.set_shape(floor, .Cube)
+    _ := g.set_role(floor, .Some("floor"))
+    _ := g.set_collider(floor, .Some(.Box(core.vec3(10.0, 0.5, 10.0))))
+
+    goal := g.create_root(core.vec3(1.8, 0.5, 0.0))
+    _ := g.set_name(goal, "Goal")
+    _ := g.set_shape(goal, .Sphere)
+    _ := g.set_role(goal, .Some("goal"))
+    _ := g.set_collider(goal, .Some(.Sphere(0.6)))
+
+    hazard := g.create_root(core.vec3(-4.0, 0.5, 0.0))
+    _ := g.set_name(hazard, "Hazard")
+    _ := g.set_role(hazard, .Some("hazard"))
+    _ := g.set_collider(hazard, .Some(.Box(core.vec3(0.5, 0.5, 0.5))))
+
+    g.propagate()
+
+    mut mgr := sandbox.SandboxManager::new()
+    actors := [sandbox.ActorSpec {
+        name: "player",
+        shape: .Sphere(0.4),
+        position: core.vec3(0.0, 1.5, 0.0),
+        mass: 1.0,
+        color: .None,
+    }]
+    no_sky: Option<scene.Lighting> = .None
+    info := mgr.create("test-run", "doc-1", 3, &g, no_sky, core.vec3(0.0, -9.81, 0.0), &actors).unwrap()
+    assert(info.name == "test-run" && info.actor_count == 1 && info.base_revision == 3)
+    assert(mgr.list().len == 1)
+
+    no_inputs: []sandbox.ActorInput = []
+    fall := mgr.step("test-run", 60, &no_inputs, 20).unwrap()
+    assert(fall.steps == 60 && fall.trace.len == 3)
+    assert(near(fall.actors[0].position.y, 0.4, 0.08))
+
+    rest_checks := [
+        sandbox.AssertionKind.TouchedRole("player", "floor"),
+        sandbox.AssertionKind.NeverTouchedRole("player", "hazard"),
+        sandbox.AssertionKind.ActorAboveY("player", 0.2),
+        sandbox.AssertionKind.ActorBelowY("player", 0.6),
+        sandbox.AssertionKind.ActorResting("player"),
+        sandbox.AssertionKind.ActorCount(1),
+    ]
+    rest_res := mgr.assert_checks("test-run", &rest_checks).unwrap()
+    for r in &rest_res { assert(r.passed) }
+
+    move_inputs := [sandbox.ActorInput {
+        name: "player",
+        move_dir: .Some(core.vec3(2.5, 0.0, 0.0)),
+        impulse: .None,
+        jump_speed: .None,
+    }]
+    _ := mgr.step("test-run", 45, &move_inputs, 0).unwrap()
+
+    goal_checks := [
+        sandbox.AssertionKind.TouchedRole("player", "goal"),
+        sandbox.AssertionKind.NeverTouchedRole("player", "hazard"),
+        sandbox.AssertionKind.ActorNear("player", core.vec3(1.8, 0.4, 0.0), 1.0),
+    ]
+    goal_res := mgr.assert_checks("test-run", &goal_checks).unwrap()
+    for r in &goal_res { assert(r.passed) }
+
+    jump_inputs := [sandbox.ActorInput {
+        name: "player",
+        move_dir: .None,
+        impulse: .None,
+        jump_speed: .Some(6.0),
+    }]
+    jumped := mgr.step("test-run", 10, &jump_inputs, 0).unwrap()
+    assert(jumped.actors[0].position.y > 0.6)
+
+    // Verify graph_ref keeps proxy node synced for rendering.
+    sb_graph := mgr.graph_ref("test-run").unwrap()
+    assert(sb_graph.find("__sandbox_actor_player").is_some())
+
+    reset_info := mgr.reset("test-run", 4, &g, no_sky).unwrap()
+    assert(reset_info.base_revision == 4 && reset_info.step_count == 0)
+    (_, reset_actors) := mgr.inspect("test-run").unwrap()
+    assert(near(reset_actors[0].position.y, 1.5, 0.01) && reset_actors[0].touched_roles.len == 0)
+
+    mgr.destroy("test-run").unwrap()
+    assert(mgr.list().len == 0)
+    assert(mgr.inspect("test-run").is_err())
+}
+
+@test fn scene_renderer_reuses_device_renders_overview_overlays_and_saves_png() {
+    mut g := scene.Graph::new()
+    cube := g.create_root(core.vec3(0.0, 0.5, 0.0))
+    _ := g.set_name(cube, "HeroCube")
+    _ := g.set_shape(cube, .Cube)
+    _ := g.set_collider(cube, .Some(.Box(core.vec3(0.6, 0.6, 0.6))))
+    _ := g.set_material(cube, scene.material(0.8, 0.2, 0.2, 1.0, 0.1, 0.5))
+
+    cam_node := g.create_root(core.vec3(0.0, 1.0, 4.0))
+    _ := g.set_camera(cam_node, scene.Camera { fov: 0.8, near_clip: 0.1, far_clip: 100.0 })
+    g.propagate()
+
+    mut renderer := render.SceneRenderer<TestBackend>::new(open_test_backend)
+    no_sky: Option<scene.Lighting> = .None
+
+    mut req1 := render.RenderRequest::default()
+    req1.width = 160
+    req1.height = 120
+    req1.debug_colliders = true
+    req1.debug_axes = true
+    req1.highlight_entities = [cube]
+    out1 := renderer.render(&g, &no_sky, .None, &req1).unwrap()
+    assert(out1.width == 160 && out1.height == 120)
+    assert(renderer.is_warm() && renderer.device_opens() == 1)
+    decoded1 := base64.decode(out1.base64_png)
+    assert(decoded1.ok && decoded1.value.len > 8)
+    assert(decoded1.value[0] == 137 && decoded1.value[1] == 80 && decoded1.value[2] == 78 && decoded1.value[3] == 71)
+
+    // Same dimensions reuse warm device without reopening.
+    mut req2 := render.RenderRequest::default()
+    req2.width = 160
+    req2.height = 120
+    req2.view = .Authored
+    out2 := renderer.render(&g, &no_sky, .Some(cam_node), &req2).unwrap()
+    assert(out2.width == 160 && out2.height == 120 && renderer.device_opens() == 1)
+
+    // Overview2x2 uses tile dimensions (width/2, height/2), triggering device recreation once,
+    // and saves PNG atomically when save_path is set.
+    tmp := fs.temp_dir("storm-server-render-")
+    assert(tmp.ok)
+    save_file := tmp.value + "/overview.png"
+    mut req3 := render.RenderRequest::default()
+    req3.view = .Overview2x2
+    req3.width = 256
+    req3.height = 192
+    req3.save_path = .Some(save_file.clone())
+    out3 := renderer.render(&g, &no_sky, .None, &req3).unwrap()
+    assert(out3.width == 256 && out3.height == 192 && renderer.device_opens() == 2)
+    assert(out3.saved_path == .Some(save_file.clone()))
+    file_check := sys.read_u8_limit(save_file, 1048576)
+    assert(file_check.ok && file_check.value.len > 8 && file_check.value[0] == 137)
+    _ := fs.remove_all(tmp.value)
+
+    renderer.dispose()
+    assert(!renderer.is_warm())
+
+    // Re-render after dispose reopens device cleanly and supports Custom/Front/Back/Left/Right/Top views.
+    mut req4 := render.RenderRequest::default()
+    req4.view = .Custom
+    req4.eye = .Some(core.vec3(3.0, 2.0, 3.0))
+    req4.at = .Some(core.vec3(0.0, 0.5, 0.0))
+    req4.width = 128
+    req4.height = 96
+    out4 := renderer.render(&g, &no_sky, .None, &req4).unwrap()
+    assert(out4.width == 128 && out4.height == 96 && renderer.device_opens() == 3)
+    for v in [render.RenderView.Front, .Back, .Left, .Right, .Top] {
+        mut rv := render.RenderRequest::default()
+        rv.view = v
+        rv.width = 128
+        rv.height = 96
+        r_out := renderer.render(&g, &no_sky, .None, &rv).unwrap()
+        assert(r_out.width == 128 && r_out.height == 96)
+    }
+    assert(renderer.device_opens() == 3)
+
+    // Authored fails gracefully when no camera node exists.
+    mut g_nocam := scene.Graph::new()
+    _ := g_nocam.create_root(core.vec3(0.0, 0.0, 0.0))
+    g_nocam.propagate()
+    mut req_auth_err := render.RenderRequest::default()
+    req_auth_err.view = .Authored
+    assert(renderer.render(&g_nocam, &no_sky, .None, &req_auth_err).is_err())
+
+    // Invalid dimensions/fov rejected.
+    mut req_bad := render.RenderRequest::default()
+    req_bad.width = 16
+    assert(renderer.render(&g, &no_sky, .None, &req_bad).is_err())
+
+    renderer.dispose()
+}
+
+@test fn spatial_handles_custom_meshes_and_rotated_collider_overlaps() {
+    mut g := scene.Graph::new()
+    // Single triangle mesh in XY at z=0, scaled and translated via parent.
+    parent := g.create_root(core.vec3(2.0, 0.0, 0.0))
+    g.set_scale(parent, core.vec3(2.0, 2.0, 2.0))
+    mesh_node := g.create_child(parent, core.vec3(0.0, 0.0, 0.0))
+    _ := g.set_name(mesh_node, "CustomTri")
+    mut verts: []f32 = []
+    gfx.push_vertex(&mut verts, gfx.vertex(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+    gfx.push_vertex(&mut verts, gfx.vertex(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0))
+    gfx.push_vertex(&mut verts, gfx.vertex(0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0))
+    _ := g.set_mesh(mesh_node, move verts)
+
+    // Rotated box collider overlapping a sphere probe.
+    rot_box := g.create_root(core.vec3(-3.0, 0.0, 0.0))
+    _ := g.set_name(rot_box, "RotatedBox")
+    g.set_angles(rot_box, 0.0, 0.7853982, 0.0)
+    _ := g.set_collider(rot_box, .Some(.Box(core.vec3(1.5, 0.5, 0.2))))
+
+    g.propagate()
+
+    mb := spatial.node_bounds(&g, mesh_node)
+    assert(!mb.empty)
+    assert(near(mb.min.x, 2.0, 0.01) && near(mb.max.x, 4.0, 0.01))
+    assert(near(mb.min.y, 0.0, 0.01) && near(mb.max.y, 2.0, 0.01))
+
+    no_ignore: []ecs.Entity = []
+    mhit := spatial.raycast(&g, core.vec3(2.4, 0.4, 3.0), core.vec3(0.0, 0.0, -1.0), 10.0, .Geometry, &no_ignore)
+    assert(mhit.hit && mhit.entity.index == mesh_node.index)
+    assert(near(mhit.distance, 3.0, 0.02))
+
+    mut q_group := spatial.NodeQuery::empty()
+    q_group.shape = .Some("group")
+    q_group.has_collider = .Some(false)
+    groups := spatial.query_nodes(&g, &q_group)
+    assert(contains_entity(&groups, parent) && !contains_entity(&groups, mesh_node))
+
+    // Diagonal corner of rotated 3m long box reaches near (-2.0, 0, -1.0).
+    rot_hits := spatial.overlaps_probe(&g, .Sphere(0.3), core.vec3(-2.1, 0.0, -0.9), &no_ignore)
+    assert(contains_entity(&rot_hits, rot_box))
+}
+
+@test fn sandbox_handles_impulse_multi_actor_sky_and_error_paths() {
+    mut g := scene.Graph::new()
+    floor := g.create_root(core.vec3(0.0, -0.5, 0.0))
+    _ := g.set_role(floor, .Some("ground"))
+    _ := g.set_collider(floor, .Some(.Box(core.vec3(10.0, 0.5, 10.0))))
+    g.propagate()
+
+    sky := scene.Lighting {
+        sun: [0.0, 1.0, 0.0, 1.0],
+        sun_color: [1.0, 1.0, 1.0, 1.0],
+        diffuse_fill: 0.4,
+        zenith: [0.1, 0.2, 0.4, 1.0],
+        horizon: [0.5, 0.6, 0.7, 1.0],
+    }
+
+    mut mgr := sandbox.SandboxManager::new()
+    bad_actors := [sandbox.ActorSpec {
+        name: "bad",
+        shape: .Sphere(0.5),
+        position: core.vec3(0.0, 1.0, 0.0),
+        mass: 0.0,
+        color: .None,
+    }]
+    assert(mgr.create("s1", "doc", 1, &g, .Some(sky.clone()), core.vec3(0.0, -9.81, 0.0), &bad_actors).is_err())
+
+    actors := [
+        sandbox.ActorSpec { name: "box_a", shape: .Box(core.vec3(0.5, 0.5, 0.5)), position: core.vec3(0.0, 0.55, 0.0), mass: 2.0, color: .Some(core.rgba(1.0, 0.2, 0.2, 1.0)) },
+        sandbox.ActorSpec { name: "ball_b", shape: .Sphere(0.4), position: core.vec3(3.0, 0.45, 0.0), mass: 1.0, color: .None },
+    ]
+    _ := mgr.create("s1", "doc", 1, &g, .Some(sky), core.vec3(0.0, -9.81, 0.0), &actors).unwrap()
+    assert(mgr.create("s1", "doc", 1, &g, .None, core.vec3(0.0, -9.81, 0.0), &actors).is_err())
+    assert(mgr.sky_ref("s1").is_some())
+
+    // Unknown actor input and negative steps fail cleanly.
+    bad_inp := [sandbox.ActorInput { name: "ghost", move_dir: .None, impulse: .None, jump_speed: .None }]
+    assert(mgr.step("s1", 5, &bad_inp, 0).is_err())
+    no_inp: []sandbox.ActorInput = []
+    assert(mgr.step("s1", -1, &no_inp, 0).is_err())
+
+    // Apply an impulse along +X on box_a (mass 2.0, kick 6.0 -> +3 m/s initial kick).
+    imp_inp := [sandbox.ActorInput { name: "box_a", move_dir: .None, impulse: .Some(core.vec3(6.0, 0.0, 0.0)), jump_speed: .None }]
+    stepped := mgr.step("s1", 30, &imp_inp, 0).unwrap()
+    assert(stepped.actors[0].position.x > 0.2)
+
+    checks := [
+        sandbox.AssertionKind.ActorCount(2),
+        sandbox.AssertionKind.TouchedRole("box_a", "ground"),
+        sandbox.AssertionKind.TouchedRole("ball_b", "ground"),
+    ]
+    res := mgr.assert_checks("s1", &checks).unwrap()
+    for r in &res { assert(r.passed) }
+}

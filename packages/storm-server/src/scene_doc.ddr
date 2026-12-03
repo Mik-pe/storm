@@ -1,0 +1,878 @@
+// Scene document state with stable string node IDs <-> ecs.Entity,
+// revisioned commit touch log, and named snapshots.
+capability filesystem
+
+import .contract as contract
+import std.json as json
+import std.path as path
+import storm.ecs as ecs
+import storm.math as core
+import storm.scene as scene
+import storm.scene.codec as scene_codec
+import storm.scene.file as scene_file
+import sys
+
+const MAX_COMMIT_HISTORY: i32 = 128
+
+pub struct NodeIdEntry {
+    id: string,
+    entity: ecs.Entity,
+}
+
+pub struct SceneState {
+    graph: scene.Graph,
+    sky: Option<scene.Lighting>,
+    camera: Option<ecs.Entity>,
+    id_entries: []NodeIdEntry,
+    next_node_seq: i64,
+}
+
+pub struct FieldTouch {
+    target: string,
+    field: string,
+}
+
+pub struct CommitRecord {
+    revision: i64,
+    actor: string,
+    kind: string,
+    target_revision: i64,
+    undone: bool,
+    touches: []FieldTouch,
+    before: SceneState,
+    after: SceneState,
+}
+
+pub struct NamedSnapshot {
+    name: string,
+    revision: i64,
+    actor: string,
+    created_ms: i64,
+    state: SceneState,
+}
+
+pub struct ConflictItem {
+    target: string,
+    field: string,
+    committed_by: string,
+    committed_at_revision: i64,
+}
+
+struct ActorRedo {
+    actor: string,
+    revisions: []i64,
+}
+
+pub struct SceneDoc {
+    doc_id: string,
+    path: Option<string>,
+    revision: i64,
+    dirty: bool,
+    state: SceneState,
+    contract: contract.SceneContract,
+    commits: []CommitRecord,
+    snapshots: []NamedSnapshot,
+    redo_stacks: []ActorRedo,
+}
+
+fn same_entity(a: ecs.Entity, b: ecs.Entity) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn contains_str(list: &[]string, s: string) -> bool {
+    for item in list {
+        if item == s { return true }
+    }
+    false
+}
+
+impl SceneState {
+    pub fn empty() -> Self {
+        mut g := scene.Graph::new()
+        g.propagate()
+        Self {
+            graph: move g,
+            sky: .None,
+            camera: .None,
+            id_entries: [],
+            next_node_seq: 1,
+        }
+    }
+
+    pub fn from_document(move doc: scene_codec.Document) -> Self {
+        mut s := Self {
+            graph: move doc.graph,
+            sky: move doc.sky,
+            camera: doc.camera,
+            id_entries: [],
+            next_node_seq: 1,
+        }
+        s.graph.propagate()
+        s.sync_missing_ids()
+        s
+    }
+
+    pub fn find_entity(&self, id: string) -> Option<ecs.Entity> {
+        for e in &self.id_entries {
+            if e.id == id {
+                if self.graph.is_alive(e.entity) {
+                    return .Some(e.entity)
+                }
+                return .None
+            }
+        }
+        .None
+    }
+
+    pub fn find_id(&self, entity: ecs.Entity) -> Option<string> {
+        for e in &self.id_entries {
+            if same_entity(e.entity, entity) {
+                return .Some(e.id.clone())
+            }
+        }
+        .None
+    }
+
+    pub fn alloc_id(&mut self) -> string {
+        while true {
+            candidate := "n" + self.next_node_seq.str()
+            self.next_node_seq += 1
+            if self.find_entity(candidate.clone()).is_none() {
+                return candidate
+            }
+        }
+        "n0"
+    }
+
+    pub fn bind_node(&mut self, entity: ecs.Entity, preferred_id: Option<string>) -> string {
+        match self.find_id(entity) {
+            .Some(existing) => { return existing },
+            .None => {},
+        }
+        id := match preferred_id {
+            .Some(p) => {
+                if p.len > 0 && self.find_entity(p.clone()).is_none() { p.clone() } else { self.alloc_id() }
+            },
+            .None => self.alloc_id(),
+        }
+        self.id_entries.push(NodeIdEntry { id: id.clone(), entity: entity })
+        id
+    }
+
+    pub fn remove_id(&mut self, id: string) {
+        mut i := self.id_entries.len - 1
+        while i >= 0 {
+            if self.id_entries[i].id == id {
+                _ := self.id_entries.remove(i)
+            }
+            i -= 1
+        }
+    }
+
+    pub fn prune_dead_ids(&mut self) {
+        mut i := self.id_entries.len - 1
+        while i >= 0 {
+            if !self.graph.is_alive(self.id_entries[i].entity) {
+                _ := self.id_entries.remove(i)
+            }
+            i -= 1
+        }
+    }
+
+    pub fn sync_missing_ids(&mut self) {
+        self.prune_dead_ids()
+        for row in self.graph.hierarchy() {
+            if self.find_id(row.entity).is_none() {
+                id := self.alloc_id()
+                self.id_entries.push(NodeIdEntry { id: id, entity: row.entity })
+            }
+        }
+    }
+
+    pub fn ancestors_of(&self, id: string) -> []string {
+        mut out: []string = []
+        mut cur_id := id.clone()
+        mut cur := match self.find_entity(cur_id.clone()) {
+            .Some(e) => e,
+            .None => { return out },
+        }
+        out.push(move cur_id)
+        for _ in 0..512 {
+            match self.graph.parent_of(cur) {
+                .Some(p) => {
+                    match self.find_id(p) {
+                        .Some(pid) => {
+                            if contains_str(&out, pid.clone()) { break }
+                            out.push(move pid)
+                            cur = p
+                        },
+                        .None => { break },
+                    }
+                },
+                .None => { break },
+            }
+        }
+        out
+    }
+
+    pub fn descendants_of(&self, id: string) -> []string {
+        mut out: []string = []
+        root := match self.find_entity(id.clone()) {
+            .Some(e) => e,
+            .None => { return out },
+        }
+        out.push(id.clone())
+        mut queue: []ecs.Entity = [root]
+        mut qidx := 0
+        while qidx < queue.len {
+            parent_e := queue[qidx]
+            qidx += 1
+            for node in self.graph.nodes() {
+                match self.graph.parent_of(node) {
+                    .Some(p) => {
+                        if same_entity(p, parent_e) {
+                            match self.find_id(node) {
+                                .Some(cid) => {
+                                    if !contains_str(&out, cid.clone()) {
+                                        out.push(move cid)
+                                        queue.push(node)
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_descendant(&self, ancestor_id: string, node_id: string) -> bool {
+        ancs := self.ancestors_of(node_id)
+        contains_str(&ancs, ancestor_id)
+    }
+
+    pub fn clone_node_under(&mut self, src: &SceneState, src_entity: ecs.Entity, new_parent: Option<ecs.Entity>, id: string) -> ecs.Entity {
+        local := src.graph.local(src_entity).clone()
+        e := match new_parent {
+            .Some(p) => self.graph.create_child(p, local.position),
+            .None => self.graph.create_root(local.position),
+        }
+        self.graph.set_angles(e, local.rotation_x, local.rotation_y, local.rotation_z)
+        self.graph.set_scale(e, local.scale)
+        self.graph.set_visible(e, local.visible)
+        self.graph.set_sightline_occluder(e, local.sightline_occluder)
+
+        nm := src.graph.name(src_entity)
+        if nm.len > 0 { _ := self.graph.set_name(e, nm) }
+        match src.graph.role(src_entity) {
+            .Some(r) => { _ := self.graph.set_role(e, .Some(r)) },
+            .None => {},
+        }
+        match src.graph.collider(src_entity) {
+            .Some(c) => { _ := self.graph.set_collider(e, .Some(c)) },
+            .None => {},
+        }
+        match src.graph.shape(src_entity) {
+            .Some(sh) => {
+                if sh == .Mesh {
+                    _ := self.graph.set_mesh(e, src.graph.vertices(src_entity))
+                } else {
+                    _ := self.graph.set_shape(e, sh)
+                }
+            },
+            .None => {},
+        }
+        if src.graph.has_material(src_entity) {
+            _ := self.graph.set_material(e, src.graph.material_at(src_entity).clone())
+            if src.graph.texture_sources().contains(src_entity) {
+                _ := self.graph.set_texture_refs(e, src.graph.texture_sources().get(src_entity).clone())
+            }
+        }
+        match src.graph.camera(src_entity) {
+            .Some(cam) => { _ := self.graph.set_camera(e, move cam) },
+            .None => {},
+        }
+        self.remove_id(id.clone())
+        self.id_entries.push(NodeIdEntry { id: id.clone(), entity: e })
+        match src.camera {
+            .Some(cam_e) => {
+                if same_entity(cam_e, src_entity) {
+                    self.camera = .Some(e)
+                }
+            },
+            .None => {},
+        }
+        e
+    }
+
+    fn recreate_subtree(&mut self, src: &SceneState, old_entity: ecs.Entity, new_parent: Option<ecs.Entity>) {
+        id := src.find_id(old_entity).unwrap_or_default()
+        // Collect direct children before mutating.
+        mut children: []ecs.Entity = []
+        for node in src.graph.nodes() {
+            match src.graph.parent_of(node) {
+                .Some(p) => { if same_entity(p, old_entity) { children.push(node) } },
+                .None => {},
+            }
+        }
+        new_e := self.clone_node_under(src, old_entity, new_parent, id)
+        for ch in children {
+            self.recreate_subtree(src, ch, .Some(new_e))
+        }
+    }
+
+    pub fn reparent_node(&mut self, id: string, new_parent_id: Option<string>) -> Result<(), string> {
+        old_e := match self.find_entity(id.clone()) {
+            .Some(e) => e,
+            .None => { return .Err("node '" + id + "' not found") },
+        }
+        new_parent_e: Option<ecs.Entity> = match &new_parent_id {
+            .Some(pid) => {
+                if pid.len == 0 {
+                    .None
+                } else {
+                    if pid == id || self.is_descendant(id.clone(), pid.clone()) {
+                        return .Err("parent relationship would create a cycle")
+                    }
+                    match self.find_entity(pid.clone()) {
+                        .Some(pe) => .Some(pe),
+                        .None => { return .Err("parent node '" + pid + "' not found") },
+                    }
+                }
+            },
+            .None => .None,
+        }
+        // Check if parent already matches.
+        cur_parent_id := match self.graph.parent_of(old_e) {
+            .Some(pe) => self.find_id(pe),
+            .None => Option < string > .None,
+        }
+        already_same := match &new_parent_id {
+            .Some(pid) => match &cur_parent_id { .Some(cp) => cp == pid, .None => pid.len == 0 },
+            .None => cur_parent_id.is_none(),
+        }
+        if already_same { return .Ok }
+
+        // Clone subtree under new parent, then destroy old subtree nodes.
+        snap := self.clone()
+        desc := snap.descendants_of(id.clone())
+        self.recreate_subtree(&snap, old_e, new_parent_e)
+        // Destroy old entities in reverse order (children first, or any order since destroy unparents).
+        mut i := desc.len - 1
+        while i >= 0 {
+            match snap.find_entity(desc[i].clone()) {
+                .Some(de) => { _ := self.graph.destroy(de) },
+                .None => {},
+            }
+            i -= 1
+        }
+        self.graph.propagate()
+        .Ok
+    }
+
+    pub fn copy_field(&mut self, src: &SceneState, target: string, field: string) -> Result<(), string> {
+        if target == "__scene__" {
+            if field == "sky" {
+                self.sky = src.sky.clone()
+                return .Ok
+            }
+            if field == "camera" {
+                self.camera = match src.camera {
+                    .Some(ce) => match src.find_id(ce) {
+                        .Some(cid) => self.find_entity(cid),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                return .Ok
+            }
+            return .Ok
+        }
+
+        if field == "exists" {
+            src_opt := src.find_entity(target.clone())
+            dst_opt := self.find_entity(target.clone())
+            match (src_opt, dst_opt) {
+                (.Some(se), .None) => {
+                    parent_e: Option<ecs.Entity> = match src.graph.parent_of(se) {
+                        .Some(pe) => match src.find_id(pe) {
+                            .Some(pid) => self.find_entity(pid),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    _ := self.clone_node_under(src, se, parent_e, target.clone())
+                },
+                (.None, .Some(de)) => {
+                    match self.camera {
+                        .Some(ce) => { if same_entity(ce, de) { self.camera = .None } },
+                        .None => {},
+                    }
+                    _ := self.graph.destroy(de)
+                    self.remove_id(target.clone())
+                },
+                (.Some(se), .Some(de)) => {
+                    // Replace existing node's components if both exist.
+                    _ := self.graph.destroy(de)
+                    self.remove_id(target.clone())
+                    parent_e: Option<ecs.Entity> = match src.graph.parent_of(se) {
+                        .Some(pe) => match src.find_id(pe) {
+                            .Some(pid) => self.find_entity(pid),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    _ := self.clone_node_under(src, se, parent_e, target.clone())
+                },
+                (.None, .None) => {},
+            }
+            return .Ok
+        }
+
+        se := match src.find_entity(target.clone()) {
+            .Some(e) => e,
+            .None => { return .Ok },
+        }
+        de := match self.find_entity(target.clone()) {
+            .Some(e) => e,
+            .None => { return .Err("cannot revert field '" + field + "' on deleted node '" + target + "'") },
+        }
+
+        if field == "name" {
+            _ := self.graph.set_name(de, src.graph.name(se))
+        } else if field == "parent" {
+            new_pid := match src.graph.parent_of(se) {
+                .Some(pe) => src.find_id(pe),
+                .None => Option < string > .None,
+            }
+            self.reparent_node(target.clone(), new_pid)?
+        } else if field == "position" {
+            self.graph.set_position(de, src.graph.local(se).position)
+        } else if field == "rotation" {
+            l := src.graph.local(se)
+            self.graph.set_angles(de, l.rotation_x, l.rotation_y, l.rotation_z)
+        } else if field == "scale" {
+            self.graph.set_scale(de, src.graph.local(se).scale)
+        } else if field == "visible" {
+            self.graph.set_visible(de, src.graph.local(se).visible)
+        } else if field == "sightline_occluder" {
+            self.graph.set_sightline_occluder(de, src.graph.local(se).sightline_occluder)
+        } else if field == "shape" {
+            match src.graph.shape(se) {
+                .Some(sh) => {
+                    if sh == .Mesh {
+                        _ := self.graph.set_mesh(de, src.graph.vertices(se))
+                    } else {
+                        _ := self.graph.set_shape(de, sh)
+                    }
+                },
+                .None => { _ := self.graph.remove_shape(de) },
+            }
+        } else if field == "role" {
+            _ := self.graph.set_role(de, src.graph.role(se))
+        } else if field == "collider" {
+            _ := self.graph.set_collider(de, src.graph.collider(se))
+        } else if field == "camera" {
+            match src.graph.camera(se) {
+                .Some(cam) => { _ := self.graph.set_camera(de, move cam) },
+                .None => {},
+            }
+        } else if field == "material.red" {
+            self.copy_mat_scalar(src, se, de, .BaseR)
+        } else if field == "material.green" {
+            self.copy_mat_scalar(src, se, de, .BaseG)
+        } else if field == "material.blue" {
+            self.copy_mat_scalar(src, se, de, .BaseB)
+        } else if field == "material.opacity" {
+            self.copy_mat_scalar(src, se, de, .BaseA)
+        } else if field == "material.metallic" {
+            self.copy_mat_scalar(src, se, de, .Metallic)
+        } else if field == "material.roughness" {
+            self.copy_mat_scalar(src, se, de, .Roughness)
+        } else if field == "material.emission" {
+            self.copy_mat_scalar(src, se, de, .Emissive)
+        }
+        .Ok
+    }
+
+    fn copy_mat_scalar(&mut self, src: &SceneState, se: ecs.Entity, de: ecs.Entity, mf: scene.MaterialField) {
+        if !self.graph.has_material(de) {
+            if !src.graph.has_material(se) { return }
+            _ := self.graph.set_material(de, scene.material(0.5, 0.5, 0.5, 1.0, 0.0, 0.8))
+        }
+        v := if src.graph.has_material(se) {
+            src.graph.material_value(se, mf)
+        } else {
+            match mf {
+                .BaseR | .BaseG | .BaseB => f32(0.5),
+                .BaseA => f32(1.0),
+                .Metallic | .Emissive => f32(0.0),
+                .Roughness => f32(0.8),
+            }
+        }
+        _ := self.graph.set_material_value(de, mf, v)
+    }
+}
+
+impl SceneDoc {
+    pub fn new(doc_id: string) -> Self {
+        Self {
+            doc_id: doc_id.clone(),
+            path: .None,
+            revision: 0,
+            dirty: false,
+            state: SceneState::empty(),
+            contract: contract.SceneContract::empty(),
+            commits: [],
+            snapshots: [],
+            redo_stacks: [],
+        }
+    }
+
+    pub fn from_file(doc_id: string, file_path: string) -> Result<Self, string> {
+        loaded := scene_file.load(file_path.clone())?
+        .Ok(Self {
+            doc_id: doc_id.clone(),
+            path: .Some(file_path.clone()),
+            revision: 0,
+            dirty: false,
+            state: SceneState::from_document(move loaded),
+            contract: contract.SceneContract::empty(),
+            commits: [],
+            snapshots: [],
+            redo_stacks: [],
+        })
+    }
+
+    pub fn save(&mut self, file_path: Option<string>) -> Result<string, string> {
+        target := match file_path {
+            .Some(p) => p.clone(),
+            .None => match &self.path {
+                .Some(p) => p.clone(),
+                .None => { return .Err("scene.save requires a path when the document has not been saved yet") },
+            },
+        }
+        self.state.graph.propagate()
+        scene_file.save_graph(&self.state.graph, &self.state.sky, self.state.camera, target.clone())?
+        self.path = .Some(target.clone())
+        self.dirty = false
+        .Ok(target)
+    }
+
+    pub fn state_at_revision(&self, rev: i64) -> Option < &SceneState > from self {
+        if rev == self.revision { return .Some(&self.state) }
+        for c in &self.commits {
+            if c.revision == rev { return .Some(&c.after) }
+            if c.revision - 1 == rev { return .Some(&c.before) }
+        }
+        .None
+    }
+
+    pub fn record_commit(&mut self, actor: string, kind: string, target_rev: i64,
+        move touches: []FieldTouch, move before: SceneState, move after: SceneState) -> i64 {
+        self.revision += 1
+        rev := self.revision
+        self.state = after.clone()
+        self.dirty = true
+        self.commits.push(CommitRecord {
+            revision: rev,
+            actor: actor.clone(),
+            kind: kind.clone(),
+            target_revision: target_rev,
+            undone: false,
+            touches: move touches,
+            before: move before,
+            after: move after,
+        })
+        if self.commits.len > MAX_COMMIT_HISTORY {
+            _ := self.commits.remove(0)
+        }
+        rev
+    }
+
+    pub fn find_undo_candidate(&self, actor: string) -> Option<i32> {
+        mut i := self.commits.len - 1
+        while i >= 0 {
+            c := &self.commits[i]
+            if c.actor == actor && c.kind == "batch" && !c.undone {
+                return .Some(i)
+            }
+            i -= 1
+        }
+        .None
+    }
+
+    pub fn push_redo(&mut self, actor: string, commit_rev: i64) {
+        for i in 0..self.redo_stacks.len {
+            if self.redo_stacks[i].actor == actor {
+                self.redo_stacks[i].revisions.push(commit_rev)
+                return
+            }
+        }
+        self.redo_stacks.push(ActorRedo { actor: actor.clone(), revisions: [commit_rev] })
+    }
+
+    pub fn pop_redo(&mut self, actor: string) -> Option<i64> {
+        for i in 0..self.redo_stacks.len {
+            if self.redo_stacks[i].actor == actor {
+                if self.redo_stacks[i].revisions.len == 0 { return .None }
+                return .Some(self.redo_stacks[i].revisions.pop())
+            }
+        }
+        .None
+    }
+
+    pub fn clear_actor_redo(&mut self, actor: string) {
+        for i in 0..self.redo_stacks.len {
+            if self.redo_stacks[i].actor == actor {
+                self.redo_stacks[i].revisions.clear()
+                return
+            }
+        }
+    }
+
+    pub fn find_commit_index(&self, rev: i64) -> Option<i32> {
+        for i in 0..self.commits.len {
+            if self.commits[i].revision == rev { return .Some(i) }
+        }
+        .None
+    }
+
+    pub fn create_snapshot(&mut self, name: string, actor: string) -> Result<NamedSnapshot, string> {
+        if name.len == 0 { return .Err("snapshot name must not be empty") }
+        snap := NamedSnapshot {
+            name: name.clone(),
+            revision: self.revision,
+            actor: actor.clone(),
+            created_ms: sys.now_ms(),
+            state: self.state.clone(),
+        }
+        for i in 0..self.snapshots.len {
+            if self.snapshots[i].name == name {
+                self.snapshots[i] = snap.clone()
+                return .Ok(snap)
+            }
+        }
+        self.snapshots.push(snap.clone())
+        .Ok(snap)
+    }
+
+    pub fn find_snapshot(&self, name: string) -> Option < &NamedSnapshot > from self {
+        for s in &self.snapshots {
+            if s.name == name { return .Some(s) }
+        }
+        .None
+    }
+
+    pub fn list_snapshots(&self) -> []NamedSnapshot {
+        mut out: []NamedSnapshot = []
+        for s in &self.snapshots {
+            out.push(NamedSnapshot {
+                name: s.name.clone(),
+                revision: s.revision,
+                actor: s.actor.clone(),
+                created_ms: s.created_ms,
+                state: SceneState::empty(),
+            })
+        }
+        out
+    }
+
+    pub fn entity_for_id(&self, id: string) -> Option<ecs.Entity> {
+        self.state.find_entity(id)
+    }
+
+    pub fn id_for_entity(&self, entity: ecs.Entity) -> string {
+        self.state.find_id(entity).unwrap_or_default()
+    }
+
+    pub fn contract_id_pairs(&self) -> []string {
+        mut out: []string = []
+        for e in &self.state.id_entries {
+            out.push(e.id.clone())
+            out.push(e.entity.index.str() + ":" + e.entity.generation.str())
+        }
+        out
+    }
+
+    pub fn hierarchy_pairs(&self) -> []string {
+        mut out: []string = []
+        for e in &self.state.id_entries {
+            if !self.state.graph.is_alive(e.entity) { continue }
+            pid := match self.state.graph.parent_of(e.entity) {
+                .Some(pe) => self.state.find_id(pe).unwrap_or_default(),
+                .None => "",
+            }
+            out.push(e.id.clone())
+            out.push(move pid)
+        }
+        out
+    }
+
+    pub fn inspect_json(&self) -> Result<string, string> {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("docId"); w.string(self.doc_id.clone())
+        w.key("path")
+        match &self.path { .Some(p) => w.string(p.clone()), .None => w.null() }
+        w.key("revision"); w.integer(self.revision)
+        w.key("dirty"); w.boolean(self.dirty)
+        w.key("nodeCount"); w.integer(i64(self.state.graph.len()))
+        w.key("sky")
+        match &self.state.sky {
+            .Some(sky) => {
+                w.object()
+                write_four(&mut w, "sun", &sky.sun)
+                write_four(&mut w, "sunColor", &sky.sun_color)
+                w.key("diffuseFill"); w.decimal(f64(sky.diffuse_fill))
+                write_four(&mut w, "zenith", &sky.zenith)
+                write_four(&mut w, "horizon", &sky.horizon)
+                w.end()
+            },
+            .None => w.null(),
+        }
+        w.key("camera")
+        match self.state.camera {
+            .Some(ce) => {
+                match self.state.find_id(ce) {
+                    .Some(cid) => w.string(cid),
+                    .None => w.null(),
+                }
+            },
+            .None => w.null(),
+        }
+        w.key("nodes")
+        w.array()
+        for row in self.state.graph.hierarchy() {
+            node := row.entity
+            nid := self.state.find_id(node).unwrap_or_default()
+            local := self.state.graph.local(node)
+            w.object()
+            w.key("id"); w.string(nid)
+            w.key("name"); w.string(self.state.graph.name(node))
+            w.key("depth"); w.integer(i64(row.depth))
+            w.key("parent")
+            match self.state.graph.parent_of(node) {
+                .Some(p) => {
+                    match self.state.find_id(p) {
+                        .Some(pid) => w.string(pid),
+                        .None => w.null(),
+                    }
+                },
+                .None => w.null(),
+            }
+            w.key("shape")
+            sh := match self.state.graph.shape(node) {
+                .Some(.Cube) => "cube",
+                .Some(.Sphere) => "sphere",
+                .Some(.Plane) => "plane",
+                .Some(.Mesh) => "mesh",
+                .None => "group",
+            }
+            w.string(sh)
+            write_vec3(&mut w, "position", local.position)
+            write_vec3(&mut w, "rotation", core.vec3(local.rotation_x, local.rotation_y, local.rotation_z))
+            write_vec3(&mut w, "scale", local.scale)
+            w.key("visible"); w.boolean(local.visible)
+            w.key("sightlineOccluder"); w.boolean(local.sightline_occluder)
+            w.key("material")
+            if self.state.graph.has_material(node) {
+                mat := self.state.graph.material_at(node)
+                w.object()
+                w.key("red"); w.decimal(f64(mat.base.r))
+                w.key("green"); w.decimal(f64(mat.base.g))
+                w.key("blue"); w.decimal(f64(mat.base.b))
+                w.key("opacity"); w.decimal(f64(mat.base.a))
+                w.key("metallic"); w.decimal(f64(mat.metallic))
+                w.key("roughness"); w.decimal(f64(mat.roughness))
+                w.key("emission"); w.decimal(f64(mat.emissive))
+                w.end()
+            } else {
+                w.null()
+            }
+            w.key("role")
+            match self.state.graph.role(node) {
+                .Some(r) => w.string(r),
+                .None => w.null(),
+            }
+            w.key("collider")
+            match self.state.graph.collider(node) {
+                .Some(col) => {
+                    w.object()
+                    w.key("shape")
+                    match col {
+                        .Sphere(rad) => {
+                            w.string("sphere")
+                            w.key("radius"); w.decimal(f64(rad))
+                        },
+                        .Box(half) => {
+                            w.string("box")
+                            write_vec3(&mut w, "halfExtents", half)
+                        },
+                    }
+                    w.end()
+                },
+                .None => w.null(),
+            }
+            w.end()
+        }
+        w.end()
+        w.end()
+        match w.finish() {
+            .Ok(s) => .Ok(s),
+            .Err(_) => .Err("failed to encode scene inspect JSON"),
+        }
+    }
+}
+
+pub fn pair_lookup_id(pairs: &[]string, entity: ecs.Entity) -> string {
+    key := entity.index.str() + ":" + entity.generation.str()
+    mut i := 0
+    while i + 1 < pairs.len {
+        if pairs[i + 1] == key { return pairs[i].clone() }
+        i += 2
+    }
+    ""
+}
+
+pub fn pair_subtree_overlaps(pairs: &[]string, ancestor_id: string, node_id: string) -> bool {
+    if ancestor_id == node_id { return true }
+    mut cur := node_id.clone()
+    for _ in 0..512 {
+        mut parent := ""
+        mut found := false
+        mut i := 0
+        while i + 1 < pairs.len {
+            if pairs[i] == cur {
+                parent = pairs[i + 1].clone()
+                found = true
+                break
+            }
+            i += 2
+        }
+        if !found || parent.len == 0 { return false }
+        if parent == ancestor_id { return true }
+        cur = parent
+    }
+    false
+}
+
+fn write_vec3(w: &mut json.Writer, key: string, v: core.Vec3) {
+    w.key(key)
+    w.array(); w.decimal(f64(v.x)); w.decimal(f64(v.y)); w.decimal(f64(v.z)); w.end()
+}
+
+fn write_four(w: &mut json.Writer, key: string, vals: &[f32; 4]) {
+    w.key(key)
+    w.array()
+    for i in 0..4 { w.decimal(f64(vals[i])) }
+    w.end()
+}
+
+pub fn glb_stem(file_path: string) -> string {
+    s := path.stem(file_path)
+    if s.len > 0 { s } else { "Model" }
+}

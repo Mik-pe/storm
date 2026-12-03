@@ -1,0 +1,461 @@
+// Loopback TCP NDJSON transport with bearer-token auth, atomic private endpoint
+// files, and advisory POSIX flock locking.
+capability network, filesystem, unsafe
+
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.net as net
+import std.path as path
+import std.random as random
+import std.text as text
+import sys
+
+pub const ENDPOINT_FORMAT: string = "storm-server-1"
+const LOCK_EX_NB: i32 = 6
+const MAX_LINE_BYTES: i32 = 16777216
+const READ_CHUNK_BYTES: i32 = 65536
+
+@link(macos = "c", linux = "c")
+extern "C" {
+    @link_name("flock")
+    fn c_flock(fd: i32, operation: i32) -> i32
+}
+
+pub struct Endpoint {
+    format: string,
+    host: string,
+    port: u16,
+    token: string,
+    pid: i64,
+}
+
+struct ClientConn {
+    slot: i32,
+    read_buf: []u8,
+    write_buf: []u8,
+    closed: bool,
+}
+
+pub opaque struct ServerSocket {
+    endpoint_path: string,
+    host: string,
+    port: u16,
+    token: string,
+    listener: net.TcpListener,
+    lease: fs.File,
+    streams: net.StreamSet,
+    clients: []ClientConn,
+    poll: net.PollSet,
+    closed: bool,
+}
+
+pub opaque struct Client {
+    stream: net.TcpStream,
+    token: string,
+    next_id: i64,
+    read_buf: []u8,
+    closed: bool,
+}
+
+pub fn default_endpoint_path() -> string {
+    "/tmp/storm-server.json"
+}
+
+fn constant_time_eq(a: string, b: string) -> bool {
+    if a.len != b.len || a.len == 0 { return false }
+    mut diff := 0
+    for i in 0..a.len {
+        diff = diff.bit_or(i32(a[i]).bit_xor(i32(b[i])))
+    }
+    diff == 0
+}
+
+fn error_json(id_json: string, code: string, message: string) -> string {
+    "{\"id\":" + id_json + ",\"ok\":false,\"error\":{\"code\":" + json.quote(code) +
+    ",\"message\":" + json.quote(message) + "}}"
+}
+
+fn generate_hex_token() -> Result<string, string> {
+    raw := match random.bytes(32) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err("Failed to generate server auth token: " + e.message()) },
+    }
+    .Ok(bytes.hex(&raw))
+}
+
+pub fn read_endpoint(endpoint_path: string) -> Result<Endpoint, string> {
+    resolved_path := if endpoint_path.len > 0 { endpoint_path.clone() } else { default_endpoint_path() }
+    info := sys.metadata(resolved_path)
+    if info.ok && (!info.is_file || info.is_symlink) {
+        return .Err("Expected a regular Storm server endpoint file at " + resolved_path)
+    }
+    data := sys.read_text_limit(resolved_path, 8192)
+    if !data.ok {
+        return .Err("No running storm-server endpoint at " + resolved_path)
+    }
+    doc := json.Doc::parse_text(data.value)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return .Err("Invalid storm-server endpoint JSON at " + resolved_path)
+    }
+    fmt := doc.get_str(doc.root, "format").unwrap_or_default()
+    if fmt != ENDPOINT_FORMAT {
+        return .Err("Unsupported storm-server endpoint format: " + fmt)
+    }
+    host := doc.get_str(doc.root, "host").unwrap_or_default()
+    port_i64 := doc.get_i64(doc.root, "port").unwrap_or(0)
+    token := doc.get_str(doc.root, "token").unwrap_or_default()
+    pid := doc.get_i64(doc.root, "pid").unwrap_or(0)
+    if host.len == 0 || port_i64 <= 0 || port_i64 > 65535 || token.len != 64 {
+        return .Err("Malformed storm-server endpoint fields at " + resolved_path)
+    }
+    .Ok(Endpoint {
+        format: fmt,
+        host: host,
+        port: u16(port_i64),
+        token: token,
+        pid: pid,
+    })
+}
+
+fn ensure_parent_dir(file_path: string) -> Result<(), string> {
+    dir := path.dirname(file_path)
+    if dir.len == 0 || dir == "." { return .Ok }
+    st := fs.mkdir_all(dir)
+    if !st.ok {
+        return .Err("Cannot create endpoint directory '" + dir + "': " + sys.error_message(st.error))
+    }
+    .Ok
+}
+
+fn flush_client_writes(streams: &net.StreamSet, client: &mut ClientConn) {
+    while client.write_buf.len > 0 && !client.closed {
+        match streams.write_range(client.slot, &client.write_buf, 0, client.write_buf.len) {
+            .Ok(n) => {
+                if n <= 0 {
+                    client.closed = true
+                    break
+                }
+                bytes.consume_prefix(&mut client.write_buf, i32(n))
+            },
+            .Err(err) => {
+                if err == .WouldBlock { break }
+                if err == .Interrupted { continue }
+                client.closed = true
+                break
+            },
+        }
+    }
+}
+
+fn queue_reply(streams: &net.StreamSet, client: &mut ClientConn, reply: string) {
+    if reply.len == 0 || client.closed { return }
+    bytes.append_utf8(&mut client.write_buf, reply)
+    client.write_buf.push(10)
+    flush_client_writes(streams, client)
+}
+
+fn process_request_line<S>(token: string, line: string, state: &mut S, handle: fn(&mut S, string) -> string) -> string {
+    doc := json.Doc::parse_text(line)
+    if !doc.ok || doc.kind(doc.root) != .Object {
+        return error_json("null", "parse_error", "Invalid JSON request")
+    }
+    id_node := doc.field(doc.root, "id")
+    id_json := if id_node >= 0 { doc.raw_json(id_node) } else { "null" }
+    req_token := doc.get_str(doc.root, "token").unwrap_or_default()
+    if !constant_time_eq(req_token, token) {
+        return error_json(id_json, "unauthorized", "Invalid or missing auth token")
+    }
+    handle(state, line)
+}
+
+impl ServerSocket {
+    pub fn bind(endpoint_path: string, port: u16) -> Result<Self, string> {
+        resolved := if endpoint_path.len > 0 { endpoint_path.clone() } else { default_endpoint_path() }
+        ensure_parent_dir(resolved)?
+
+        lock_path := resolved + ".lock"
+        mut opts := fs.OpenOptions::read_write()
+        opts.set_create(true)
+        opts.set_nofollow(true)
+        opts.set_mode(384)
+        lease := match fs.File::open(lock_path, opts) {
+            .Ok(f) => move f,
+            .Err(e) => { return .Err("Cannot open endpoint lock '" + lock_path + "': " + e.message()) },
+        }
+        regular := match lease.metadata() {
+            .Ok(info) => info.is_file,
+            .Err(_) => false,
+        }
+        if !regular {
+            return .Err("Endpoint lock path is not a regular file: " + lock_path)
+        }
+        locked := unsafe { c_flock(lease.fd(), LOCK_EX_NB) == 0 }
+        if !locked {
+            return .Err("Another storm-server instance holds lock on " + lock_path)
+        }
+
+        mut listener := match net.TcpListener::listen_addr(net.SocketAddr::loopback_v4(port), 128) {
+            .Ok(l) => move l,
+            .Err(e) => { return .Err("Failed to bind loopback TCP listener: " + e.message()) },
+        }
+        nb := listener.set_nonblocking(true)
+        if !nb.ok {
+            _ := listener.close()
+            return .Err("Failed to set listener non-blocking: " + sys.error_message(nb.error))
+        }
+        actual_port := match listener.local_addr() {
+            .Ok(addr) => addr.port,
+            .Err(e) => {
+                _ := listener.close()
+                return .Err("Failed to read bound port: " + e.message())
+            },
+        }
+        token := generate_hex_token()?
+        host := "127.0.0.1"
+        payload := "{\"format\":" + json.quote(ENDPOINT_FORMAT) +
+        ",\"host\":" + json.quote(host) +
+        ",\"port\":" + i64(actual_port).str() +
+        ",\"token\":" + json.quote(token.clone()) +
+        ",\"pid\":" + sys.pid().str() + "}\n"
+        match fs.write_private_text_atomic(resolved, payload) {
+            .Ok => {},
+            .Err(e) => {
+                _ := listener.close()
+                return .Err("Failed to write endpoint file '" + resolved + "': " + e.message())
+            },
+        }
+
+        .Ok(Self {
+            endpoint_path: resolved,
+            host: host,
+            port: actual_port,
+            token: token,
+            listener: move listener,
+            lease: move lease,
+            streams: net.StreamSet::new(),
+            clients: [],
+            poll: net.PollSet::new(),
+            closed: false,
+        })
+    }
+
+    pub fn port(&self) -> u16 { self.port }
+    pub fn token(&self) -> string { self.token.clone() }
+    pub fn endpoint_path(&self) -> string { self.endpoint_path.clone() }
+    pub fn client_count(&self) -> i32 { self.clients.len }
+
+    pub fn poll_once<S>(&mut self, timeout_ms: i32, state: &mut S, handle: fn(&mut S, string) -> string) -> Result<i32, string> {
+        if self.closed { return .Ok(0) }
+        self.poll.clear()
+        self.poll.add(self.listener.fd(), net.poll_in())
+        for i in 0..self.clients.len {
+            mut events := net.poll_in()
+            if self.clients[i].write_buf.len > 0 {
+                events = events.bit_or(net.poll_out())
+            }
+            self.poll.add(self.streams.fd(self.clients[i].slot), events)
+        }
+        ready := match self.poll.poll(timeout_ms) {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err == .Interrupted { return .Ok(0) }
+                return .Err("PollSet::poll failed: " + err.message())
+            },
+        }
+        if ready == 0 { return .Ok(0) }
+
+        mut processed := 0
+        // Accept any pending incoming connections when listener is readable.
+        if self.poll.revents[0].bit_and(net.poll_in()) != 0 {
+            while true {
+                match self.listener.accept() {
+                    .Ok(stream) => {
+                        _ := stream.set_nonblocking(true)
+                        _ := stream.set_nodelay(true)
+                        slot := self.streams.insert(move stream)
+                        self.clients.push(ClientConn {
+                            slot: slot,
+                            read_buf: [],
+                            write_buf: [],
+                            closed: false,
+                        })
+                    },
+                    .Err(err) => {
+                        if err == .WouldBlock { break }
+                        if err == .Interrupted { continue }
+                        break
+                    },
+                }
+            }
+        }
+
+        // Service active client sockets.
+        old_len := if self.poll.revents.len - 1 < self.clients.len { self.poll.revents.len - 1 } else { self.clients.len }
+        for ci in 0..old_len {
+            rev := self.poll.revents[ci + 1]
+            if rev == 0 { continue }
+            if rev.bit_and(net.poll_out()) != 0 {
+                flush_client_writes(&self.streams, &mut self.clients[ci])
+            }
+            if rev.bit_and(net.poll_in().bit_or(net.poll_hup()).bit_or(net.poll_err()).bit_or(net.poll_nval())) != 0 && !self.clients[ci].closed {
+                while true {
+                    match self.streams.read_append(self.clients[ci].slot, &mut self.clients[ci].read_buf, READ_CHUNK_BYTES) {
+                        .Ok(n) => {
+                            if n == 0 {
+                                self.clients[ci].closed = true
+                                break
+                            }
+                            if self.clients[ci].read_buf.len > MAX_LINE_BYTES {
+                                queue_reply(&self.streams, &mut self.clients[ci], error_json("null", "too_large", "Request exceeds 16 MiB line limit"))
+                                self.clients[ci].closed = true
+                                break
+                            }
+                        },
+                        .Err(err) => {
+                            if err == .WouldBlock { break }
+                            if err == .Interrupted { continue }
+                            self.clients[ci].closed = true
+                            break
+                        },
+                    }
+                }
+                while !self.clients[ci].closed {
+                    nl := match bytes.find_byte(&self.clients[ci].read_buf, 0, self.clients[ci].read_buf.len, 10) {
+                        .Some(idx) => idx,
+                        .None => { break },
+                    }
+                    mut end_idx := nl
+                    if end_idx > 0 && self.clients[ci].read_buf[end_idx - 1] == 13 {
+                        end_idx -= 1
+                    }
+                    line_res := bytes.decode_range(&self.clients[ci].read_buf, 0, end_idx)
+                    bytes.consume_prefix(&mut self.clients[ci].read_buf, nl + 1)
+                    match line_res {
+                        .Ok(raw_line) => {
+                            trimmed := text.trim(raw_line)
+                            if trimmed.len > 0 {
+                                reply := process_request_line(self.token.clone(), trimmed, &mut state, handle)
+                                queue_reply(&self.streams, &mut self.clients[ci], reply)
+                                processed += 1
+                            }
+                        },
+                        .Err(_) => {
+                            queue_reply(&self.streams, &mut self.clients[ci], error_json("null", "invalid_utf8", "Request line must be valid UTF-8"))
+                            self.clients[ci].closed = true
+                        },
+                    }
+                }
+            }
+        }
+
+        // Remove disconnected clients.
+        mut i := self.clients.len - 1
+        while i >= 0 {
+            if self.clients[i].closed {
+                _ := self.streams.close(self.clients[i].slot)
+                _ := self.clients.remove(i)
+            }
+            i -= 1
+        }
+        .Ok(processed)
+    }
+
+    pub fn close(&mut self) {
+        if self.closed { return }
+        self.closed = true
+        self.clients.clear()
+        self.streams.close_all()
+        _ := self.listener.close()
+        if self.endpoint_path.len > 0 {
+            _ := sys.remove_file(self.endpoint_path)
+        }
+        _ := self.lease.close()
+    }
+}
+
+impl Client {
+    pub fn connect(endpoint_path: string) -> Result<Self, string> {
+        ep := read_endpoint(endpoint_path)?
+        ip := match net.IpAddr::parse(ep.host.clone()) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err("Invalid server host '" + ep.host + "': " + e) },
+        }
+        stream := match net.TcpStream::connect_timeout(net.SocketAddr::new(ip, ep.port), 5000) {
+            .Ok(s) => move s,
+            .Err(e) => { return .Err("Failed to connect to storm-server at " + ep.host + ":" + i64(ep.port).str() + ": " + e.message()) },
+        }
+        _ := stream.set_nodelay(true)
+        _ := stream.set_read_timeout(30000)
+        _ := stream.set_write_timeout(30000)
+        .Ok(Self {
+            stream: move stream,
+            token: ep.token,
+            next_id: 1,
+            read_buf: [],
+            closed: false,
+        })
+    }
+
+    pub fn request(&mut self, method: string, params_json: string) -> Result<string, string> {
+        if self.closed { return .Err("Client is closed") }
+        id := self.next_id
+        self.next_id += 1
+        body_params := if text.trim(params_json).len > 0 { params_json.clone() } else { "{}" }
+        line := "{\"id\":" + id.str() +
+        ",\"token\":" + json.quote(self.token.clone()) +
+        ",\"method\":" + json.quote(method) +
+        ",\"params\":" + body_params + "}\n"
+        raw := bytes.from_text(line)
+        st := self.stream.write_all(&raw)
+        if !st.ok {
+            return .Err("Failed to write request: " + sys.error_message(st.error))
+        }
+        while true {
+            match bytes.find_byte(&self.read_buf, 0, self.read_buf.len, 10) {
+                .Some(nl) => {
+                    mut end_idx := nl
+                    if end_idx > 0 && self.read_buf[end_idx - 1] == 13 {
+                        end_idx -= 1
+                    }
+                    decoded := bytes.decode_range(&self.read_buf, 0, end_idx)
+                    bytes.consume_prefix(&mut self.read_buf, nl + 1)
+                    return match decoded {
+                        .Ok(resp) => .Ok(resp),
+                        .Err(e) => .Err("Invalid UTF-8 response from server: " + e.message()),
+                    }
+                },
+                .None => {},
+            }
+            match self.stream.read_append(&mut self.read_buf, READ_CHUNK_BYTES) {
+                .Ok(n) => {
+                    if n == 0 {
+                        self.closed = true
+                        return .Err("Server closed connection before sending reply")
+                    }
+                    if self.read_buf.len > MAX_LINE_BYTES {
+                        return .Err("Server response exceeds 16 MiB line limit")
+                    }
+                },
+                .Err(err) => {
+                    if err == .Interrupted { continue }
+                    return .Err("Failed to read response from server: " + err.message())
+                },
+            }
+        }
+        .Err("Unexpected end of response loop")
+    }
+
+    pub fn close(&mut self) {
+        if self.closed { return }
+        self.closed = true
+        _ := self.stream.close()
+    }
+}
+
+pub fn call(endpoint_path: string, method: string, params_json: string) -> Result<string, string> {
+    mut client := Client::connect(endpoint_path)?
+    res := client.request(method, params_json)
+    client.close()
+    res
+}

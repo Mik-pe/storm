@@ -1,0 +1,299 @@
+// Cooperative TTL leases for multi-agent scene editing.
+// Supported scopes: "*", "node:<id>", "subtree:<id>", "domain:geometry|material|roles|colliders".
+import std.json as json
+import std.text as text
+import sys
+
+pub const DEFAULT_TTL_MS: i64 = 30000
+pub const MAX_TTL_MS: i64 = 3600000
+
+pub enum ScopeKind {
+    All,
+    Node(string),
+    Subtree(string),
+    Domain(string),
+}
+
+pub struct Lease {
+    id: string,
+    doc_id: string,
+    scope: string,
+    holder: string,
+    ttl_ms: i64,
+    expires_at_ms: i64,
+}
+
+pub struct LeaseConflict {
+    lease_id: string,
+    doc_id: string,
+    scope: string,
+    holder: string,
+    expires_in_ms: i64,
+}
+
+pub struct MutationTarget {
+    node_id: string,
+    // Ordered list of node_id and all its ancestor IDs (plus descendants on structural delete/reparent).
+    scope_ids: []string,
+}
+
+pub opaque struct LeaseTable {
+    leases: []Lease,
+    next_id: i64,
+}
+
+pub fn parse_scope(raw: string) -> Result<ScopeKind, string> {
+    if raw == "*" { return .Ok(.All) }
+    if text.starts_with(raw, "node:") {
+        id := raw[5..raw.len]
+        if id.len == 0 { return .Err("node lease scope requires a non-empty node ID") }
+        return .Ok(.Node(id))
+    }
+    if text.starts_with(raw, "subtree:") {
+        id := raw[8..raw.len]
+        if id.len == 0 { return .Err("subtree lease scope requires a non-empty node ID") }
+        return .Ok(.Subtree(id))
+    }
+    if text.starts_with(raw, "domain:") {
+        dom := raw[7..raw.len]
+        if dom == "geometry" || dom == "material" || dom == "roles" || dom == "colliders" {
+            return .Ok(.Domain(dom))
+        }
+        return .Err("domain lease must be one of geometry, material, roles, colliders")
+    }
+    .Err("invalid lease scope '" + raw + "' (expected '*', 'node:<id>', 'subtree:<id>', or 'domain:<name>')")
+}
+
+fn clamp_ttl(ttl_ms: i64) -> Result<i64, string> {
+    if ttl_ms == 0 { return .Ok(DEFAULT_TTL_MS) }
+    if ttl_ms < 0 { return .Err("lease ttlMs must be positive") }
+    if ttl_ms > MAX_TTL_MS { return .Ok(MAX_TTL_MS) }
+    .Ok(ttl_ms)
+}
+
+fn contains_str(list: &[]string, target: string) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+fn scopes_conflict(a: &ScopeKind, b: &ScopeKind, subtree_overlaps: bool) -> bool {
+    match a {
+        .All => true,
+        .Node(na) => match b {
+            .All => true,
+            .Node(nb) => na == nb,
+            .Subtree(_) => subtree_overlaps,
+            .Domain(_) => false,
+        },
+        .Subtree(_) => match b {
+            .All => true,
+            .Node(_) => subtree_overlaps,
+            .Subtree(_) => subtree_overlaps,
+            .Domain(_) => false,
+        },
+        .Domain(da) => match b {
+            .All => true,
+            .Domain(db) => da == db,
+            _ => false,
+        },
+    }
+}
+
+fn to_conflict(l: &Lease, now_ms: i64) -> LeaseConflict {
+    rem := l.expires_at_ms - now_ms
+    LeaseConflict {
+        lease_id: l.id.clone(),
+        doc_id: l.doc_id.clone(),
+        scope: l.scope.clone(),
+        holder: l.holder.clone(),
+        expires_in_ms: if rem > 0 { rem } else { 0 },
+    }
+}
+
+impl LeaseTable {
+    pub fn new() -> Self {
+        Self {
+            leases: [],
+            next_id: 1,
+        }
+    }
+
+    pub fn prune(&mut self, now_ms: i64) {
+        mut i := self.leases.len - 1
+        while i >= 0 {
+            if now_ms >= self.leases[i].expires_at_ms {
+                _ := self.leases.remove(i)
+            }
+            i -= 1
+        }
+    }
+
+    pub fn acquire(&mut self, doc_id: string, scope: string, holder: string, ttl_ms: i64, now_ms: i64,
+        subtree_overlaps_fn: fn(&[]string, string, string) -> bool, hierarchy_pairs: &[]string) -> Result<Lease, LeaseConflict> {
+        self.prune(now_ms)
+        parsed_new := parse_scope(scope.clone()).unwrap()
+        // Check existing leases on the same doc.
+        mut renew_idx := -1
+        for i in 0..self.leases.len {
+            cur := &self.leases[i]
+            if cur.doc_id != doc_id { continue }
+            if cur.holder == holder && cur.scope == scope {
+                renew_idx = i
+                continue
+            }
+            if cur.holder == holder { continue }
+            parsed_cur := parse_scope(cur.scope.clone()).unwrap()
+            mut overlap := false
+            match &parsed_new {
+                .Subtree(sa) => {
+                    match &parsed_cur {
+                        .Node(nb) => { overlap = subtree_overlaps_fn(hierarchy_pairs, sa.clone(), nb.clone()) },
+                        .Subtree(sb) => {
+                            overlap = subtree_overlaps_fn(hierarchy_pairs, sa.clone(), sb.clone()) ||
+                            subtree_overlaps_fn(hierarchy_pairs, sb.clone(), sa.clone())
+                        },
+                        _ => {},
+                    }
+                },
+                .Node(na) => {
+                    match &parsed_cur {
+                        .Subtree(sb) => { overlap = subtree_overlaps_fn(hierarchy_pairs, sb.clone(), na.clone()) },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            if scopes_conflict(&parsed_new, &parsed_cur, overlap) {
+                return .Err(to_conflict(cur, now_ms))
+            }
+        }
+        effective_ttl := if ttl_ms <= 0 { DEFAULT_TTL_MS } else if ttl_ms > MAX_TTL_MS { MAX_TTL_MS } else { ttl_ms }
+        if renew_idx >= 0 {
+            self.leases[renew_idx].ttl_ms = effective_ttl
+            self.leases[renew_idx].expires_at_ms = now_ms + effective_ttl
+            return .Ok(self.leases[renew_idx].clone())
+        }
+        id := "lease-" + self.next_id.str()
+        self.next_id += 1
+        lease := Lease {
+            id: id,
+            doc_id: doc_id.clone(),
+            scope: scope.clone(),
+            holder: holder.clone(),
+            ttl_ms: effective_ttl,
+            expires_at_ms: now_ms + effective_ttl,
+        }
+        self.leases.push(lease.clone())
+        .Ok(lease)
+    }
+
+    pub fn validate_acquire(&mut self, doc_id: string, scope: string, holder: string, ttl_ms: i64,
+        subtree_overlaps_fn: fn(&[]string, string, string) -> bool, hierarchy_pairs: &[]string) -> Result<Lease, string> {
+        if doc_id.len == 0 { return .Err("lease requires a non-empty doc") }
+        if holder.len == 0 { return .Err("lease requires a non-empty actor") }
+        _ := parse_scope(scope.clone())?
+        eff := clamp_ttl(ttl_ms)?
+        now := sys.now_ms()
+        match self.acquire(doc_id, scope, holder, eff, now, subtree_overlaps_fn, hierarchy_pairs) {
+            .Ok(l) => .Ok(l),
+            .Err(c) => .Err("lease_held:" + c.lease_id + ":" + c.scope + ":" + c.holder + ":" + c.expires_in_ms.str()),
+        }
+    }
+
+    pub fn renew(&mut self, lease_id: string, holder: string, ttl_ms: i64, now_ms: i64) -> Result<Lease, string> {
+        self.prune(now_ms)
+        eff := clamp_ttl(ttl_ms)?
+        for i in 0..self.leases.len {
+            if self.leases[i].id == lease_id {
+                if self.leases[i].holder != holder {
+                    return .Err("lease '" + lease_id + "' is held by '" + self.leases[i].holder + "'")
+                }
+                self.leases[i].ttl_ms = eff
+                self.leases[i].expires_at_ms = now_ms + eff
+                return .Ok(self.leases[i].clone())
+            }
+        }
+        .Err("lease '" + lease_id + "' not found or expired")
+    }
+
+    pub fn release(&mut self, lease_id: string, holder: string, force: bool) -> Result<(), string> {
+        for i in 0..self.leases.len {
+            if self.leases[i].id == lease_id {
+                if !force && self.leases[i].holder != holder {
+                    return .Err("lease '" + lease_id + "' is held by '" + self.leases[i].holder + "'")
+                }
+                _ := self.leases.remove(i)
+                return .Ok
+            }
+        }
+        .Err("lease '" + lease_id + "' not found or expired")
+    }
+
+    pub fn list(&mut self, doc_filter: Option<string>, now_ms: i64) -> []Lease {
+        self.prune(now_ms)
+        mut out: []Lease = []
+        for l in &self.leases {
+            match &doc_filter {
+                .Some(d) => { if d.len > 0 && l.doc_id != d { continue } },
+                .None => {},
+            }
+            out.push(l.clone())
+        }
+        out
+    }
+
+    pub fn check_mutation(&mut self, doc_id: string, actor: string, targets: &[]MutationTarget,
+        domains: &[]string, now_ms: i64) -> Result<(), LeaseConflict> {
+        self.prune(now_ms)
+        for l in &self.leases {
+            if l.doc_id != doc_id { continue }
+            if l.holder == actor { continue }
+            parsed := parse_scope(l.scope.clone()).unwrap()
+            match parsed {
+                .All => { return .Err(to_conflict(l, now_ms)) },
+                .Node(nid) => {
+                    for t in targets {
+                        if t.node_id == nid { return .Err(to_conflict(l, now_ms)) }
+                    }
+                },
+                .Subtree(sid) => {
+                    for t in targets {
+                        if contains_str(&t.scope_ids, sid.clone()) {
+                            return .Err(to_conflict(l, now_ms))
+                        }
+                    }
+                },
+                .Domain(dom) => {
+                    if contains_str(domains, dom) {
+                        return .Err(to_conflict(l, now_ms))
+                    }
+                },
+            }
+        }
+        .Ok
+    }
+}
+
+pub fn write_lease_json(w: &mut json.Writer, l: &Lease, now_ms: i64) {
+    rem := l.expires_at_ms - now_ms
+    w.object()
+    w.key("leaseId"); w.string(l.id.clone())
+    w.key("doc"); w.string(l.doc_id.clone())
+    w.key("scope"); w.string(l.scope.clone())
+    w.key("holder"); w.string(l.holder.clone())
+    w.key("ttlMs"); w.integer(l.ttl_ms)
+    w.key("expiresInMs"); w.integer(if rem > 0 { rem } else { 0 })
+    w.end()
+}
+
+pub fn write_conflict_json(w: &mut json.Writer, c: &LeaseConflict) {
+    w.object()
+    w.key("leaseId"); w.string(c.lease_id.clone())
+    w.key("doc"); w.string(c.doc_id.clone())
+    w.key("scope"); w.string(c.scope.clone())
+    w.key("holder"); w.string(c.holder.clone())
+    w.key("expiresInMs"); w.integer(c.expires_in_ms)
+    w.end()
+}

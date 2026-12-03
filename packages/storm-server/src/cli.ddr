@@ -1,0 +1,290 @@
+// Command-line entrypoints for storm-server: --serve, --ctl, --ctl-json, --ctl describe, --server-mcp.
+capability network, filesystem, process, stdio, unsafe
+
+import .mcp_bridge as mcp_bridge
+import .transport as transport
+import .workspace as workspace
+import gfx
+import model.model as model_data
+import model.preview as model_preview
+import std.io as io
+import std.json as json
+import std.parse as parse
+import std.path as path
+import std.process as process
+import std.signal as signal
+import std.text as text
+import storm.app.args as args
+import sys
+
+pub fn flags() -> []args.Flag {
+    [
+        args.Flag { name: "--serve", args: "", text: "start the multi-agent storm-server TCP daemon" },
+        args.Flag { name: "--server-mcp", args: "", text: "serve storm-server tools via MCP stdio" },
+        args.Flag { name: "--ctl", args: "CMD [JSON]", text: "invoke a storm-server command (or 'describe')" },
+        args.Flag { name: "--ctl-json", args: "JSON", text: "invoke a storm-server command from a JSON payload" },
+        args.Flag { name: "--endpoint", args: "FILE", text: "storm-server endpoint file path" },
+        args.Flag { name: "--port", args: "N", text: "TCP loopback port for --serve (default: ephemeral)" },
+        args.Flag { name: "--quiet", args: "", text: "suppress startup banner on --serve" },
+        args.Flag { name: "--doc", args: "ID", text: "target scene document ID for --ctl" },
+        args.Flag { name: "--actor", args: "NAME", text: "actor name for --ctl mutations" },
+        args.Flag { name: "--params", args: "JSON", text: "JSON parameters object for --ctl" },
+    ]
+}
+
+pub fn resolve_endpoint(argv: &[]string) -> string {
+    for i in 0..argv.len {
+        if argv[i] == "--endpoint" && i + 1 < argv.len {
+            return argv[i + 1].clone()
+        }
+    }
+    runtime := process.env("XDG_RUNTIME_DIR").unwrap_or_default()
+    if runtime.len > 0 {
+        return path.join(runtime, "storm-server.json")
+    }
+    tmp := process.env("TMPDIR").unwrap_or("/tmp")
+    path.join(tmp, "storm-server.json")
+}
+
+fn arg_value(argv: &[]string, name: string) -> string {
+    for i in 0..argv.len {
+        if argv[i] == name && i + 1 < argv.len {
+            return argv[i + 1].clone()
+        }
+    }
+    ""
+}
+
+fn has_flag(argv: &[]string, name: string) -> bool {
+    for a in argv {
+        if a == name { return true }
+    }
+    false
+}
+
+fn handle_ws<B: gfx.Backend>(ws: &mut workspace.Workspace<B>, line: string) -> string {
+    ws.handle_line(line)
+}
+
+pub fn run_serve<B: gfx.Backend>(
+    argv: &[]string,
+    open_preview: fn(string, i32, i32) -> Result<B, string>,
+    render_model: fn(&model_data.Model, &model_preview.PreviewRequest) -> Result<model_preview.PreviewOutput, string>,
+) -> i32 {
+    _ := signal.ignore_sigpipe()
+    endpoint := resolve_endpoint(argv)
+    port_raw := arg_value(argv, "--port")
+    mut port: u16 = 0
+    if port_raw.len > 0 {
+        p := parse.integer(port_raw)
+        if !p.ok || p.value < 0 || p.value > 65535 {
+            _ := sys.eprint("storm-server: invalid --port\n")
+            return 2
+        }
+        port = u16(p.value)
+    }
+
+    mut srv := match transport.ServerSocket::bind(endpoint.clone(), port) {
+        .Ok(s) => move s,
+        .Err(msg) => {
+            _ := sys.eprint("storm-server: " + msg + "\n")
+            return 1
+        },
+    }
+
+    mut ws := workspace.Workspace<B>::new(open_preview, render_model)
+    initial_scene := arg_value(argv, "--scene")
+    if initial_scene.len > 0 {
+        req := "{\"id\":0,\"method\":\"doc.open\",\"params\":{\"docId\":\"default\",\"path\":" +
+        json.quote(initial_scene) + ",\"activate\":true}}"
+        resp := ws.handle_line(req)
+        d := json.Doc::parse_text(resp)
+        if !d.get_bool(d.root, "ok").unwrap_or(false) {
+            _ := sys.eprint("storm-server: failed to load --scene: " + resp + "\n")
+            ws.dispose()
+            srv.close()
+            return 1
+        }
+    }
+    initial_model := arg_value(argv, "--model")
+    if initial_model.len > 0 {
+        req := "{\"id\":0,\"method\":\"model.open\",\"params\":{\"modelId\":\"default\",\"path\":" +
+        json.quote(initial_model) + ",\"activate\":true}}"
+        resp := ws.handle_line(req)
+        d := json.Doc::parse_text(resp)
+        if !d.get_bool(d.root, "ok").unwrap_or(false) {
+            _ := sys.eprint("storm-server: failed to load --model: " + resp + "\n")
+            ws.dispose()
+            srv.close()
+            return 1
+        }
+    }
+
+    mut watcher := signal.SignalWatcher::watch(&[signal.Signal.Int, signal.Signal.Term])
+    if !has_flag(argv, "--quiet") {
+        _ := sys.eprint("storm-server listening on 127.0.0.1:" + i64(srv.port()).str() + " endpoint=" + srv.endpoint_path() + "\n")
+    }
+
+    mut exit_code := 0
+    while !ws.should_stop() {
+        match &mut watcher {
+            .Ok(w) => {
+                if w.triggered() { break }
+            },
+            .Err(_) => {},
+        }
+        match srv.poll_once(50, &mut ws, handle_ws < B >) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                _ := sys.eprint("storm-server: " + msg + "\n")
+                exit_code = 1
+                break
+            },
+        }
+    }
+
+    ws.dispose()
+    srv.close()
+    exit_code
+}
+
+fn find_flag_index(argv: &[]string, flag: string) -> i32 {
+    for i in 0..argv.len {
+        if argv[i] == flag { return i }
+    }
+    -1
+}
+
+fn next_positional_after(argv: &[]string, start: i32) -> []string {
+    mut out: []string = []
+    mut i := start
+    while i < argv.len {
+        a := argv[i].clone()
+        if a == "--endpoint" || a == "--doc" || a == "--actor" || a == "--params" {
+            i += 2
+            continue
+        }
+        if text.starts_with(a, "--") {
+            i += 1
+            continue
+        }
+        out.push(move a)
+        i += 1
+    }
+    out
+}
+
+fn merge_doc_actor(params_json: string, doc_id: string, actor: string) -> string {
+    if doc_id.len == 0 && actor.len == 0 { return params_json.clone() }
+    trimmed := text.trim(params_json)
+    if trimmed.len == 0 || trimmed == "{}" {
+        mut w := json.Writer::new()
+        w.object()
+        if doc_id.len > 0 { w.key("doc"); w.string(doc_id) }
+        if actor.len > 0 { w.key("actor"); w.string(actor) }
+        w.end()
+        return match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+    }
+    if text.starts_with(trimmed, "{") && text.ends_with(trimmed, "}") {
+        inner := text.trim(trimmed[1..trimmed.len - 1])
+        mut extra := ""
+        if doc_id.len > 0 && !text.contains(inner, "\"doc\"") {
+            extra = extra + ",\"doc\":" + json.quote(doc_id)
+        }
+        if actor.len > 0 && !text.contains(inner, "\"actor\"") {
+            extra = extra + ",\"actor\":" + json.quote(actor)
+        }
+        if extra.len == 0 { return trimmed }
+        if inner.len == 0 { return "{" + extra[1..extra.len] + "}" }
+        return "{" + inner + extra + "}"
+    }
+    params_json.clone()
+}
+
+fn write_stdout(s: string) {
+    mut out := io.stdout()
+    _ := out.write_str(s)
+}
+
+pub fn run_ctl(argv: &[]string) -> i32 {
+    endpoint := resolve_endpoint(argv)
+    doc_opt := arg_value(argv, "--doc")
+    actor_opt := arg_value(argv, "--actor")
+    params_flag := arg_value(argv, "--params")
+
+    ctl_json_idx := find_flag_index(argv, "--ctl-json")
+    if ctl_json_idx >= 0 {
+        if ctl_json_idx + 1 >= argv.len {
+            _ := sys.eprint("storm --ctl-json requires a JSON payload\n")
+            return 2
+        }
+        raw_payload := argv[ctl_json_idx + 1].clone()
+        d := json.Doc::parse_text(raw_payload)
+        if !d.ok || d.kind(d.root) != .Object {
+            write_stdout("{\"ok\":false,\"error\":{\"code\":\"invalid_argument\",\"message\":\"--ctl-json requires a JSON object\"}}\n")
+            return 2
+        }
+        method := d.get_str(d.root, "method").unwrap_or(d.get_str(d.root, "name").unwrap_or_default())
+        if method.len == 0 {
+            write_stdout("{\"ok\":false,\"error\":{\"code\":\"invalid_argument\",\"message\":\"--ctl-json object requires method\"}}\n")
+            return 2
+        }
+        if method == "describe" {
+            write_stdout(mcp_bridge.describe_json() + "\n")
+            return 0
+        }
+        pnode := if d.field(d.root, "params") >= 0 { d.field(d.root, "params") } else { d.field(d.root, "arguments") }
+        pjson := if pnode >= 0 { d.raw_json(pnode) } else { "{}" }
+        full_params := merge_doc_actor(pjson, doc_opt, actor_opt)
+        resp := match transport.call(endpoint, method, full_params) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                write_stdout("{\"ok\":false,\"error\":{\"code\":\"transport_error\",\"message\":" + json.quote(msg) + "}}\n")
+                return 1
+            },
+        }
+        write_stdout(resp + "\n")
+        rd := json.Doc::parse_text(resp)
+        return if rd.get_bool(rd.root, "ok").unwrap_or(false) { 0 } else { 1 }
+    }
+
+    ctl_idx := find_flag_index(argv, "--ctl")
+    if ctl_idx < 0 {
+        _ := sys.eprint("storm: expected --ctl or --ctl-json\n")
+        return 2
+    }
+    pos := next_positional_after(argv, ctl_idx + 1)
+    if pos.len == 0 {
+        _ := sys.eprint("storm --ctl requires a command (or 'describe')\n")
+        return 2
+    }
+    cmd := pos[0].clone()
+    if cmd == "describe" {
+        write_stdout(mcp_bridge.describe_json() + "\n")
+        return 0
+    }
+    raw_params := if params_flag.len > 0 { params_flag }
+    else if pos.len > 1 { pos[1].clone() }
+    else { "{}" }
+    full_params := merge_doc_actor(raw_params, doc_opt, actor_opt)
+    resp := match transport.call(endpoint, cmd, full_params) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            _ := sys.eprint("storm --ctl error: " + msg + "\n")
+            return 1
+        },
+    }
+    rd := json.Doc::parse_text(resp)
+    if rd.get_bool(rd.root, "ok").unwrap_or(false) {
+        res_node := rd.field(rd.root, "result")
+        write_stdout(rd.raw_json(res_node) + "\n")
+        return 0
+    }
+    _ := sys.eprint(resp + "\n")
+    1
+}
+
+pub fn run_server_mcp(argv: &[]string) -> i32 {
+    endpoint := resolve_endpoint(argv)
+    mcp_bridge.serve(endpoint)
+}

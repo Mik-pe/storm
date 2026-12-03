@@ -1,0 +1,1500 @@
+// Multi-scene + multi-model workspace coordinator wiring leases, events,
+// contracts, spatial queries, physics sandboxes, and offscreen rendering.
+capability filesystem
+
+import .contract as contract
+import .events as events
+import .leases as leases
+import .render as render
+import .sandbox as sandbox
+import .scene_doc as scene_doc
+import .scene_ops as scene_ops
+import .spatial as spatial
+import gfx
+import mcp.schema as schema
+import model.agent as model_agent
+import model.glb as model_glb
+import model.model as model_data
+import model.preview as model_preview
+import std.json as json
+import std.text as text
+import storm.ecs as ecs
+import storm.math as core
+import storm.scene as scene
+import storm.scene.codec as scene_codec
+import sys
+
+struct ModelEntry {
+    id: string,
+    host: model_agent.Host,
+}
+
+pub opaque struct Workspace<B: gfx.Backend> {
+    docs: []scene_doc.SceneDoc,
+    active_doc: string,
+    models: []ModelEntry,
+    active_model: string,
+    leases: leases.LeaseTable,
+    events: events.EventLog,
+    sandboxes: sandbox.SandboxManager,
+    renderer: render.SceneRenderer<B>,
+    render_model: fn(&model_data.Model, &model_preview.PreviewRequest) -> Result<model_preview.PreviewOutput, string>,
+    should_stop: bool,
+}
+
+fn ok_envelope(id_json: string, result_json: string) -> string {
+    "{\"id\":" + id_json + ",\"ok\":true,\"result\":" + result_json + "}"
+}
+
+fn err_envelope(id_json: string, code: string, message: string, details_json: string) -> string {
+    "{\"id\":" + id_json + ",\"ok\":false,\"error\":{\"code\":" + json.quote(code) +
+    ",\"message\":" + json.quote(message) + ",\"details\":" + details_json + "}}"
+}
+
+fn op_err_envelope(id_json: string, e: &scene_ops.OpError) -> string {
+    err_envelope(id_json, e.code.clone(), e.message.clone(), e.details_json.clone())
+}
+
+fn lease_err_envelope(id_json: string, c: &leases.LeaseConflict) -> string {
+    mut w := json.Writer::new()
+    leases.write_conflict_json(&mut w, c)
+    det := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+    err_envelope(id_json, "lease_held",
+        "lease '" + c.lease_id + "' (" + c.scope + ") is held by '" + c.holder + "'",
+        det)
+}
+
+fn write_vec3(w: &mut json.Writer, key: string, v: core.Vec3) {
+    w.key(key)
+    w.array(); w.decimal(f64(v.x)); w.decimal(f64(v.y)); w.decimal(f64(v.z)); w.end()
+}
+
+fn write_bounds(w: &mut json.Writer, key: string, b: &spatial.NodeBounds) {
+    w.key(key)
+    if b.empty { w.null(); return }
+    w.object()
+    write_vec3(&mut w, "min", b.min)
+    write_vec3(&mut w, "max", b.max)
+    write_vec3(&mut w, "center", b.center)
+    write_vec3(&mut w, "size", b.size)
+    w.end()
+}
+
+fn parse_vec3_opt(doc: &json.Doc, node: i32, key: string) -> Result<Option<core.Vec3>, string> {
+    if node < 0 { return .Ok(.None) }
+    f := doc.field(node, key.clone())
+    if f < 0 { return .Ok(.None) }
+    if doc.kind(f) != .Array || doc.count(f) != 3 {
+        return .Err(key + " must be a 3-number array")
+    }
+    mut vals: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        v := f32(doc.as_f64(doc.at(f, i)).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+        if !v.is_finite() { return .Err(key + " must contain finite numbers") }
+        vals[i] = v
+    }
+    .Ok(.Some(core.vec3(vals[0], vals[1], vals[2])))
+}
+
+fn parse_vec3_arr(doc: &json.Doc, arr: i32, label: string) -> Result<core.Vec3, string> {
+    if arr < 0 || doc.kind(arr) != .Array || doc.count(arr) != 3 {
+        return .Err(label + " must be a 3-number array")
+    }
+    mut vals: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        v := f32(doc.as_f64(doc.at(arr, i)).unwrap_or(f64.from_bits(0x7ff8000000000000)))
+        if !v.is_finite() { return .Err(label + " must contain finite numbers") }
+        vals[i] = v
+    }
+    .Ok(core.vec3(vals[0], vals[1], vals[2]))
+}
+
+fn parse_ray_mode(s: string) -> Result<spatial.RayMode, string> {
+    match s {
+        "geometry" => .Ok(.Geometry),
+        "colliders" => .Ok(.Colliders),
+        "both" => .Ok(.Both),
+        _ => .Err("mode must be 'geometry', 'colliders', or 'both'"),
+    }
+}
+
+fn parse_render_view(s: string) -> Result<render.RenderView, string> {
+    match s {
+        "three_quarter" => .Ok(.ThreeQuarter),
+        "front" => .Ok(.Front),
+        "back" => .Ok(.Back),
+        "left" => .Ok(.Left),
+        "right" => .Ok(.Right),
+        "top" => .Ok(.Top),
+        "custom" => .Ok(.Custom),
+        "authored" => .Ok(.Authored),
+        "overview_2x2" => .Ok(.Overview2x2),
+        _ => .Err("invalid render view '" + s + "'"),
+    }
+}
+
+fn parse_ignore_ids(scene_d: &scene_doc.SceneDoc, doc: &json.Doc, params: i32) -> Result<[]ecs.Entity, string> {
+    mut out: []ecs.Entity = []
+    arr := doc.field(params, "ignoreIds")
+    if arr < 0 { return .Ok(out) }
+    if doc.kind(arr) != .Array { return .Err("ignoreIds must be an array") }
+    for item in doc.children(arr) {
+        nid := doc.as_str(item).unwrap_or_default()
+        match scene_d.entity_for_id(nid.clone()) {
+            .Some(e) => out.push(e),
+            .None => { return .Err("unknown node id '" + nid + "' in ignoreIds") },
+        }
+    }
+    .Ok(out)
+}
+
+fn parse_collider_obj(doc: &json.Doc, node: i32) -> Result<scene.Collider, string> {
+    if node < 0 || doc.kind(node) != .Object {
+        return .Err("collider shape must be an object")
+    }
+    shape := doc.get_str(node, "shape").unwrap_or_default()
+    if shape == "sphere" {
+        r := f32(doc.get_f64(node, "radius").unwrap_or(-1.0))
+        if !r.is_finite() || r <= 0.0 { return .Err("sphere requires positive radius") }
+        return .Ok(.Sphere(r))
+    }
+    if shape == "box" {
+        he := parse_vec3_arr(doc, doc.field(node, "halfExtents"), "halfExtents")?
+        if he.x <= 0.0 || he.y <= 0.0 || he.z <= 0.0 { return .Err("box halfExtents must be positive") }
+        return .Ok(.Box(he))
+    }
+    .Err("shape must be 'sphere' or 'box'")
+}
+
+fn write_ray_hit(w: &mut json.Writer, scene_d: &scene_doc.SceneDoc, hit: &spatial.RayHit) {
+    w.object()
+    w.key("hit"); w.boolean(hit.hit)
+    if hit.hit {
+        w.key("nodeId"); w.string(scene_d.id_for_entity(hit.entity))
+        w.key("name"); w.string(hit.name.clone())
+        w.key("role")
+        match &hit.role { .Some(r) => w.string(r.clone()), .None => w.null() }
+        w.key("distance"); w.decimal(f64(hit.distance))
+        write_vec3(&mut w, "point", hit.point)
+        write_vec3(&mut w, "normal", hit.normal)
+    } else {
+        w.key("nodeId"); w.null()
+        w.key("name"); w.null()
+        w.key("role"); w.null()
+        w.key("distance"); w.decimal(0.0)
+        w.key("point"); w.null()
+        w.key("normal"); w.null()
+    }
+    w.end()
+}
+
+fn write_actor_snapshot(w: &mut json.Writer, a: &sandbox.ActorSnapshot) {
+    w.object()
+    w.key("name"); w.string(a.name.clone())
+    write_vec3(&mut w, "position", a.position)
+    write_vec3(&mut w, "velocity", a.velocity)
+    w.key("sleeping"); w.boolean(a.sleeping)
+    w.key("touchedRoles")
+    w.array()
+    for r in &a.touched_roles { w.string(r.clone()) }
+    w.end()
+    w.end()
+}
+
+fn write_sandbox_info(w: &mut json.Writer, info: &sandbox.SandboxInfo) {
+    w.object()
+    w.key("name"); w.string(info.name.clone())
+    w.key("doc"); w.string(info.doc_id.clone())
+    w.key("baseRevision"); w.integer(info.base_revision)
+    w.key("simTime"); w.decimal(f64(info.sim_time))
+    w.key("stepCount"); w.integer(info.step_count)
+    w.key("actorCount"); w.integer(i64(info.actor_count))
+    w.end()
+}
+
+fn parse_render_req(doc: &json.Doc, params: i32, scene_opt: Option<&scene_doc.SceneDoc>) -> Result<render.RenderRequest, string> {
+    mut req := render.RenderRequest::default()
+    if params < 0 { return .Ok(move req) }
+    match doc.get_str(params, "view") {
+        .Some(v) => { req.view = parse_render_view(v)? },
+        .None => {},
+    }
+    req.eye = parse_vec3_opt(doc, params, "eye")?
+    req.at = parse_vec3_opt(doc, params, "at")?
+    match doc.get_f64(params, "fov") { .Some(v) => { req.fov = f32(v) }, .None => {} }
+    match doc.get_i64(params, "width") { .Some(v) => { req.width = i32(v) }, .None => {} }
+    match doc.get_i64(params, "height") { .Some(v) => { req.height = i32(v) }, .None => {} }
+    match doc.get_bool(params, "shadows") { .Some(v) => { req.shadows = v }, .None => {} }
+    match doc.get_bool(params, "debugColliders") { .Some(v) => { req.debug_colliders = v }, .None => {} }
+    match doc.get_bool(params, "debugAxes") { .Some(v) => { req.debug_axes = v }, .None => {} }
+    req.save_path = doc.get_str(params, "savePath")
+    hnode := doc.field(params, "highlightIds")
+    if hnode >= 0 {
+        if doc.kind(hnode) != .Array { return .Err("highlightIds must be an array") }
+        match scene_opt {
+            .Some(sd) => {
+                for item in doc.children(hnode) {
+                    nid := doc.as_str(item).unwrap_or_default()
+                    match sd.entity_for_id(nid.clone()) {
+                        .Some(e) => req.highlight_entities.push(e),
+                        .None => { return .Err("unknown node id '" + nid + "' in highlightIds") },
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(move req)
+}
+
+fn encode_render_output(out: &render.RenderOutput) -> string {
+    mut w := json.Writer::new()
+    w.object()
+    w.key("width"); w.integer(i64(out.width))
+    w.key("height"); w.integer(i64(out.height))
+    w.key("mimeType"); w.string("image/png")
+    match &out.saved_path {
+        .Some(p) => { w.key("savedPath"); w.string(p.clone()) },
+        .None => { w.key("savedPath"); w.null() },
+    }
+    w.key("base64Png"); w.string(out.base64_png.clone())
+    w.end()
+    match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+}
+
+impl Workspace<B> where B: gfx.Backend {
+    pub fn new(
+        open_preview: fn(string, i32, i32) -> Result<B, string>,
+        render_model: fn(&model_data.Model, &model_preview.PreviewRequest) -> Result<model_preview.PreviewOutput, string>,
+    ) -> Self {
+        Self {
+            docs: [scene_doc.SceneDoc::new("default")],
+            active_doc: "default",
+            models: [ModelEntry { id: "default", host: model_agent.Host::new(render_model) }],
+            active_model: "default",
+            leases: leases.LeaseTable::new(),
+            events: events.EventLog::new(),
+            sandboxes: sandbox.SandboxManager::new(),
+            renderer: render.SceneRenderer<B>::new(open_preview),
+            render_model: render_model,
+            should_stop: false,
+        }
+    }
+
+    pub fn should_stop(&self) -> bool { self.should_stop }
+
+    pub fn dispose(&mut self) {
+        self.renderer.dispose()
+    }
+
+    fn find_doc_index(&self, doc_id: string) -> Option<i32> {
+        for i in 0..self.docs.len {
+            if self.docs[i].doc_id == doc_id { return .Some(i) }
+        }
+        .None
+    }
+
+    fn resolve_doc_index(&self, doc: &json.Doc, params: i32) -> Result<i32, string> {
+        target := if params >= 0 {
+            doc.get_str(params, "doc").unwrap_or(self.active_doc.clone())
+        } else {
+            self.active_doc.clone()
+        }
+        match self.find_doc_index(target.clone()) {
+            .Some(i) => .Ok(i),
+            .None => .Err("document '" + target + "' not found"),
+        }
+    }
+
+    fn find_model_index(&self, model_id: string) -> Option<i32> {
+        for i in 0..self.models.len {
+            if self.models[i].id == model_id { return .Some(i) }
+        }
+        .None
+    }
+
+    pub fn active_doc_mut(&mut self) -> &mut scene_doc.SceneDoc from self {
+        idx := self.find_doc_index(self.active_doc.clone()).unwrap_or(0)
+        &mut self.docs[idx]
+    }
+
+    pub fn handle_line(&mut self, line: string) -> string {
+        doc := json.Doc::parse_text(line)
+        if !doc.ok || doc.kind(doc.root) != .Object {
+            return err_envelope("null", "parse_error", "Invalid JSON request", "{}")
+        }
+        id_node := doc.field(doc.root, "id")
+        id_json := if id_node >= 0 { doc.raw_json(id_node) } else { "null" }
+        method := match doc.get_str(doc.root, "method") {
+            .Some(m) => m,
+            .None => { return err_envelope(id_json, "invalid_request", "Missing method field", "{}") },
+        }
+        params := doc.field(doc.root, "params")
+        if params >= 0 && doc.kind(params) != .Object {
+            return err_envelope(id_json, "invalid_argument", "params must be an object", "{}")
+        }
+
+        if method == "server.ping" {
+            return ok_envelope(id_json, "{\"ok\":true,\"pid\":" + sys.pid().str() +
+                ",\"activeDoc\":" + json.quote(self.active_doc.clone()) +
+                ",\"activeModel\":" + json.quote(self.active_model.clone()) +
+                ",\"docCount\":" + self.docs.len.str() +
+                ",\"modelCount\":" + self.models.len.str() +
+                ",\"headSeq\":" + self.events.head_seq().str() + "}")
+        }
+        if method == "server.shutdown" {
+            self.should_stop = true
+            return ok_envelope(id_json, "{\"ok\":true}")
+        }
+
+        if method == "doc.list" { return self.handle_doc_list(id_json) }
+        if method == "doc.open" { return self.handle_doc_open(id_json, &doc, params) }
+        if method == "doc.use" { return self.handle_doc_use(id_json, &doc, params) }
+        if method == "doc.save" { return self.handle_doc_save(id_json, &doc, params) }
+        if method == "doc.close" { return self.handle_doc_close(id_json, &doc, params) }
+
+        if method == "scene.inspect" { return self.handle_scene_inspect(id_json, &doc, params) }
+        if method == "scene.batch" { return self.handle_scene_batch(id_json, &doc, params) }
+        if method == "scene.undo" { return self.handle_scene_undo(id_json, &doc, params) }
+        if method == "scene.redo" { return self.handle_scene_redo(id_json, &doc, params) }
+        if method == "scene.render" { return self.handle_scene_render(id_json, &doc, params) }
+        if method == "scene.export_json" { return self.handle_scene_export_json(id_json, &doc, params) }
+        if method == "scene.import_json" { return self.handle_scene_import_json(id_json, &doc, params) }
+
+        if method == "snapshot.create" { return self.handle_snapshot_create(id_json, &doc, params) }
+        if method == "snapshot.list" { return self.handle_snapshot_list(id_json, &doc, params) }
+        if method == "snapshot.restore" { return self.handle_snapshot_restore(id_json, &doc, params) }
+
+        if method == "spatial.bounds" { return self.handle_spatial_bounds(id_json, &doc, params) }
+        if method == "spatial.query" { return self.handle_spatial_query(id_json, &doc, params) }
+        if method == "spatial.raycast" { return self.handle_spatial_raycast(id_json, &doc, params) }
+        if method == "spatial.sightline" { return self.handle_spatial_sightline(id_json, &doc, params) }
+        if method == "spatial.overlaps" { return self.handle_spatial_overlaps(id_json, &doc, params) }
+
+        if method == "lease.acquire" { return self.handle_lease_acquire(id_json, &doc, params) }
+        if method == "lease.renew" { return self.handle_lease_renew(id_json, &doc, params) }
+        if method == "lease.release" { return self.handle_lease_release(id_json, &doc, params) }
+        if method == "lease.list" { return self.handle_lease_list(id_json, &doc, params) }
+
+        if method == "events.poll" { return self.handle_events_poll(id_json, &doc, params) }
+
+        if method == "contract.set" { return self.handle_contract_set(id_json, &doc, params) }
+        if method == "contract.get" { return self.handle_contract_get(id_json, &doc, params) }
+        if method == "contract.validate" { return self.handle_contract_validate(id_json, &doc, params) }
+
+        if method == "sandbox.create" { return self.handle_sandbox_create(id_json, &doc, params) }
+        if method == "sandbox.step" { return self.handle_sandbox_step(id_json, &doc, params) }
+        if method == "sandbox.assert" { return self.handle_sandbox_assert(id_json, &doc, params) }
+        if method == "sandbox.inspect" { return self.handle_sandbox_inspect(id_json, &doc, params) }
+        if method == "sandbox.list" { return self.handle_sandbox_list(id_json) }
+        if method == "sandbox.reset" { return self.handle_sandbox_reset(id_json, &doc, params) }
+        if method == "sandbox.destroy" { return self.handle_sandbox_destroy(id_json, &doc, params) }
+        if method == "sandbox.render" { return self.handle_sandbox_render(id_json, &doc, params) }
+
+        if method == "model.list" { return self.handle_model_list(id_json) }
+        if method == "model.open" { return self.handle_model_open(id_json, &doc, params) }
+        if method == "model.use" { return self.handle_model_use(id_json, &doc, params) }
+        if method == "model.close" { return self.handle_model_close(id_json, &doc, params) }
+        if method == "model.call" { return self.handle_model_call(id_json, &doc, params, "") }
+        if text.starts_with(method, "model_") { return self.handle_model_call(id_json, &doc, params, method) }
+
+        err_envelope(id_json, "method_not_found", "Unknown method '" + method + "'", "{}")
+    }
+
+    fn handle_doc_list(&self, id_json: string) -> string {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("activeDoc"); w.string(self.active_doc.clone())
+        w.key("docs")
+        w.array()
+        for d in &self.docs {
+            w.object()
+            w.key("docId"); w.string(d.doc_id.clone())
+            w.key("path")
+            match &d.path { .Some(p) => w.string(p.clone()), .None => w.null() }
+            w.key("revision"); w.integer(d.revision)
+            w.key("dirty"); w.boolean(d.dirty)
+            w.key("nodeCount"); w.integer(i64(d.state.graph.len()))
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_doc_open(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        doc_id := if params >= 0 { doc.get_str(params, "docId").unwrap_or_default() } else { "" }
+        file_path := if params >= 0 { doc.get_str(params, "path").unwrap_or_default() } else { "" }
+        create := if params >= 0 { doc.get_bool(params, "create").unwrap_or(false) } else { false }
+        activate := if params >= 0 { doc.get_bool(params, "activate").unwrap_or(true) } else { true }
+        actor := if params >= 0 { doc.get_str(params, "actor").unwrap_or("system") } else { "system" }
+
+        effective_id := if doc_id.len > 0 { doc_id } else { "doc-" + (self.docs.len + 1).str() }
+        opened := if file_path.len > 0 && (!create || sys.metadata(file_path.clone()).is_file) {
+            match scene_doc.SceneDoc::from_file(effective_id.clone(), file_path.clone()) {
+                .Ok(sd) => move sd,
+                .Err(msg) => { return err_envelope(id_json, "io_error", msg, "{}") },
+            }
+        } else {
+            mut sd := scene_doc.SceneDoc::new(effective_id.clone())
+            if file_path.len > 0 { sd.path = .Some(file_path.clone()) }
+            move sd
+        }
+        match self.find_doc_index(effective_id.clone()) {
+            .Some(idx) => { self.docs[idx] = move opened },
+            .None => { self.docs.push(move opened) },
+        }
+        if activate { self.active_doc = effective_id.clone() }
+        idx := self.find_doc_index(effective_id.clone()).unwrap()
+        rev := self.docs[idx].revision
+        nodes := self.docs[idx].state.graph.len()
+        _ := self.events.emit("doc.opened", effective_id.clone(), actor, rev, "{}")
+        ok_envelope(id_json, "{\"docId\":" + json.quote(effective_id) + ",\"revision\":" + rev.str() + ",\"nodeCount\":" + nodes.str() + "}")
+    }
+
+    fn handle_doc_use(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        doc_id := if params >= 0 { doc.get_str(params, "docId").unwrap_or_default() } else { "" }
+        if doc_id.len == 0 { return err_envelope(id_json, "invalid_argument", "doc.use requires docId", "{}") }
+        idx := match self.find_doc_index(doc_id.clone()) {
+            .Some(i) => i,
+            .None => { return err_envelope(id_json, "not_found", "document '" + doc_id + "' not found", "{}") },
+        }
+        self.active_doc = doc_id.clone()
+        ok_envelope(id_json, "{\"activeDoc\":" + json.quote(doc_id) + ",\"revision\":" + self.docs[idx].revision.str() + "}")
+    }
+
+    fn handle_doc_save(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        file_path := if params >= 0 { doc.get_str(params, "path") } else { .None }
+        actor := if params >= 0 { doc.get_str(params, "actor").unwrap_or("system") } else { "system" }
+        saved := match self.docs[idx].save(file_path) {
+            .Ok(p) => p,
+            .Err(msg) => { return err_envelope(id_json, "io_error", msg, "{}") },
+        }
+        did := self.docs[idx].doc_id.clone()
+        rev := self.docs[idx].revision
+        _ := self.events.emit("doc.saved", did, actor, rev, "{\"path\":" + json.quote(saved.clone()) + "}")
+        ok_envelope(id_json, "{\"path\":" + json.quote(saved) + ",\"revision\":" + rev.str() + "}")
+    }
+
+    fn handle_doc_close(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        doc_id := if params >= 0 { doc.get_str(params, "docId").unwrap_or_default() } else { "" }
+        if doc_id.len == 0 { return err_envelope(id_json, "invalid_argument", "doc.close requires docId", "{}") }
+        idx := match self.find_doc_index(doc_id.clone()) {
+            .Some(i) => i,
+            .None => { return err_envelope(id_json, "not_found", "document '" + doc_id + "' not found", "{}") },
+        }
+        if self.docs.len <= 1 {
+            return err_envelope(id_json, "invalid_argument", "cannot close the last open document", "{}")
+        }
+        _ := self.docs.remove(idx)
+        if self.active_doc == doc_id {
+            self.active_doc = self.docs[0].doc_id.clone()
+        }
+        _ := self.events.emit("doc.closed", doc_id.clone(), "system", 0, "{}")
+        ok_envelope(id_json, "{\"closed\":" + json.quote(doc_id) + ",\"activeDoc\":" + json.quote(self.active_doc.clone()) + "}")
+    }
+
+    fn handle_scene_inspect(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        match self.docs[idx].inspect_json() {
+            .Ok(body) => ok_envelope(id_json, body),
+            .Err(msg) => err_envelope(id_json, "internal_error", msg, "{}"),
+        }
+    }
+
+    fn handle_scene_batch(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "scene.batch requires params", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        actor := doc.get_str(params, "actor").unwrap_or("anonymous")
+        if_rev := doc.get_i64(params, "ifRevision")
+        ops_node := doc.field(params, "operations")
+
+        mut targets: []leases.MutationTarget = []
+        mut domains: []string = []
+        scene_ops.batch_lease_scope(&self.docs[idx], doc, ops_node, &mut targets, &mut domains)
+        did := self.docs[idx].doc_id.clone()
+        match self.leases.check_mutation(did.clone(), actor.clone(), &targets, &domains, sys.now_ms()) {
+            .Ok => {},
+            .Err(c) => { return lease_err_envelope(id_json, &c) },
+        }
+
+        out := match scene_ops.apply_batch(&mut self.docs[idx], actor.clone(), if_rev, doc, ops_node) {
+            .Ok(o) => o,
+            .Err(e) => { return op_err_envelope(id_json, &e) },
+        }
+        _ := self.events.emit("scene.committed", did, actor, out.revision,
+            "{\"revision\":" + out.revision.str() + ",\"touchCount\":" + out.touches.len.str() + "}")
+        merged_str := match out.merged_from_revision {
+            .Some(m) => ",\"mergedFromRevision\":" + m.str(),
+            .None => "",
+        }
+        mut created_w := json.Writer::new()
+        created_w.array()
+        for cid in &out.created_ids { created_w.string(cid.clone()) }
+        created_w.end()
+        created_json := match created_w.finish() { .Ok(s) => s, .Err(_) => "[]" }
+        ok_envelope(id_json, "{\"revision\":" + out.revision.str() + merged_str +
+            ",\"createdIds\":" + created_json + ",\"results\":" + out.results_json + "}")
+    }
+
+    fn handle_scene_undo(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        actor := if params >= 0 { doc.get_str(params, "actor").unwrap_or("anonymous") } else { "anonymous" }
+        force := if params >= 0 { doc.get_bool(params, "force").unwrap_or(false) } else { false }
+        did := self.docs[idx].doc_id.clone()
+        match self.docs[idx].find_undo_candidate(actor.clone()) {
+            .Some(ci) => {
+                mut targets: []leases.MutationTarget = []
+                mut domains: []string = []
+                scene_ops.touches_lease_scope(&self.docs[idx], &self.docs[idx].commits[ci].touches, &mut targets, &mut domains)
+                match self.leases.check_mutation(did.clone(), actor.clone(), &targets, &domains, sys.now_ms()) {
+                    .Ok => {},
+                    .Err(c) => { return lease_err_envelope(id_json, &c) },
+                }
+            },
+            .None => {},
+        }
+        out := match scene_ops.undo(&mut self.docs[idx], actor.clone(), force) {
+            .Ok(o) => o,
+            .Err(e) => { return op_err_envelope(id_json, &e) },
+        }
+        _ := self.events.emit("scene.undone", did, actor, out.revision,
+            "{\"targetRevision\":" + out.target_revision.str() + "}")
+        ok_envelope(id_json, "{\"revision\":" + out.revision.str() + ",\"undoneRevision\":" + out.target_revision.str() + "}")
+    }
+
+    fn handle_scene_redo(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        actor := if params >= 0 { doc.get_str(params, "actor").unwrap_or("anonymous") } else { "anonymous" }
+        force := if params >= 0 { doc.get_bool(params, "force").unwrap_or(false) } else { false }
+        did := self.docs[idx].doc_id.clone()
+        // Check leases against target commit if present.
+        mut peek_rev: Option<i64> = .None
+        for rs in &self.docs[idx].redo_stacks {
+            if rs.actor == actor && rs.revisions.len > 0 {
+                peek_rev = .Some(rs.revisions[rs.revisions.len - 1])
+                break
+            }
+        }
+        match peek_rev {
+            .Some(tr) => {
+                match self.docs[idx].find_commit_index(tr) {
+                    .Some(ci) => {
+                        mut targets: []leases.MutationTarget = []
+                        mut domains: []string = []
+                        scene_ops.touches_lease_scope(&self.docs[idx], &self.docs[idx].commits[ci].touches, &mut targets, &mut domains)
+                        match self.leases.check_mutation(did.clone(), actor.clone(), &targets, &domains, sys.now_ms()) {
+                            .Ok => {},
+                            .Err(c) => { return lease_err_envelope(id_json, &c) },
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        out := match scene_ops.redo(&mut self.docs[idx], actor.clone(), force) {
+            .Ok(o) => o,
+            .Err(e) => { return op_err_envelope(id_json, &e) },
+        }
+        _ := self.events.emit("scene.redone", did, actor, out.revision,
+            "{\"targetRevision\":" + out.target_revision.str() + "}")
+        ok_envelope(id_json, "{\"revision\":" + out.revision.str() + ",\"redoneRevision\":" + out.target_revision.str() + "}")
+    }
+
+    fn handle_scene_render(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        req := match parse_render_req(doc, params, .Some(&self.docs[idx])) {
+            .Ok(r) => r,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        out := match self.renderer.render(&self.docs[idx].state.graph, &self.docs[idx].state.sky, self.docs[idx].state.camera, &req) {
+            .Ok(o) => o,
+            .Err(msg) => { return err_envelope(id_json, "render_error", msg, "{}") },
+        }
+        ok_envelope(id_json, encode_render_output(&out))
+    }
+
+    fn handle_scene_export_json(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        encoded := match scene_codec.encode(&scene_codec.Document {
+            graph: sd.state.graph.clone(),
+            sky: sd.state.sky.clone(),
+            camera: sd.state.camera,
+        }) {
+            .Ok(s) => s,
+            .Err(msg) => { return err_envelope(id_json, "encode_error", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("docId"); w.string(sd.doc_id.clone())
+        w.key("revision"); w.integer(sd.revision)
+        w.key("headSeq"); w.integer(self.events.head_seq())
+        w.key("json"); w.string(encoded)
+        w.key("nodeIds")
+        w.array()
+        for row in sd.state.graph.hierarchy() {
+            w.object()
+            w.key("id"); w.string(sd.id_for_entity(row.entity))
+            w.key("name"); w.string(sd.state.graph.name(row.entity))
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_scene_import_json(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "scene.import_json requires json", "{}") }
+        target_doc := doc.get_str(params, "doc").unwrap_or(self.active_doc.clone())
+        create_if_missing := doc.get_bool(params, "createIfMissing").unwrap_or(false)
+        idx := match self.find_doc_index(target_doc.clone()) {
+            .Some(i) => i,
+            .None => {
+                if !create_if_missing {
+                    return err_envelope(id_json, "not_found", "document '" + target_doc + "' not found", "{}")
+                }
+                self.docs.push(scene_doc.SceneDoc::new(target_doc.clone()))
+                self.docs.len - 1
+            },
+        }
+        source_json := doc.get_str(params, "json").unwrap_or_default()
+        if source_json.len == 0 {
+            return err_envelope(id_json, "invalid_argument", "scene.import_json requires non-empty json", "{}")
+        }
+        actor := doc.get_str(params, "actor").unwrap_or("anonymous")
+        if_rev := doc.get_i64(params, "ifRevision")
+        did := self.docs[idx].doc_id.clone()
+
+        mut targets: []leases.MutationTarget = []
+        mut domains: []string = []
+        scene_ops.snapshot_restore_lease_scope(&self.docs[idx], &mut targets, &mut domains)
+        match self.leases.check_mutation(did.clone(), actor.clone(), &targets, &domains, sys.now_ms()) {
+            .Ok => {},
+            .Err(c) => { return lease_err_envelope(id_json, &c) },
+        }
+
+        new_rev := match scene_ops.import_scene_json(&mut self.docs[idx], actor.clone(), if_rev, source_json) {
+            .Ok(r) => r,
+            .Err(e) => { return op_err_envelope(id_json, &e) },
+        }
+        head_seq := self.events.emit("scene.committed", did.clone(), actor, new_rev, "{\"source\":\"import_json\"}")
+        ok_envelope(id_json, "{\"docId\":" + json.quote(did) + ",\"revision\":" + new_rev.str() + ",\"headSeq\":" + head_seq.str() + "}")
+    }
+
+    fn handle_snapshot_create(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "snapshot.create requires name", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        actor := doc.get_str(params, "actor").unwrap_or("anonymous")
+        snap := match self.docs[idx].create_snapshot(name, actor.clone()) {
+            .Ok(s) => s,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        did := self.docs[idx].doc_id.clone()
+        _ := self.events.emit("snapshot.created", did, actor, snap.revision, "{\"name\":" + json.quote(snap.name.clone()) + "}")
+        ok_envelope(id_json, "{\"name\":" + json.quote(snap.name) + ",\"revision\":" + snap.revision.str() + "}")
+    }
+
+    fn handle_snapshot_list(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        snaps := self.docs[idx].list_snapshots()
+        mut w := json.Writer::new()
+        w.object()
+        w.key("snapshots")
+        w.array()
+        for s in &snaps {
+            w.object()
+            w.key("name"); w.string(s.name.clone())
+            w.key("revision"); w.integer(s.revision)
+            w.key("actor"); w.string(s.actor.clone())
+            w.key("createdMs"); w.integer(s.created_ms)
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_snapshot_restore(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "snapshot.restore requires name", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        actor := doc.get_str(params, "actor").unwrap_or("anonymous")
+        did := self.docs[idx].doc_id.clone()
+        mut targets: []leases.MutationTarget = []
+        mut domains: []string = []
+        scene_ops.snapshot_restore_lease_scope(&self.docs[idx], &mut targets, &mut domains)
+        match self.leases.check_mutation(did.clone(), actor.clone(), &targets, &domains, sys.now_ms()) {
+            .Ok => {},
+            .Err(c) => { return lease_err_envelope(id_json, &c) },
+        }
+        new_rev := match scene_ops.restore_snapshot(&mut self.docs[idx], actor.clone(), name.clone()) {
+            .Ok(r) => r,
+            .Err(e) => { return op_err_envelope(id_json, &e) },
+        }
+        _ := self.events.emit("snapshot.restored", did, actor, new_rev, "{\"name\":" + json.quote(name.clone()) + "}")
+        ok_envelope(id_json, "{\"name\":" + json.quote(name) + ",\"revision\":" + new_rev.str() + "}")
+    }
+
+    fn handle_spatial_bounds(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        nid := if params >= 0 { doc.get_str(params, "id") } else { .None }
+        b := match &nid {
+            .Some(node_id) => {
+                match sd.entity_for_id(node_id.clone()) {
+                    .Some(e) => spatial.node_bounds(&sd.state.graph, e),
+                    .None => { return err_envelope(id_json, "not_found", "node '" + node_id + "' not found", "{}") },
+                }
+            },
+            .None => spatial.scene_bounds(&sd.state.graph),
+        }
+        mut w := json.Writer::new()
+        w.object()
+        write_bounds(&mut w, "bounds", &b)
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_spatial_query(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        mut q := spatial.NodeQuery::empty()
+        if params >= 0 {
+            q.name_contains = doc.get_str(params, "nameContains")
+            q.role = doc.get_str(params, "role")
+            q.has_collider = doc.get_bool(params, "hasCollider")
+            q.shape = doc.get_str(params, "shape")
+            match doc.get_str(params, "parentId") {
+                .Some(pid) => {
+                    match sd.entity_for_id(pid.clone()) {
+                        .Some(pe) => { q.parent = .Some(pe) },
+                        .None => { return err_envelope(id_json, "not_found", "parentId '" + pid + "' not found", "{}") },
+                    }
+                },
+                .None => {},
+            }
+            box_node := doc.field(params, "inBox")
+            if box_node >= 0 {
+                q.box_min = match parse_vec3_opt(doc, box_node, "min") {
+                    .Ok(v) => v,
+                    .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                q.box_max = match parse_vec3_opt(doc, box_node, "max") {
+                    .Ok(v) => v,
+                    .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+            }
+            near_node := doc.field(params, "near")
+            if near_node >= 0 {
+                q.near_point = match parse_vec3_opt(doc, near_node, "point") {
+                    .Ok(v) => v,
+                    .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                q.near_radius = f32(doc.get_f64(near_node, "radius").unwrap_or(1.0))
+            }
+            q.limit = i32(doc.get_i64(params, "limit").unwrap_or(0))
+        }
+        hits := spatial.query_nodes(&sd.state.graph, &q)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("count"); w.integer(i64(hits.len))
+        w.key("nodes")
+        w.array()
+        for e in hits {
+            w.object()
+            w.key("id"); w.string(sd.id_for_entity(e))
+            w.key("name"); w.string(sd.state.graph.name(e))
+            w.key("role")
+            match sd.state.graph.role(e) { .Some(r) => w.string(r), .None => w.null() }
+            b := spatial.node_bounds(&sd.state.graph, e)
+            write_bounds(&mut w, "bounds", &b)
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_spatial_raycast(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "spatial.raycast requires origin and direction", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        origin := match parse_vec3_arr(doc, doc.field(params, "origin"), "origin") {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        dir := match parse_vec3_arr(doc, doc.field(params, "direction"), "direction") {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        max_dist := f32(doc.get_f64(params, "maxDistance").unwrap_or(1000.0))
+        mode := match parse_ray_mode(doc.get_str(params, "mode").unwrap_or("both")) {
+            .Ok(m) => m, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        ignore := match parse_ignore_ids(sd, doc, params) {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        hit := spatial.raycast(&sd.state.graph, origin, dir, max_dist, mode, &ignore)
+        mut w := json.Writer::new()
+        write_ray_hit(&mut w, sd, &hit)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_spatial_sightline(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "spatial.sightline requires from and to", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        from_pt := match parse_vec3_arr(doc, doc.field(params, "from"), "from") {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        to_pt := match parse_vec3_arr(doc, doc.field(params, "to"), "to") {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        mode := match parse_ray_mode(doc.get_str(params, "mode").unwrap_or("both")) {
+            .Ok(m) => m, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        ignore := match parse_ignore_ids(sd, doc, params) {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        res := spatial.sightline(&sd.state.graph, from_pt, to_pt, mode, &ignore)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("clear"); w.boolean(res.clear)
+        w.key("distance"); w.decimal(f64(res.distance))
+        w.key("blocker")
+        match &res.blocker {
+            .Some(b) => write_ray_hit(&mut w, sd, b),
+            .None => w.null(),
+        }
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_spatial_overlaps(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        self.docs[idx].state.graph.propagate()
+        sd := &self.docs[idx]
+        ignore := match parse_ignore_ids(sd, doc, params) {
+            .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        all_pairs := if params >= 0 { doc.get_bool(params, "allPairs").unwrap_or(false) } else { false }
+        mut w := json.Writer::new()
+        w.object()
+        if all_pairs {
+            pairs := spatial.overlap_pairs(&sd.state.graph)
+            w.key("count"); w.integer(i64(pairs.len))
+            w.key("pairs")
+            w.array()
+            for p in pairs {
+                w.object()
+                w.key("a"); w.string(sd.id_for_entity(p.a))
+                w.key("b"); w.string(sd.id_for_entity(p.b))
+                w.end()
+            }
+            w.end()
+        } else if params >= 0 && doc.get_str(params, "nodeId").is_some() {
+            nid := doc.get_str(params, "nodeId").unwrap()
+            e := match sd.entity_for_id(nid.clone()) {
+                .Some(ent) => ent,
+                .None => { return err_envelope(id_json, "not_found", "node '" + nid + "' not found", "{}") },
+            }
+            hits := spatial.overlaps_node(&sd.state.graph, e, &ignore)
+            w.key("count"); w.integer(i64(hits.len))
+            w.key("nodes")
+            w.array()
+            for h in hits { w.string(sd.id_for_entity(h)) }
+            w.end()
+        } else if params >= 0 && doc.field(params, "probe") >= 0 {
+            pnode := doc.field(params, "probe")
+            col := match parse_collider_obj(doc, pnode) {
+                .Ok(c) => c, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+            }
+            pos := match parse_vec3_arr(doc, doc.field(pnode, "position"), "probe.position") {
+                .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+            }
+            hits := spatial.overlaps_probe(&sd.state.graph, col, pos, &ignore)
+            w.key("count"); w.integer(i64(hits.len))
+            w.key("nodes")
+            w.array()
+            for h in hits { w.string(sd.id_for_entity(h)) }
+            w.end()
+        } else {
+            return err_envelope(id_json, "invalid_argument", "spatial.overlaps requires probe, nodeId, or allPairs:true", "{}")
+        }
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_lease_acquire(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "lease.acquire requires scope and actor", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        scope := doc.get_str(params, "scope").unwrap_or_default()
+        actor := doc.get_str(params, "actor").unwrap_or_default()
+        ttl_ms := doc.get_i64(params, "ttlMs").unwrap_or(leases.DEFAULT_TTL_MS)
+        did := self.docs[idx].doc_id.clone()
+        hpairs := self.docs[idx].hierarchy_pairs()
+
+        if text.starts_with(scope, "node:") {
+            nid := scope[5..scope.len]
+            if self.docs[idx].entity_for_id(nid.clone()).is_none() {
+                return err_envelope(id_json, "not_found", "node '" + nid + "' not found", "{}")
+            }
+        } else if text.starts_with(scope, "subtree:") {
+            nid := scope[8..scope.len]
+            if self.docs[idx].entity_for_id(nid.clone()).is_none() {
+                return err_envelope(id_json, "not_found", "node '" + nid + "' not found", "{}")
+            }
+        }
+
+        // Validate scope syntax and TTL before checking conflicts.
+        _ := match leases.parse_scope(scope.clone()) {
+            .Ok(s) => s,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        if actor.len == 0 { return err_envelope(id_json, "invalid_argument", "lease.acquire requires non-empty actor", "{}") }
+        if ttl_ms <= 0 { return err_envelope(id_json, "invalid_argument", "ttlMs must be positive", "{}") }
+
+        now := sys.now_ms()
+        lease := match self.leases.acquire(did.clone(), scope.clone(), actor.clone(), ttl_ms, now, scene_doc.pair_subtree_overlaps, &hpairs) {
+            .Ok(l) => l,
+            .Err(c) => { return lease_err_envelope(id_json, &c) },
+        }
+        _ := self.events.emit("lease.acquired", did, actor, self.docs[idx].revision,
+            "{\"leaseId\":" + json.quote(lease.id.clone()) + ",\"scope\":" + json.quote(scope) + "}")
+        mut w := json.Writer::new()
+        leases.write_lease_json(&mut w, &lease, now)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_lease_renew(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "lease.renew requires leaseId and actor", "{}") }
+        lid := doc.get_str(params, "leaseId").unwrap_or_default()
+        actor := doc.get_str(params, "actor").unwrap_or_default()
+        ttl_ms := doc.get_i64(params, "ttlMs").unwrap_or(leases.DEFAULT_TTL_MS)
+        now := sys.now_ms()
+        lease := match self.leases.renew(lid, actor, ttl_ms, now) {
+            .Ok(l) => l,
+            .Err(msg) => { return err_envelope(id_json, "lease_held", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        leases.write_lease_json(&mut w, &lease, now)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_lease_release(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "lease.release requires leaseId and actor", "{}") }
+        lid := doc.get_str(params, "leaseId").unwrap_or_default()
+        actor := doc.get_str(params, "actor").unwrap_or_default()
+        force := doc.get_bool(params, "force").unwrap_or(false)
+        match self.leases.release(lid.clone(), actor.clone(), force) {
+            .Ok => {},
+            .Err(msg) => { return err_envelope(id_json, "lease_held", msg, "{}") },
+        }
+        _ := self.events.emit("lease.released", "", actor, 0, "{\"leaseId\":" + json.quote(lid.clone()) + "}")
+        ok_envelope(id_json, "{\"released\":" + json.quote(lid) + "}")
+    }
+
+    fn handle_lease_list(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        doc_filter := if params >= 0 { doc.get_str(params, "doc") } else { .None }
+        now := sys.now_ms()
+        list := self.leases.list(doc_filter, now)
+        mut w := json.Writer::new()
+        w.object()
+        w.key("leases")
+        w.array()
+        for l in &list { leases.write_lease_json(&mut w, l, now) }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_events_poll(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        since := if params >= 0 { doc.get_i64(params, "since").unwrap_or(0) } else { 0 }
+        doc_filter := if params >= 0 { doc.get_str(params, "doc") } else { .None }
+        exclude := if params >= 0 { doc.get_str(params, "excludeActor") } else { .None }
+        limit := if params >= 0 { i32(doc.get_i64(params, "limit").unwrap_or(128)) } else { 128 }
+        res := self.events.poll(since, doc_filter, exclude, limit)
+        mut w := json.Writer::new()
+        events.write_poll_json(&mut w, &res)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_contract_set(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "contract.set requires contract object", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        cnode := if doc.field(params, "contract") >= 0 { doc.field(params, "contract") } else { params }
+        parsed := match contract.parse_contract(doc, cnode) {
+            .Ok(c) => c,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        self.docs[idx].contract = move parsed
+        actor := doc.get_str(params, "actor").unwrap_or("anonymous")
+        did := self.docs[idx].doc_id.clone()
+        _ := self.events.emit("contract.updated", did, actor, self.docs[idx].revision, "{}")
+        mut w := json.Writer::new()
+        contract.write_contract_json(&mut w, &self.docs[idx].contract)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_contract_get(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        contract.write_contract_json(&mut w, &self.docs[idx].contract)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_contract_validate(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        id_pairs := self.docs[idx].contract_id_pairs()
+        c := self.docs[idx].contract.clone()
+        rep := contract.validate(&c, &mut self.docs[idx].state.graph, scene_doc.pair_lookup_id, &id_pairs)
+        mut w := json.Writer::new()
+        contract.write_report_json(&mut w, &rep)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_create(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.create requires name", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        gravity := if doc.field(params, "gravity") >= 0 {
+            match parse_vec3_arr(doc, doc.field(params, "gravity"), "gravity") {
+                .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+            }
+        } else {
+            core.vec3(0.0, -9.81, 0.0)
+        }
+        mut actors: []sandbox.ActorSpec = []
+        anodes := doc.field(params, "actors")
+        if anodes >= 0 {
+            if doc.kind(anodes) != .Array { return err_envelope(id_json, "invalid_argument", "actors must be an array", "{}") }
+            for a in doc.children(anodes) {
+                aname := doc.get_str(a, "name").unwrap_or_default()
+                shape := match parse_collider_obj(doc, a) {
+                    .Ok(c) => c, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                pos := if doc.field(a, "position") >= 0 {
+                    match parse_vec3_arr(doc, doc.field(a, "position"), "actor.position") {
+                        .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                    }
+                } else { core.vec3(0.0, 1.0, 0.0) }
+                mass := f32(doc.get_f64(a, "mass").unwrap_or(1.0))
+                col: Option<core.Color> = if doc.field(a, "color") >= 0 {
+                    cnode := doc.field(a, "color")
+                    if doc.kind(cnode) == .Array && doc.count(cnode) >= 3 {
+                        r := f32(doc.as_f64(doc.at(cnode, 0)).unwrap_or(1.0))
+                        g := f32(doc.as_f64(doc.at(cnode, 1)).unwrap_or(1.0))
+                        b := f32(doc.as_f64(doc.at(cnode, 2)).unwrap_or(1.0))
+                        al := if doc.count(cnode) >= 4 { f32(doc.as_f64(doc.at(cnode, 3)).unwrap_or(1.0)) } else { 1.0 }
+                        .Some(core.rgba(r, g, b, al))
+                    } else { .None }
+                } else { .None }
+                actors.push(sandbox.ActorSpec { name: aname, shape: shape, position: pos, mass: mass, color: col })
+            }
+        }
+        did := self.docs[idx].doc_id.clone()
+        rev := self.docs[idx].revision
+        info := match self.sandboxes.create(name.clone(), did.clone(), rev, &self.docs[idx].state.graph, self.docs[idx].state.sky.clone(), gravity, &actors) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        _ := self.events.emit("sandbox.created", did, "system", rev, "{\"name\":" + json.quote(name) + "}")
+        mut w := json.Writer::new()
+        write_sandbox_info(&mut w, &info)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_step(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.step requires name", "{}") }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        steps := i32(doc.get_i64(params, "steps").unwrap_or(1))
+        trace_every := i32(doc.get_i64(params, "traceEvery").unwrap_or(0))
+        mut inputs: []sandbox.ActorInput = []
+        inodes := doc.field(params, "inputs")
+        if inodes >= 0 {
+            if doc.kind(inodes) != .Array { return err_envelope(id_json, "invalid_argument", "inputs must be an array", "{}") }
+            for inp in doc.children(inodes) {
+                aname := doc.get_str(inp, "name").unwrap_or_default()
+                mv := match parse_vec3_opt(doc, inp, "move") {
+                    .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                imp := match parse_vec3_opt(doc, inp, "impulse") {
+                    .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                js := match doc.get_f64(inp, "jumpSpeed") { .Some(v) => .Some(f32(v)), .None => Option < f32 > .None }
+                inputs.push(sandbox.ActorInput { name: aname, move_dir: mv, impulse: imp, jump_speed: js })
+            }
+        }
+        res := match self.sandboxes.step(name, steps, &inputs, trace_every) {
+            .Ok(r) => r,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("steps"); w.integer(i64(res.steps))
+        w.key("simTime"); w.decimal(f64(res.sim_time))
+        w.key("contacts"); w.integer(i64(res.contacts))
+        w.key("actors")
+        w.array()
+        for a in &res.actors { write_actor_snapshot(&mut w, a) }
+        w.end()
+        w.key("trace")
+        w.array()
+        for t in &res.trace {
+            w.object()
+            w.key("step"); w.integer(i64(t.step))
+            w.key("time"); w.decimal(f64(t.time))
+            w.key("actors")
+            w.array()
+            for a in &t.actors { write_actor_snapshot(&mut w, a) }
+            w.end()
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_assert(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.assert requires name and checks", "{}") }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        cnodes := doc.field(params, "checks")
+        if cnodes < 0 || doc.kind(cnodes) != .Array {
+            return err_envelope(id_json, "invalid_argument", "sandbox.assert requires checks array", "{}")
+        }
+        mut checks: []sandbox.AssertionKind = []
+        for ch in doc.children(cnodes) {
+            kind := doc.get_str(ch, "kind").unwrap_or_default()
+            actor := doc.get_str(ch, "actor").unwrap_or_default()
+            if kind == "actorNear" {
+                target := match parse_vec3_arr(doc, doc.field(ch, "target"), "target") {
+                    .Ok(v) => v, .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+                }
+                rad := f32(doc.get_f64(ch, "radius").unwrap_or(0.5))
+                checks.push(.ActorNear(actor, target, rad))
+            } else if kind == "actorAboveY" {
+                y := f32(doc.get_f64(ch, "y").unwrap_or(0.0))
+                checks.push(.ActorAboveY(actor, y))
+            } else if kind == "actorBelowY" {
+                y := f32(doc.get_f64(ch, "y").unwrap_or(0.0))
+                checks.push(.ActorBelowY(actor, y))
+            } else if kind == "touchedRole" {
+                role := doc.get_str(ch, "role").unwrap_or_default()
+                checks.push(.TouchedRole(actor, role))
+            } else if kind == "neverTouchedRole" {
+                role := doc.get_str(ch, "role").unwrap_or_default()
+                checks.push(.NeverTouchedRole(actor, role))
+            } else if kind == "actorResting" {
+                checks.push(.ActorResting(actor))
+            } else if kind == "actorCount" {
+                cnt := i32(doc.get_i64(ch, "count").unwrap_or(0))
+                checks.push(.ActorCount(cnt))
+            } else {
+                return err_envelope(id_json, "invalid_argument", "unknown assertion kind '" + kind + "'", "{}")
+            }
+        }
+        results := match self.sandboxes.assert_checks(name, &checks) {
+            .Ok(r) => r,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        mut all_passed := true
+        for r in &results { if !r.passed { all_passed = false } }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("passed"); w.boolean(all_passed)
+        w.key("results")
+        w.array()
+        for r in &results {
+            w.object()
+            w.key("passed"); w.boolean(r.passed)
+            w.key("message"); w.string(r.message.clone())
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_inspect(&self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.inspect requires name", "{}") }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        (info, actors) := match self.sandboxes.inspect(name) {
+            .Ok(pair) => pair,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        w.object()
+        w.key("info"); write_sandbox_info(&mut w, &info)
+        w.key("actors")
+        w.array()
+        for a in &actors { write_actor_snapshot(&mut w, a) }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_list(&self, id_json: string) -> string {
+        list := self.sandboxes.list()
+        mut w := json.Writer::new()
+        w.object()
+        w.key("sandboxes")
+        w.array()
+        for info in &list { write_sandbox_info(&mut w, info) }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_reset(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.reset requires name", "{}") }
+        idx := match self.resolve_doc_index(doc, params) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        info := match self.sandboxes.reset(name, self.docs[idx].revision, &self.docs[idx].state.graph, self.docs[idx].state.sky.clone()) {
+            .Ok(i) => i,
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        mut w := json.Writer::new()
+        write_sandbox_info(&mut w, &info)
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_sandbox_destroy(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.destroy requires name", "{}") }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        match self.sandboxes.destroy(name.clone()) {
+            .Ok => {},
+            .Err(msg) => { return err_envelope(id_json, "not_found", msg, "{}") },
+        }
+        _ := self.events.emit("sandbox.destroyed", "", "system", 0, "{\"name\":" + json.quote(name.clone()) + "}")
+        ok_envelope(id_json, "{\"destroyed\":" + json.quote(name) + "}")
+    }
+
+    fn handle_sandbox_render(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        if params < 0 { return err_envelope(id_json, "invalid_argument", "sandbox.render requires name", "{}") }
+        name := doc.get_str(params, "name").unwrap_or_default()
+        req := match parse_render_req(doc, params, .None) {
+            .Ok(r) => r,
+            .Err(msg) => { return err_envelope(id_json, "invalid_argument", msg, "{}") },
+        }
+        graph := match self.sandboxes.graph_ref(name.clone()) {
+            .Some(g) => g,
+            .None => { return err_envelope(id_json, "not_found", "sandbox '" + name + "' not found", "{}") },
+        }
+        sky := self.sandboxes.sky_ref(name)
+        out := match self.renderer.render(graph, &sky, .None, &req) {
+            .Ok(o) => o,
+            .Err(msg) => { return err_envelope(id_json, "render_error", msg, "{}") },
+        }
+        ok_envelope(id_json, encode_render_output(&out))
+    }
+
+    fn handle_model_list(&self, id_json: string) -> string {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("activeModel"); w.string(self.active_model.clone())
+        w.key("models")
+        w.array()
+        for m in &self.models {
+            w.object()
+            w.key("modelId"); w.string(m.id.clone())
+            w.key("name"); w.string(m.host.session.model.name.clone())
+            w.key("revision"); w.integer(m.host.session.revision)
+            w.key("partCount"); w.integer(i64(m.host.session.model.parts.len))
+            w.end()
+        }
+        w.end()
+        w.end()
+        body := match w.finish() { .Ok(s) => s, .Err(_) => "{}" }
+        ok_envelope(id_json, body)
+    }
+
+    fn handle_model_open(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        mid := if params >= 0 { doc.get_str(params, "modelId").unwrap_or("model-" + (self.models.len + 1).str()) } else { "model-" + (self.models.len + 1).str() }
+        file_path := if params >= 0 { doc.get_str(params, "path").unwrap_or_default() } else { "" }
+        mname := if params >= 0 { doc.get_str(params, "name").unwrap_or(mid.clone()) } else { mid.clone() }
+        activate := if params >= 0 { doc.get_bool(params, "activate").unwrap_or(true) } else { true }
+
+        mut host := model_agent.Host::new(self.render_model)
+        if file_path.len > 0 {
+            loaded := match model_glb.import_glb(file_path.clone()) {
+                .Ok(m) => m,
+                .Err(msg) => { return err_envelope(id_json, "io_error", msg, "{}") },
+            }
+            host.session.reset(move loaded)
+        } else {
+            host.session.reset(model_data.Model::new(mname))
+        }
+        match self.find_model_index(mid.clone()) {
+            .Some(i) => { self.models[i].host = move host },
+            .None => { self.models.push(ModelEntry { id: mid.clone(), host: move host }) },
+        }
+        if activate { self.active_model = mid.clone() }
+        idx := self.find_model_index(mid.clone()).unwrap()
+        rev := self.models[idx].host.session.revision
+        _ := self.events.emit("model.opened", mid.clone(), "system", rev, "{}")
+        ok_envelope(id_json, "{\"modelId\":" + json.quote(mid) + ",\"revision\":" + rev.str() + "}")
+    }
+
+    fn handle_model_use(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        mid := if params >= 0 { doc.get_str(params, "modelId").unwrap_or_default() } else { "" }
+        if mid.len == 0 { return err_envelope(id_json, "invalid_argument", "model.use requires modelId", "{}") }
+        idx := match self.find_model_index(mid.clone()) {
+            .Some(i) => i,
+            .None => { return err_envelope(id_json, "not_found", "model '" + mid + "' not found", "{}") },
+        }
+        self.active_model = mid.clone()
+        ok_envelope(id_json, "{\"activeModel\":" + json.quote(mid) + ",\"revision\":" + self.models[idx].host.session.revision.str() + "}")
+    }
+
+    fn handle_model_close(&mut self, id_json: string, doc: &json.Doc, params: i32) -> string {
+        mid := if params >= 0 { doc.get_str(params, "modelId").unwrap_or_default() } else { "" }
+        if mid.len == 0 { return err_envelope(id_json, "invalid_argument", "model.close requires modelId", "{}") }
+        idx := match self.find_model_index(mid.clone()) {
+            .Some(i) => i,
+            .None => { return err_envelope(id_json, "not_found", "model '" + mid + "' not found", "{}") },
+        }
+        if self.models.len <= 1 {
+            return err_envelope(id_json, "invalid_argument", "cannot close the last open model", "{}")
+        }
+        _ := self.models.remove(idx)
+        if self.active_model == mid { self.active_model = self.models[0].id.clone() }
+        ok_envelope(id_json, "{\"closed\":" + json.quote(mid) + ",\"activeModel\":" + json.quote(self.active_model.clone()) + "}")
+    }
+
+    fn handle_model_call(&mut self, id_json: string, doc: &json.Doc, params: i32, direct_tool: string) -> string {
+        mid := if params >= 0 { doc.get_str(params, "modelId").unwrap_or(self.active_model.clone()) } else { self.active_model.clone() }
+        idx := match self.find_model_index(mid.clone()) {
+            .Some(i) => i,
+            .None => { return err_envelope(id_json, "not_found", "model '" + mid + "' not found", "{}") },
+        }
+        tool := if direct_tool.len > 0 { direct_tool.clone() }
+        else if params >= 0 { doc.get_str(params, "tool").unwrap_or_default() }
+        else { "" }
+        if tool.len == 0 {
+            return err_envelope(id_json, "invalid_argument", "model.call requires tool name", "{}")
+        }
+        spec := schema.schema(&self.models[idx].host.specs, tool.clone())
+        if spec < 0 {
+            return err_envelope(id_json, "method_not_found", "unknown model tool '" + tool + "'", "{}")
+        }
+        args_node := if direct_tool.len > 0 { params }
+        else if params >= 0 && doc.field(params, "arguments") >= 0 { doc.field(params, "arguments") }
+        else { -1 }
+        if args_node >= 0 && doc.kind(args_node) != .Object {
+            return err_envelope(id_json, "invalid_argument", "arguments must be an object", "{}")
+        }
+        verr := schema.validate(&self.models[idx].host.specs, spec, doc, args_node, "arguments")
+        if verr.len > 0 {
+            return err_envelope(id_json, "invalid_argument", verr, "{}")
+        }
+        before_rev := self.models[idx].host.session.revision
+        actor := if params >= 0 { doc.get_str(params, "actor").unwrap_or("anonymous") } else { "anonymous" }
+        content := match model_agent.dispatch(&mut self.models[idx].host, tool.clone(), doc, args_node) {
+            .Ok(c) => c,
+            .Err(msg) => { return err_envelope(id_json, "model_error", msg, "{}") },
+        }
+        after_rev := self.models[idx].host.session.revision
+        if after_rev != before_rev {
+            _ := self.events.emit("model.committed", mid, actor, after_rev, "{\"tool\":" + json.quote(tool) + "}")
+        }
+        res_json := match content {
+            .Json(s) => s,
+            .Text(s) => "{\"text\":" + json.quote(s) + "}",
+            .Image(img) => "{\"mimeType\":" + json.quote(img.mime_type) + ",\"base64Png\":" + json.quote(img.data) + "}",
+            .JsonWithImage(j, img) => "{\"metrics\":" + j + ",\"mimeType\":" + json.quote(img.mime_type) + ",\"base64Png\":" + json.quote(img.data) + "}",
+        }
+        ok_envelope(id_json, res_json)
+    }
+}

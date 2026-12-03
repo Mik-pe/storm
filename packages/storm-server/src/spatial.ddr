@@ -1,0 +1,619 @@
+// Headless spatial queries: world bounds, filtered node search, raycasting,
+// sightlines, and physics collider overlap checks.
+
+import gfx
+import std.math as _
+import std.text as text
+import storm.ecs as ecs
+import storm.math as core
+import storm.math.quat as quat
+import storm.physics as physics
+import storm.physics.sweep as sweep
+import storm.physics.world as phys_world
+import storm.render.frame as frame_render
+import storm.scene as scene
+import storm.scene.collision as collision
+
+pub struct NodeBounds {
+    min: core.Vec3,
+    max: core.Vec3,
+    center: core.Vec3,
+    size: core.Vec3,
+    empty: bool,
+}
+
+pub struct NodeQuery {
+    name_contains: Option<string>,
+    role: Option<string>,
+    has_collider: Option<bool>,
+    shape: Option<string>,
+    parent: Option<ecs.Entity>,
+    box_min: Option<core.Vec3>,
+    box_max: Option<core.Vec3>,
+    near_point: Option<core.Vec3>,
+    near_radius: f32,
+    limit: i32,
+}
+
+impl NodeQuery {
+    pub fn empty() -> Self {
+        Self {
+            name_contains: .None,
+            role: .None,
+            has_collider: .None,
+            shape: .None,
+            parent: .None,
+            box_min: .None,
+            box_max: .None,
+            near_point: .None,
+            near_radius: 0.0,
+            limit: 0,
+        }
+    }
+}
+
+@derive(Eq)
+pub enum RayMode { Geometry, Colliders, Both }
+
+pub struct RayHit {
+    hit: bool,
+    entity: ecs.Entity,
+    name: string,
+    role: Option<string>,
+    distance: f32,
+    point: core.Vec3,
+    normal: core.Vec3,
+}
+
+pub struct SightlineResult {
+    clear: bool,
+    distance: f32,
+    blocker: Option<RayHit>,
+}
+
+pub struct OverlapPair {
+    a: ecs.Entity,
+    b: ecs.Entity,
+}
+
+fn zero_vec3() -> core.Vec3 { core.vec3(0.0, 0.0, 0.0) }
+
+fn empty_bounds() -> NodeBounds {
+    z := zero_vec3()
+    NodeBounds { min: z, max: z, center: z, size: z, empty: true }
+}
+
+fn bounds_from_minmax(lo: core.Vec3, hi: core.Vec3) -> NodeBounds {
+    center := core.scale(core.add(lo, hi), 0.5)
+    size := core.sub(hi, lo)
+    NodeBounds { min: lo, max: hi, center: center, size: size, empty: false }
+}
+
+fn merge_bounds(a: NodeBounds, b: NodeBounds) -> NodeBounds {
+    if a.empty { return b }
+    if b.empty { return a }
+    lo := core.vec3(
+        if a.min.x < b.min.x { a.min.x } else { b.min.x },
+        if a.min.y < b.min.y { a.min.y } else { b.min.y },
+        if a.min.z < b.min.z { a.min.z } else { b.min.z },
+    )
+    hi := core.vec3(
+        if a.max.x > b.max.x { a.max.x } else { b.max.x },
+        if a.max.y > b.max.y { a.max.y } else { b.max.y },
+        if a.max.z > b.max.z { a.max.z } else { b.max.z },
+    )
+    bounds_from_minmax(lo, hi)
+}
+
+fn bounds_from_vertices(vertices: &[]f32, world_mat: Option<&core.Mat4>) -> NodeBounds {
+    stride := gfx.VERTEX_FLOATS
+    count := vertices.len / stride
+    if count <= 0 { return empty_bounds() }
+    mut lo := zero_vec3()
+    mut hi := zero_vec3()
+    for i in 0..count {
+        j := i * stride
+        local := core.vec3(vertices[j], vertices[j + 1], vertices[j + 2])
+        p := match world_mat {
+            .Some(m) => core.transform_point(m, local),
+            .None => local,
+        }
+        if i == 0 {
+            lo = p
+            hi = p
+        } else {
+            if p.x < lo.x { lo.x = p.x }
+            if p.y < lo.y { lo.y = p.y }
+            if p.z < lo.z { lo.z = p.z }
+            if p.x > hi.x { hi.x = p.x }
+            if p.y > hi.y { hi.y = p.y }
+            if p.z > hi.z { hi.z = p.z }
+        }
+    }
+    bounds_from_minmax(lo, hi)
+}
+
+fn collider_bounds(collider: scene.Collider, world_mat: &core.Mat4) -> NodeBounds {
+    half := match collider {
+        .Sphere(r) => core.vec3(r, r, r),
+        .Box(h) => h,
+    }
+    mut lo := zero_vec3()
+    mut hi := zero_vec3()
+    for i in 0..8 {
+        local := core.vec3(
+            if i.bit_and(1) == 0 { -half.x } else { half.x },
+            if i.bit_and(2) == 0 { -half.y } else { half.y },
+            if i.bit_and(4) == 0 { -half.z } else { half.z },
+        )
+        p := core.transform_point(world_mat, local)
+        if i == 0 {
+            lo = p
+            hi = p
+        } else {
+            if p.x < lo.x { lo.x = p.x }
+            if p.y < lo.y { lo.y = p.y }
+            if p.z < lo.z { lo.z = p.z }
+            if p.x > hi.x { hi.x = p.x }
+            if p.y > hi.y { hi.y = p.y }
+            if p.z > hi.z { hi.z = p.z }
+        }
+    }
+    bounds_from_minmax(lo, hi)
+}
+
+fn own_bounds(graph: &scene.Graph, entity: ecs.Entity, primitives: &mut [[]f32; 4]) -> NodeBounds {
+    if !graph.is_alive(entity) { return empty_bounds() }
+    wt := match graph.world_transform(entity) {
+        .Some(w) => w,
+        .None => { return empty_bounds() },
+    }
+    mut geom_bounds := empty_bounds()
+    match graph.shape(entity) {
+        .Some(.Mesh) => {
+            if graph.has_skin(entity) {
+                mut posed: []f32 = []
+                graph.posed_vertices(entity, &mut posed)
+                geom_bounds = bounds_from_vertices(&posed, .None)
+            } else {
+                geom_bounds = bounds_from_vertices(graph.mesh_vertices(entity), .Some(&wt.matrix))
+            }
+        },
+        .Some(kind) => {
+            idx := i32(kind)
+            if primitives[idx].len == 0 {
+                primitives[idx] = frame_render.primitive_vertices(kind)
+            }
+            geom_bounds = bounds_from_vertices(&primitives[idx], .Some(&wt.matrix))
+        },
+        .None => {},
+    }
+    if !geom_bounds.empty { return geom_bounds }
+    match graph.collider(entity) {
+        .Some(col) => collider_bounds(col, &wt.matrix),
+        .None => empty_bounds(),
+    }
+}
+
+pub fn node_bounds(graph: &scene.Graph, entity: ecs.Entity) -> NodeBounds {
+    if !graph.is_alive(entity) { return empty_bounds() }
+    mut primitives: [[]f32; 4] = [[], [], [], []]
+    mut acc := empty_bounds()
+    mut target_depth := -1
+    for row in graph.hierarchy() {
+        if row.entity.index == entity.index && row.entity.generation == entity.generation {
+            target_depth = row.depth
+        } else if target_depth < 0 {
+            continue
+        } else if row.depth <= target_depth {
+            break
+        }
+        acc = merge_bounds(acc, own_bounds(graph, row.entity, &mut primitives))
+    }
+    acc
+}
+
+pub fn scene_bounds(graph: &scene.Graph) -> NodeBounds {
+    mut primitives: [[]f32; 4] = [[], [], [], []]
+    mut acc := empty_bounds()
+    for entity in graph.nodes() {
+        acc = merge_bounds(acc, own_bounds(graph, entity, &mut primitives))
+    }
+    acc
+}
+
+fn shape_name(shape: Option<scene.Shape>) -> string {
+    match shape {
+        .Some(.Cube) => "cube",
+        .Some(.Sphere) => "sphere",
+        .Some(.Plane) => "plane",
+        .Some(.Mesh) => "mesh",
+        .None => "group",
+    }
+}
+
+fn same_entity(a: ecs.Entity, b: ecs.Entity) -> bool {
+    a.index == b.index && a.generation == b.generation
+}
+
+fn node_world_pos(graph: &scene.Graph, entity: ecs.Entity) -> core.Vec3 {
+    match graph.world_transform(entity) {
+        .Some(wt) => core.vec3(wt.matrix.m[12], wt.matrix.m[13], wt.matrix.m[14]),
+        .None => graph.local(entity).position,
+    }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn dist_to_bounds(pt: core.Vec3, nb: &NodeBounds, fallback_pos: core.Vec3) -> f32 {
+    if nb.empty {
+        return core.length(core.sub(pt, fallback_pos))
+    }
+    closest := core.vec3(
+        clamp_f32(pt.x, nb.min.x, nb.max.x),
+        clamp_f32(pt.y, nb.min.y, nb.max.y),
+        clamp_f32(pt.z, nb.min.z, nb.max.z),
+    )
+    core.length(core.sub(pt, closest))
+}
+
+fn matches_box(nb: &NodeBounds, fallback_pos: core.Vec3, box_min: Option<core.Vec3>, box_max: Option<core.Vec3>) -> bool {
+    lo := if nb.empty { fallback_pos } else { nb.min }
+    hi := if nb.empty { fallback_pos } else { nb.max }
+    match box_min {
+        .Some(bmin) => {
+            if hi.x < bmin.x || hi.y < bmin.y || hi.z < bmin.z { return false }
+        },
+        .None => {},
+    }
+    match box_max {
+        .Some(bmax) => {
+            if lo.x > bmax.x || lo.y > bmax.y || lo.z > bmax.z { return false }
+        },
+        .None => {},
+    }
+    true
+}
+
+pub fn query_nodes(graph: &scene.Graph, query: &NodeQuery) -> []ecs.Entity {
+    mut out: []ecs.Entity = []
+    needle := match &query.name_contains {
+        .Some(s) => .Some(text.lower(s.clone())),
+        .None => Option < string > .None,
+    }
+    needs_bounds := query.box_min.is_some() || query.box_max.is_some() || query.near_point.is_some()
+    for row in graph.hierarchy() {
+        if query.limit > 0 && out.len >= query.limit { break }
+        e := row.entity
+        match &needle {
+            .Some(n) => {
+                if !text.contains(text.lower(graph.name(e)), n.clone()) { continue }
+            },
+            .None => {},
+        }
+        match &query.role {
+            .Some(want_role) => {
+                match graph.role(e) {
+                    .Some(r) => { if r != want_role { continue } },
+                    .None => { continue },
+                }
+            },
+            .None => {},
+        }
+        match query.has_collider {
+            .Some(want) => {
+                if graph.collider(e).is_some() != want { continue }
+            },
+            .None => {},
+        }
+        match &query.shape {
+            .Some(want_shape) => {
+                if shape_name(graph.shape(e)) != want_shape { continue }
+            },
+            .None => {},
+        }
+        match query.parent {
+            .Some(want_parent) => {
+                match graph.parent_of(e) {
+                    .Some(p) => { if !same_entity(p, want_parent) { continue } },
+                    .None => { continue },
+                }
+            },
+            .None => {},
+        }
+        if needs_bounds {
+            nb := node_bounds(graph, e)
+            pos := node_world_pos(graph, e)
+            if (query.box_min.is_some() || query.box_max.is_some()) && !matches_box(&nb, pos, query.box_min, query.box_max) {
+                continue
+            }
+            match query.near_point {
+                .Some(pt) => {
+                    if dist_to_bounds(pt, &nb, pos) > query.near_radius { continue }
+                },
+                .None => {},
+            }
+        }
+        out.push(e)
+    }
+    out
+}
+
+fn is_ignored(entity: ecs.Entity, ignore: &[]ecs.Entity) -> bool {
+    for item in ignore {
+        if same_entity(entity, item) { return true }
+    }
+    false
+}
+
+fn miss_hit(origin: core.Vec3) -> RayHit {
+    RayHit {
+        hit: false,
+        entity: ecs.Entity { index: -1, generation: 0 },
+        name: "",
+        role: .None,
+        distance: 0.0,
+        point: origin,
+        normal: zero_vec3(),
+    }
+}
+
+struct TriHit {
+    distance: f32,
+    normal: core.Vec3,
+}
+
+fn ray_triangle(origin: core.Vec3, dir: core.Vec3, a: core.Vec3, b: core.Vec3, c: core.Vec3, max_dist: f32) -> Option<TriHit> {
+    ab := core.sub(b, a)
+    ac := core.sub(c, a)
+    p := core.cross(dir, ac)
+    det := core.dot(ab, p)
+    if !(det > 1.0e-8) { return .None }
+    inv_det := 1.0 / det
+    offset := core.sub(origin, a)
+    u := core.dot(offset, p) * inv_det
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    q := core.cross(offset, ab)
+    v := core.dot(dir, q) * inv_det
+    if !(v >= 0.0 && u + v <= 1.0) { return .None }
+    t := core.dot(ac, q) * inv_det
+    if t >= 0.0 && t <= max_dist {
+        n := core.normalize(core.cross(ab, ac))
+        return .Some(TriHit { distance: t, normal: n })
+    }
+    .None
+}
+
+fn raycast_mesh_item(best: &mut RayHit, graph: &scene.Graph, entity: ecs.Entity, model: &core.Mat4,
+    vertices: &[]f32, origin: core.Vec3, dir: core.Vec3, max_distance: f32) {
+    stride := gfx.VERTEX_FLOATS
+    tri_count := vertices.len / (3 * stride)
+    for tri in 0..tri_count {
+        at := tri * 3 * stride
+        a := core.transform_point(model, core.vec3(vertices[at], vertices[at + 1], vertices[at + 2]))
+        b := core.transform_point(model, core.vec3(vertices[at + stride], vertices[at + stride + 1], vertices[at + stride + 2]))
+        c := core.transform_point(model, core.vec3(vertices[at + 2 * stride], vertices[at + 2 * stride + 1], vertices[at + 2 * stride + 2]))
+        limit := if best.hit { best.distance } else { max_distance }
+        match ray_triangle(origin, dir, a, b, c, limit) {
+            .Some(th) => {
+                if !best.hit || th.distance < best.distance {
+                    best.hit = true
+                    best.entity = entity
+                    best.name = graph.name(entity)
+                    best.role = graph.role(entity)
+                    best.distance = th.distance
+                    best.point = core.add(origin, core.scale(dir, th.distance))
+                    best.normal = th.normal
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+fn raycast_drawable_list(
+    best: &mut RayHit,
+    graph: &scene.Graph,
+    frame: &frame_render.FrameGeometry,
+    items: &[]scene.Drawable,
+    primitives: &mut [[]f32; 4],
+    origin: core.Vec3,
+    ndir: core.Vec3,
+    max_distance: f32,
+    ignore: &[]ecs.Entity,
+) {
+    for item in items {
+        if item.material.base.a <= 0.0 || is_ignored(item.entity, ignore) { continue }
+        if item.shape == .Mesh {
+            raycast_mesh_item(&mut best, graph, item.entity, &item.model,
+                &frame.mesh(graph, item.mesh_index).vertices, origin, ndir, max_distance)
+        } else {
+            idx := i32(item.shape)
+            if primitives[idx].len == 0 {
+                primitives[idx] = frame_render.primitive_vertices(item.shape)
+            }
+            raycast_mesh_item(&mut best, graph, item.entity, &item.model,
+                &primitives[idx], origin, ndir, max_distance)
+        }
+    }
+}
+
+pub fn raycast(graph: &scene.Graph, origin: core.Vec3, dir: core.Vec3, max_distance: f32,
+    mode: RayMode, ignore: &[]ecs.Entity) -> RayHit {
+    dir_len := core.length(dir)
+    if !(dir_len > 1.0e-8) || !max_distance.is_finite() || max_distance <= 0.0 {
+        return miss_hit(origin)
+    }
+    ndir := core.scale(dir, 1.0 / dir_len)
+    mut best := miss_hit(origin)
+
+    if mode == .Geometry || mode == .Both {
+        mut frame := frame_render.FrameGeometry::new()
+        frame_render.gather(&mut frame, graph, origin)
+        mut primitives: [[]f32; 4] = [[], [], [], []]
+        raycast_drawable_list(&mut best, graph, &frame, frame.solids(), &mut primitives, origin, ndir, max_distance, ignore)
+        raycast_drawable_list(&mut best, graph, &frame, frame.glass(), &mut primitives, origin, ndir, max_distance, ignore)
+    }
+
+    if mode == .Colliders || mode == .Both {
+        motion := core.scale(ndir, max_distance)
+        for entity in graph.nodes() {
+            if is_ignored(entity, ignore) { continue }
+            col := match graph.collider(entity) {
+                .Some(c) => c,
+                .None => { continue },
+            }
+            wt := match graph.world_transform(entity) {
+                .Some(w) => w,
+                .None => { continue },
+            }
+            sb := match collision.static_body(col, &wt.matrix) {
+                .Ok(b) => b,
+                .Err(_) => { continue },
+            }
+            match sweep.ray_oriented(origin, motion, &sb.body, sb.orientation) {
+                .Some(hit) => {
+                    dist := hit.fraction * max_distance
+                    if !best.hit || dist < best.distance {
+                        best.hit = true
+                        best.entity = entity
+                        best.name = graph.name(entity)
+                        best.role = graph.role(entity)
+                        best.distance = dist
+                        best.point = hit.point
+                        best.normal = if core.length(hit.normal) > 0.0 { core.normalize(hit.normal) } else { zero_vec3() }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    best
+}
+
+pub fn sightline(graph: &scene.Graph, from: core.Vec3, to: core.Vec3, mode: RayMode,
+    ignore: &[]ecs.Entity) -> SightlineResult {
+    delta := core.sub(to, from)
+    dist := core.length(delta)
+    if dist <= 1.0e-6 {
+        return SightlineResult { clear: true, distance: dist, blocker: .None }
+    }
+    hit := raycast(graph, from, delta, dist, mode, ignore)
+    if hit.hit {
+        return SightlineResult { clear: false, distance: dist, blocker: .Some(hit) }
+    }
+    SightlineResult { clear: true, distance: dist, blocker: .None }
+}
+
+struct ColliderEntry {
+    entity: ecs.Entity,
+    body: collision.StaticBody,
+    bid: phys_world.BodyId,
+}
+
+fn build_collider_world(graph: &scene.Graph, ignore: &[]ecs.Entity) -> (phys_world.World, []ColliderEntry) {
+    mut phys := phys_world.World::new(zero_vec3())
+    mut entries: []ColliderEntry = []
+    for entity in graph.nodes() {
+        if is_ignored(entity, ignore) { continue }
+        col := match graph.collider(entity) {
+            .Some(c) => c,
+            .None => { continue },
+        }
+        wt := match graph.world_transform(entity) {
+            .Some(w) => w,
+            .None => { continue },
+        }
+        sb := match collision.static_body(col, &wt.matrix) {
+            .Ok(b) => b,
+            .Err(_) => { continue },
+        }
+        bid := phys.spawn_rigid(sb.body.clone(), sb.orientation)
+        if phys.contains(bid) {
+            entries.push(ColliderEntry { entity: entity, body: sb, bid: bid })
+        }
+    }
+    (move phys, move entries)
+}
+
+fn entity_for_body(entries: &[]ColliderEntry, bid: phys_world.BodyId) -> Option<ecs.Entity> {
+    if bid.index >= 0 && bid.index < entries.len && entries[bid.index].bid.generation == bid.generation {
+        return .Some(entries[bid.index].entity)
+    }
+    for entry in entries {
+        if entry.bid.index == bid.index && entry.bid.generation == bid.generation {
+            return .Some(entry.entity)
+        }
+    }
+    .None
+}
+
+pub fn overlaps_probe(graph: &scene.Graph, probe: scene.Collider, position: core.Vec3,
+    ignore: &[]ecs.Entity) -> []ecs.Entity {
+    if !scene.valid_collider(probe) { return [] }
+    (phys, entries) := build_collider_world(graph, ignore)
+    probe_body := match probe {
+        .Sphere(r) => physics.static_sphere(position, r),
+        .Box(h) => physics.static_box(position, h),
+    }
+    mut hits: []phys_world.BodyId = []
+    phys.overlaps(&probe_body, quat.identity(), &mut hits)
+    mut out: []ecs.Entity = []
+    for bid in hits {
+        match entity_for_body(&entries, bid) {
+            .Some(e) => { out.push(e) },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn overlaps_node(graph: &scene.Graph, entity: ecs.Entity, ignore: &[]ecs.Entity) -> []ecs.Entity {
+    if !graph.is_alive(entity) { return [] }
+    col := match graph.collider(entity) {
+        .Some(c) => c,
+        .None => { return [] },
+    }
+    wt := match graph.world_transform(entity) {
+        .Some(w) => w,
+        .None => { return [] },
+    }
+    sb := match collision.static_body(col, &wt.matrix) {
+        .Ok(b) => b,
+        .Err(_) => { return [] },
+    }
+    mut skip := ignore.clone()
+    skip.push(entity)
+    (phys, entries) := build_collider_world(graph, &skip)
+    mut hits: []phys_world.BodyId = []
+    phys.overlaps(&sb.body, sb.orientation, &mut hits)
+    mut out: []ecs.Entity = []
+    for bid in hits {
+        match entity_for_body(&entries, bid) {
+            .Some(e) => { out.push(e) },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn overlap_pairs(graph: &scene.Graph) -> []OverlapPair {
+    empty_ignore: []ecs.Entity = []
+    (phys, entries) := build_collider_world(graph, &empty_ignore)
+    mut pairs: []OverlapPair = []
+    mut hits: []phys_world.BodyId = []
+    for i in 0..entries.len {
+        phys.overlaps(&entries[i].body.body, entries[i].body.orientation, &mut hits)
+        for bid in hits {
+            if bid.index > i && bid.index < entries.len && entries[bid.index].bid.generation == bid.generation {
+                pairs.push(OverlapPair { a: entries[i].entity, b: entries[bid.index].entity })
+            }
+        }
+    }
+    pairs
+}
