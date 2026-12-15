@@ -49,49 +49,20 @@ pub unsafe fn setup(r: &mut state.Renderer) -> state.SetupStep {
     .Ready
 }
 
-unsafe fn build_page(r: &state.Renderer, page: &mut Page) -> Result<(), status.Failure> {
-    descriptor := enums.descriptor_type(.UniformBufferDynamic)
-    page.buffer = device.mapped_buffer(r, u64(r.meshUniforms.stride) * u64(DRAWS_PER_PAGE), enums.buffer_usage(.UniformBuffer))?
-    size := vk.DescriptorPoolSize { type: descriptor, descriptorCount: 1 }
-    mut pool := vk.DescriptorPoolCreateInfo::new()
-    pool.maxSets = 1
-    pool.poolSizeCount = 1
-    pool.pPoolSizes = addr(&size)
-    status.check(.CreateDescriptorPool, r.api.CreateDescriptorPool(r.device, addr(&pool), ptr(0), addr(&mut page.pool)))?
-    mut allocation := vk.DescriptorSetAllocateInfo::new()
-    allocation.descriptorPool = page.pool
-    allocation.descriptorSetCount = 1
-    allocation.pSetLayouts = addr(&r.meshUniforms.layout)
-    status.check(.AllocateDescriptorSets, r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut page.set)))?
-    buffer := vk.DescriptorBufferInfo { buffer: page.buffer.handle, offset: 0, range: u64(draw_data.MESH_BYTES) }
-    mut write := vk.WriteDescriptorSet::new()
-    write.dstSet = page.set
-    write.descriptorCount = 1
-    write.descriptorType = descriptor
-    write.pBufferInfo = addr(&buffer)
-    r.api.UpdateDescriptorSets(r.device, 1, addr(&write), 0, ptr(0))
-    .Ok
-}
-
 unsafe fn destroy_page(r: &state.Renderer, page: &Page) {
     if page.pool != ptr(0) { r.api.DestroyDescriptorPool(r.device, page.pool, ptr(0)) }
     device.destroy_buffer(r, &page.buffer)
 }
 
-unsafe fn create_page(r: &mut state.Renderer) -> Result<ptr, string> {
-    address := allocate(1, size_of(Page))
-    if address == ptr(0) { return .Err("could not allocate mesh uniform page") }
-    mut owner: u8 = 0
-    page := ffi.from_ptr_mut<Page>(address).as_mut(&mut owner).unwrap()
-    match build_page(&r, &mut page) {
-        .Ok => .Ok(address),
-        .Err(failure) => {
-            destroy_page(&r, &page)
-            release(address)
-            device.remember_loss(&mut r, failure.code.unwrap_or(0))
-            .Err("could not allocate mesh uniforms: " + failure.describe())
-        },
-    }
+fn page_bytes(stride: u32) -> u64 {
+    u64(stride) * u64(DRAWS_PER_PAGE)
+}
+
+unsafe fn abort_page(r: &mut state.Renderer, page: &Page, address: ptr, failure: &status.Failure) -> string {
+    destroy_page(&r, page)
+    release(address)
+    device.remember_loss(&mut r, failure.code.unwrap_or(0))
+    "could not allocate mesh uniforms: " + failure.describe()
 }
 
 // Earlier draws retain their pages. The next frame reuses them after all fences.
@@ -101,15 +72,64 @@ pub fn reset(r: &mut state.Renderer) {
 }
 
 pub unsafe fn write(r: &mut state.Renderer, constants: &draw_data.MeshConstants) -> Result<(ptr, u32), string> {
-    if r.meshUniforms.current == ptr(0) {
-        address := create_page(&mut r)?
-        r.meshUniforms.first = address
-        r.meshUniforms.current = address
-    } else if r.meshUniforms.offset == r.meshUniforms.stride * DRAWS_PER_PAGE {
+    mut target_slot := ptr(0)
+    mut needs_page := r.meshUniforms.current == ptr(0)
+    if !needs_page && r.meshUniforms.offset == r.meshUniforms.stride * DRAWS_PER_PAGE {
         mut owner: u8 = 0
-        page := ffi.from_ptr_mut<Page>(r.meshUniforms.current).as_mut(&mut owner).unwrap()
-        if page.next == ptr(0) { page.next = create_page(&mut r)? }
-        r.meshUniforms.current = page.next
+        current_page := ffi.from_ptr<Page>(r.meshUniforms.current).as_ref(&owner).unwrap()
+        target_slot = current_page.next
+        needs_page = target_slot == ptr(0)
+        if !needs_page {
+            r.meshUniforms.current = target_slot
+            r.meshUniforms.offset = 0
+        }
+    }
+    if needs_page {
+        address := allocate(1, size_of(Page))
+        if address == ptr(0) { return .Err("could not allocate mesh uniform page") }
+        mut owner: u8 = 0
+        new_page := ffi.from_ptr_mut<Page>(address).as_mut(&mut owner).unwrap()
+        descriptor := enums.descriptor_type(.UniformBufferDynamic)
+        bytes := page_bytes(r.meshUniforms.stride)
+        match device.mapped_buffer(&r, bytes, enums.buffer_usage(.UniformBuffer)) {
+            .Ok(buf) => { new_page.buffer = buf },
+            .Err(failure) => return .Err(abort_page(&mut r, &new_page, address, &failure)),
+        }
+        size := vk.DescriptorPoolSize { type: descriptor, descriptorCount: 1 }
+        mut pool := vk.DescriptorPoolCreateInfo::new()
+        pool.maxSets = 1
+        pool.poolSizeCount = 1
+        pool.pPoolSizes = addr(&size)
+        mut pool_handle := ptr(0)
+        match status.check(.CreateDescriptorPool, r.api.CreateDescriptorPool(r.device, addr(&pool), ptr(0), addr(&mut pool_handle))) {
+            .Ok => { new_page.pool = pool_handle },
+            .Err(failure) => return .Err(abort_page(&mut r, &new_page, address, &failure)),
+        }
+        mut allocation := vk.DescriptorSetAllocateInfo::new()
+        allocation.descriptorPool = new_page.pool
+        allocation.descriptorSetCount = 1
+        set_layout := r.meshUniforms.layout
+        allocation.pSetLayouts = addr(&set_layout)
+        mut set_handle := ptr(0)
+        match status.check(.AllocateDescriptorSets, r.api.AllocateDescriptorSets(r.device, addr(&allocation), addr(&mut set_handle))) {
+            .Ok => { new_page.set = set_handle },
+            .Err(failure) => return .Err(abort_page(&mut r, &new_page, address, &failure)),
+        }
+        buffer := vk.DescriptorBufferInfo { buffer: new_page.buffer.handle, offset: 0, range: u64(draw_data.MESH_BYTES) }
+        mut write_info := vk.WriteDescriptorSet::new()
+        write_info.dstSet = new_page.set
+        write_info.descriptorCount = 1
+        write_info.descriptorType = descriptor
+        write_info.pBufferInfo = addr(&buffer)
+        r.api.UpdateDescriptorSets(r.device, 1, addr(&write_info), 0, ptr(0))
+        if r.meshUniforms.current == ptr(0) {
+            r.meshUniforms.first = address
+        } else {
+            mut prev_owner: u8 = 0
+            prev_page := ffi.from_ptr_mut<Page>(r.meshUniforms.current).as_mut(&mut prev_owner).unwrap()
+            prev_page.next = address
+        }
+        r.meshUniforms.current = address
         r.meshUniforms.offset = 0
     }
     owner: u8 = 0
